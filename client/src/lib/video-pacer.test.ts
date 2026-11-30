@@ -607,6 +607,59 @@ test("the uplink: a link a frame takes 300 ms or more to cross is found too, its
   }
 });
 
+/**
+ * Frames of 13 KB at 30 fps into a link with room (20 Mbit/s) until 11 s in, then into one that
+ * carries the share's rate / `over`: one queue in send order, each frame acked a round trip
+ * after the link is done with it, the sharer's tick asking `pending` with nothing out (the acks
+ * alone). Open loop, so only until the first find: when it came (-1 never in `ms` after the
+ * drop), and how long the queue in front of a frame had grown by then.
+ */
+function overItsLink(over: number, rtt: number, ms: number) {
+  const c = new UplinkControl(UPLINK_FLOOR_FRAMES, true);
+  c.base(rtt, 0);
+  const bytes = 13_000;
+  const gap = 1000 / 30;
+  const drop = 11_000;
+  let linkFree = 0;
+  let delivered = 0;
+  let queue = 0;
+  const acks: [number, number][] = [];
+  for (let k = 0; 1000 + k * gap < drop + ms; k++) {
+    const t = 1000 + k * gap;
+    while (acks.length > 0 && acks[0][0] <= t) {
+      const [at, sent] = acks.shift()!;
+      delivered += bytes;
+      c.sample(at - sent, delivered, at);
+    }
+    c.pending([], t);
+    if (c.queuedAt > 0) return { foundAfter: c.queuedAt - drop, queue, least: c.least() };
+    const perMs = t < drop ? 20e6 / 8000 : bytes / gap / over;
+    linkFree = Math.max(linkFree, t) + bytes / perMs;
+    queue = linkFree - t - bytes / perMs;
+    acks.push([linkFree + rtt, t]);
+  }
+  return { foundAfter: -1, queue, least: c.least() };
+}
+
+test("the uplink: a share a few per cent over its link is found before its queue is 300 ms long, near or far", () => {
+  // Such a queue grows 20-30 ms a second, under UPLINK_GROW_MS in LEARN_MS: rc.2 learnt each of
+  // its spells as a longer path, the threshold doubling each time, and never found it (the
+  // least 409-822 ms after 30 s, the queue 600-900 ms); rc.1 found it 1.2-6.4 s after the drop
+  for (const [over, rtt] of [
+    [1.02, 40],
+    [1.03, 40],
+    [1.02, 150],
+    [1.03, 150],
+  ]) {
+    const r = overItsLink(over, rtt, 30_000);
+    assert.ok(
+      r.foundAfter >= 0 && r.queue < 300,
+      `${over} x the link, ${rtt} ms: ${r.foundAfter < 0 ? "never found in 30 s" : `found ${Math.round(r.foundAfter)} ms after the drop`}, ` +
+        `the queue ${Math.round(r.queue)} ms, the least ${Math.round(r.least)} ms`,
+    );
+  }
+});
+
 test("the uplink: its windows come from the shortest round trip the link showed, not the late pings of a busy page", () => {
   // As a lane's run had it: one ping on time 40 s before the share, the rest late, the last
   // 10 s before, and the share's first frames queued on a 1 Mbit/s link: by the time its first

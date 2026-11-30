@@ -29,8 +29,9 @@ use tracing::warn;
 use voipc_crypto::account_session::Actions;
 use voipc_crypto::group_key::{GroupKind, MemberId, SeatKeys};
 use voipc_crypto::group_state::{
-    group_id, Copies, Early, EarlyPost, GkCtx, GkEpoch, GkNames, GkOut, GkPins, GkStart, GkTrack,
-    GroupKeying, KeptCopy, LocalGk, MemoryPins, OpenedPost, PastEpoch, Platform, VaultFloor,
+    group_id, Copies, Early, EarlyPost, GkCtx, GkEpoch, GkEvent, GkNames, GkOut, GkPins, GkStart,
+    GkTrack, GroupKeying, KeptCopy, LocalGk, MemoryPins, OpenedPost, PastEpoch, Platform,
+    VaultFloor,
 };
 use voipc_crypto::media_keys::MediaKeyRing;
 use voipc_crypto::SignalStores;
@@ -111,6 +112,55 @@ impl GkNames for Roster {
     }
 }
 
+/// Each channel's keyholder set as last told (`GkEvent::Keyholders`), and the holders the
+/// roster had no name for then. Names come from the roster as it stands at the telling, and
+/// a set is told once a run: one the roster named later stayed unnamed, and a line with
+/// nobody named says nothing at all. After a relay restart a member in a voice room hears
+/// the sets before any roster names their holders (its rosters are the room's, and a text
+/// channel has none), and "Keys held by …" was gone until the next change of the set (A-1).
+#[derive(Default)]
+struct HolderLines(HashMap<u32, (GkEvent, Vec<MemberId>)>);
+
+impl HolderLines {
+    fn unnamed(e: &GkEvent, names: &dyn GkNames) -> Vec<MemberId> {
+        match e {
+            GkEvent::Keyholders { holders, .. } => holders
+                .iter()
+                .flatten()
+                .filter(|m| names.name(m).is_none())
+                .copied()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// An event as the page is told it: a keyholder set is kept, with who it left unnamed.
+    fn told(&mut self, e: &GkEvent, names: &dyn GkNames) {
+        if let GkEvent::Keyholders { channel_id, .. } = e {
+            self.0
+                .insert(*channel_id, (e.clone(), Self::unnamed(e, names)));
+        }
+    }
+
+    /// The sets with a holder `rows` name, who had no name when told: to be told again.
+    fn named_by(&mut self, rows: &[UserInfo], names: &dyn GkNames) -> Vec<GkEvent> {
+        let named = |m: &MemberId| {
+            rows.iter().any(|u| match m {
+                MemberId::Conn(id) => u.user_id == *id,
+                MemberId::Account(a) => u.account.as_ref() == Some(a),
+            })
+        };
+        let mut again = Vec::new();
+        for (e, unnamed) in self.0.values_mut() {
+            if unnamed.iter().any(named) {
+                *unnamed = Self::unnamed(e, names);
+                again.push(e.clone());
+            }
+        }
+        again
+    }
+}
+
 /// One connection's group key (`SignalState::gk`).
 #[derive(Default)]
 pub struct GkNet {
@@ -124,6 +174,8 @@ pub struct GkNet {
     /// A guest's book (an account's is its `AccountSync`).
     guest: MemoryPins,
     roster: Roster,
+    /// Each channel's keyholder line as last told, for a roster that names one of it later.
+    holders: HolderLines,
     /// The channels tracked, with their kind and group.
     tracked: HashMap<u32, (GroupKind, String)>,
     /// Our posts' kept copies, until they are filed (the browser's rule too).
@@ -139,6 +191,26 @@ pub struct GkNet {
 }
 
 impl GkNet {
+    /// The events of a call as the page is told them (`GkEvent::to_wire`), names from the
+    /// roster; each keyholder set is kept for `note_rows`.
+    fn shown(&mut self, events: &[GkEvent]) -> Vec<(&'static str, serde_json::Value)> {
+        events
+            .iter()
+            .map(|e| {
+                self.holders.told(e, &self.roster);
+                e.to_wire(&self.roster)
+            })
+            .collect()
+    }
+
+    /// A roster came: noted, and each keyholder set it names an unnamed holder of is told
+    /// again, named (A-1).
+    fn note_rows(&mut self, rows: &[UserInfo]) -> Vec<(&'static str, serde_json::Value)> {
+        self.roster.note(rows);
+        let again = self.holders.named_by(rows, &self.roster);
+        again.iter().map(|e| e.to_wire(&self.roster)).collect()
+    }
+
     /// The frame after `Authenticated` decides the path, once.
     pub fn first_frame(&mut self, msg: &ServerMessage) {
         if self.path != Path::Waiting {
@@ -210,6 +282,7 @@ impl GkNet {
     /// Out of a channel: its held posts are given up, and those that waited for it to be
     /// tracked.
     fn untrack(&mut self, channel_id: u32) -> Option<GkOut> {
+        self.holders.0.remove(&channel_id);
         let early = self.early.gone(channel_id);
         match self.tracked.remove(&channel_id) {
             Some(_) => Some(then(self.keying.untrack(channel_id), early)),
@@ -553,10 +626,7 @@ fn gk_out(conn: &GkLink, out: GkOut, todo: &mut VecDeque<Work>) {
         let _ = conn.tcp_tx.send(m);
     }
     if !events.is_empty() {
-        let shown: Vec<_> = {
-            let sig = conn.lock();
-            events.iter().map(|e| e.to_wire(&sig.gk.roster)).collect()
-        };
+        let shown = conn.lock().gk.shown(&events);
         for (name, payload) in shown {
             emit_server(&conn.app, &conn.server, name, payload);
         }
@@ -848,10 +918,15 @@ pub(crate) async fn frame(conn: &GkLink, msg: &ServerMessage) {
     conn.wake();
 }
 
-/// Who is who here, from every roster the relay sends.
+/// Who is who here, from every roster the relay sends; a keyholder line it names someone
+/// in for the first time is told again (`GkNet::note_rows`).
 pub(crate) fn note_roster(conn: &GkLink, rows: &[UserInfo]) {
-    if !rows.is_empty() {
-        conn.lock().gk.roster.note(rows);
+    if rows.is_empty() {
+        return;
+    }
+    let again = conn.lock().gk.note_rows(rows);
+    for (name, payload) in again {
+        emit_server(&conn.app, &conn.server, name, payload);
     }
 }
 
@@ -1301,6 +1376,76 @@ mod tests {
             frame(&mut b).is_empty(),
             "the other relay's group is untouched"
         );
+    }
+
+    #[test]
+    fn a_keyholder_named_after_the_set_was_told_is_told_again() {
+        // A-1: after a relay restart a member in a voice room hears a text channel's keyholder
+        // set before any roster names the holder (its rosters are the room's), and the line
+        // said nothing until the set changed. The roster that names the holder tells it again.
+        let webone = [7u8; 16];
+        let row = |user_id: u32, account: Option<[u8; 16]>, name: &str| UserInfo {
+            user_id,
+            username: name.into(),
+            channel_id: 1,
+            is_muted: false,
+            is_deafened: false,
+            is_screen_sharing: false,
+            is_admin: false,
+            shares_history: false,
+            account,
+            is_moderator: false,
+            badges: Vec::new(),
+        };
+        let mut net = started(group_keys(true, [1; 16]), [1; 16]);
+        let sets = [
+            GkEvent::Keyholders {
+                channel_id: 5,
+                holders: vec![Some(MemberId::Account(webone))],
+            },
+            GkEvent::Keyholders {
+                channel_id: 6,
+                holders: vec![Some(MemberId::Conn(4)), None],
+            },
+        ];
+        let told = net.shown(&sets);
+        assert_eq!(told[0].0, "gk-keyholders");
+        assert_eq!(told[0].1["holders"][0]["name"], "", "named with no roster");
+        // A roster that names nobody in a set: nothing
+        assert!(net.note_rows(&[row(9, None, "webvoice")]).is_empty());
+        // The one that names the holder: that set again, named and online
+        let again = net.note_rows(&[row(2, Some(webone), "webone"), row(9, None, "webvoice")]);
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert_eq!(again[0].0, "gk-keyholders");
+        assert_eq!(again[0].1["channel_id"], 5);
+        assert_eq!(again[0].1["holders"][0]["name"], "webone");
+        assert_eq!(again[0].1["holders"][0]["online"], true);
+        // Once: naming them again tells nothing
+        assert!(net.note_rows(&[row(2, Some(webone), "webone")]).is_empty());
+        // A guest's seat by its user id; the hidden one is never named by a roster
+        let again = net.note_rows(&[row(4, None, "cy")]);
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert_eq!(again[0].1["channel_id"], 6);
+        assert_eq!(again[0].1["holders"][0]["name"], "cy");
+        // A channel left: its set is not told again
+        let _ = net.shown(&[GkEvent::Keyholders {
+            channel_id: 7,
+            holders: vec![Some(MemberId::Conn(11))],
+        }]);
+        let _ = net.untrack(7);
+        assert!(net.note_rows(&[row(11, None, "dee")]).is_empty());
+
+        // What the host does with both: every event goes by `shown`, every roster by
+        // `note_rows`, and what they answer is emitted
+        let src = include_str!("gk_net.rs");
+        let fun = |from: &str| -> &str {
+            let at = src.find(from).expect(from);
+            let body = &src[at..];
+            &body[..body.find("\n}\n").expect("its end")]
+        };
+        let roster = fun("pub(crate) fn note_roster(");
+        assert!(roster.contains(".gk.note_rows(rows)") && roster.contains("emit_server("));
+        assert!(fun("fn gk_out(").contains(".gk.shown(&events)"));
     }
 
     #[test]

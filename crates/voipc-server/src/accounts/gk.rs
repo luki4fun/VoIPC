@@ -4980,12 +4980,14 @@ mod tests {
             assert_eq!(sweep_headers(store, GRP).await.unwrap(), 1);
             assert_eq!(header(store, GRP, &[1; 32]).await.unwrap(), None);
             assert!(header(store, GRP, &[2; 32]).await.unwrap().is_some());
-            // And the keyrings of epochs before the head's
+            // And the keyrings of epochs before the head's: epoch 1's keyring goes, but the KRK
+            // welcome of the head's keyholder header (made at epoch 1) stays, since a keyholder's
+            // next connection reads its keyring through it (L-3)
             assert_eq!(
                 crate::gk::store::sweep_keyrings(store, GRP, &GEN, 2)
                     .await
                     .unwrap(),
-                2
+                1
             );
         }
     }

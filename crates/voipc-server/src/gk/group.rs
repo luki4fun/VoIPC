@@ -273,6 +273,10 @@ pub struct GroupState {
     #[cfg(test)]
     pub refresh_held: bool,
     pub no_keyholder_since: Option<u64>,
+    /// When this relay process started (`restarted`, one value for the run): the warning of
+    /// no keyholder online counts from no earlier (follow-up A-3). Not the actor's own start:
+    /// an idle stop and the next start keep an absence the running relay saw (review rvx_a3).
+    pub run_start: u64,
     pub last_commit: u64,
     pub missed_total: u32,
     /// A new generation is due: the next fetch asks a Genesis (floor ahead, an old
@@ -365,6 +369,7 @@ impl GroupState {
             #[cfg(test)]
             refresh_held: false,
             no_keyholder_since: None,
+            run_start: 0,
             last_commit: 0,
             missed_total: 0,
             new_gen: false,
@@ -700,17 +705,52 @@ impl GroupState {
             // Remove takes it, so a sole keyholder signs the promotion of the one that takes
             // over (§5.6, the lane's g1e). Dropped, it left nothing online to sign either,
             // and the group waited the hour of a Regenesis
-            None => match self.vols.get_mut(&sid) {
-                Some(w) if self.resigns.contains(&w.by()) && self.holders.entry_of(w).is_some() => {
-                    w.off = true;
+            None => {
+                self.offer_gone(sid, out);
+                match self.vols.get_mut(&sid) {
+                    Some(w)
+                        if self.resigns.contains(&w.by()) && self.holders.entry_of(w).is_some() =>
+                    {
+                        w.off = true;
+                    }
+                    _ => {
+                        self.vols.remove(&sid);
+                    }
                 }
-                _ => {
-                    self.vols.remove(&sid);
-                }
-            },
+            }
         }
         self.holders.seen(&self.vols, now);
         self.ask(now, out);
+    }
+
+    /// A session's offer taken back: a due out that would make it a keyholder goes, its
+    /// promotion's (as the candidate) and a new start asked of it (as the volunteer). An
+    /// offer that went only to hand over (holder.rs `hand_over`: on, resigns, off at once)
+    /// was asked those by the groups it reached in between; taken, they made it a keyholder
+    /// with "Help hold keys" off, and its next hand-over's offer asked them again (churn).
+    fn offer_gone(&mut self, sid: UserId, out: &mut Vec<Out>) {
+        let Some(v) = self.vols.get(&sid) else {
+            return;
+        };
+        let by = v.by();
+        let gone: Vec<(UserId, u64)> = self
+            .dues
+            .iter()
+            .filter(|d| {
+                d.due
+                    .candidate
+                    .as_ref()
+                    .is_some_and(|c| c.m == by.m && c.pair.kx() == by.kx)
+                    || (d.sid == sid && d.due.volunteer.is_some())
+            })
+            .map(|d| (d.sid, d.id))
+            .collect();
+        self.dues.retain(|d| !gone.contains(&(d.sid, d.id)));
+        for (to, id) in gone {
+            debug!(group = %self.id, due = id, to, "a due for an offer taken back, dropped");
+            self.drop_open(to);
+            self.stale(out, to, id, stale::NOT_DUE, "");
+        }
     }
 
     // ── Fetch ─────────────────────────────────────────────────────────────
@@ -1320,7 +1360,10 @@ impl GroupState {
     /// volunteer is asked to replace them (review R2-2). Under a set of connection entries
     /// alone (no wait) the Regenesis is asked at once still: those never come back. A relay
     /// that starts again more often than every 10 minutes holds a desktop set's Regenesis off.
-    pub fn restarted(&mut self, now: u64) {
+    /// `run_start`: when this relay process started (the gk `Clock`'s start), the floor of the
+    /// warning of no keyholder online.
+    pub fn restarted(&mut self, now: u64, run_start: u64) {
+        self.run_start = run_start;
         let floor = now
             .saturating_sub(REGENESIS_AFTER_MS)
             .saturating_add(MATERIAL_SWEEP_MS);
@@ -2937,7 +2980,11 @@ impl GroupState {
         if self.members.is_empty() {
             return;
         }
-        if let Some(since) = self.no_keyholder_since {
+        // Counted within this run of the relay: `no_keyholder_since` after a restart is the
+        // entries' `last_online` before the stop, the sweep's (up to `MATERIAL_SWEEP_MS`
+        // old) for a keyholder online until the stop (follow-up A-3). An idle stop and start
+        // within the run keeps what the relay saw
+        if let Some(since) = self.no_keyholder_since.map(|t| t.max(self.run_start)) {
             let min = now.saturating_sub(since) / 60_000;
             if min >= 1 {
                 let text = format!("no keyholder online for {min} min");

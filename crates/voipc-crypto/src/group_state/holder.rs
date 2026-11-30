@@ -808,6 +808,9 @@ struct Hold {
     /// `KX` of the pair this device holds keys with here now.
     kx: Option<[u8; 32]>,
     resigned: bool,
+    /// Its entry resigned with "Help hold keys" off (`set_volunteer`, `hand_over`): on duty
+    /// until a Remove takes it, as no volunteer.
+    handed: bool,
     /// The entries (`KX`) of the set this connection first met its own entry in that every
     /// set since still names: a guest or browser gives way only to an entry a header after
     /// its promotion added (§5.6).
@@ -1079,7 +1082,15 @@ pub(super) struct Duty {
     off_for: HashMap<[u8; 32], (u64, u64)>,
     /// When (ms) the lists were last asked for each `Unnamed` by `D` that is `off`.
     proof_asked: HashMap<[u8; 32], u64>,
+    /// When (ms) each recent `hand_over` went: at most `HAND_OVER_MOST` in
+    /// `HAND_OVER_WINDOW_MS`, inside the relay's offer budget (1 a minute after 4).
+    handed_at: VecDeque<u64>,
 }
+
+/// `Duty::hand_over`'s pace: each one is an offer the relay counts (session.rs `gk_budget`:
+/// 1 a minute after a burst of 4); one is left for the switch itself.
+const HAND_OVER_MOST: usize = 3;
+const HAND_OVER_WINDOW_MS: u64 = 180_000;
 
 impl Duty {
     /// What this device kept (`LocalGk::holder`), at `GroupKeys`.
@@ -1429,6 +1440,7 @@ impl Duty {
         }
         if !hold.in_set {
             hold.resigned = false;
+            hold.handed = false;
         }
         // The seats our Joins sealed, met among the headers taken since the last look (a
         // catch-up carries many) or at the head, and whether the head stands on them
@@ -2071,6 +2083,7 @@ impl Duty {
             self.sync(who, m, out);
             self.advance(who, m, c, out);
         }
+        self.hand_over(who, groups, c.now, out);
         self.unnamed(groups, c, out);
         self.replaced(who, groups, c, out);
     }
@@ -2393,7 +2406,100 @@ impl Duty {
                 entry: None,
             });
         }
+        for h in self.holds.values_mut() {
+            if h.in_set && h.kind == Some(GroupKind::Text) {
+                h.handed = true;
+            }
+        }
         self.unoffer(who, out);
+    }
+
+    /// "Help hold keys" off, and a text set still names this device's entry: switched off as
+    /// the only keyholder, it was on duty as no volunteer (relay group.rs `volunteer`), then
+    /// went away or restarted before another entry took over. Offering nothing, its entry
+    /// was offline for good, and the channel waited the hour of a Regenesis (fix-w2 "still
+    /// open"). It offers again only to hand over: every text entry it holds resigns at once,
+    /// and the offer is taken back, so the relay keeps it on duty as no volunteer until a
+    /// Remove takes each (§5.6). Every held one each time: an offer again lets the resigns of
+    /// the last one go. No wire change: the frames of the switch going off, after an offer.
+    /// It offers the pair the sets name (`pair_in`), not the one it would volunteer with: a
+    /// Replace that landed before the app closed leaves the old pair kept (the Replace is
+    /// settled only by a volunteer's tick, `replaced`), and offered, its resigns named no
+    /// entry and its entry was dropped at the off. A session holds one pair at the relay: where
+    /// the sets name two (a Replace landed in some groups only), the one most of them name.
+    fn hand_over(
+        &mut self,
+        who: &mut Who,
+        groups: &std::collections::BTreeMap<String, Member>,
+        now: u64,
+        out: &mut GkOut,
+    ) {
+        if who.help || self.offered || who.platform == Platform::Phone {
+            return;
+        }
+        let wanted = self
+            .holds
+            .values()
+            .any(|h| h.in_set && h.kind == Some(GroupKind::Text) && !h.handed);
+        while self
+            .handed_at
+            .front()
+            .is_some_and(|t| now >= t.saturating_add(HAND_OVER_WINDOW_MS))
+        {
+            self.handed_at.pop_front();
+        }
+        if !wanted || self.handed_at.len() >= HAND_OVER_MOST {
+            return;
+        }
+        let mut named: Vec<(usize, Mine)> = vec![];
+        for (group, h) in &self.holds {
+            if !h.in_set || h.kind != Some(GroupKind::Text) {
+                continue;
+            }
+            let Some(kh) = groups.get(group).and_then(|m| m.kh.as_ref()) else {
+                continue;
+            };
+            let Some(p) = self.pair_in(who, GroupKind::Text, &kh.header().keyholders, now) else {
+                continue;
+            };
+            match named.iter_mut().find(|(_, m)| m.kx() == p.kx()) {
+                Some((n, _)) => *n += 1,
+                None => named.push((1, p)),
+            }
+        }
+        // Most named; of as many, the newer pair (`desk`)
+        let desk = self.desk.as_ref().map(Mine::kx);
+        let Some((_, mine)) = named
+            .into_iter()
+            .max_by_key(|(n, m)| (*n, Some(m.kx()) == desk))
+        else {
+            return;
+        };
+        out.send.push(ClientMessage::KeyholdVolunteer {
+            on: true,
+            platform: who.platform.code(),
+            pair: Some(EndorsedPair::from(&mine.wire)),
+        });
+        let mut held: Vec<(&String, &mut Hold)> = self
+            .holds
+            .iter_mut()
+            .filter(|(_, h)| h.in_set && h.kind == Some(GroupKind::Text))
+            .collect();
+        held.sort_by(|a, b| a.0.cmp(b.0));
+        for (group, h) in held {
+            out.send.push(ClientMessage::KeyholdResign {
+                group: group.clone(),
+                entry: None,
+            });
+            h.handed = true;
+        }
+        out.send.push(ClientMessage::KeyholdVolunteer {
+            on: false,
+            platform: who.platform.code(),
+            pair: None,
+        });
+        self.handed_at.push_back(now);
+        tracing::info!("help hold keys is off: this device's text entries handed over");
     }
 
     fn unoffer(&mut self, who: &Who, out: &mut GkOut) {
@@ -3724,6 +3830,172 @@ mod tests {
         assert!(phone.start().is_empty(), "a phone holds no text keys");
         let out = phone.due(1, DuePiece::default());
         assert_eq!(declined(&out), Some(decline::PLATFORM));
+    }
+
+    /// A signed-in desktop's Genesis, by its own pair (`desk`): the world, the pair, and its
+    /// entry as the relay names it.
+    fn desk_genesis(rig: &mut Rig, a: [u8; 16]) -> (World, Pair, HolderRef) {
+        let sent = rig.start();
+        let ep = Rig::volunteered(&sent);
+        let me = MemberId::Account(a);
+        let pair = wire::pair(&ep, me.into()).unwrap();
+        let keys = rig.who.seat_keys.as_ref().unwrap();
+        let public = keys.pair.public();
+        let e =
+            Endorsement::sign(&rig.who.identity, Origin::VaultSeat, me, 1, T0, &public).unwrap();
+        let due = Due {
+            joiners: vec![Joiner {
+                seat: public.seat(me),
+                ik: raw(&rig.who.identity),
+                keys: public,
+                endorsement: e,
+                returning: false,
+            }],
+            volunteer: Some(Candidate {
+                m: me,
+                ik: raw(&rig.who.identity),
+                pair: pair.clone(),
+            }),
+            ..Due::of(DueKind::Genesis, false)
+        };
+        rig.due(1, piece(due_code::GENESIS, &due, None, vec![]));
+        let c = rig.commit();
+        let by = HolderRef {
+            m: me,
+            kx: pair.kx(),
+        };
+        let ap = World::check_start(GroupKind::Text, TEXT_ID, true, &due, by, &c, T0, &[])
+            .unwrap_or_else(|bad| panic!("{bad}"));
+        let h = ap.header.clone();
+        let w = world_after(&due, ap, rig.sent());
+        rig.took(&h);
+        rig.now = w.now * 1000;
+        rig.tick();
+        assert!(rig.duty.holds(TEXT_ID), "harness: in the set");
+        (w, pair, by)
+    }
+
+    /// The same desktop on its next connection, "Help hold keys" off, with what the last one
+    /// kept (gk_local.bin) and `keys`; its member took `head` (and its set).
+    fn desk_again(rig: &Rig, keep: &HolderKeep, head: &SignedHeader) -> Rig {
+        let mut next = Rig::new(rig.who.account, Platform::Desktop);
+        next.who.identity = same_ik(&rig.who.identity);
+        next.who.seat_keys = rig
+            .who
+            .seat_keys
+            .as_ref()
+            .map(|k| SeatKeys::from_bytes(&k.to_bytes()).unwrap());
+        next.who.help = false;
+        next.duty.keep_in(keep);
+        assert!(next.start().is_empty(), "help off: no offer at the start");
+        next.now = rig.now;
+        next.took(head);
+        next
+    }
+
+    fn offers(sent: &[ClientMessage]) -> usize {
+        sent.iter()
+            .filter(|m| matches!(m, ClientMessage::KeyholdVolunteer { on: true, .. }))
+            .count()
+    }
+
+    /// Follow-up item 4 (review H1): an app back with "Help hold keys" off, its entry still in
+    /// a text set, hands it over once (on, resign, off), and the ticks after offer nothing:
+    /// each offer is one the relay counts (1 a minute after 4), and each `on` asks again in
+    /// every group it follows.
+    #[test]
+    fn a_hand_over_goes_once_and_the_ticks_after_it_offer_nothing() {
+        let a = [7; 16];
+        let mut rig = Rig::new(Some(a), Platform::Desktop);
+        let (w, pair, _) = desk_genesis(&mut rig, a);
+        let keep = rig.duty.take_keep().expect("the pair is kept");
+        let mut next = desk_again(&rig, &keep, &w.head);
+        let out = next.tick();
+        assert_eq!(
+            sent_kinds(&out.send),
+            vec!["volunteer", "resign", "unvolunteer"]
+        );
+        assert_eq!(Rig::volunteered(&out.send), (&pair).into());
+        for _ in 0..8 {
+            next.now += 61_000;
+            let out = next.tick();
+            assert_eq!(offers(&out.send), 0, "offered again: {:?}", out.send);
+        }
+    }
+
+    /// Review H2: the switch going off while connected resigns and takes the offer back; the
+    /// ticks after it offer nothing (no hand-over of an entry already handed).
+    #[test]
+    fn help_switched_off_then_ticks_offer_nothing() {
+        let a = [8; 16];
+        let mut rig = Rig::new(Some(a), Platform::Desktop);
+        desk_genesis(&mut rig, a);
+        rig.who.help = false;
+        let mut out = GkOut::default();
+        rig.duty
+            .set_volunteer(&mut rig.who, &mut rig.groups, false, &mut out);
+        assert_eq!(sent_kinds(&out.send), vec!["resign", "unvolunteer"]);
+        for _ in 0..8 {
+            rig.now += 61_000;
+            let out = rig.tick();
+            assert_eq!(offers(&out.send), 0, "offered again: {:?}", out.send);
+        }
+    }
+
+    /// Follow-up item 4, review "old-pair preference": the Replace landed and the app closed
+    /// before the old pair went (`replaced` settles it only after `REPLACE_SETTLE_MS`), and
+    /// the next start has "Help hold keys" off. The hand-over offers the pair the set names
+    /// (the new one): offered the old one, its resign named no entry at the relay and the off
+    /// dropped its entry, offline for good.
+    #[test]
+    fn a_hand_over_after_a_replace_landed_offers_the_pair_the_set_names() {
+        let a = [5; 16];
+        let mut rig = Rig::new(Some(a), Platform::Desktop);
+        let (mut w, old, by_old) = desk_genesis(&mut rig, a);
+        let me = MemberId::Account(a);
+        let rotated = SeatKeys::from_bytes(&rig.who.seat_keys.as_ref().unwrap().to_bytes())
+            .unwrap()
+            .rotate(T0 + 10)
+            .unwrap();
+        rig.who.seat_keys = Some(rotated);
+        let mut out = GkOut::default();
+        rig.duty
+            .seat_keys_changed(&mut rig.who, &mut rig.groups, &mut out);
+        let ClientMessage::KeyholdReplace { old: tag_old, pair } = out.send[0].clone() else {
+            panic!("a Replace asked: {:?}", out.send)
+        };
+        let new = wire::pair(&pair, me.into()).unwrap();
+        let replace = Due {
+            replace: Some(ReplaceAsk {
+                old: tag_old,
+                pair: new.clone(),
+            }),
+            ..w.due(DueKind::Replace)
+        };
+        let out = rig.due(2, piece(due_code::REPLACE, &replace, Some(&w), vec![]));
+        if let Some(lists) = lists_for(&w, &out.send) {
+            rig.frame(lists);
+        }
+        let c = rig.commit();
+        land(&mut rig, &mut w, &replace, by_old, &c);
+        assert!(w.head.header().keyholders.iter().any(|k| k.kx == new.kx()));
+        // The app closes before the Replace settles: the old pair is kept beside the new
+        let keep = rig.duty.take_keep().expect("the keep moved");
+        assert!(keep.old.is_some(), "harness: closed inside the settle");
+        let mut next = desk_again(&rig, &keep, &w.head);
+        let out = next.tick();
+        assert_eq!(
+            sent_kinds(&out.send),
+            vec!["volunteer", "resign", "unvolunteer"]
+        );
+        let offered = Rig::volunteered(&out.send);
+        assert_eq!(
+            offered,
+            (&new).into(),
+            "the old pair offered (n {}), the set names the new one",
+            offered.n
+        );
+        assert_ne!(offered, (&old).into());
     }
 
     #[test]

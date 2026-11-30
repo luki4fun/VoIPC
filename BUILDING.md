@@ -355,8 +355,9 @@ container image and updates the release-candidate updater feed.
 1. Set `version` in `[workspace.package]` of the root `Cargo.toml`.
 2. `npm run version:sync` copies it to every other version site (`npm run version:check`
    confirms).
-3. `cargo update --workspace` in `.`, `crates/voipc-web` and `fuzz`: only our own crates'
-   lock lines change. A stale root or voipc-web lock fails the tag run in its first minute; a
+3. `cargo update --workspace` in `.`, `crates/voipc-web`, `crates/voipc-media-wasm` and `fuzz`:
+   only our own crates' lock lines change. The tag run fetches `crates/voipc-media-wasm` with
+   `--locked` too. A stale root or voipc-web lock fails the tag run in its first minute; a
    stale `fuzz/Cargo.lock` fails only the nightly fuzz job, after the merge.
 4. The `## [x.y.z]` section of `CHANGELOG.md`. One section serves every release candidate of
    that version, because their notes fall back to it.

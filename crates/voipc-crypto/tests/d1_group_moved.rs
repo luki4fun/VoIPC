@@ -182,6 +182,27 @@ impl Device {
         self.took(out);
     }
 
+    /// The relay starts again (run `run`): the connection ends and a new one starts with
+    /// what this device kept.
+    fn relay_start(&mut self, run: [u8; 16]) {
+        let local = self.keying.local().cloned();
+        let _ = self.keying.end();
+        let out = self.keying.start(GkStart {
+            on: true,
+            run,
+            relay_clock: now_ms() / 1000,
+            platform: Platform::Desktop,
+            help_hold_keys: false,
+            user_id: 20,
+            identity: self.ik,
+            account: Some(WRITER),
+            seat_keys: Some(SeatKeys::generate(1, now_ms() / 1000)),
+            local,
+            visible: true,
+        });
+        self.took(out);
+    }
+
     /// The channel's group, with the account's vault floor for it.
     fn track_vault(&mut self, group: &str, vault: VaultFloor) {
         let out = self.keying.track(
@@ -415,6 +436,87 @@ fn a_channel_moved_to_a_memory_id_is_not_told_anew_at_every_relay_start() {
     );
 }
 
+/// Follow-up item 1 (the review's variant of R2b-F3): the channel moved from a stored id to a
+/// memory id (told once), and after a relay start the relay names a new stored id for it,
+/// with a Genesis by another account. A move to a stored id is a new start the user is told
+/// of (`track`). With the stored id dropped at the memory id's floor, nothing said where the
+/// channel was before, and that start went untold.
+#[test]
+fn a_channel_back_to_a_new_stored_id_after_a_memory_id_and_a_relay_start_is_told() {
+    let mut d = Device::new();
+    let t = followed(&mut d);
+    let run1 = [0x11u8; 16];
+    let r1 = format!("r:{}:{CHANNEL}", voipc_protocol::conv::hex(&run1));
+    d.track(&r1);
+    let x = holder([0x99; 16], t - 60);
+    let g1 = header(&r1, [8; 16], 1, t - 30, None, &x);
+    d.chain(&r1, &[&g1]);
+    assert!(d.at(&r1, &g1), "harness: the app follows the memory id");
+    assert_eq!(d.made_anew(), vec![Some(x.m)], "told: {:?}", d.events);
+    // The relay restarts, and names a new stored id for the channel
+    let run2 = [0x22u8; 16];
+    let local = d.keying.local().cloned();
+    let _ = d.keying.end();
+    let out = d.keying.start(GkStart {
+        on: true,
+        run: run2,
+        relay_clock: now_ms() / 1000,
+        platform: Platform::Desktop,
+        help_hold_keys: false,
+        user_id: 20,
+        identity: d.ik,
+        account: Some(WRITER),
+        seat_keys: Some(SeatKeys::generate(1, now_ms() / 1000)),
+        local,
+        visible: true,
+    });
+    d.took(out);
+    d.track(MOVED);
+    let z = holder([0x97; 16], t - 60);
+    let g2 = header(MOVED, [9; 16], 1, t - 20, None, &z);
+    d.chain(MOVED, &[&g2]);
+    assert!(
+        d.at(MOVED, &g2),
+        "harness: the app follows the new stored id"
+    );
+    assert_eq!(
+        d.made_anew(),
+        vec![Some(x.m), Some(z.m)],
+        "the new start under the stored id {MOVED} went untold: {:?}",
+        d.events
+    );
+}
+
+/// Follow-up A-1 (ruled out on this side): "Keys held by …" gone after a relay restart. A new
+/// connection is a new `GroupKeying` state (every host ends the old one), so the set is told
+/// again at the first header of the new connection, the floor's own header too: the member
+/// list the front end dropped with the connection is filled again from here.
+#[test]
+fn a_reconnect_tells_the_keyholder_set_again_at_its_first_header() {
+    let mut d = Device::new();
+    let t = now_ms() / 1000;
+    let k1 = holder([0x11; 16], t - 4000);
+    let genesis = header(GROUP, [7; 16], 1, t - 3000, None, &k1);
+    let e2 = header(GROUP, [7; 16], 2, t - 2000, Some(&genesis), &k1);
+    d.chain(GROUP, &[&genesis, &e2]);
+    let told = |d: &Device| {
+        d.events
+            .iter()
+            .filter(|e| matches!(e, GkEvent::Keyholders { .. }))
+            .count()
+    };
+    assert_eq!(told(&d), 1, "told once: {:?}", d.events);
+    d.reconnect();
+    d.track(GROUP);
+    d.chain(GROUP, &[&e2]);
+    assert_eq!(
+        told(&d),
+        2,
+        "told again after the reconnect: {:?}",
+        d.events
+    );
+}
+
 /// The control for the test above: a memory channel that was never kept, across the same
 /// relay start, is told nothing (the design the test above holds the moved channel to).
 #[test]
@@ -456,4 +558,57 @@ fn a_memory_channel_never_kept_is_not_told_anew_at_a_relay_start() {
     d.chain(&r2, &[&g2]);
     assert!(d.at(&r2, &g2));
     assert_eq!(d.made_anew(), vec![], "told: {:?}", d.events);
+}
+
+/// Follow-up round 2 (f), the review's probe of item 1, kept as a decision: a channel that
+/// was only ever a memory channel on this device gets a stored id after a relay start
+/// (history turned on, or the relay's accounts database attached). With every text id kept
+/// (`local_floor`), that is a move from a memory id to a stored id, and the stored id's start
+/// is a real move to new keys: told once as made anew, and the account's vault floor for the
+/// new id (another device's, taken there on trust) is not where this device starts
+/// (`group_moved`). The relay starting again after that tells nothing more.
+#[test]
+fn a_memory_only_channel_given_a_stored_id_after_a_relay_start_is_told_once() {
+    let t = now_ms() / 1000;
+    let z = holder([0x97; 16], t - 60);
+    let g2 = header(MOVED, [9; 16], 1, t - 20, None, &z);
+    let e2 = header(MOVED, [9; 16], 2, t - 10, Some(&g2), &z);
+    // Another device of the account took the stored id's start: its floor is in the vault
+    let mut fresh = Device::new();
+    fresh.track(MOVED);
+    fresh.chain(MOVED, &[&g2]);
+    let kept = fresh.keying.local().unwrap().floors[MOVED].clone();
+    // This device: a memory channel, never a stored id kept
+    let mut d = Device::new();
+    let run1 = [0x11u8; 16];
+    d.relay_start(run1);
+    let r1 = format!("r:{}:{CHANNEL}", voipc_protocol::conv::hex(&run1));
+    d.track(&r1);
+    let x = holder([0x99; 16], t - 60);
+    let g1 = header(&r1, [8; 16], 1, t - 30, None, &x);
+    d.chain(&r1, &[&g1]);
+    assert!(d.at(&r1, &g1), "harness: the app follows the memory id");
+    assert_eq!(
+        d.made_anew(),
+        vec![],
+        "harness: a memory channel's first start is no move: {:?}",
+        d.events
+    );
+    // The relay starts again and names a stored id for the channel
+    d.relay_start([0x22; 16]);
+    d.track_vault(MOVED, VaultFloor::Some(Box::new(kept.floor), kept.names));
+    d.chain(MOVED, &[&g2, &e2]);
+    assert!(d.at(MOVED, &e2), "harness: the app follows the stored id");
+    assert_eq!(
+        d.made_anew(),
+        vec![Some(z.m)],
+        "the move to the stored id is told once, from no vault floor: {:?}",
+        d.events
+    );
+    // And not again at the next relay start
+    d.relay_start([0x33; 16]);
+    d.track(MOVED);
+    d.chain(MOVED, &[&e2]);
+    assert!(d.at(MOVED, &e2));
+    assert_eq!(d.made_anew(), vec![Some(z.m)], "told: {:?}", d.events);
 }

@@ -3062,6 +3062,24 @@ fn a_post_under_the_readers_own_user_id_is_refused() {
     );
 }
 
+/// The same post with NO blob (review-reader M2): refused by the post's own user id at once,
+/// not left for the blob's install to refuse. Nothing is shown, no `EpochBlobWanted` goes for
+/// the reader's own address, and nothing waits 60 s for a blob that cannot be installed.
+#[test]
+fn a_post_under_the_readers_own_user_id_with_no_blob_is_refused_and_asks_nothing() {
+    let mut w = World::text(false, false);
+    let mut b = seated_guest(&mut w, 21);
+    let mut c = seated_guest(&mut w, 22);
+    c.take(push(&w), w.now);
+    b.take(push(&w), w.now);
+    c.keying.who.as_mut().unwrap().user_id = 21;
+    c.u = 21;
+    let (_, ct, epoch) = posted(&c.post(1, b"x", w.now * 1000))[0].clone();
+    let out = b.frame(&post_in(&w, &c, None, ct, epoch), w.now);
+    assert!(out.posts.is_empty(), "shown under the reader's own user id");
+    assert_eq!(blob_asks(&out), 0, "an ask for the reader's own address");
+}
+
 /// The same post's blob would land at the reader's own sender-key address (a guest writes at
 /// `g:21/21`), before its own chain there, and its own posts would not go for up to an hour:
 /// it is not installed, and the reader's next post goes and opens for another member.

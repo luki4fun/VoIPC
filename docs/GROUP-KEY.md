@@ -359,8 +359,11 @@ history_row = AEAD(HKDF(self, c), c, list of (K, tag(KX_K), RB))
 - A kept read (§5.10) writes one too, for the `s_m` of the welcome or seed welcome that keyed its
   epoch where no self-row showed that `s_m` ours: only when the read was anchored and `confirm`
   passed, the keying's maker is an entry of the epoch's keyholder set, and its seed is no higher
-  than the epoch's, so no keyholder plants one under a seed it never held (after its removal, or
-  above the head). Without it, an account seated while no device of it was there kept those
+  than the epoch's, so no keyholder plants one above the seeds it held (after its removal, or
+  above the head). A keyholder of the epoch's set can still write one with an `s_m` of its choosing
+  under an older seed it never held: it reads nothing more by that, since it already makes rows
+  under the epoch's own seed, but it can spoil that older seed's history row for the account
+  (Known for 1.14). Without it, an account seated while no device of it was there kept those
   epochs only until its next seat-key rotation, whose history rows come from self-rows (§5.11
   step 2) (`kept.rs` `take`, `self_row_for`; dive 3 P3 and its fix review P3-R1, P3-R2; tests
   `a_kept_row_opened_by_a_seed_welcome_writes_its_self_row_only_from_a_maker_of_the_set`,
@@ -961,7 +964,25 @@ stay unbounded (§5.4).
 named to members, and their headers show when they were online. A keyholder is one device or
 connection (§2), so every rule below is per keyholder entry, not per account.
 - **Desktop app:** volunteers by default. A Settings switch, "Help hold keys for text channels", turns
-  it off; off means never in text groups.
+  it off; off means never in text groups. Switched off while it holds a text group's keys, it
+  resigns there, then takes its offer back; the relay keeps that entry online for its dues until
+  another keyholder's KeyholdersRemove takes it, and counts it as no volunteer, so where it was the
+  only desktop the best online volunteer (a browser or guest, as the last resort) is promoted by a
+  commit the app signs, then removes the app's entry; with none online the app keeps the channel
+  going until one comes. Switched on again before that, its resign is withdrawn (`group.rs`
+  `volunteer`; test `e2e_g1e_help_off_on_the_only_desktop_keyholder_hands_the_keys_to_the_browser`).
+  - **Off at its next connection.** A desktop with "Help hold keys" off whose entry a text set
+    still names (it went away or restarted before another entry removed it) offers again at its
+    next connection only to hand over: `KeyholdVolunteer{on}` with the pair the set names, a
+    `KeyholdResign` for every text entry it holds, then `KeyholdVolunteer{off}`, at most 3 times in
+    180 s. The relay then keeps it on duty, as no volunteer, until another entry's Remove takes
+    each entry. A later hand-over, for a set the app meets later, resigns every held entry again,
+    since an offer again lets the resigns of the last one go. No hand-over goes for an entry
+    already handed over or resigned with the switch off (`holder.rs` `Duty::hand_over`; tests
+    `e2e_g1e_help_off_on_the_only_keyholder_hands_over_after_a_reconnect_with_it_off`,
+    `e2e_g1e_a_second_hand_over_resigns_every_held_entry_and_both_stay_on_duty`,
+    `a_hand_over_goes_once_and_the_ticks_after_it_offer_nothing`,
+    `a_hand_over_after_a_replace_landed_offers_the_pair_the_set_names`).
   - **Voice rooms are not covered by it.** There every app in the room may be among the 2 lowest user
     ids and hold the room's keys while it is in the room, as every app may be today's minter. That way
     voice never waits for a volunteer.
@@ -970,7 +991,9 @@ connection (§2), so every rule below is per keyholder entry, not per account.
 - **Browser:** in voice rooms it is in. In text groups only as a last resort: no account desktop
   volunteer is online, and the group has at most 10,000 seats, counted by its own `seats`. A browser
   is a connection keyholder (§2). In a text group it resigns once a header after its own promotion
-  adds a desktop keyholder (origin 0x03).
+  adds a desktop keyholder (origin 0x03). A keyholder already in the set it was promoted into (one
+  going off, or away) is no reason, unless it leaves the set and a later header adds it back
+  (`holder.rs` `Hold.beside`).
   - A browser tab that is hidden or in a call still offers, ranked below a visible one out of a
     call, so a channel held only by browsers keeps its text keys while they talk (open choice 31,
     owner, 2026-11-19). It builds in short steps (§8). With "Help hold keys" on (the default,
@@ -981,7 +1004,9 @@ connection (§2), so every rule below is per keyholder entry, not per account.
 - **Guests (connections):**
   - always allowed in voice rooms, on any relay;
   - in open text groups, only while no account volunteer that these rules allow there is online. A
-    guest keyholder resigns once a header after its own promotion adds an account keyholder;
+    guest keyholder resigns once a header after its own promotion adds an account keyholder. A
+    keyholder already in the set it was promoted into (one going off, or away) is no reason, unless
+    it leaves the set and a later header adds it back (`holder.rs` `Hold.beside`);
   - at most 2 guest keyholders in a text group;
   - never in gated groups.
 - On a relay without accounts every keyholder is a connection keyholder.
@@ -1038,6 +1063,13 @@ connection (§2), so every rule below is per keyholder entry, not per account.
   account, browsers with no floor among them, can open none of it.
 - The relay stores the base and deltas (§3.7) and one `KRK` welcome per keyholder. Both are chunked
   under the 64 KiB frame, up and down.
+- A `KRK` welcome stays on the relay as long as its keyholder header is the head's: a keyholder's
+  next connection reads it at that header's epoch, which only a set change moves (a Refresh writes
+  none). The material sweep removes `KRK` welcomes of the head's generation only below the epoch of
+  that generation's last set change; keyrings still go below the head's epoch. Before this fix, a
+  sweep after a Refresh removed the live welcome, and every later connection of the keyholder then
+  declined every due with "no KRK welcome" (the Linux lane's L-3; `store.rs` `sweep_keyrings`; test
+  `a_sweep_keeps_the_krk_welcome_of_the_heads_keyholder_header`).
 
 **Duty.**
 - The relay asks one keyholder per due commit (`EpochDue`), in turn, with a deadline (§9). Once it
@@ -1045,6 +1077,12 @@ connection (§2), so every rule below is per keyholder entry, not per account.
 - The relay takes `EpochCommit{parent}` only when `parent` is its head. It checks this at the first
   frame and again at the last, and takes it from any keyholder of the head's set. The loser gets
   `EpochStale{head, reason}`.
+- When a volunteer takes its offer back, the relay drops any due that would make it a keyholder:
+  any promotion asked for it as the candidate, and any Genesis or Regenesis asked of it as the
+  volunteer. It tells that due's keyholder or volunteer `EpochStale` with `NOT_DUE` (`group.rs`
+  `offer_gone`; tests `an_offer_taken_back_drops_the_promotion_asked_for_it`,
+  `an_offer_taken_back_drops_the_genesis_asked_of_it`,
+  `an_offer_taken_back_drops_the_regenesis_asked_of_it`).
 - **Rebase** onto the new head, after `EpochStale`:
   - It draws a new `CK` for every attempt at an opening commit, so a leaver given a stale seal reads
     nothing of the epoch that wins.
@@ -1387,8 +1425,17 @@ The post itself is a libsignal sender-key message. `group_encrypt` takes no asso
 
 A reader takes a post only if all of these hold:
 - the blob opened under `CK_e` for that `D_e`;
-- the writer's signature verifies under `IK_w`, and `IK_w` matches the pin of the account `m`, or the
-  connection's own key for a guest;
+- the writer's signature verifies under `IK_w`, and `IK_w` matches the pin of the account `m` (for
+  the reader's own account, its own identity, which is never pinned), or, for a connection writer,
+  the key that connection first signed with;
+- a connection writer's post names no account: the relay names a writer by its account wherever it
+  has one, and in a room seated by connection sends none (§5.9);
+- the post's sender is not the reader's own user id: the relay hands no writer its own post, which
+  shows at its send, and a reader never installs a blob at its own writing address (tests
+  `a_connection_writers_post_naming_an_account_is_refused`,
+  `a_post_under_the_readers_own_user_id_is_refused`,
+  `a_blob_at_the_readers_own_address_leaves_its_own_chain_working`,
+  `a_blob_for_this_account_signed_by_another_key_is_refused`);
 - the blob's `u` is the post's sender;
 - the post decrypts under `dist(group, gen, e, D_e)`;
 - the prefix is that `(gen, e, D_e)`.
@@ -1569,11 +1616,26 @@ Kept history keeps its chains and step rows per writer (`log.rs`). What changes:
   `e2e_j8k_a_relay_that_seats_a_new_device_from_a_keyholder_pair_of_its_own_gets_no_key_taken`). A
   hostile relay can force the binding alone, by not answering the live fetch. A past header never
   moves the floor.
-- A kept ask sent with no anchor (before the live answer brought one, as a sign-in's catch-up
-  reads) whose answer is keyed by a welcome, or by a row and a seed welcome, with no self-row to
-  show the `s_m` ours, is left unanswered rather than given up for the run, so the sync's next try
-  goes with the anchor (`kept.rs` `past_in`; fix review P3-R1; test
-  `a_kept_read_sent_with_no_anchor_waits_for_one_to_open_by_a_seed_welcome`).
+- A kept ask whose answer is taken on the binding alone is left unanswered for up to 20 s, rather
+  than given up for the run, so the sync's next try goes with the live answer's anchor. This
+  applies when the ask went with no anchor (before the live answer brought one, as a sign-in's
+  catch-up reads) or with one that does not reach the epoch (a desktop's local floor from before a
+  keyholder change), and the answer is keyed by a welcome, or by a row and a seed welcome, with no
+  self-row to show the `s_m` ours. It does not apply where the device already holds the head this
+  run and the next try would carry the same anchor (an epoch of another generation): that read is
+  given up at once (`kept.rs` `past_in`; fix review P3-R1, review R2b-F1; tests
+  `a_kept_read_sent_with_no_anchor_waits_for_one_to_open_by_a_seed_welcome`,
+  `a_kept_read_sent_with_a_stale_local_anchor_waits_for_the_live_one`,
+  `a_kept_read_asked_with_the_heads_own_anchor_is_given_up_at_once`,
+  `e2e_d3_a_desktop_back_with_a_local_floor_from_before_a_keyholder_change_keeps_what_was_kept`).
+- A past epoch a kept read asks for before its stored group is tracked waits for the group's
+  `track`, which hands it back in `past_ready`, and is asked then; it is not answered `Unknown`,
+  which the reader gives up for the run. This happens on the desktop, whose sign-in read can be
+  answered before the channel's join (`GroupKeying::past_epoch`, W-1; tests
+  `a_past_epoch_asked_before_its_group_is_tracked_waits_for_the_track`,
+  `e2e_k2_a_desktop_read_before_its_channel_is_tracked_opens_the_other_members_posts`). At most
+  1024 wait; one never tracked is given up by the reader after its tries (`GK_PAST_TRIES`, about
+  30 s).
 - A kept ask names the device's floor (`have`) only when the device holds the keyholder header that
   floor names. A floor read from the vault alone, as a reloaded page has before its live answer, is
   no anchor (`kept.rs` `send`; tests `a_kept_ask_names_the_floor_only_with_its_keyholder_header_held`,
@@ -1694,7 +1756,11 @@ pins of writers at their fold, and of keyholders, only where they hold one, and 
      anchor such a read needs comes with the new seat's Join, the commit that lets the old keys
      go, and an eager seat would else lose the posts under seeds no self-row of its old seat
      holds (fix review P3-R1; test
-     `e2e_d3_p3_an_eager_seat_back_with_seat_keys_due_reads_what_was_kept_before_the_roll`).
+     `e2e_d3_p3_an_eager_seat_back_with_seat_keys_due_reads_what_was_kept_before_the_roll`; and
+     for a desktop back with a local floor from before a keyholder change,
+     `e2e_d3_a_desktop_back_with_a_local_floor_from_before_a_keyholder_change_keeps_what_was_kept`,
+     with its control
+     `e2e_d3_control_a_device_back_with_no_local_floor_after_a_keyholder_change_keeps_what_was_kept`).
      A channel whose history this sign-in does not read in that time is read without them;
    - write a history row (§3.11) holding the row bases of every keyholder that made rows to the old
      seat, per seed;
@@ -1859,7 +1925,13 @@ missed deadline. `LoadReport.warnings` carries, each naming its channel as `#<ch
 keyholder online for N min", "keys late", "missed N deadlines" and "a member reports it ahead of
 this database" (§5.7), at most 50 of them, the largest groups' first, and then "N more group key
 warnings: the server's log has each". Each is logged at warn when raised, at most once per 10 min per
-kind and group.
+kind and group. "No keyholder online for N min" counts from the later of the last time an entry was
+online and the relay process's start, so after a restart it waits for a minute of the new run
+without a keyholder online. A group whose actor stops while idle and starts again within the same
+run keeps the absence the running relay already saw. The Regenesis wait still counts the absence
+before the stop (§5.6; `group.rs` `run_start`; tests
+`d4_a3_no_keyholder_warning_counts_from_the_actors_start_after_a_restart`,
+`rvx_a3_idle_restart_after_a_long_absence_still_warns_at_once`).
 
 The timers are fixed, because clients enforce several of them (§5.4, §5.5, §5.7). There is no
 "re-key now" button for now. Admins choose no keyholders, which keeps moderators away from keys.
@@ -1891,7 +1963,7 @@ These rows are in THREAT-MODEL.md since 1.14, each with the tests that hold it.
 | Who | Can | Cannot | Compared with today |
 |---|---|---|---|
 | **The relay, honest or curious** | See who is seated and in which bucket, when epochs change, each commit's size, who holds keys and when they are online, when each member fetches, and when an account rotates its seat keys. With "Help hold keys" on (the default, guests included), when each browser page that offers to hold keys is hidden or shown, and which native connections are desktops and which phones (§5.6). In a stored channel's database, the day each seat last fetched keys or posted there, and when each keyholder device was last online, with its rank and device kind | Read `CK`, a bucket key, a seed, a keyring, a writer blob, a post, a kept chain start or media | Same, plus keyholders |
-| **The relay, hostile** | <ul><li>Seat a ghost, by asking a keyholder to. In a gated group the header names it to every writer seated before it: before that writer's next post under an honest relay, and whatever the relay does, before its first post in a later epoch (≤ 70 min) (§4.4 rule 4). Keyholders, and writers at their fold, refuse guests and old seat keys; a writer whose fold fails holds its posts until the seat is removed.</li><li>Give up to 256 accounts of its choice (each passing the keyholder's checks) the `CK_e` of the epochs opened within `CLOCK_SLACK` (10 min) of a keyholder's ask, with no taken header naming them, by leaving the Join commit that seated them out of the heads it shows. They read each such epoch from its start, up to about 80 min after the ask. The relay can repeat it with any keyholder, and each time that keyholder device warns (§5.2), unless the relay keeps that device on a branch of its own through a later epoch and then walks it back, or, in an open group, walks it back at any time, or shows it a new generation (owner, 2026-11-22: accepted for 1.14; a key per join is planned).</li><li>Withhold commits: newcomers wait, and writers stop 46 s after a named exit, and 70 min into an epoch. In a voice room a leaver keeps hearing, and the app warns after 46 s.</li><li>Delay the names of new readers to a writer by up to one epoch (≤ 70 min), by withholding the pushed lists and the Join headers. Past 90 days away, the writer's app says that people joined more than 90 days ago whose names it was not shown. A member that only reads is not shown them unless it asks.</li><li>Hide an exit, with no bound, as today, also by naming a told exit's number for another seat's exit.</li><li>Keep an offline account's seat fed with every epoch until it exits, rotates or expires (an honest relay exits it after 90 days unused and seats it again at a new start only within 120 days of its keys, so at most 210 days after its last sign-in, §5.11; a hostile relay can skip that exit, a hidden exit with no bound).</li><li>Choose which volunteer becomes a keyholder in a text group, within §5.6's rules.</li><li>Start a new generation: at will on a relay without accounts; on a relay with accounts by claiming a restore, or by a Regenesis once no keyholder has been online for the wait (§5.6). In a channel whose keyholders are all connection entries (browsers and guests), there is no wait (owner, 2026-11-22): by dropping their connections it can force a new start at once, and through a hand-over to a second connection again within seconds, no faster than it can already have one started by asking any volunteer for a Genesis. A channel with a desktop keyholder keeps the hour, and a set a Regenesis started keeps it for an hour. Members are told each time.</li><li>With a removed keyholder, fork members who have not yet seen the removal (below).</li><li>Split members onto two branches, which shows as posts they cannot open.</li><li>Roll a browser back within its vault floor's lag, or further by rolling back the vault item.</li><li>Make newcomers read up to 70 min back, by withholding refreshes.</li><li>Have a keyholder that never took a set naming an account's newer desktop counter promote that account's replaced desktop pair (§5.6).</li><li>Get a seed welcome made to a Kyber key of its own for an account the keyholder holds no pin for, by grinding seat keys to that seat's 64-bit tags (about 2^64/N work, N the seats), as before RV; and, after an account's identity changed, have keyholders with no pin for it decline whole seed pages, which counts toward their removal (§7 Q1).</li><li>With a holder of an account's `IK`, bring in a keyholder pair of that holder's by a KeyholdersAdd: members take its welcomes from then on, and no device warns (owner, 2026-11-22: accepted; thief row below).</li></ul> | <ul><li>Forge a header, a welcome, a row, a keyring or a writer blob.</li><li>Choose `CK` (confirm is in every header), a `BK` or an `s_m` (welcomes are authenticated, and members take a keying only from an entry of the keyholder set in force or of one since the last KeyholdersRemove, §3.2), or a keyring (its hash is in the header). This holds for the relay alone, not with a holder of an account's `IK` (above).</li><li>Have a keyholder make a keyring welcome or a seed welcome to a key that the entry's or seat's own `IK` did not endorse, but for the unpinned case above, or a row to an X25519 key the list digest does not bind.</li><li>Roll a desktop or phone app below its local floor, back into one of the last 64 generations it took since the app began following the group, or one of the last 8 it took, or into a generation that began more than `CLOCK_SLACK` before its floor.</li><li>Seat an account's old seat keys again once a keyholder has seen its newer counter, or past a writer that has seen it: that writer's fold fails, and it holds its posts. (A relay that withholds the account's group-key vault pages takes with them only the counters this device never met: each device keeps those it checked or raised itself too, `LocalGk.mirror`, the desktop and phone apps in `gk_local.bin`, a browser in IndexedDB (`voipc-gk-mirror`). A device that kept none, such as a new install or browser profile, has only the pages, and one that saw them warns, as for the pins.) Have a replaced desktop pair promoted by a keyholder that took a set naming the newer counter, however soon after.</li><li>Skip a name in a writer's fold, move a list to another header, or pass off a shorter tail as the last 90 days: each step of `names_hash` binds its header's `time`, `epoch` and `join`. Count a removal of another branch, or one it signed itself, in a writer's fold: each `removed` list steps `names_hash`.</li><li>Hold a text seed roll open past 24 h: keyholders end it a day after its start whatever it says, and roll a 30-day seed (owner, 2026-11-22).</li><li>Have a removed or swapped-out keyholder's floor header start a new generation.</li><li>Make two voice senders share a media key.</li><li>Make a writer open sessions with members.</li></ul> | Ghosts and hidden exits as today. New: withholding commits, keyholders, the stale-join residue, new generations shown to members, offline accounts staying seated. Gone: the 180 MB first post and the forced session-start uploads. |
+| **The relay, hostile** | <ul><li>Seat a ghost, by asking a keyholder to. In a gated group the header names it to every writer seated before it: before that writer's next post under an honest relay, and whatever the relay does, before its first post in a later epoch (≤ 70 min) (§4.4 rule 4). Keyholders, and writers at their fold, refuse guests and old seat keys; a writer whose fold fails holds its posts until the seat is removed.</li><li>Give up to 256 accounts of its choice (each passing the keyholder's checks) the `CK_e` of the epochs opened within `CLOCK_SLACK` (10 min) of a keyholder's ask, with no taken header naming them, by leaving the Join commit that seated them out of the heads it shows. They read each such epoch from its start, up to about 80 min after the ask. The relay can repeat it with any keyholder, and each time that keyholder device warns (§5.2), unless the relay keeps that device on a branch of its own through a later epoch and then walks it back, or, in an open group, walks it back at any time, or shows it a new generation (owner, 2026-11-22: accepted for 1.14; a key per join is planned).</li><li>Withhold commits: newcomers wait, and writers stop 46 s after a named exit, and 70 min into an epoch. In a voice room a leaver keeps hearing, and the app warns after 46 s.</li><li>Delay the names of new readers to a writer by up to one epoch (≤ 70 min), by withholding the pushed lists and the Join headers. Past 90 days away, the writer's app says that people joined more than 90 days ago whose names it was not shown. A member that only reads is not shown them unless it asks.</li><li>Hide an exit, with no bound, as today, also by naming a told exit's number for another seat's exit.</li><li>Keep an offline account's seat fed with every epoch until it exits, rotates or expires (an honest relay exits it after 90 days unused and seats it again at a new start only within 120 days of its keys, so at most 210 days after its last sign-in, §5.11; a hostile relay can skip that exit, a hidden exit with no bound).</li><li>Choose which volunteer becomes a keyholder in a text group, within §5.6's rules.</li><li>Start a new generation: at will on a relay without accounts; on a relay with accounts by claiming a restore, or by a Regenesis once no keyholder has been online for the wait (§5.6). In a channel whose keyholders are all connection entries (browsers and guests), there is no wait (owner, 2026-11-22): by dropping their connections it can force a new start at once, and through a hand-over to a second connection again within seconds, no faster than it can already have one started by asking any volunteer for a Genesis. A channel with a desktop keyholder keeps the hour, and a set a Regenesis started keeps it for an hour. Members are told each time.</li><li>With a removed keyholder, fork members who have not yet seen the removal (below).</li><li>Split members onto two branches, which shows as posts they cannot open.</li><li>Roll a browser back within its vault floor's lag, or further by rolling back the vault item.</li><li>Make newcomers read up to 70 min back, by withholding refreshes.</li><li>Have a keyholder that never took a set naming an account's newer desktop counter promote that account's replaced desktop pair (§5.6).</li><li>Get a seed welcome made to a Kyber key of its own for an account the keyholder holds no pin for, by grinding seat keys to that seat's 64-bit tags (about 2^64/N work, N the seats), as before RV; and, after an account's identity changed, have keyholders with no pin for it decline whole seed pages, which counts toward their removal (§7 Q1).</li><li>With a holder of an account's `IK`, bring in a keyholder pair of that holder's by a KeyholdersAdd: members take its welcomes from then on, and no device warns (owner, 2026-11-22: accepted; thief row below).</li></ul> | <ul><li>Forge a header, a welcome, a row, a keyring or a writer blob.</li><li>Choose `CK` (confirm is in every header), a `BK` or an `s_m` (welcomes are authenticated, and members take a keying only from an entry of the keyholder set in force or of one since the last KeyholdersRemove, §3.2), or a keyring (its hash is in the header). This holds for the relay alone, not with a holder of an account's `IK` (above).</li><li>Have a keyholder make a keyring welcome or a seed welcome to a key that the entry's or seat's own `IK` did not endorse, but for the unpinned case above, or a row to an X25519 key the list digest does not bind.</li><li>Roll a desktop or phone app below its local floor, back into one of the last 64 generations it took since the app began following the group, or one of the last 8 it took, or into a generation that began more than `CLOCK_SLACK` before its floor.</li><li>Seat an account's old seat keys again once a keyholder has seen its newer counter, or past a writer that has seen it: that writer's fold fails, and it holds its posts. (A relay that withholds the account's group-key vault pages takes with them only the counters this device never met: each device keeps those it checked or raised itself too, `LocalGk.mirror`, for each counter with the earliest time it checked or met (a rotation shown again later does not move it), the desktop and phone apps in `gk_local.bin`, a browser in IndexedDB (`voipc-gk-mirror`). A device that kept none, such as a new install or browser profile, has only the pages, and one that saw them warns, as for the pins.) Have a replaced desktop pair promoted by a keyholder that took a set naming the newer counter, however soon after.</li><li>Skip a name in a writer's fold, move a list to another header, or pass off a shorter tail as the last 90 days: each step of `names_hash` binds its header's `time`, `epoch` and `join`. Count a removal of another branch, or one it signed itself, in a writer's fold: each `removed` list steps `names_hash`.</li><li>Hold a text seed roll open past 24 h: keyholders end it a day after its start whatever it says, and roll a 30-day seed (owner, 2026-11-22).</li><li>Have a removed or swapped-out keyholder's floor header start a new generation.</li><li>Make two voice senders share a media key.</li><li>Make a writer open sessions with members.</li></ul> | Ghosts and hidden exits as today. New: withholding commits, keyholders, the stale-join residue, new generations shown to members, offline accounts staying seated. Gone: the 180 MB first post and the forced session-start uploads. |
 | **A keyholder, hostile** | Seat ghosts. With the relay's help they need not be named: seats in merge or re-version buckets, which members cannot see, and which an honest relay's validator refuses. It can also hand `CK` to anyone, which no design stops. Skip a leaver, only with the relay hiding the exit; stall commits until it is replaced; read everything the group carries while it holds keys; give away the seed. With the relay, list an account at a counter of its choosing in a gated header: writers then hold that account's real seats in every gated group, and its own devices warn of an old key (§5.11, open) | Open rows other keyholders made without breaking X25519; read bucket keys or keyrings from before its promotion; have members take a welcome or row from a pair in no keyholder set; hand other keyholders a keyring whose seeds, rolls or unchanged bucket keys differ from their own copy | New role |
 | **A removed keyholder that also left the group** | Keep `seed_s`, the head's seed at its removal, until every seat is given `s + 1`: in a text group up to about 48 h whatever the relay does, since the roll starts within 24 h of the removal and keyholders end it 24 h after its start; in a voice room the roll starts at the removal itself (§5.6). With the relay, fork members who have not yet seen its removal: sign headers on the keyholder set from before it, which they take, and read what they write until they see the removal and need a new generation (§5.7). With a quantum computer and the recordings, open the rows under `s` made after its removal, its own removal's re-key rows among them, and through them the new bucket keys and epoch keys, until `seed_floor` passes `s`, and bucket keys keyed under `s` for up to about 1 h after. A removed desktop whose account keeps another keyholder entry still holds the account's `IK`: with the relay it can sign a KeyholdersAdd of a pair of its own, and members take its welcomes from then on, with no warning (owner, 2026-11-22: accepted, §7 Q11) | Classically, open anything sealed from the KeyholdersRemove epoch on outside such a fork, or rows other keyholders made, unless it holds the `IK` of an account that keeps an entry (left): welcomes and rows from its own pair are refused, since it is in no set since the Remove | New |
 | **A removed keyholder still seated** (a resignation, a stall or away removal) | Read everything the group carries, as any member. The seed and fork items of the row above | Open the bucket keys or the keyring made after its removal, or rows to other seats, except as above | New |
@@ -2558,7 +2630,7 @@ How to read the answers:
      which carry no endorsement. A hostile keyholder in one gated group can list an account at n =
      u32::MAX. Every writer that folds there then fails that account's honest seats in every gated
      group, its own included.
-     Real; not changed, the owner's decision is open (a per-group book loses old-key detection across
+     Real; not changed, Known for 1.14 (owner, 2026-11-29; a per-group book loses old-key detection across
      groups; raising only from endorsements writers can check needs a new field). It is a denial of
      service by a hostile keyholder with the relay; nothing is read (§5.11).
    - **Unverified (low)** [r-attackers] sync.rs:2921. After a rotation, the vault keeps the old pair and
@@ -2677,7 +2749,7 @@ How to read the answers:
     - **Unverified (low)** [q9-q10] member.rs:948. A keyholder's rule-6 refusal does not stick. No
       refused seat is remembered, and the next header that passes is taken by a walk, still seating it.
       The "says why" is a tracing line only.
-      Real; not changed, the owner's decision is open: refusing every later header until the seat is
+      Real; not changed, Known for 1.14 (owner, 2026-11-29): refusing every later header until the seat is
       removed would shut the keyholder out of the group, and building no commits while the seat is
       seated needs a new warning. §4.4 rule 6 says so.
     - Under an honest relay, "before its next post" fails for a race. EpochPost carries only `epoch`
@@ -2851,9 +2923,12 @@ How to read the answers:
 - A key per join (Q4), which would end the stale-join residue.
 - An asymmetric hybrid recovery slot in the vault (Q8, r-attackers:1388), so that a password change
   can draw a new vault key.
-- A deeper review of this design and its code by a stronger model, in the manner of an outside
-  review, postponed by the owner. It would still not be an outside cryptographer's review, of which
-  there is none (owner, 2026-11-17).
+
+The deeper review by a stronger model, planned here first, ran before the release: six deep dives
+(2026-11-27) on a hostile relay, keyholder liveness, kept history, restarts, the browser share's
+uplink watch and the microphone. Each finding came with a failing test and is fixed in 1.14 (the
+answers above name them). It is still not an outside cryptographer's review, of which there is none
+(owner, 2026-11-17).
 
 ## 8. Costs at 100,000 members
 
@@ -3353,7 +3428,8 @@ and about 0.6 MB of headers at one per exit batch). That is about 90 MB over the
   §7 answer or a §6 claim against the code, each finding above low verified by a second reviewer, and
   the 20 lows no verifier ran checked in their fix area first. §7 has its answers and, for each
   finding, the fix with its tests, the owner's decision, or that it stays open.
-  Then the owner's review. A deeper review by a stronger model is postponed (§7).
+  Then six deep dives by a stronger model (2026-11-27, §7), each finding fixed with a failing test
+  first. Then the owner's review.
 
 ## 11. Encodings
 

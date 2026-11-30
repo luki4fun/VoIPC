@@ -73,6 +73,11 @@ impl Clock {
         self.unix0 + self.t0.elapsed().as_millis() as u64
     }
 
+    /// When this relay process's group keys started (`Groups::new`): one value for the run.
+    pub fn started(&self) -> u64 {
+        self.unix0
+    }
+
     fn at(&self, ms: u64) -> tokio::time::Instant {
         self.t0 + Duration::from_millis(ms.saturating_sub(self.unix0))
     }
@@ -1763,7 +1768,7 @@ async fn actor(
     let mut g = loaded;
     let mut out = vec![];
     let now = clock.now();
-    g.restarted(now);
+    g.restarted(now, clock.started());
     let conns: Vec<SeatRef> = g.seats.keys().filter(|s| s.m.is_conn()).copied().collect();
     for s in conns {
         g.exit(s, group::cause::RESTART, now, &mut out);
@@ -2646,6 +2651,12 @@ impl Groups {
     /// Whether `sid`'s offer is kept, for the groups it follows later.
     pub fn volunteers_for_test(&self, sid: UserId) -> bool {
         self.vols.contains_key(&sid)
+    }
+
+    /// The sessions online for their keyholder entry in group `id`, as the last turn left
+    /// them (`touch`; the Load row's count is one turn behind it).
+    pub fn online_for_test(&self, id: &str) -> usize {
+        self.shared.map.get(id).map_or(0, |h| h.keyholders.len())
     }
 
     /// The answers the actor sends after `g` took a commit (`apply`'s list), from a group

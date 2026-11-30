@@ -807,6 +807,105 @@ pub async fn teardown(
     connection.conn.close().await;
 }
 
+/// How long a quit waits for its servers to hear that it is going (L-5).
+pub(crate) const QUIT_GOODBYE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The app is quitting (the tray's Quit, closing the window without a tray, an update's
+/// restart): every connection ends as Disconnect ends it (`teardown`), so its relay lets the
+/// session go now. A quit used to close none: the relay kept the session until its idle
+/// timeout, 35 to 40 s, in which a keyholder that was gone was still given dues, a joiner
+/// waited for voice keys and a quick restart's first sign-in was refused (L-5).
+///
+/// The microphone closes first, wherever it is open, before anything goes out: a quit
+/// mid-call closes it at once, as a Leave does (dive 6 F10). Then every server's goodbye
+/// side by side, and none waited for past `QUIT_GOODBYE`: a relay that does not answer never
+/// holds the quit up. A second quit (the tray's 3 s fallback beside the page's own) waits for
+/// the first's goodbyes and finds nothing left to close.
+///
+/// The page still lists every server, and the goodbye's own end of each link is not a lost
+/// one: from here no `connection-lost` is told (`emit_lost`), or the quit would greet itself
+/// with the lost sound and toast, and a reconnect that can sign in again before the exit.
+///
+/// Answers the servers it closed, for `quit_undone`.
+pub(crate) async fn quit_all(state: &AppState, app: &tauri::AppHandle) -> Vec<String> {
+    static ONE_QUIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    QUITTING.store(true, Ordering::SeqCst);
+    let _one = ONE_QUIT.lock().await;
+    // Under one lock with the drain: no capture starts on a connection in between
+    let all: Vec<_> = {
+        let mut conns = state.connections.write().await;
+        for c in conns.values() {
+            c.transmitting.store(false, Ordering::Relaxed);
+            c.screen_share_active.store(false, Ordering::Relaxed);
+        }
+        conns.drain().collect()
+    };
+    let servers: Vec<String> = all.iter().map(|(server, _)| server.clone()).collect();
+    if all.is_empty() {
+        return servers;
+    }
+    let mut goodbyes = tokio::task::JoinSet::new();
+    for (server, connection) in all {
+        let app = app.clone();
+        goodbyes.spawn(async move {
+            let state = app.state::<AppState>();
+            teardown(&state, &app, &server, connection).await;
+            info!(server, "disconnected: the app is quitting");
+        });
+    }
+    if !all_within(goodbyes, QUIT_GOODBYE).await {
+        warn!("quitting before every server heard the goodbye");
+    }
+    servers
+}
+
+/// The app is on its way out (`quit_all`): no link it closes is told as lost. Cleared only by
+/// `quit_undone`.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// The link to `server` ended without our asking: the page says so and reconnects. Not while
+/// the app quits (`quit_all`).
+fn emit_lost(app: &tauri::AppHandle, server: &str, reason: impl Into<String>) {
+    lost_unless(&QUITTING, server, reason.into(), |payload| {
+        emit_server(app, server, "connection-lost", payload)
+    });
+}
+
+/// `tell` the page a link is lost, unless the app is `quitting`.
+fn lost_unless(
+    quitting: &AtomicBool,
+    server: &str,
+    reason: String,
+    tell: impl FnOnce(serde_json::Value),
+) {
+    if quitting.load(Ordering::SeqCst) {
+        info!(
+            server,
+            reason, "link ended while quitting: not told as lost"
+        );
+        return;
+    }
+    tell(serde_json::json!({ "reason": reason }));
+}
+
+/// A quit that did not happen after all (an update that could not be installed): the servers
+/// `quit_all` closed are told lost, and the page signs in to them again.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn quit_undone(app: &tauri::AppHandle, servers: &[String], reason: &str) {
+    QUITTING.store(false, Ordering::SeqCst);
+    for server in servers {
+        emit_lost(app, server, reason);
+    }
+}
+
+/// Waits for every job, `within` at most; whether all of them ended. One left is dropped
+/// with the set, which aborts it.
+async fn all_within(mut jobs: tokio::task::JoinSet<()>, within: std::time::Duration) -> bool {
+    tokio::time::timeout(within, async { while jobs.join_next().await.is_some() {} })
+        .await
+        .is_ok()
+}
+
 /// Posts that waited for a check, a person's answer or the pins go with the connection, and
 /// they showed as sent. By name: the page has forgotten this connection's ids by now.
 fn tell_undelivered(app: &tauri::AppHandle, server: &str, connection: &ActiveConnection) {
@@ -1498,23 +1597,13 @@ async fn control_reader_task<R: AsyncRead + Unpin>(
         match read_half.read_buf(&mut buf).await {
             Ok(0) => {
                 info!("server closed the control stream");
-                emit_server(
-                    &app_handle,
-                    &server,
-                    "connection-lost",
-                    serde_json::json!({"reason": "Server closed connection"}),
-                );
+                emit_lost(&app_handle, &server, "Server closed connection");
                 break;
             }
             Ok(_) => {}
             Err(e) => {
                 error!("control read error: {}", e);
-                emit_server(
-                    &app_handle,
-                    &server,
-                    "connection-lost",
-                    serde_json::json!({"reason": e.to_string()}),
-                );
+                emit_lost(&app_handle, &server, e.to_string());
                 break;
             }
         }
@@ -1532,12 +1621,7 @@ async fn control_reader_task<R: AsyncRead + Unpin>(
                     }) {
                     Ok(_) if !inbound.take(std::time::Instant::now()) => {
                         warn!("server sent more than the inbound budget; disconnecting");
-                        emit_server(
-                            &app_handle,
-                            &server,
-                            "connection-lost",
-                            serde_json::json!({"reason": "This server is flooding the app"}),
-                        );
+                        emit_lost(&app_handle, &server, "This server is flooding the app");
                         break 'read;
                     }
                     Ok(msg) if crate::files::is_file_message(&msg) => files.on_message(msg),
@@ -1608,12 +1692,7 @@ async fn control_reader_task<R: AsyncRead + Unpin>(
                     // The bad length prefix is never consumed; reading on
                     // would only grow `buf` forever. Treat as a dead link.
                     error!("frame decode error: {}", e);
-                    emit_server(
-                        &app_handle,
-                        &server,
-                        "connection-lost",
-                        serde_json::json!({"reason": format!("Protocol error: {}", e)}),
-                    );
+                    emit_lost(&app_handle, &server, format!("Protocol error: {}", e));
                     break 'read;
                 }
             }
@@ -2581,12 +2660,7 @@ async fn handle_server_message(
             // The UI shows the call gone at once: so does the capture, without waiting for
             // the link to close or the reconnect's first step (dive 6 F4)
             leave_voice(app_handle, server, is_voice, transmitting).await;
-            emit_server(
-                app_handle,
-                server,
-                "connection-lost",
-                serde_json::json!({"reason": format!("Server shutdown: {}", reason)}),
-            );
+            emit_lost(app_handle, server, format!("Server shutdown: {}", reason));
         }
         ServerMessage::MovedToChannel { channel_id } => {
             info!("moved to channel {}", channel_id);
@@ -7010,6 +7084,127 @@ pub fn spawn_capture_encode_task(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// L-5: a quit tells every server it is going, all of them at once, and a relay that
+    /// never answers holds the quit up for `QUIT_GOODBYE` and no longer.
+    #[tokio::test(start_paused = true)]
+    async fn a_quit_says_goodbye_to_every_server_at_once_and_never_hangs() {
+        use std::time::Duration;
+        let heard = Arc::new(AtomicUsize::new(0));
+        let goodbyes = |relays: &[Option<u64>]| {
+            let mut set = tokio::task::JoinSet::new();
+            for relay in relays {
+                let heard = heard.clone();
+                let answers_in = *relay;
+                set.spawn(async move {
+                    match answers_in {
+                        Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                    heard.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            set
+        };
+        // Two relays that answer, one after the other would take 1.2 s
+        let t = tokio::time::Instant::now();
+        assert!(all_within(goodbyes(&[Some(300), Some(900)]), QUIT_GOODBYE).await);
+        assert_eq!(
+            t.elapsed(),
+            Duration::from_millis(900),
+            "one after the other"
+        );
+        assert_eq!(heard.swap(0, Ordering::Relaxed), 2);
+        // A relay that never answers beside them
+        let t = tokio::time::Instant::now();
+        assert!(!all_within(goodbyes(&[None, Some(300), Some(900)]), QUIT_GOODBYE).await);
+        assert_eq!(t.elapsed(), QUIT_GOODBYE, "the quit waited past its bound");
+        assert_eq!(
+            heard.load(Ordering::Relaxed),
+            2,
+            "the relays that answered were cut short"
+        );
+        assert!(QUIT_GOODBYE <= Duration::from_millis(1500));
+    }
+
+    /// L-5 (review): what a quit does, in order, as its source says it, since its goodbyes
+    /// need live connections: first the flag that keeps the goodbyes' own ends of the links
+    /// from being told as lost ones (the page still lists every server, and would play the
+    /// lost sound and start a reconnect); then, under the connections' lock, every microphone
+    /// and screen capture off and the connections taken; then the teardowns. And every
+    /// `connection-lost` goes by `emit_lost`, which says nothing while the app quits.
+    #[test]
+    fn a_quit_closes_every_microphone_takes_every_connection_and_loses_none() {
+        let src = include_str!("network.rs");
+        let code = &src[..src.find("pub(crate) mod tests {").expect("the tests")];
+        let body = |from: &str| -> &str {
+            let at = code.find(from).expect(from);
+            let body = &code[at..];
+            &body[..body.find("\n}\n").expect("the end of the fn")]
+        };
+        let quit = body("pub(crate) async fn quit_all(");
+        let pos = |s: &str| {
+            quit.find(s)
+                .unwrap_or_else(|| panic!("quit_all does not {s}"))
+        };
+        let flag = pos("QUITTING.store(true");
+        let lock = pos("state.connections.write().await");
+        let mic = pos("c.transmitting.store(false");
+        let share = pos("c.screen_share_active.store(false");
+        let take = pos("conns.drain()");
+        let locked = lock + quit[lock..].find("\n    };").expect("the lock's block");
+        let bye = pos("teardown(");
+        assert!(flag < lock, "the flag after the connections");
+        assert!(
+            lock < mic && lock < share && mic < take && share < take && take < locked,
+            "the microphones are not all closed under the lock, before the connections go"
+        );
+        assert!(locked < bye, "a teardown under the connections' lock");
+        assert!(
+            !quit[..take].contains("return"),
+            "quit_all returns before it takes the connections"
+        );
+
+        let undone = body("pub(crate) fn quit_undone(");
+        let again = undone
+            .find("QUITTING.store(false")
+            .expect("quit_undone keeps quitting");
+        assert!(
+            again
+                < undone
+                    .find("emit_lost(")
+                    .expect("quit_undone tells nothing")
+        );
+
+        // Every `connection-lost` goes by `emit_lost`, which goes by the flag
+        let lost = body("fn emit_lost(");
+        assert!(
+            lost.contains("lost_unless(&QUITTING,"),
+            "emit_lost asks no flag"
+        );
+        assert!(lost.contains("\"connection-lost\""));
+        assert_eq!(
+            code.matches("\"connection-lost\"").count(),
+            1,
+            "a connection-lost told past emit_lost"
+        );
+        let quitting = AtomicBool::new(false);
+        let mut told = Vec::new();
+        lost_unless(&quitting, "s", "Server closed connection".into(), |p| {
+            told.push(p)
+        });
+        assert_eq!(told.len(), 1, "a lost link was not told");
+        assert_eq!(told[0]["reason"], "Server closed connection");
+        quitting.store(true, Ordering::SeqCst);
+        lost_unless(&quitting, "s", "Server closed connection".into(), |p| {
+            told.push(p)
+        });
+        assert_eq!(
+            told.len(),
+            1,
+            "a quit's own goodbye was told as a lost link"
+        );
+    }
 
     /// S-045: a share's 60 fps (with its bursts) always passes; a flood of
     /// frames is held to `MAX_VIEW_FPS` a second.

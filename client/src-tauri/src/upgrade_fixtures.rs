@@ -204,3 +204,162 @@ fn a_1_11_settings_file_loads_and_saves_every_key_back() {
         "a 1.11 setting is changed by a start, or dropped on saving"
     );
 }
+
+// ── 1.14.0: gk_local.bin, the group key's floors on this device ──
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// `relay|account`, `|guest` for a guest's scope.
+fn scope_key(scope: &crate::gk_local::Scope) -> String {
+    let who = scope.1.map_or("guest".to_string(), |a| hex(&a));
+    format!("{}|{who}", scope.0)
+}
+
+/// A counter book's rows, `(account, n, made, rotation)` as postcard lays `Counter` out: the
+/// book keeps its map to itself.
+fn book_json(book: &voipc_crypto::group_state::SeenBook) -> Value {
+    let bytes = postcard::to_allocvec(book).unwrap();
+    let rows: std::collections::BTreeMap<[u8; 16], (u32, u64, bool)> =
+        postcard::from_bytes(&bytes).unwrap();
+    for (a, (n, made, _)) in &rows {
+        let seen = book.seen(a).expect("a row the book answers for");
+        assert_eq!((seen.n, seen.made), (*n, *made));
+    }
+    rows.iter()
+        .map(|(a, (n, made, rotation))| {
+            serde_json::json!({ "account": hex(a), "n": n, "made": made, "rotation": rotation })
+        })
+        .collect()
+}
+
+/// `v` with each run of bytes serde wrote as an array of numbers (8 or more) as hex.
+fn hexed(v: Value) -> Value {
+    match v {
+        Value::Array(a)
+            if a.len() >= 8 && a.iter().all(|x| x.as_u64().is_some_and(|n| n < 256)) =>
+        {
+            let b: Vec<u8> = a.iter().map(|x| x.as_u64().unwrap() as u8).collect();
+            Value::String(hex(&b))
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(hexed).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, hexed(v))).collect()),
+        v => v,
+    }
+}
+
+/// Every field of what a device keeps for one scope: the floors and channels as serde has
+/// them (bytes in hex), the two counter books row by row, the keyholder's keep (its fields
+/// are its own) by what it shows and its bytes.
+fn gk_json(local: &voipc_crypto::group_state::LocalGk) -> Value {
+    serde_json::json!({
+        "floors": hexed(json(&local.floors)),
+        "channels": json(&local.channels),
+        "counters": book_json(&local.counters),
+        "mirror": book_json(&local.mirror),
+        "holder": {
+            "shown": format!("{:?}", local.holder),
+            "postcard": hex(&postcard::to_allocvec(&local.holder).unwrap()),
+        },
+    })
+}
+
+fn fixture_1_14(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/1.14.0")
+        .join(name)
+}
+
+/// A copy of 1.14's gk_local.bin in a directory of its own, to read and write.
+fn gk_local_copy(name: &str, edit: impl FnOnce(&mut Vec<u8>)) -> (PathBuf, Vec<u8>) {
+    let dir = std::env::temp_dir().join(format!("voipc-gk-1.14-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut bytes = std::fs::read(fixture_1_14("gk_local.bin")).unwrap();
+    edit(&mut bytes);
+    let path = dir.join("gk_local.bin");
+    std::fs::write(&path, &bytes).unwrap();
+    (path, bytes)
+}
+
+fn scopes_1_14(want: &Value) -> Vec<crate::gk_local::Scope> {
+    want["scopes"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| {
+            let (relay, who) = k.split_once('|').unwrap();
+            let account = (who != "guest").then(|| {
+                let b: Vec<u8> = (0..32)
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&who[i..i + 2], 16).unwrap())
+                    .collect();
+                <[u8; 16]>::try_from(b).unwrap()
+            });
+            (relay.to_string(), account)
+        })
+        .collect()
+}
+
+/// 1.14's gk_local.bin (format 2), written by 1.14's own `gk_local.rs`: an account's desktop
+/// keyholder of a text channel (its floor, the channels map, its mirror of counters, its pair
+/// and the seat it sealed that no header named yet) and a guest in a voice room (the room's
+/// floor, the counters it saw). Each scope reads with every field as it was written, nothing
+/// is set aside as unreadable, and saved again it is the same bytes.
+#[test]
+fn a_1_14_gk_local_file_reads_every_field_and_is_not_set_aside() {
+    use crate::gk_local::Store;
+    let want: Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture_1_14("expected.json")).unwrap())
+            .unwrap();
+    let (path, bytes) = gk_local_copy("reads", |_| {});
+    assert_eq!(bytes[0], 2, "format 2");
+    let store = Store::new(Some(path.clone()));
+    let scopes = scopes_1_14(&want);
+    assert_eq!(scopes.len(), 2);
+    let mut floors = 0;
+    for scope in &scopes {
+        let local = store.load(scope).expect("the scope reads");
+        let w = &want["scopes"][scope_key(scope)];
+        let got = gk_json(&local);
+        assert!(
+            keeps(&got, w),
+            "{}: {got:#} against {w:#}",
+            scope_key(scope)
+        );
+        floors += local.floors.len();
+    }
+    assert_eq!(floors, 2, "a text channel's floor and a voice room's");
+    let aside = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains("unreadable"));
+    assert!(!aside, "not set aside as unreadable");
+    // Saved again as it is: the same bytes, nothing dropped or added
+    for scope in &scopes {
+        let local = store.load(scope).unwrap();
+        store.save(|| Some((scope.clone(), local))).unwrap();
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+/// The same file from a newer VoIPC (its format byte past 2): read as empty and never written
+/// over (COMPATIBILITY.md §4), not misread as 1.14's.
+#[test]
+fn a_newer_gk_local_file_is_read_as_empty_and_never_written_over() {
+    use crate::gk_local::Store;
+    let want: Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture_1_14("expected.json")).unwrap())
+            .unwrap();
+    let (path, bytes) = gk_local_copy("newer", |b| b[0] = 3);
+    let store = Store::new(Some(path.clone()));
+    let scopes = scopes_1_14(&want);
+    for scope in &scopes {
+        assert!(store.load(scope).is_none(), "{}", scope_key(scope));
+    }
+    let local = voipc_crypto::group_state::LocalGk::default();
+    store.save(|| Some((scopes[0].clone(), local))).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "never written over");
+    assert!(path.exists(), "nor set aside");
+}

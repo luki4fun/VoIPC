@@ -9,6 +9,7 @@ import { resetRoom } from "./room.js";
 import { resetScreenShareState } from "./screenshare.js";
 import { voiceRestriction } from "./restrictions.js";
 import { noiseSuppression } from "./settings.js";
+import { playChannelSwitchSound } from "../sounds.js";
 import { speakingUsers } from "./users.js";
 import { transmitOrder } from "../transmit-order.js";
 
@@ -54,6 +55,12 @@ function voiceDisabled(): boolean {
  * of them can forget the guard: joining the lobby from the lobby is not a
  * no-op on the server, which announces a leave and a join again and spends a
  * join token on it.
+ *
+ * Once the leave is sent the call is over here, as the backend's is (it closed the
+ * microphone and the speakers before the server's answer, dive 6 F10): the voice panel and
+ * the phone's call notification go now, not when the relay confirms the lobby, which one
+ * that does not answer never does (A-2). The lobby's list, when it comes, finds no call
+ * here and changes nothing about voice (App.svelte `user-list`).
  */
 export async function leaveVoice(): Promise<void> {
   const seat = get(voice);
@@ -62,7 +69,14 @@ export async function leaveVoice(): Promise<void> {
     await invoke("join_channel", { server: seat.server, channelId: 0, password: null });
   } catch (e) {
     addNotification(`Could not leave the voice channel: ${e}`, "error");
+    return;
   }
+  // Unless the call moved meanwhile: a seat confirmed since is the user's next call
+  const now = get(voice);
+  if (now?.server !== seat.server || now.channelId !== seat.channelId) return;
+  voice.set(null);
+  // The cue the lobby's confirmation used to play: that one now finds no call to end
+  playChannelSwitchSound();
 }
 
 // Everything that belongs to the call rather than to a server goes when the

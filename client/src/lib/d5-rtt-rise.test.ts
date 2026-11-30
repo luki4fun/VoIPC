@@ -159,3 +159,32 @@ test("WebTransport: a rise from 45 to 145 ms with one frame acked mid-step (121 
   const c = atFrameRate(30, 10_000, (t, k) => (t < 3_000 ? 45 : mid < 0 || k === mid ? ((mid = mid < 0 ? k : mid), 121) : 145), 10_000);
   assert.equal(c.finds.length, 0, `found ${JSON.stringify(c.finds)}`);
 });
+
+// The same rises as the path really steps (netem's `tc change`, Chromium: 121 ms between 45 and
+// 145): the frame that left just before the path got longer is acked half-way. That ack ends
+// the step's own ack gap, and the full step's first ack comes after a gap about as long, not
+// twice it: frames out climbed meanwhile against the lowest the half-way ack began (merged fix
+// round: 11-12 finds, frames out each time)
+for (const [fps, to] of [
+  [60, 300],
+  [60, 400],
+  [30, 400],
+  [30, 600],
+]) {
+  test(`WebTransport at ${fps} fps: a round trip that rises from 40 to ${to} ms with one frame acked half-way is no queue, frames out included`, () => {
+    let mid = -1;
+    const half = (40 + to) / 2;
+    const c = atFrameRate(fps, 4_000, (t, k) => (t < 3_000 ? 40 : mid < 0 || k === mid ? ((mid = mid < 0 ? k : mid), half) : to), 15_000);
+    assert.equal(c.finds.length, 0, `found ${c.finds.length} times, first ${JSON.stringify(c.finds[0])} (least ${Math.round(c.least())})`);
+  });
+}
+
+// ...and acked further on: at 80 % of a rise from 40 to 400 ms (328 ms) the full step's first ack
+// is 72 ms past it, which counts as the step's (PENDING_GROW_MS, 60 ms, or more); counted only
+// from 90 ms on, what was out climbed against the lowest the part-way ack began (12 finds)
+test("WebTransport at 60 fps: a round trip that rises from 40 to 400 ms with one frame acked at 80 % of the step is no queue, frames out included", () => {
+  let mid = -1;
+  const part = 40 + 0.8 * (400 - 40);
+  const c = atFrameRate(60, 4_000, (t, k) => (t < 3_000 ? 40 : mid < 0 || k === mid ? ((mid = mid < 0 ? k : mid), part) : 400), 15_000);
+  assert.equal(c.finds.length, 0, `found ${c.finds.length} times, first ${JSON.stringify(c.finds[0])} (least ${Math.round(c.least())})`);
+});

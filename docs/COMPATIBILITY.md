@@ -309,6 +309,9 @@ loads the page its relay serves. The relay's side is in [OPERATING.md](OPERATING
     memory;
   - `crates/voipc-crypto/tests/fixtures/1.11.0/`: a vault at the `0x02` item layout, its pins as
     an index of pages, prefs and blocks, read back by a new sign-in; log memory with `named`;
+  - `crates/voipc-crypto/tests/fixtures/1.14.0/`: the group key's vault items `item.seat_kem`,
+    `item.kept`, `item.gk_floors` and its pages `gkf.0` and `gkc.0`, opened at their layout, and the
+    floors, counters and pin times an account reads from them;
   - `client/src-tauri/tests/fixtures/0.12.0/`: chat history, settings, pins;
   - `client/src-tauri/tests/fixtures/1.1.0/`: chat history (archive v5, the format 1.0 and 1.1
     write);
@@ -316,18 +319,36 @@ loads the page its relay serves. The relay's side is in [OPERATING.md](OPERATING
     write), written by 1.6.0's archive code;
   - `client/src-tauri/tests/fixtures/1.11.0/`: chat history (archive v7, every `extra` field,
     also read by the front end's `archive-fixtures.test.ts`) and settings with every key;
+  - `client/src-tauri/tests/fixtures/1.14.0/`: `gk_local.bin` at format 2 (a text channel's
+    keyholder and a voice room's guest), every field read back and the file not set aside;
   - `crates/voipc-server/tests/fixtures/0.12.0/`: the accounts database, which is opened,
     migrated and signed into, and the kept DM read;
   - `crates/voipc-server/tests/fixtures/1.11.0/`: the accounts database at migration 0010, rows
     in every table 0006 to 0010 made (an import, placeholders, the archive, moderation, a kept
     channel post on a chain), opened, counted, signed into, the kept DM and post read;
+  - `crates/voipc-server/tests/fixtures/1.14.0/`: the accounts database at migration 0014, rows
+    in every table 0013 and 0014 made (a kept text channel under the group key with two posts on gk
+    chains, a commit and an exit ask a stop left), opened, counted, signed into, and its seat keys,
+    kept keys, posts, seals, self-rows and a past epoch served;
   - `client/src/lib/__fixtures__/0.12.0/`: browser settings, checked by `test-ui.mjs`
     section 18;
 - `crates/voipc-server/tests/migrations.rs`: a shipped migration's hash may not change;
 - a "newer than me" test per format.
 
-Each release adds its own fixture directories (a release-checklist step). 1.14's, with the group key's vault items,
-`gk_local.bin` and a database at `0014`, are still to be written.
+Each release adds its own fixture directories (a release-checklist step). 1.14's are
+`crates/voipc-server/tests/fixtures/1.14.0/` (the accounts database at migration 0014, rows in every
+table 0013 and 0014 made, a kept text channel under the group key with two posts on gk chains, a
+commit and an exit ask a stop left; opened, counted, signed into, and its seat keys, kept keys,
+posts, seals, self-rows and a past epoch served, in `session_tests.rs`
+`upgrade_1_14::a_1_14_accounts_database_opens_signs_in_and_serves_what_the_group_key_keeps`),
+`client/src-tauri/tests/fixtures/1.14.0/` (`gk_local.bin` at format 2, a text channel's keyholder
+and a voice room's guest, every field read back and not set aside, in `upgrade_fixtures.rs`
+`a_1_14_gk_local_file_reads_every_field_and_is_not_set_aside`, and with a newer format byte read as
+empty and never written over, in `a_newer_gk_local_file_is_read_as_empty_and_never_written_over`)
+and `crates/voipc-crypto/tests/fixtures/1.14.0/` (the group key's vault items `item.seat_kem`,
+`item.kept`, `item.gk_floors` and its pages `gkf.0` and `gkc.0`, in `tests/upgrade.rs`
+`a_1_14_group_key_vault_items_open_at_their_layout` and
+`a_1_14_account_reads_its_floors_counters_and_pin_times`).
 
 ## 5. Security claims
 

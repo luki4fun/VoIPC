@@ -721,8 +721,9 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
       }
       const probe = probes[i];
       // Answered in order: any older one is not coming (the relay may drop a ping). Each ping
-      // since the one answered before says when video first went after the ping before it.
-      const first = probes.slice(0, i + 1).find((p) => !Number.isNaN(p.first))?.first ?? NaN;
+      // since the one answered before says when video first went after the ping before it; an
+      // older share's ping (its pong dropped) says nothing of this share's video
+      const first = probes.slice(0, i + 1).find((p) => p.at >= probesFrom && !Number.isNaN(p.first))?.first ?? NaN;
       probes.splice(0, i + 1);
       if (probe.at >= probesFrom) uplink.sample(now - probe.at, probe.before, now, first);
       return true;

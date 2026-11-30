@@ -107,3 +107,94 @@ for (const [fps, to, bytes] of [
     );
   });
 }
+
+// The same rise with one frame acked half-way, as netem steps a path (a rise spread over that
+// frame's time): its ack ends the step's own ack gap, and the full step's first ack comes after a
+// gap about as long, not twice it (merged fix round: 2-5 finds after the rise, 12-31 frames a second)
+for (const [fps, to, bytes, over] of [
+  [60, 300, 8_000, 17],
+  [60, 400, 8_000, 17],
+  [30, 400, 13_000, 67],
+  [30, 600, 13_000, 67],
+]) {
+  test(`WebTransport: a ${fps} fps share on a link with room whose round trip rises from 40 to ${to} ms over ${over} ms keeps its frame rate`, async () => {
+    const rise = START + 15_000;
+    const ms = rise + 30_000;
+    const r = await simulate({
+      tcp: false,
+      link: { bps: () => 1e9, rttMs: (t) => (t < rise ? 40 : t < rise + over ? 40 + ((to - 40) * (t - rise)) / over : to) },
+      share: { fps, frameBytes: (_t, key) => (key ? bytes * 1.2 : bytes), talkFrom: START },
+      startAt: START,
+      ms,
+    });
+    const finds = r.link.uplinkFinds().filter((f) => f[0] >= rise);
+    const after = fpsIn(r.made, rise, ms);
+    assert.ok(
+      finds.length === 0 && after >= 0.9 * fps,
+      `${finds.length} finds after the rise, first ${JSON.stringify(finds[0])}; ${after.toFixed(1)} frames a second after it (${fps} before)`,
+    );
+  });
+}
+
+// ...and a queue's acks are no step: on a link that carries half the share each ack comes a
+// frame's time on the wire after the last (69 ms for 13 KB at 1.5 Mbit/s), past PENDING_GROW_MS
+// but never twice the gap before, so what is out keeps its lowest and grows against it. Were
+// each such ack to start the lowest over, the find came 0.82 s into the share, behind 1.1 s of video
+test("WebTransport: a share more than twice what its 1.5 Mbit/s link carries is found before a second of video waits", async () => {
+  const r = await simulate({
+    tcp: false,
+    link: { bps: () => 1.5e6, rttMs: () => 40 },
+    share: { frameBytes: (_t, key) => (key ? 15_000 : 13_000), talkFrom: START },
+    startAt: START,
+    ms: START + 6_000,
+  });
+  const finds = r.link.uplinkFinds();
+  const backlog = r.timeline.backlogMs.slice(START / 100, (START + 4_000) / 100);
+  const first = finds.length ? finds[0][0] - START : Infinity;
+  assert.ok(
+    first < 750 && Math.max(...backlog) < 1_000,
+    `first find ${first} ms into the share; the link's backlog ${Math.max(...backlog)} ms at most in its first 4 s`,
+  );
+});
+
+// ...nor are a queue's acks a step's where each frame takes PENDING_GROW_MS more than the frame
+// gap to cross (13 KB at 0.5 Mbit/s: 208 ms, 175 ms past a 30 fps frame gap; 8 KB at 0.7 Mbit/s:
+// 91 ms, 75 ms past a 60 fps one): each ack's round trip is that much past the one before. Only
+// the ack right after one that ended a gap of its own counts as a step's; were each such ack to
+// start the lowest over, the find came 858 and 663 ms into the share, against 792 and 595
+for (const [fps, bytes, bps, by] of [
+  [30, 13_000, 0.5e6, 825],
+  [60, 8_000, 0.7e6, 630],
+]) {
+  test(`WebTransport: a ${fps} fps share of ${bytes / 1000} KB frames on a ${bps / 1e6} Mbit/s link is found within ${by} ms`, async () => {
+    const r = await simulate({
+      tcp: false,
+      link: { bps: () => bps, rttMs: () => 40 },
+      share: { fps, frameBytes: (_t, key) => (key ? bytes * 1.2 : bytes), talkFrom: START },
+      startAt: START,
+      ms: START + 6_000,
+    });
+    const finds = r.link.uplinkFinds();
+    const first = finds.length ? finds[0][0] - START : Infinity;
+    assert.ok(first < by, `first find ${first} ms into the share`);
+  });
+}
+
+// ...and after a gap's end only the ack right after it counts: a link that drops from 20 to 0.8
+// Mbit/s under a 60 fps share of 8 KB frames sends its first acks after a gap of their own (80 ms
+// on the wire against 17 ms between acks), and from then on each is 63 ms past the one before, a
+// queue's. Were every ack after the first gap's end to count as a step's, the find came 659 ms
+// after the drop, against 591
+test("WebTransport: a 60 fps share whose 20 Mbit/s link drops to 0.8 Mbit/s is found within 625 ms of the drop", async () => {
+  const drop = START + 10_000;
+  const r = await simulate({
+    tcp: false,
+    link: { bps: (t) => (t >= drop ? 0.8e6 : 20e6), rttMs: () => 40 },
+    share: { fps: 60, frameBytes: (_t, key) => (key ? 9_600 : 8_000), talkFrom: START },
+    startAt: START,
+    ms: drop + 6_000,
+  });
+  const finds = r.link.uplinkFinds().filter((f) => f[0] >= drop);
+  const first = finds.length ? finds[0][0] - drop : Infinity;
+  assert.ok(first < 625, `first find ${first} ms after the drop`);
+});

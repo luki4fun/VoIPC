@@ -39,7 +39,8 @@
   import { KeyCapture, shadows } from "../keybind.js";
   import { eachOnce } from "../stores/upsert.js";
   import {
-    defaultDeviceName as defaultName,
+    deviceChoice,
+    devicesLoaded,
     inputDevices,
     loadDevices as loadDeviceLists,
     outputDevices,
@@ -75,6 +76,9 @@
 
   let at = $state(0);
   const step = $derived(steps[at]);
+  // A saved device that is not connected is said, and shown in the box (`deviceChoice`)
+  const mic = $derived(deviceChoice($inputDevices, $inputDevice, $devicesLoaded));
+  const speakers = $derived(deviceChoice($outputDevices, $outputDevice, $devicesLoaded));
   const last = $derived(at === steps.length - 1);
 
   let error = $state("");
@@ -322,14 +326,21 @@
 
     {:else if step === "input"}
       <h2>Which microphone?</h2>
-      <p class="hint">Say something. The bar should move.</p>
+      {#if mic.missing}
+        <p class="hint warn">“{mic.missing}” is not connected. Plug it in, or pick another one.</p>
+      {:else}
+        <p class="hint">Say something. The bar should move.</p>
+      {/if}
 
       <select
         class="device"
         aria-label="Microphone"
-        value={$inputDevice || defaultName($inputDevices)}
+        value={mic.value}
         onchange={(e) => pickInput(e.currentTarget.value)}
       >
+        {#if mic.missing}
+          <option value={mic.missing} disabled>{mic.missing} (not connected)</option>
+        {/if}
         {#each eachOnce($inputDevices, (d) => d.name) as device (device.name)}
           <option value={device.name}>{device.name}{device.is_default ? " (Default)" : ""}</option>
         {/each}
@@ -353,14 +364,20 @@
         A voice plays on one side at a time. If it comes from the wrong side, your headphones are
         on backwards — which is a nicer thing to find out now.
       </p>
+      {#if speakers.missing}
+        <p class="hint warn">“{speakers.missing}” is not connected. Plug it in, or pick another one.</p>
+      {/if}
 
       <select
         class="device"
         aria-label="Speakers"
         disabled={!canPickOutput}
-        value={$outputDevice || defaultName($outputDevices)}
+        value={speakers.value}
         onchange={(e) => pickOutput(e.currentTarget.value)}
       >
+        {#if speakers.missing}
+          <option value={speakers.missing} disabled>{speakers.missing} (not connected)</option>
+        {/if}
         {#each eachOnce($outputDevices, (d) => d.name) as device (device.name)}
           <option value={device.name}>{device.name}{device.is_default ? " (Default)" : ""}</option>
         {/each}

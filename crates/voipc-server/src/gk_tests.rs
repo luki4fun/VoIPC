@@ -1155,6 +1155,129 @@ fn an_entry_whose_offer_goes_stays_on_duty_as_no_volunteer_until_its_removal() {
     assert!(!g.vols.contains_key(&2));
 }
 
+/// Follow-up item 4: an offer taken back takes back the promotion asked for it. A desktop
+/// with "Help hold keys" off offers only to hand its entries over (holder.rs `hand_over`: on,
+/// resigns, off at once); a group it reached in between, where it is no entry, asked its
+/// keyholder to promote it. Left out, that promotion made it a keyholder with the switch off,
+/// and its next hand-over's offer asked the same again. The due goes, its keyholder told
+/// `NOT_DUE`, and nothing is asked for that candidate after.
+#[tokio::test]
+async fn an_offer_taken_back_drops_the_promotion_asked_for_it() {
+    let store = Store::memory();
+    let (mut g, k, mut hk, _people, mut now) = seated_group(&store).await;
+    let v = Person::guest(5);
+    let mut out = vec![];
+    g.follow(5, None);
+    g.volunteer(5, Some(v.volunteer(gk::platform::DESKTOP)), now, &mut out);
+    now += 2_000;
+    let mut out = vec![];
+    g.tick(now, &mut out);
+    let (due, piece) = dues(&out, k.sid).pop().expect("the volunteer's Join");
+    let b = join(&g, &k, &mut hk, &piece, now);
+    let mut out = vec![];
+    let t = send(&mut g, k.sid, due, &b, now, &mut out).expect("taken");
+    land(&mut g, &store, t, now, &mut out).await;
+    let (_, piece) = dues(&out, k.sid).pop().expect("a Promote due");
+    assert_eq!(piece.kind, gk::due::PROMOTE);
+    let mut out = vec![];
+    g.volunteer(5, None, now, &mut out);
+    assert_eq!(
+        stales(&out, k.sid),
+        vec![stale::NOT_DUE],
+        "the keyholder is told the promotion goes"
+    );
+    assert!(
+        g.dues.iter().all(|d| d.due.candidate.is_none()),
+        "a promotion of an offer taken back is out still"
+    );
+    let mut out = vec![];
+    g.tick(now + 2_000, &mut out);
+    assert!(
+        dues(&out, k.sid)
+            .iter()
+            .all(|(_, p)| p.kind != gk::due::PROMOTE),
+        "asked again"
+    );
+}
+
+/// Follow-up round 2 (review S1): the other half of `offer_gone`. A Genesis asked of a
+/// session whose offer is then taken back (a help-off app's hand-over: on, resigns, off at
+/// once) goes too, the volunteer told `NOT_DUE`; left out, it made the app a keyholder with
+/// "Help hold keys" off, and every hand-over after asked it again.
+#[test]
+fn an_offer_taken_back_drops_the_genesis_asked_of_it() {
+    let mut g = new_group(false);
+    let v = Person::guest(1);
+    let m = Person::guest(2);
+    let now = now_ms();
+    let mut out = vec![];
+    g.follow(v.sid, None);
+    g.volunteer(
+        v.sid,
+        Some(v.volunteer(gk::platform::DESKTOP)),
+        now,
+        &mut out,
+    );
+    g.follow(m.sid, None);
+    assert_eq!(g.fetch(m.sid, m.fetch(), now, &mut out), Fetched::Not);
+    let (_, piece) = dues(&out, v.sid).pop().expect("a Genesis due");
+    assert_eq!(piece.kind, gk::due::GENESIS);
+    let mut out = vec![];
+    g.volunteer(v.sid, None, now, &mut out);
+    assert_eq!(
+        stales(&out, v.sid),
+        vec![stale::NOT_DUE],
+        "the volunteer is told its Genesis goes"
+    );
+    assert!(
+        g.dues.is_empty(),
+        "a start asked of an offer taken back is out still"
+    );
+    let mut out = vec![];
+    g.tick(now + 2_000, &mut out);
+    assert!(dues(&out, v.sid).is_empty(), "asked again");
+}
+
+/// The same for a Regenesis (a stored group whose keyholder went, asked at once of the
+/// volunteer that came).
+#[tokio::test]
+async fn an_offer_taken_back_drops_the_regenesis_asked_of_it() {
+    let store = Store::memory();
+    let newcomer = Person::guest(4);
+    let (mut g, k, mut h, people, now) = seated_group(&store).await;
+    g.stored = true;
+    let mut now = an_opening_landed(&mut g, &store, &k, &mut h, &people, now, 0).await;
+    now += 2_000;
+    let mut out = vec![];
+    g.volunteer(k.sid, None, now, &mut out);
+    let v = &people[0];
+    g.volunteer(
+        v.sid,
+        Some(v.volunteer(gk::platform::DESKTOP)),
+        now,
+        &mut out,
+    );
+    g.follow(newcomer.sid, None);
+    let mut out = vec![];
+    assert_eq!(
+        g.fetch(newcomer.sid, newcomer.fetch(), now, &mut out),
+        Fetched::Not
+    );
+    let (_, piece) = dues(&out, v.sid).pop().expect("a Regenesis at once");
+    assert_eq!(piece.kind, gk::due::REGENESIS);
+    let mut out = vec![];
+    g.volunteer(v.sid, None, now, &mut out);
+    assert_eq!(
+        stales(&out, v.sid),
+        vec![stale::NOT_DUE],
+        "the volunteer is told its Regenesis goes"
+    );
+    assert!(
+        g.dues.iter().all(|d| d.sid != v.sid),
+        "a Regenesis asked of an offer taken back is out still"
+    );
+}
+
 #[test]
 fn three_misses_in_an_hour_propose_a_removal_and_never_of_the_last_entry() {
     let (a, b) = (Person::guest(1), Person::guest(2));
@@ -4170,6 +4293,36 @@ async fn count(db: &l4f_accounts::store::Store, q: &str) -> i64 {
             .await
             .unwrap(),
     }
+}
+
+/// Follow-up round 2 (g, the Linux lane's L-3 "no KRK welcome"): the `KRK` welcome lives at
+/// the epoch of the head's keyholder header (the Keyring answer reads it there, mod.rs
+/// `Msg::Keyring`), not at the head's epoch. After an opening that set no keyholders (a
+/// Refresh, a Fresh), the sweep of earlier epochs' keyrings must leave it: a keyholder's next
+/// connection holds no ring, and without the welcome it declines every due for good.
+#[tokio::test]
+async fn a_sweep_keeps_the_krk_welcome_of_the_heads_keyholder_header() {
+    let id = "c:den-krk";
+    let (db, _file, store, g, now) = stored_two_epochs(id).await;
+    let gen = g.gen().unwrap();
+    let head = g.head.as_ref().unwrap();
+    let kh_epoch = head.kh.header().epoch;
+    assert!(
+        head.sh.header().epoch > kh_epoch,
+        "harness: the head's opening set no keyholders"
+    );
+    let kx = g.holders.set[0].kx;
+    assert!(
+        store.krk(id, &gen, kh_epoch, &kx).await.is_some(),
+        "harness: the welcome is there"
+    );
+    crate::gk::store::sweep_material(&db, id, now + 3_600_000)
+        .await
+        .unwrap();
+    assert!(
+        store.krk(id, &gen, kh_epoch, &kx).await.is_some(),
+        "the sweep took the KRK welcome of the head's keyholder header"
+    );
 }
 
 #[tokio::test]

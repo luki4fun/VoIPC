@@ -1859,6 +1859,51 @@ mod tests {
         );
     }
 
+    /// The order the test above leaves out, and the likely one at a desktop sign-in that does
+    /// not rotate: the ask goes with the stale local anchor, and the live head and its set come
+    /// in BEFORE the past answer. This run holds the head now, but the next try goes with
+    /// another anchor (the head's set, which reaches the epoch), so the answer on the binding
+    /// alone still waits for that try (`better`'s next-anchor half), and that try reads it.
+    #[test]
+    fn a_stale_anchors_answer_after_the_live_head_came_in_waits_for_the_next_try() {
+        let keys = SeatKeys::generate(1, T0);
+        let (c, genesis, local_kh, p) = promoted_while_away(&keys);
+        let gen = c.w.g.gen();
+        let e = c.past.header.header().epoch;
+        let mut d = Device::new(c.ik, seat_keys::copy(&keys));
+        let m = d.keying.groups.get_mut(TEXT_ID).unwrap();
+        m.floor = Some(crate::group_key::Floor::after(None, &genesis, T0));
+        m.kh = Some(local_kh);
+        d.keying.past_epoch(TEXT_ID, gen, e);
+        let out = d.keying.past_asks();
+        assert!(
+            out.send.iter().any(
+                |m| matches!(m, ClientMessage::EpochFetch { have: Some(_), at, .. } if !at.is_empty())
+            ),
+            "harness: asked with the local floor as the anchor"
+        );
+        // The live answer comes first: the head and its set
+        let m = d.keying.groups.get_mut(TEXT_ID).unwrap();
+        m.floor = Some(crate::group_key::Floor::after(None, &c.past.header, T0));
+        m.kh = Some(c.w.kh.clone());
+        m.head = Some(c.past.header.clone());
+        // Then the past answer to the stale anchor's ask, on the binding alone
+        let out = d.take(p.clone());
+        assert!(
+            out.past_ready.is_empty() && out.self_rows.is_empty(),
+            "given up though the next try goes with a reaching anchor: past_ready {:?}",
+            out.past_ready
+        );
+        assert!(
+            matches!(d.keying.past_epoch(TEXT_ID, gen, e), PastEpoch::Asked),
+            "asked again, not given up"
+        );
+        d.keying.past_asks();
+        let out = d.take(p);
+        assert_eq!(out.past_ready, vec![(TEXT_ID.to_string(), gen, e)]);
+        assert_eq!(out.self_rows.len(), 1, "and its self-row");
+    }
+
     /// The control for the test above: the same answer, asked with the reaching anchor from
     /// the start, is read and self-rowed at once (only the stale anchor makes it wait).
     #[test]

@@ -672,6 +672,20 @@ impl SignalClient {
         gk_out(self.core.gk.news())
     }
 
+    /// The keyholder lines a list named a holder in for the first time since the last call,
+    /// to tell again: `[{ name, payload }]` (A-1).
+    #[wasm_bindgen(js_name = gkAgain)]
+    pub fn gk_again(&mut self) -> Result<JsValue, JsError> {
+        let again: Vec<_> = self
+            .core
+            .gk
+            .again()
+            .into_iter()
+            .map(|(name, payload)| serde_json::json!({ "name": name, "payload": payload }))
+            .collect();
+        plain(&serde_json::Value::Array(again))
+    }
+
     /// The keyholder's next upload's postcard bytes.
     #[wasm_bindgen(js_name = gkNextFrame)]
     pub fn gk_next_frame(&mut self, in_call: bool) -> Option<Vec<u8>> {

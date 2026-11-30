@@ -111,6 +111,23 @@ const SHIPPED: &[(&str, &str)] = &[
         "postgres/0012_round_c.sql",
         "9e751ced852fb3aedfad0bfe9fd0651a42b6307777ca3caaa5d4e49b39e9b9e0",
     ),
+    // 1.14.0 (0013 since rc.1, 0014 since rc.2)
+    (
+        "sqlite/0013_group_keys.sql",
+        "1ac448b57d394f13f2f70d8e9c2218ef3f6c9e23a12956cb1c21224bc5bc0953",
+    ),
+    (
+        "postgres/0013_group_keys.sql",
+        "8619e109213adc20a4b52e76fa940a72c262116ed81d7e2f795f2ae5821071a2",
+    ),
+    (
+        "sqlite/0014_group_keys_restart.sql",
+        "a54988c81e6188799afa87dfc23e70ae729b713098a4129aa3d671317eaf1d25",
+    ),
+    (
+        "postgres/0014_group_keys_restart.sql",
+        "59ecdd0b09144d8ec081c62088c4fa8eb22baa0ac479ed888461a201166062c6",
+    ),
 ];
 
 #[test]

@@ -238,7 +238,7 @@ impl SignalCore {
 
     /// The group key's events name people from the same rows.
     pub fn live_note_rows(&mut self, rows: &[UserInfo]) -> Vec<Seen> {
-        self.gk.roster.note(rows);
+        self.gk.note_rows(rows);
         self.keying.live_note_rows(&self.stores, rows)
     }
 

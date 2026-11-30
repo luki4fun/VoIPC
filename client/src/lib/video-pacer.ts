@@ -148,13 +148,23 @@ export const PROBE_MAX_MS = 8000;
  * then the link delivers more than the pacer lets out, by 1 / LINK_SLOWER (with room, what it
  * lets out). A path that got longer, a route or radio change or another device's upload on the
  * same uplink, is a step and then flat; late and flat for two floors' worth of samples and
- * LEARN_MS, all of it unpaced, it is learnt as the least at once (and the shortest with it),
- * where the least windows would take 20-30 s (each find meanwhile cut a share the link
- * carried). A spell that began paced may be a queue of ours standing, never a longer path.
+ * LEARN_MS (on WebTransport flat for its length too, LEARN_FLAT_MS), all of it unpaced, it is
+ * learnt as the least at once (and the shortest with it), where the least windows would take
+ * 20-30 s (each find meanwhile cut a share the link carried). A spell that began paced may be
+ * a queue of ours standing, never a longer path.
  */
 export const UPLINK_GROW_MS = 20;
 export const PENDING_GROW_MS = UPLINK_MARGIN_MS;
 export const LEARN_MS = 500;
+/**
+ * ...and flat for its length: its floors since the lowest within UPLINK_GROW_MS for each
+ * LEARN_FLAT_MS of the spell. A queue of ours grows by the share's excess over the link, 10-37
+ * ms a second at 1-4 % over: less than UPLINK_GROW_MS in LEARN_MS, so it was learnt as a longer
+ * path, spell after spell, each doubling the threshold, while voice waited behind 0.3-0.9 s of
+ * video. It never keeps this flat. A longer path wobbles by its own few ms (Chromium after a
+ * rise to 150 ms: 5-8), and is learnt 2-3 s into its spell.
+ */
+export const LEARN_FLAT_MS = 8_000;
 /**
  * On the TCP fallback the sharer's gate holds the encoder while a ping waits, so a queue of ours
  * stands instead of growing, and the pongs alone cannot tell it from a longer path either. The
@@ -183,8 +193,8 @@ export const UPLINK_KEPT = 64;
 
 type Phase = "free" | "drain" | "paced";
 
-/** A late spell: since when, how many floors, the lowest, and whether unpaced throughout. */
-type Late = { at: number; n: number; min: number; free: boolean };
+/** A late spell: since when, how many floors, the lowest and the highest, and whether unpaced throughout. */
+type Late = { at: number; n: number; min: number; max: number; free: boolean };
 
 /**
  * Whether the uplink queues, and the pacer's rate from that (transport.ts feeds it, share.ts
@@ -209,11 +219,12 @@ export class UplinkControl {
   private ackedBefore = 0;
   private lastDelivered = 0;
   /**
-   * When the last frame was acked, the time from the ack before to it, and the gaps the link
-   * set between the last acks (NaN: none).
+   * When the last frame was acked, the time from the ack before to it, whether that ack ended a
+   * gap of its own, and the gaps the link set between the last acks (NaN: none).
    */
   private lastAckAt = -Infinity;
   private ackGap = Infinity;
+  private afterGap = false;
   private gaps: number[] = [];
   /**
    * The tunnel's last answered ping of this share: [pong at, video handed before it, sent at,
@@ -280,6 +291,7 @@ export class UplinkControl {
     this.ackedBefore = this.lastDelivered;
     this.lastAckAt = -Infinity;
     this.ackGap = Infinity;
+    this.afterGap = false;
     this.gaps = [];
     this.answered = [-Infinity, handed, -Infinity, Infinity];
     this.measures = [];
@@ -336,15 +348,23 @@ export class UplinkControl {
    */
   sample(ms: number, deliveredBytes: number, now: number, firstAt = NaN): void {
     this.noteLeast(ms, now);
-    if (!Number.isNaN(this.lastSample)) this.jitter += (Math.abs(ms - this.lastSample) - this.jitter) / 16;
+    const before = this.lastSample;
+    if (!Number.isNaN(before)) this.jitter += (Math.abs(ms - before) - this.jitter) / 16;
     this.lastSample = ms;
     this.lastDelivered = deliveredBytes;
     if (this.steady) {
       // Acks back after a gap of their own (PENDING_GROW_MS or more, twice the one before):
       // frames out piled up while none came, behind a longer path's step as behind a queue. Their
-      // growth counts from here: a queue's go on piling up, a path's do not
+      // growth counts from here: a queue's go on piling up, a path's do not. So it does from the
+      // ack right after one that ended such a gap, if its round trip is PENDING_GROW_MS past that
+      // one's: the step's, after a frame that left as the path got longer and was acked half-way
+      // (that ack ended the gap, and the step's first comes after one no longer). Only there: a
+      // queue's acks come a frame's time on the wire apart, that far past the one before all
+      // along while a frame takes PENDING_GROW_MS more than the frame gap to cross
       const sinceAck = now - this.lastAckAt;
-      if (sinceAck >= PENDING_GROW_MS && sinceAck > 2 * this.ackGap) this.pendingMin = NaN;
+      const gapEnd = sinceAck >= PENDING_GROW_MS && sinceAck > 2 * this.ackGap;
+      if (gapEnd || (this.afterGap && ms >= before + PENDING_GROW_MS)) this.pendingMin = NaN;
+      this.afterGap = gapEnd;
       this.ackGap = sinceAck;
       // A gap the link set: this frame left before the one before it was acked
       this.gaps.push(now - ms < this.lastAckAt ? now - this.lastAckAt : NaN);
@@ -372,7 +392,7 @@ export class UplinkControl {
     // Its first floor sets no lowest: a frame that left just before the path got longer and was
     // acked just after is half the step (measured: 121 ms between 45 and 145), and would make
     // the step itself read as growth
-    const late = (this.late ??= { at: now, n: 0, min: Infinity, free: this.phase === "free" });
+    const late = (this.late ??= { at: now, n: 0, min: Infinity, max: -Infinity, free: this.phase === "free" });
     late.free &&= this.phase === "free";
     late.n++;
     // The tunnel's measures say whether the link set the pace. On WebTransport a queue of ours
@@ -380,7 +400,10 @@ export class UplinkControl {
     // it delivers what the pacer lets out, however long the path)
     const draining = this.phase === "paced" && this.steadyBps(now) * LINK_SLOWER >= this.rateBps;
     if (!this.steady || draining || floor >= late.min + UPLINK_GROW_MS) this.judge(floor, threshold, now, 0);
-    if (late.n > 1) late.min = Math.min(late.min, floor);
+    if (late.n > 1) {
+      late.min = Math.min(late.min, floor);
+      late.max = Math.max(late.max, floor);
+    }
     if (this.late && late.free && this.even(late, floor, now)) {
       // Late and flat: the path got longer. Learnt at once, the steady check's windows with it
       this.leasts = [{ from: now, least: late.min }];
@@ -397,7 +420,8 @@ export class UplinkControl {
    */
   private even(late: Late, floor: number, now: number): boolean {
     if (late.n < 2 * this.floorOf || now - late.at < LEARN_MS || floor >= late.min + UPLINK_GROW_MS) return false;
-    if (this.steady) return true;
+    // A queue of ours that grows slowly is never this flat for this long (LEARN_FLAT_MS)
+    if (this.steady) return (late.max - late.min) * LEARN_FLAT_MS <= UPLINK_GROW_MS * (now - late.at);
     const w = this.measures.filter((x) => x.at >= late.at);
     if (w.length < this.floorOf || !w.every((x) => Math.abs(x.span - x.gap) <= (1 - LINK_SLOWER) * x.gap)) return false;
     const spread = (k: "bps" | "handed") => Math.max(...w.map((x) => x[k])) / Math.min(...w.map((x) => x[k]));

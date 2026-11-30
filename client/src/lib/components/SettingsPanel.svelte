@@ -53,7 +53,8 @@
     audioSetupRequested,
   } from "../stores/settings.js";
   import {
-    defaultDeviceName,
+    deviceChoice,
+    devicesLoaded,
     inputDevices,
     loadDevices as loadDeviceLists,
     outputDevices,
@@ -561,6 +562,11 @@
 
   // --- Mic test (settings-panel level meter, independent of VAD/calls) ---
 
+  // A saved device that is not connected is said, and shown in the box (`deviceChoice`): the
+  // backend's own "is not connected" sends the user here to choose another one
+  const mic = $derived(deviceChoice($inputDevices, $inputDevice, $devicesLoaded));
+  const speakers = $derived(deviceChoice($outputDevices, $outputDevice, $devicesLoaded));
+
   let micLevelPercent = $derived(
     Math.max(0, Math.min(100, (($micTestLevel + 60) / 60) * 100)),
   );
@@ -744,7 +750,13 @@
           <!-- Bound to what is saved, not to `is_default`: a device somebody
                chose on purpose was shown as unselected, so the panel claimed
                they were on the system default when they were not. -->
-          <select value={$inputDevice || defaultDeviceName($inputDevices)} onchange={changeInputDevice}>
+          {#if mic.missing}
+            <span class="toggle-hint device-missing" role="note">“{mic.missing}” is not connected. Plug it in, or pick another one.</span>
+          {/if}
+          <select value={mic.value} onchange={changeInputDevice}>
+            {#if mic.missing}
+              <option value={mic.missing} disabled>{mic.missing} (not connected)</option>
+            {/if}
             {#each $inputDevices as device}
               <option value={device.name}>
                 {device.name}
@@ -780,7 +792,13 @@
 
         <div class="section">
           <h4>Audio output</h4>
-          <select value={$outputDevice || defaultDeviceName($outputDevices)} onchange={changeOutputDevice}>
+          {#if speakers.missing}
+            <span class="toggle-hint device-missing" role="note">“{speakers.missing}” is not connected. Plug it in, or pick another one.</span>
+          {/if}
+          <select value={speakers.value} onchange={changeOutputDevice}>
+            {#if speakers.missing}
+              <option value={speakers.missing} disabled>{speakers.missing} (not connected)</option>
+            {/if}
             {#each $outputDevices as device}
               <option value={device.name}>
                 {device.name}
@@ -1573,6 +1591,12 @@
 </div>
 
 <style>
+  .toggle-hint.device-missing {
+    padding-left: 0;
+    margin-bottom: 6px;
+    color: var(--warning);
+  }
+
   .update-warning {
     color: var(--warning);
   }

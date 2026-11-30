@@ -15,9 +15,9 @@ use serde_json::{json, Value};
 use voipc_crypto::account_session::{AccountSession, Actions};
 use voipc_crypto::group_key::{GroupKind, MemberId};
 use voipc_crypto::group_state::{
-    group_id, BuildJob, Copies, Early, EarlyPost, GkCtx, GkEpoch, GkNames, GkOut, GkPins, GkStart,
-    GkTrack, GroupKeying, KeptCopy, LocalGk, MemoryPins, OpenedPost, PastEpoch, Platform, SeenBook,
-    VaultFloor, VoiceKeys,
+    group_id, BuildJob, Copies, Early, EarlyPost, GkCtx, GkEpoch, GkEvent, GkNames, GkOut, GkPins,
+    GkStart, GkTrack, GroupKeying, KeptCopy, LocalGk, MemoryPins, OpenedPost, PastEpoch, Platform,
+    SeenBook, VaultFloor, VoiceKeys,
 };
 use voipc_crypto::time::now_millis;
 use voipc_crypto::{MediaKeyRing, SignalStores};
@@ -187,6 +187,55 @@ pub struct Out {
     pub kept: bool,
 }
 
+/// Each channel's keyholder set as last told (`GkEvent::Keyholders`), and the holders the
+/// roster had no name for then. Names come from the roster as it stands at the telling, and a
+/// set is told once a run: one the roster named later stayed unnamed, and a line with nobody
+/// named says nothing at all. After a relay restart the sets can come before any list names
+/// their holders, and "Keys held by …" was gone until the next change of the set (A-1, as the
+/// desktop's `gk_net.rs` `HolderLines`).
+#[derive(Default)]
+struct HolderLines(HashMap<u32, (GkEvent, Vec<MemberId>)>);
+
+impl HolderLines {
+    fn unnamed(e: &GkEvent, names: &dyn GkNames) -> Vec<MemberId> {
+        match e {
+            GkEvent::Keyholders { holders, .. } => holders
+                .iter()
+                .flatten()
+                .filter(|m| names.name(m).is_none())
+                .copied()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// An event as the page is told it: a keyholder set is kept, with who it left unnamed.
+    fn told(&mut self, e: &GkEvent, names: &dyn GkNames) {
+        if let GkEvent::Keyholders { channel_id, .. } = e {
+            self.0
+                .insert(*channel_id, (e.clone(), Self::unnamed(e, names)));
+        }
+    }
+
+    /// The sets with a holder `rows` name, who had no name when told: to be told again.
+    fn named_by(&mut self, rows: &[UserInfo], names: &dyn GkNames) -> Vec<GkEvent> {
+        let named = |m: &MemberId| {
+            rows.iter().any(|u| match m {
+                MemberId::Conn(id) => u.user_id == *id,
+                MemberId::Account(a) => u.account.as_ref() == Some(a),
+            })
+        };
+        let mut again = Vec::new();
+        for (e, unnamed) in self.0.values_mut() {
+            if unnamed.iter().any(named) {
+                *unnamed = Self::unnamed(e, names);
+                again.push(e.clone());
+            }
+        }
+        again
+    }
+}
+
 /// One connection's group keys in the browser.
 #[derive(Default)]
 pub struct Gk {
@@ -210,6 +259,10 @@ pub struct Gk {
     mirror_of: Option<([u8; 16], [u8; 16])>,
     /// The bytes `mirror` last handed out, or `Start::mirror` handed in: those again are not.
     mirror_sent: Option<Vec<u8>>,
+    /// Each channel's keyholder line as last told, for a list that names one of it later.
+    holders: HolderLines,
+    /// Keyholder lines a list named someone in for the first time: told again (`again`).
+    retell: Vec<(String, serde_json::Value)>,
 }
 
 /// A connection's start (`GroupKeys`), with the page's state.
@@ -341,9 +394,26 @@ impl Gk {
 
     /// Out of a channel: its held posts are given up, and those that waited for it to be
     /// tracked.
+    /// A list's rows: noted, and each keyholder line they name a holder of for the first time
+    /// is kept to be told again, named (A-1), until the page asks for them (`again`).
+    pub fn note_rows(&mut self, rows: &[UserInfo]) {
+        self.roster.note(rows);
+        let again = self.holders.named_by(rows, &self.roster);
+        for e in again {
+            let (name, payload) = e.to_wire(&self.roster);
+            self.retell.push((name.to_string(), payload));
+        }
+    }
+
+    /// The keyholder lines to tell again since the last call.
+    pub fn again(&mut self) -> Vec<(String, serde_json::Value)> {
+        std::mem::take(&mut self.retell)
+    }
+
     pub fn untrack(&mut self, channel_id: u32) -> Out {
         let mut out = Out::default();
         self.tracked.remove(&channel_id);
+        self.holders.0.remove(&channel_id);
         let o = self.keying.untrack(channel_id);
         self.take(o, &mut out);
         let o = self.early.gone(channel_id);
@@ -638,6 +708,7 @@ impl Gk {
                 .push(("channel-chat-message".to_string(), post_event(p)));
         }
         for e in &events {
+            self.holders.told(e, &self.roster);
             let (name, payload) = e.to_wire(&self.roster);
             out.emit.push((name.to_string(), payload));
         }
@@ -1039,6 +1110,37 @@ mod tests {
             None,
             "a guest files no kept copy"
         );
+    }
+
+    #[test]
+    fn a_keyholder_named_after_the_set_was_told_is_told_again() {
+        // A-1: after a relay restart the set can come before any list names its holder, and
+        // "Keys held by …" said nothing until the set changed. The list that names the holder
+        // tells it again, once.
+        let mut gk = Gk::default();
+        let acct = [4; 16];
+        let e = GkEvent::Keyholders {
+            channel_id: TEXT,
+            holders: vec![Some(MemberId::Account(acct))],
+        };
+        gk.holders.told(&e, &gk.roster);
+        assert!(gk.again().is_empty());
+        // A list naming someone else tells nothing again
+        gk.note_rows(&[row(3, "bob#2", 9, None)]);
+        assert!(gk.again().is_empty());
+        gk.note_rows(&[row(2, "ann#1", 0, Some(acct))]);
+        let again = gk.again();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].0, "gk-keyholders");
+        assert_eq!(again[0].1["holders"][0]["name"], json!("ann#1"));
+        // Named now: the next list of her tells it no more
+        gk.note_rows(&[row(2, "ann#1", 0, Some(acct))]);
+        assert!(gk.again().is_empty());
+        // A channel left forgets its line
+        gk.holders.told(&e, &Roster::default());
+        gk.untrack(TEXT);
+        gk.note_rows(&[row(2, "ann#1", 0, Some(acct))]);
+        assert!(gk.again().is_empty());
     }
 
     #[test]

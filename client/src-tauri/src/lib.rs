@@ -599,13 +599,15 @@ pub fn run() {
 
 /// Quit once the front end has handed over the chat it has not saved yet: it
 /// hears `quit-requested`, saves, and calls `quit_app`. One that does not
-/// answer is not waited for long.
+/// answer is not waited for long. Either way the servers hear it first
+/// (`network::quit_all`, L-5).
 #[cfg(not(target_os = "android"))]
 fn request_quit(app: &tauri::AppHandle) {
     let _ = tauri::Emitter::emit(app, "quit-requested", ());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        network::quit_all(&app.state::<AppState>(), &app).await;
         app.exit(0);
     });
 }
@@ -626,5 +628,22 @@ mod tests {
         ] {
             assert!(super::page_may_open(&url(ours)), "{ours}");
         }
+    }
+
+    /// L-5: both ways out, the page's `quit_app` and the 3 s fallback beside it, tell the
+    /// servers before the exit; a quit used to leave every session to the relay's idle
+    /// timeout.
+    #[test]
+    fn every_quit_says_goodbye_to_the_servers_before_it_exits() {
+        let quit = |src: &'static str, from: &str| {
+            let at = src.find(from).expect(from);
+            let body = &src[at..];
+            let body = &body[..body.find("\n}\n").expect("the end of the fn")];
+            let bye = body.find("network::quit_all(").unwrap_or(usize::MAX);
+            let exit = body.find("app.exit(0)").expect("an exit");
+            assert!(bye < exit, "{from} exits without telling the servers");
+        };
+        quit(include_str!("commands.rs"), "pub async fn quit_app(");
+        quit(include_str!("lib.rs"), "fn request_quit(");
     }
 }

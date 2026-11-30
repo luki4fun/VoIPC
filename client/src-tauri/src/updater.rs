@@ -213,10 +213,17 @@ mod desktop {
             return Err("Leave the call first: installing the update restarts VoIPC.".into());
         }
         crate::commands::flush_chat_to_disk(&state).await;
-        // Windows: starts the installer and exits. Linux: replaces the AppImage.
-        update
-            .install(&bytes)
-            .map_err(|e| format!("The update could not be installed: {e}"))?;
+        // The quickest restart there is: every server hears the goodbye first, or the
+        // restarted app's sign-in meets its own old session (L-5). Before `install`, which on
+        // Windows starts the installer and exits by itself.
+        let closed = crate::network::quit_all(&state, app).await;
+        // Linux: replaces the AppImage
+        if let Err(e) = update.install(&bytes) {
+            let e = format!("The update could not be installed: {e}");
+            // Still here: the servers it said goodbye to are lost ones, signed in to again
+            crate::network::quit_undone(app, &closed, "The update could not be installed");
+            return Err(e);
+        }
         app.restart();
     }
 }
@@ -316,6 +323,35 @@ pub async fn set_check_updates(app: tauri::AppHandle, enabled: bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// L-5 (review): an update's restart says goodbye to every server first, before
+    /// `install` (on Windows it exits by itself), and one that could not install brings the
+    /// servers back. The restart was the quickest restart there is, and its first sign-in met
+    /// the old session.
+    #[test]
+    fn an_update_says_goodbye_to_the_servers_before_it_installs() {
+        let src = include_str!("updater.rs");
+        let at = src.find("pub async fn install(").expect("install");
+        let body = &src[at..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let pos = |s: &str| {
+            body.find(s)
+                .unwrap_or_else(|| panic!("install does not {s}"))
+        };
+        let bye = pos("crate::network::quit_all(");
+        let install = pos("if let Err(e) = update.install(&bytes) {");
+        let undone = pos("crate::network::quit_undone(");
+        let failed = pos("return Err(e);");
+        let restart = pos("app.restart()");
+        assert!(
+            bye < install,
+            "the update installs before the servers hear it"
+        );
+        assert!(
+            install < undone && undone < failed && failed < restart,
+            "the servers come back only after a failed install"
+        );
+    }
 
     #[cfg(not(target_os = "android"))]
     #[test]

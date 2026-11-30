@@ -4145,10 +4145,13 @@ pub async fn flush_chat_to_disk(state: &AppState) {
 }
 
 /// The front end has saved its chat after `quit-requested` (lib.rs
-/// `request_quit`); the exit handler writes the archive.
+/// `request_quit`); the exit handler writes the archive. Every server is told
+/// first, a second at most (`network::quit_all`, L-5).
 #[tauri::command]
-pub fn quit_app(app: tauri::AppHandle) {
+pub async fn quit_app(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
+    network::quit_all(&state, &app).await;
     app.exit(0);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

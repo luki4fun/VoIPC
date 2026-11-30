@@ -23,6 +23,8 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_os = "android"))]
 use std::sync::Arc;
+#[cfg(not(target_os = "android"))]
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "android"))]
 use tauri::{Emitter, Manager};
@@ -256,18 +258,105 @@ fn key_edge(pressed: bool, mode: VoiceMode, in_voice: bool) -> KeyEdge {
     }
 }
 
-/// The OS-wide hook saw the push-to-talk binding go down, and not up yet.
-/// Where the hook hears no key of ours it never is: Wayland without the
-/// `input` group (the X11 fallback hears X11 windows only, H4-13), or no hook
-/// at all.
+/// How soon after the hook's own release of the binding a press is still the
+/// same hold. Xwayland lets go of every held key as the keyboard leaves one X
+/// window and presses them again as it enters the next, and the X11 (XRecord)
+/// hook hears both, a millisecond apart (L-4); a person's release and new press
+/// take far longer than this.
 #[cfg(not(target_os = "android"))]
-static HOOK_HOLDS_PTT: AtomicBool = AtomicBool::new(false);
+const HANDOVER: Duration = Duration::from_millis(50);
 
-/// One edge of the binding as the hook saw it, to the worker in that order.
+/// The push-to-talk binding as the OS-wide hook saw it, and the hold the window
+/// let go of when it lost focus (`window_lost_focus`), which only a new press
+/// opens again (review F2-R1).
+#[cfg(not(target_os = "android"))]
+#[derive(Debug)]
+struct HookGate {
+    /// The hook saw the binding go down, and not up yet. Where the hook hears
+    /// no key of ours it never is: Wayland without the `input` group (the X11
+    /// fallback hears X11 windows only, H4-13), or no hook at all.
+    holds: bool,
+    /// When the hook last saw it go up
+    released: Option<Instant>,
+    /// The window let go of a hold then: the hook's presses wait for a release
+    /// of their own
+    carried: Option<Instant>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl HookGate {
+    const fn new() -> Self {
+        Self {
+            holds: false,
+            released: None,
+            carried: None,
+        }
+    }
+
+    /// One edge as the hook saw it, and whether the worker is to hear it. A
+    /// release always is: focus loss fails closed. While a hold the window let
+    /// go of is carried, a press is only heard as a new one: after a release
+    /// the hook saw more than a hand-over after the carry, and longer ago than
+    /// a hand-over. Under X11 the hand-over itself reached the hook as a
+    /// release and a press, and the microphone came straight back on (L-4).
+    /// The release around the focus change is the hand-over's whenever its
+    /// press comes: the keyboard may pass through a surface the hook does not
+    /// hear (a switcher, a Wayland window) before an X window takes it. A
+    /// person who lets go within a hand-over of the focus change presses twice.
+    fn edge(&mut self, pressed: bool, now: Instant) -> bool {
+        if !pressed {
+            self.holds = false;
+            self.released = Some(now);
+            return true;
+        }
+        self.holds = true;
+        let Some(carried) = self.carried else {
+            return true;
+        };
+        let new = self
+            .released
+            .is_some_and(|up| up > carried + HANDOVER && now >= up + HANDOVER);
+        if new {
+            self.carried = None;
+        }
+        new
+    }
+
+    /// The window lost focus: whether it lets go of the user's hold
+    /// (`focus_loss_releases`). In push-to-talk a hold is carried from here: the
+    /// user's, one the hook still sees, or one the hook saw go up a hand-over
+    /// ago (the release before the window heard it lost focus, whose press is
+    /// still to come).
+    fn focus_lost(&mut self, mode: VoiceMode, user_holds: bool, now: Instant) -> bool {
+        let handed_over = self.released.is_some_and(|up| now < up + HANDOVER);
+        if mode == VoiceMode::Ptt && (user_holds || self.holds || handed_over) {
+            self.carried = Some(now);
+        }
+        focus_loss_releases(mode, user_holds)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+static HOOK_GATE: std::sync::Mutex<HookGate> = std::sync::Mutex::new(HookGate::new());
+
+#[cfg(not(target_os = "android"))]
+fn hook_gate() -> std::sync::MutexGuard<'static, HookGate> {
+    HOOK_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One edge of the binding as the hook saw it, to the worker in that order,
+/// unless it is a carried hold coming back (`HookGate::edge`).
 #[cfg(not(target_os = "android"))]
 fn hook_edge(ptt: &tokio::sync::mpsc::UnboundedSender<bool>, pressed: bool) {
-    HOOK_HOLDS_PTT.store(pressed, Ordering::Relaxed);
-    let _ = ptt.send(pressed);
+    if hook_gate().edge(pressed, Instant::now()) {
+        let _ = ptt.send(pressed);
+    } else {
+        tracing::info!(
+            "PTT press after a focus change not taken: a carried hold needs a new press"
+        );
+    }
 }
 
 /// The main window lost focus (lib.rs). A push-to-talk key held in it sends
@@ -278,16 +367,14 @@ fn hook_edge(ptt: &tokio::sync::mpsc::UnboundedSender<bool>, pressed: bool) {
 /// blur in the browser. Also a hold the hook saw: a hook cannot hear every
 /// release (on Windows none goes to it over an elevated window), so focus loss
 /// fails closed, and a hold carried across a window change needs a new press
-/// (review F2-R1). The hook's own later release then stops nothing.
+/// (review F2-R1), which the hook's presses wait for (`HookGate`). The hook's
+/// own later release then stops nothing.
 #[cfg(not(target_os = "android"))]
 pub fn window_lost_focus(handle: &tauri::AppHandle) {
     let state = handle.state::<AppState>();
-    let mode = VoiceMode::from_u8(state.voice_mode.load(Ordering::Relaxed));
-    let user_holds = state.ptt_user.load(Ordering::Relaxed);
-    if !focus_loss_releases(mode, user_holds) {
+    if !focus_lost_lets_go(&state.voice_mode, &state.ptt_user) {
         return;
     }
-    HOOK_HOLDS_PTT.store(false, Ordering::Relaxed);
     let handle = handle.clone();
     tauri::async_runtime::spawn(async move {
         let state = handle.state::<AppState>();
@@ -299,6 +386,16 @@ pub fn window_lost_focus(handle: &tauri::AppHandle) {
             Err(e) => tracing::warn!("PTT release on focus loss failed: {e}"),
         }
     });
+}
+
+/// The window lost focus, in the mode `voice_mode` says, with the user's hold
+/// as `ptt_user` says: whether it lets go of that hold. The hook's gate hears
+/// of it first, so a hold carried from here needs a new press (`HookGate`).
+#[cfg(not(target_os = "android"))]
+fn focus_lost_lets_go(voice_mode: &std::sync::atomic::AtomicU8, ptt_user: &AtomicBool) -> bool {
+    let mode = VoiceMode::from_u8(voice_mode.load(Ordering::Relaxed));
+    let user_holds = ptt_user.load(Ordering::Relaxed);
+    hook_gate().focus_lost(mode, user_holds, Instant::now())
 }
 
 /// Whether the window losing focus lets go of push-to-talk for the user: in
@@ -830,6 +927,232 @@ mod tests {
         assert!(!focus_loss_releases(VoiceMode::Vad, true));
         assert!(!focus_loss_releases(VoiceMode::AlwaysOn, true));
         assert!(!focus_loss_releases(VoiceMode::Ptt, false));
+    }
+
+    // ── A hold carried through a focus change (L-4) ──
+    //
+    // Under X11 the hook heard the focus hand-over as the key going up and down again a
+    // millisecond apart (Xwayland lets go of held keys as the keyboard leaves a window and
+    // presses them as it enters the next), and that press opened the microphone the focus
+    // loss had just closed: results/linux-g5-app.log, "PTT pressed" 1 ms after the release.
+
+    fn at(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn a_hold_carried_through_a_focus_change_needs_a_new_press() {
+        let t0 = Instant::now();
+        let mut gate = HookGate::new();
+        // Space down in the app window: the hook hears it
+        assert!(gate.edge(true, t0));
+        // The window loses focus with the key still held: it lets go
+        assert!(gate.focus_lost(VoiceMode::Ptt, true, at(t0, 2700)));
+        // The hand-over reaches the hook: the key up, then down, 1 ms apart
+        assert!(
+            gate.edge(false, at(t0, 2701)),
+            "a release always goes through"
+        );
+        assert!(
+            !gate.edge(true, at(t0, 2702)),
+            "the carried hold came back on"
+        );
+        // The person lets go 4.6 s later, and presses again: that one is theirs
+        assert!(gate.edge(false, at(t0, 7300)));
+        assert!(
+            gate.edge(true, at(t0, 7600)),
+            "a new press after the carry was refused"
+        );
+        // And from then on the key works as ever
+        assert!(gate.edge(false, at(t0, 8000)));
+        assert!(gate.edge(true, at(t0, 8001)));
+    }
+
+    #[test]
+    fn a_hand_over_heard_before_the_focus_loss_is_carried_too() {
+        // The hook's key-up came first and its worker already let go, so the window finds
+        // nobody holding; the key-down still to come is the same hold
+        let t0 = Instant::now();
+        let mut gate = HookGate::new();
+        assert!(gate.edge(true, t0));
+        assert!(gate.edge(false, at(t0, 3000)));
+        assert!(!gate.focus_lost(VoiceMode::Ptt, false, at(t0, 3001)));
+        assert!(
+            !gate.edge(true, at(t0, 3002)),
+            "the carried hold came back on"
+        );
+        // Both edges before the focus loss: the press opened, the focus loss closes it and
+        // the next press has to be a new one
+        let mut gate = HookGate::new();
+        assert!(gate.edge(true, t0));
+        assert!(gate.edge(false, at(t0, 3000)));
+        assert!(gate.edge(true, at(t0, 3001)));
+        assert!(gate.focus_lost(VoiceMode::Ptt, true, at(t0, 3002)));
+        assert!(gate.edge(false, at(t0, 6000)));
+        assert!(gate.edge(true, at(t0, 6400)));
+    }
+
+    #[test]
+    fn a_window_hold_the_hook_never_saw_comes_back_only_by_a_new_press() {
+        // A Wayland window's key the X11 hook does not hear: the press it hears as an X
+        // window takes the keyboard is the same hold, not a new one
+        let t0 = Instant::now();
+        let mut gate = HookGate::new();
+        assert!(gate.edge(true, t0));
+        assert!(gate.edge(false, at(t0, 500)));
+        assert!(gate.focus_lost(VoiceMode::Ptt, true, at(t0, 60_000)));
+        assert!(!gate.edge(true, at(t0, 60_001)));
+        assert!(gate.edge(false, at(t0, 62_000)));
+        assert!(gate.edge(true, at(t0, 62_500)));
+    }
+
+    #[test]
+    fn a_focus_loss_with_nothing_held_leaves_the_next_press_alone() {
+        let t0 = Instant::now();
+        let mut gate = HookGate::new();
+        assert!(gate.edge(true, t0));
+        assert!(gate.edge(false, at(t0, 400)));
+        assert!(!gate.focus_lost(VoiceMode::Ptt, false, at(t0, 5000)));
+        assert!(gate.edge(true, at(t0, 5001)));
+        // Voice activation holds for the mode, not for a key: nothing is carried
+        let mut gate = HookGate::new();
+        assert!(gate.edge(true, t0));
+        assert!(!gate.focus_lost(VoiceMode::Vad, true, at(t0, 100)));
+        assert!(gate.edge(false, at(t0, 101)));
+        assert!(gate.edge(true, at(t0, 102)));
+    }
+
+    /// The hand-over's press comes long after its release when the keyboard passes through a
+    /// surface the hook does not hear (a switcher, a Wayland window) before an X window takes
+    /// it: still the carried hold, whichever came first, the release or the focus loss
+    /// (review of L-4, v1).
+    #[test]
+    fn a_hand_over_whose_press_comes_late_is_still_the_carried_hold() {
+        let t0 = Instant::now();
+        // The focus loss first, the release 1 ms after it, the press 400 ms later
+        let mut gate = HookGate::new();
+        assert!(gate.edge(true, t0));
+        assert!(gate.focus_lost(VoiceMode::Ptt, true, at(t0, 2700)));
+        assert!(gate.edge(false, at(t0, 2701)));
+        assert!(
+            !gate.edge(true, at(t0, 3100)),
+            "the carried hold came back on"
+        );
+        // The person lets go and presses again: theirs
+        assert!(gate.edge(false, at(t0, 5000)));
+        assert!(gate.edge(true, at(t0, 5300)));
+        // The release first, the focus loss 1 ms after it, the press 400 ms later
+        let mut gate = HookGate::new();
+        assert!(gate.edge(true, t0));
+        assert!(gate.edge(false, at(t0, 2999)));
+        assert!(!gate.focus_lost(VoiceMode::Ptt, false, at(t0, 3000)));
+        assert!(
+            !gate.edge(true, at(t0, 3400)),
+            "the carried hold came back on"
+        );
+        assert!(gate.edge(false, at(t0, 5000)));
+        assert!(gate.edge(true, at(t0, 5300)));
+    }
+
+    /// A hook release within a hand-over before the focus loss is the hand-over's, so the
+    /// press after it, however late, needs a release of its own first. A tap let go just then
+    /// costs one press: the price of v1, and it fails closed.
+    #[test]
+    fn a_release_just_before_the_focus_loss_is_followed_by_a_press_that_needs_a_new_one() {
+        let t0 = Instant::now();
+        let mut gate = HookGate::new();
+        assert!(gate.edge(true, t0));
+        assert!(gate.edge(false, at(t0, 100)));
+        // Nobody holds by now (the worker let go at the release): carried all the same
+        assert!(!gate.focus_lost(VoiceMode::Ptt, false, at(t0, 130)));
+        assert!(
+            !gate.edge(true, at(t0, 5000)),
+            "a press after the hand-over's release opened the carried hold"
+        );
+        assert!(gate.edge(false, at(t0, 5200)));
+        assert!(gate.edge(true, at(t0, 5500)), "a new press was refused");
+        // Control: a release a hand-over and more before the focus loss carries nothing
+        let mut gate = HookGate::new();
+        assert!(gate.edge(true, t0));
+        assert!(gate.edge(false, at(t0, 100)));
+        assert!(!gate.focus_lost(VoiceMode::Ptt, false, at(t0, 151)));
+        assert!(gate.edge(true, at(t0, 5000)));
+    }
+
+    /// A carried hold goes on through another hand-over between two windows that are not
+    /// ours: its release, counted as the person's, is followed at once by its press.
+    #[test]
+    fn a_second_hand_over_during_a_carry_does_not_open_it() {
+        let t0 = Instant::now();
+        let mut gate = HookGate::new();
+        assert!(gate.edge(true, t0));
+        assert!(gate.focus_lost(VoiceMode::Ptt, true, at(t0, 1000)));
+        assert!(gate.edge(false, at(t0, 1001)));
+        assert!(!gate.edge(true, at(t0, 1002)));
+        assert!(gate.edge(false, at(t0, 4000)));
+        assert!(
+            !gate.edge(true, at(t0, 4001)),
+            "a hand-over between two other windows opened the carried hold"
+        );
+        assert!(gate.edge(false, at(t0, 6000)));
+        assert!(gate.edge(true, at(t0, 6300)));
+    }
+
+    /// A hold only the hook saw (the worker took no press: not in a call yet) is carried too:
+    /// the window has nothing to let go, and the hand-over's press must not open it.
+    #[test]
+    fn a_hold_only_the_hook_saw_is_carried() {
+        let t0 = Instant::now();
+        let mut gate = HookGate::new();
+        assert!(gate.edge(true, t0));
+        assert!(!gate.focus_lost(VoiceMode::Ptt, false, at(t0, 2000)));
+        assert!(gate.edge(false, at(t0, 2001)));
+        assert!(
+            !gate.edge(true, at(t0, 2002)),
+            "the hook's own hold came back on"
+        );
+    }
+
+    /// The wiring: the hook's edges go through the gate (`hook_edge`), and the window's focus
+    /// loss tells it (`focus_lost_lets_go`, which `window_lost_focus` asks first). The only
+    /// test of the process's own gate.
+    #[test]
+    fn the_hook_and_the_window_both_go_through_the_gate() {
+        use std::sync::atomic::AtomicU8;
+        *hook_gate() = HookGate::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        let mode = AtomicU8::new(VoiceMode::Ptt as u8);
+        let user = AtomicBool::new(false);
+        hook_edge(&tx, true);
+        assert_eq!(rx.try_recv(), Ok(true));
+        user.store(true, Ordering::Relaxed);
+        assert!(focus_lost_lets_go(&mode, &user), "the window kept the hold");
+        hook_edge(&tx, false);
+        assert_eq!(rx.try_recv(), Ok(false));
+        hook_edge(&tx, true);
+        assert!(
+            rx.try_recv().is_err(),
+            "the hand-over's press reached the worker"
+        );
+        *hook_gate() = HookGate::new();
+
+        let src = include_str!("global_keys.rs");
+        let at = src
+            .find("pub fn window_lost_focus(")
+            .expect("window_lost_focus");
+        let body = &src[at..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        let ask = body
+            .find("if !focus_lost_lets_go(")
+            .expect("the gate is not asked");
+        assert!(
+            ask < body.find("spawn(").expect("the release"),
+            "the window lets go before the gate hears of it"
+        );
+        assert!(
+            !body.contains("focus_loss_releases("),
+            "the gate is bypassed"
+        );
     }
 
     // ── evdev_binding_held (Linux only) ──

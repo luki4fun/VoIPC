@@ -494,6 +494,9 @@ struct Sim {
     /// The next write of the keyholder entries fails (`Store::put_holders` only warns), or
     /// the relay stops right before it.
     holders_write_fails: bool,
+    /// When this relay process started (the gk `Clock`'s start): `reload` is a new one,
+    /// `idle_restart` within it.
+    run_start: u64,
 }
 
 /// The seats a taken commit dealt with, seated or refused (`handle_msg`'s `dealt`).
@@ -536,6 +539,7 @@ impl Sim {
             db: db.clone(),
             incarnation: inc,
         }));
+        let now = now_ms();
         Sim {
             id: id.into(),
             g: GroupState::new(
@@ -547,11 +551,12 @@ impl Sim {
             store,
             db,
             file,
-            now: now_ms(),
+            now,
             exits_write_fails: false,
             sent: vec![],
             kh_was: (vec![], vec![], vec![]),
             holders_write_fails: false,
+            run_start: now,
         }
     }
 
@@ -672,9 +677,15 @@ impl Sim {
 
     /// An actor start over the same database (`actor`'s first lines): a new state, loaded,
     /// every connection seat an exit, then what account-path changes the database holds and
-    /// the group never took (`Store::reconcile`). A relay restart, or an idle stop and the
-    /// next start.
+    /// the group never took (`Store::reconcile`). A relay restart: the process starts now.
     async fn reload(&mut self) -> Vec<Out> {
+        self.run_start = self.now;
+        self.idle_restart().await
+    }
+
+    /// `reload` within the relay's run: an idle stop and the next start (the process start
+    /// as it was).
+    async fn idle_restart(&mut self) -> Vec<Out> {
         let mut g = GroupState::new(
             self.id.clone(),
             GroupKind::Text,
@@ -682,7 +693,7 @@ impl Sim {
             Arc::new(OpenCaps::default()),
         );
         self.store.load(&mut g).await.expect("the group loads");
-        g.restarted(self.now);
+        g.restarted(self.now, self.run_start);
         let mut out = vec![];
         let conns: Vec<SeatRef> = g.seats.keys().filter(|s| s.m.is_conn()).copied().collect();
         for s in conns {
@@ -2998,6 +3009,56 @@ async fn d4_r2_review_a_long_stop_leaves_the_keyholders_time_to_come_back() {
         early.is_empty() && !back.is_empty() && !back.contains(&regenesis) && to_eve.is_empty(),
         "in the 9 minutes after a 70-minute stop the volunteer was asked {early:?}; the \
          keyholder back was asked {back:?}, the volunteer then {to_eve:?}"
+    );
+}
+
+/// Follow-up A-3 (the Linux lane): the desktop keyholder is online until the relay stops,
+/// its entry's `last_online` the sweep's from minutes before. The relay starts again and,
+/// 3 s after, warned "no keyholder online for 3 min", counted from that `last_online`. Of the
+/// relay's own run it knows only since the actor's start: the warning counts from there, and
+/// comes once no keyholder was online for a minute of this run.
+#[tokio::test]
+async fn d4_a3_no_keyholder_warning_counts_from_the_actors_start_after_a_restart() {
+    let (mut s, _k, _vol, _h, ann, _bob) = desktop_held("c:d4-a3").await;
+    s.store.sweep_live(&mut s.g, s.now, false).await;
+    // Online until the stop, 3 minutes on; the relay is back a few seconds later
+    s.now += 3 * 60_000 + 5_000;
+    s.reload().await;
+    let _ = s.comes(&ann).await;
+    s.tick(3_000).await;
+    assert!(
+        s.g.warnings(s.now).is_empty(),
+        "3 s after a start: {:?}",
+        s.g.warnings(s.now)
+    );
+    s.tick(60_000).await;
+    assert_eq!(
+        s.g.warnings(s.now),
+        vec!["no keyholder online for 1 min".to_string()],
+        "a minute of this run with no keyholder online is told"
+    );
+}
+
+/// Review rvx_a3 (follow-up A-3's clamp, round 2): an IDLE stop and the next start, not a
+/// relay restart. The keyholder left 2 h ago, everyone left, the actor idled out; ann comes
+/// back and the actor starts over the store. The relay ran the whole time, so the warning
+/// keeps the absence it knows: counted from the process start, not the actor's.
+#[tokio::test]
+async fn rvx_a3_idle_restart_after_a_long_absence_still_warns_at_once() {
+    let (mut s, k, _vol, _h, ann, bob) = desktop_held("c:rvx-a3").await;
+    s.store.sweep_live(&mut s.g, s.now, false).await;
+    s.now += 1_000;
+    s.leaves(k.sid, cause::DISCONNECT).await;
+    s.leaves(ann.sid, cause::DISCONNECT).await;
+    s.leaves(bob.sid, cause::DISCONNECT).await;
+    s.now += 2 * 3_600_000;
+    s.idle_restart().await;
+    let _ = s.comes(&ann).await;
+    s.tick(3_000).await;
+    let w = s.g.warnings(s.now);
+    assert!(
+        w.iter().any(|x| x.starts_with("no keyholder online")),
+        "a keyholder gone 2 h is not warned of after an idle restart: {w:?}"
     );
 }
 

@@ -2609,17 +2609,28 @@ pub async fn sweep_material_from(
     Ok(n)
 }
 
-/// Keyrings and `KRK` welcomes of epochs before `row`'s head epoch in `row`'s generation
-/// (`gen`), and of every generation but the head's as each statement reads it (safe
-/// beside a head move).
+/// Keyrings of epochs before `row`'s head epoch in `row`'s generation (`gen`), `KRK`
+/// welcomes of epochs before the last of that generation to write one up to it (the head's
+/// keyholder header's), and both of every generation but the head's as each statement reads
+/// it (safe beside a head move).
 pub(crate) async fn sweep_keyrings(store: &Db, grp: &str, gen: &[u8], epoch: u32) -> Result<u64> {
     let epoch = i64::from(epoch);
+    // A `KRK` welcome is read at the epoch of the head's keyholder header (mod.rs
+    // `Msg::Keyring`): only a set change writes one (at its own epoch), an opening that set
+    // no keyholders (a Refresh) none. Taken below the head's epoch, a keyholder's next
+    // connection (it holds no ring) got none and declined every due (the Linux lane's L-3)
+    let krk_floor = "(SELECT MAX(w.epoch) FROM voipc_gk_krk w WHERE w.grp = $1 AND w.gen = $2
+         AND w.epoch <= $3
+         AND NOT EXISTS (SELECT 1 FROM voipc_gk_pending p WHERE p.grp = w.grp AND p.commit_id = w.commit_id))";
     let mut n = 0;
-    for (table, key) in [("voipc_gk_keyring", "j"), ("voipc_gk_krk", "holder")] {
+    for (table, key, below) in [
+        ("voipc_gk_keyring", "j", "$3"),
+        ("voipc_gk_krk", "holder", krk_floor),
+    ] {
         let q = format!(
             "DELETE FROM {table} WHERE (grp, gen, epoch, {key}) IN
              (SELECT k.grp, k.gen, k.epoch, k.{key} FROM {table} k WHERE k.grp = $1
-              AND (k.gen <> {HEAD_GEN} OR (k.gen = $2 AND k.epoch < $3))
+              AND (k.gen <> {HEAD_GEN} OR (k.gen = $2 AND k.epoch < {below}))
               AND NOT EXISTS (SELECT 1 FROM voipc_gk_pending p WHERE p.grp = k.grp AND p.commit_id = k.commit_id)
               LIMIT $4)"
         );

@@ -121,6 +121,10 @@ No outside cryptographer has reviewed it.
     raised itself: the desktop and Android apps in `gk_local.bin`, a browser in IndexedDB, sealed under the key its
     remembered devices are, per relay and account. Forgetting the device forgets them. (A device that kept none: Known,
     below.)
+  - A seat-key counter a device had checked through its account's group-key pages could later be moved to a later
+    time. This happened when the relay withheld those pages and showed the same rotation again, and an old seat in a
+    header made in between then passed. For one counter, a device now keeps the earliest time it checked or met,
+    whatever raised it; that also holds when a browser's copy kept apart comes in.
   - Another device of the account could move a floor this device had checked. The vault floor replaced a desktop's own
     floor and names floor when it was higher, so a fresh device that took a removed keyholder's fork, or a generation
     the desktop had left, carried the desktop there, and past names nobody had folded. A device that holds a floor of
@@ -130,7 +134,21 @@ No outside cryptographer has reviewed it.
     a writer whose gated names are older than that is told the channel was open to readers who are not listed.
   - A channel the relay moved to another group id started anew with nobody told. The first generation a device takes
     in a channel it followed under another id is now told as made anew by its signer; desktops and phones remember each
-    channel's id across restarts (`gk_local.bin` version 2, which reads version 1).
+    channel's id across restarts (`gk_local.bin` version 2, which reads version 1). A channel whose history was turned
+    off was announced as made anew at every relay start after that. Its stored id stayed the id the channel was
+    followed under, so each new memory id looked like a move. The device now keeps the memory id in its place, and one
+    memory id after another is no move; a move back to a new stored id is still told, naming who made the keys anew. A
+    channel that was only ever a memory channel on a device and gets a stored id after a relay start (history turned
+    on, or the accounts database attached) is a real move to new keys: the device says once that the keys were made
+    anew, and does not start from the account's vault floor for the new id.
+  - A relay could show a post under someone who did not write it. It could label a guest's post (or anyone's in an
+    anonymous room) with an account. The post then showed under that account, and its edits and deletes acted on that
+    account's messages in your view, though no key of that account had signed it. A post handed to you under your own
+    user id showed as your own. A writer's key for your own account, signed by another key, was taken and pinned in
+    the vault as your account's, after which your devices refused each other's posts. Now a connection's post that
+    names an account is refused (an honest relay never sends one, not even in an anonymous room). So is any post under
+    your own user id. Your own account is checked against your own identity and never pinned, and a wrong pin an
+    earlier release candidate saved for it counts for nothing.
   - Kept history: after a seat-key rotation the relay answered a past read with the seat welcome, which only the
     deleted keys open; it now answers with the row beside it. An account seated while none of its devices was online
     (every account that keeps a channel's history, at every new start) was locked out once its bucket was re-keyed,
@@ -139,10 +157,17 @@ No outside cryptographer has reviewed it.
     account again when it comes back. A rotation left unfinished on its device lost everything kept before it once the
     next sign-in came 7 days later: the old keys now go only after that sign-in's kept reads (5 minutes at most). A
     kept copy filed just after the next opening could land under an epoch whose opening header the sweep had taken.
+  - A desktop that came back after a keyholder change could lose what was kept while it was away. Its sign-in's kept
+    reads went out with the keyholder header of its local floor. That header no longer reached an epoch whose
+    keyholder set had changed meanwhile, so a read that only an anchor lets count (a seed welcome) was given up for the
+    run. At a sign-in that rotates the seat keys first, it was lost for good. Such a read now waits up to 20 s for the
+    live answer's anchor, as one sent with no anchor does.
   - After `db new-incarnation`, or the group key switched off and on, no stored channel got a key again: the store
     refused every Genesis over the old row. One failed read while a channel's keys loaded was taken for "start a new
     generation", and a commit the database applied but answered with an error left the relay one head behind for good.
-    All three are fixed.
+    All three are fixed, the last with a limit: the relay reads the head again for about 2 s to tell whether the commit
+    landed, so a database outage longer than that, which also loses the commit's answer, still leaves the relay a head
+    behind until it restarts (Known).
   - Seated members could not post once the epoch was 70 minutes old after every keyholder had gone: the relay now asks
     the new start as the epoch nears that age. A keyholder that declines every due (its clock more than 5 minutes off,
     a browser past 10,000 seats) no longer counts as online, and a candidate the keyholders refuse no longer holds up
@@ -199,7 +224,9 @@ No outside cryptographer has reviewed it.
   - **Keyholders.** Desktop apps help hold the keys of the text channels they are in (*Settings → Help hold keys for text
     channels*, on by default), browsers and guests only as a last resort, and in a voice room the two members with the
     lowest user ids. The member list says "Keys held by …". A browser builds in short steps, 2 ms at a time in a call or
-    while hidden, so the call goes on while it holds keys.
+    while hidden, so the call goes on while it holds keys. Switching *Help hold keys* off while the app holds a
+    channel's keys hands them over first: the app keeps them until another volunteer, a browser as the last resort,
+    has taken them.
   - **What the app says** in the channel: its keys are late; nobody who holds them is online, and a message was not sent;
     keys were made anew, and by whom; new readers of a gated channel, by name. And it warns when this device gave the
     channel's keys to people the server then did not list (also for a channel you no longer have), when an old key of
@@ -315,6 +342,34 @@ No outside cryptographer has reviewed it.
 - **A relay's shutdown or self-update cut off the group key's last writes** (rc.1): it closed the database 500 ms after
   telling the clients, whatever a channel's keys still had queued, so an exit or a keyholder's removal could be lost.
   It now gives them up to 3 s to write it and logs a channel that took longer (OPERATING.md §3).
+- **A relay could make a guest's own posts fail without a word for up to an hour** (rc.2; also anyone's in an anonymous
+  room). It handed that connection a writer key at the connection's own writing address. The app no longer takes a key
+  there.
+- **The desktop app reads other members' kept posts in group-key text channels again after a restart, and on a new
+  device** (rc.2). Its first read at sign-in named the posts' past epochs before the channel's join was answered, and
+  they were given up for the whole connection, so only its own posts came back, under "Some earlier messages here
+  can't be opened". A past epoch asked for before its channel is tracked now waits for it. Broken since 1.14.0-rc.1.
+- **Turning *Help hold keys* off on a channel's only desktop keyholder stopped its key rounds** (rc.2), so a newcomer's
+  message waited ("keys are late") until it was turned on again. The app now hands the keys over first (Added,
+  above). Nor does the channel stall for the hour before a new start when the app then reconnects or restarts
+  with the switch still off: a desktop that starts with *Help hold keys* off while a text channel's keyholder set still
+  names it hands its entry over. It offers the pair the set names, resigns every text channel it holds, and takes the
+  offer back at once, at most 3 times in 3 minutes. The relay then keeps it on duty, as no volunteer, until another
+  keyholder removes it. A later hand-over, for a set the app meets later, resigns every held entry again.
+- **A device switched off from holding keys could still be made a keyholder by a due that was still out** (rc.2). When
+  a volunteer takes its offer back, the relay now drops any promotion asked for it, and any Genesis or Regenesis asked
+  of it, and tells that due's keyholder or volunteer it is no longer due (`NOT_DUE`).
+- **The relay warned "no keyholder online for N min" seconds after a restart** (rc.2), in its log and the Load tab. The
+  minutes now count from no earlier than the relay's start, so after a restart it waits for a minute of the new run
+  without a keyholder online. A channel whose keys the relay set aside while nobody used them, and took up again
+  within the same run, keeps the absence the running relay already saw.
+- **A keyholder could decline every due of a channel at each later connection, with "no KRK welcome"** (rc.2): a
+  sweep of the relay's key material after a Refresh removed the keyholder's live `KRK` welcome. A `KRK` welcome now
+  stays on the relay as long as its keyholder header is the head's: the sweep removes those of the head's generation
+  only below the epoch of that generation's last set change, while keyrings still go below the head's epoch.
+- **After a relay restart the "Keys held by …" line could stay empty** (rc.2), on the phone while it was in a voice
+  room, and in the browser: the set came before any list named its holders, and a set is told once. A list that names
+  a holder now tells the line again.
 - **In the browser, "Reset all settings" during a call left the microphone sending every frame** while the UI showed
   push-to-talk and "not talking" (from 0.4.0; the desktop has stopped the capture first since 0.10.0). The reset now
   closes the microphone first, and tells every server the mute and deafen it cleared, as the desktop does.
@@ -333,14 +388,26 @@ No outside cryptographer has reviewed it.
 - **"Leave voice" closed the microphone only when the relay answered**: a relay that did not answer kept a
   voice-activated or always-on microphone open. It now closes as you press Leave, and a leave the relay refused is
   sent again.
+- **Leave ends the call on screen at once.** The microphone already closed at the tap, but the voice panel ("Voice
+  connected Lounge") and the Android call notification stayed until the relay answered the leave, and for good if it
+  never did. Both now go at the tap. A leave the relay refuses is still sent again until it is taken.
+- **Quitting from the tray, closing the window when there is no tray, and the restart that installs an update now
+  sign out of every server**, closing the microphone first and waiting a second at most. Before, the relay kept the
+  session for 35 to 40 s: a keyholder that was gone still got its dues, a joiner waited for voice keys, and a quick
+  restart's first sign-in was refused ("Answered."). An update that then cannot be installed signs in to them again.
 - **When the chosen microphone went away, the capture reopened on the system's default microphone** within about a
   second and said nothing, so pulling a headset's plug went on sending from a laptop's built-in microphone. A capture
   on a chosen microphone now stays off until it is back, and says so. At a call's start a chosen microphone that is
   not there is refused on the desktop; the browser falls back to the default and says so, since its device names
   change with the system default.
+- **The audio setup's re-pick and Settings' audio input and output name a saved microphone or speakers that are not
+  connected**: the box shows "<name> (not connected)" with a line saying so. Settings is where the "is not connected"
+  error sends you. Before, the box was empty and the text did not say why.
 - **On the desktop, a push-to-talk key held in the window stayed held for good** when the window lost focus before
   the release, wherever the system-wide key hook is not available (Linux under Wayland without access to the input
-  devices): the microphone stayed open. Losing focus now lets go of a key the hook did not see.
+  devices): the microphone stayed open. Losing focus now lets go of a push-to-talk hold on every desktop, also one
+  the hook saw (a hook does not hear every release: on Windows none reaches it over an elevated window), and a hold
+  carried into another window needs a new press there, except under X11 (Known).
 - **On the desktop, in voice activation or always on, every release of the push-to-talk key anywhere on the system
   closed the microphone** for the time a capture restart takes (the default key is Space). A release now closes it
   only in push-to-talk mode.
@@ -366,7 +433,8 @@ No outside cryptographer has reviewed it.
   trip (on a 300 ms round trip a QUIC path's first frames' acks take 0.7-1.3 s, and a TCP connection's window of ten
   segments takes four or five round trips to carry a share's first keyframe), and a path that stalls both ways for a
   moment, as Wi-Fi can, after acks that came on time. Nor does a path that got longer: a queue of ours grows, while a
-  longer path is one step up and then flat, and becomes the link's new shortest round trip; over the TCP fallback the
+  longer path is one step up and then flat, flat for its length (a queue of ours that grows slowly is never that flat),
+  and becomes the link's new shortest round trip; over the TCP fallback the
   pongs have to keep the link's pace, not the pings'. rc.1 took a round trip that rose once or wandered, on a link with
   room, for a queue, and paced such a share down to 5-7 pictures a second again and again; uneven pongs over the TCP
   fallback did the same there. While there is no queue, the share goes out as before, as fast as
@@ -379,7 +447,9 @@ No outside cryptographer has reviewed it.
   start holds the encoder only while it lasts. After 2 s paced with no queue found, the share goes out unpaced again
   to see whether the link still needs pacing; each time that finds the queue again within 3 s, the next try waits
   twice as long, up to 8 s. Voice and control never wait for it. This machine (4 cores), each run followed by one of
-  the code before this change on the same lane:
+  the code before this change on the same lane (measured on the build before the dive-5 changes; those and the rc.2
+  fixes were checked in the simulator against these rows and in paired Chromium lanes: capped q6 over WebTransport and
+  TCP, and a slow fill):
   - CI's capped lane (6 Mbit/s): voice lost 0-0.53 % in the first 4 s in 3 runs (3.2-6.0 % in the 3 runs before) and
     0-0.13 % over the whole share (0.8-1.5 %), and came 46-47 ms after it was sent, 79 at most. The share stepped down
     0.62-0.67 s after its video started (3.1 s).
@@ -413,11 +483,29 @@ No outside cryptographer has reviewed it.
     (netem, 0.2 s each) no run found a queue either (6 runs); the viewer's own loss reports step that share down at some
     of the stalls, before and after this change alike, so its 10 s windows came out 0.51-1.97 of the run before. The
     lossy lane found one in 1 run of 3 (Known, below).
+- **A browser share over WebTransport whose round trip rose a lot on a link with room was still found queued once eight
+  frames or more were out** (rc.2; a 60 fps share from a rise of about 280 ms, a 30 fps share from 400 ms): while the
+  step's first acks were on their way, what was out climbed as it does behind a queue, and that climb counted as
+  growth (5-12 finds, the ladder down two or three levels, 13-27 pictures a second). Frames out now count their growth
+  from when the acks come back after such a gap, and from the ack right after that one if its round trip is 60 ms past
+  it. So a rise is no queue either when the frame that left as the path got longer is acked part-way (from 40 to 80 %
+  of the step in the simulator), which is how netem and Chromium step a path (rc.2 found such a rise queued up to 12
+  times).
+- **Over the TCP fallback, a share started again (the last viewer left and another came) found a link at its limit
+  about 1.8 s later than the first share did** (rc.2): its first measure reached back to the last share's last frames.
+  It now starts from the new share's own video, also when the relay dropped the pongs of the old share's last pings.
+- **A browser share over WebTransport a little over its uplink (0.5-4 %) was never found** (rc.2): its queue grows 5-37
+  ms a second, under the watch's 20 ms in half a second, so each late spell was learnt as a longer path, the threshold
+  doubled each time, and voice waited behind 0.3-0.9 s of video for 30 s and more. A late spell is now learnt as a
+  longer path only while its floors stay within 20 ms for each 8 s of it. A real longer path wobbles by a few ms and is
+  learnt 2-3 s into its spell.
 - **Many people signing in at once stopped the relay signing anyone in.** Past 32 sign-ins at once it told the next
   one it was busy, after its whole handshake, and the app came back with another: 50,000 accounts arriving after a
   restart went from 390 sign-ins a second to 10. A sign-in now waits its turn for up to 10 s.
 - **A refused watch stopped your own share**: the relay said it in the words it uses for your own share failing. It now
   says it apart (`WatchRefused`), and your share goes on.
+- **A screen share that ends under you says why in words** ("the sharer stopped sharing", "the sharer is no longer in
+  the channel"), not the relay's code (`sharer_stopped`, since 0.10.0).
 - **About one connect in 2000 hung for 30 s and failed on a busy relay**, with nothing in the relay's log. The QUIC
   library puts only 3 random bytes in a connection id, and the id the relay gave a client in its first answer could be
   one a live connection already held: that client's next packet went to the other connection. The relay now draws 8
@@ -444,6 +532,17 @@ No outside cryptographer has reviewed it.
   for a second, in turn) is still paced down a few times a minute: Chromium's own QUIC queues the share in each long
   spell, and voice waits behind that queue too, so the watch takes it as the queue it is. A single rise, and the
   same swings over the TCP fallback, now keep the share at its full rate.
+- **A browser share at 60 fps whose round trip rises over two frame times** (two frames acked part-way) is still found
+  queued 2-5 times after the rise, as in rc.2, and so is a rise made of two steps 150 ms apart or a ramp 100-300 ms
+  long. The acks' floor takes the second part-way frame for growth.
+- **On a far link (150 ms) a browser share 0.5-3 % over its uplink is found 1-6 s later than in rc.1**: its queue has
+  to grow 20 ms past the threshold first, so that a step in the round trip is not taken for it, and meanwhile voice
+  waits 150-170 ms behind video (3-10 % of voice packets in the simulator, against 0.2-5 % in rc.1; 0 % either way on
+  a 40 ms link). A round trip that creeps up on a link with room, such as a queue on the sharer's downlink, gives the
+  same acks, so the watch cannot find these sooner without pacing such a share down as rc.1 did.
+- **A WebTransport share whose link suddenly drops to one that takes each frame 175 ms longer to carry than the time
+  between frames** (13 KB at 30 fps onto 0.5 Mbit/s) is found one frame later than in rc.2 (simulator: 593
+  against 560 ms after the drop, 3.6 against 3.4 s of video queued).
 - **A relay that withholds an account's group-key vault pages takes with them the seat-key counters only another device
   of the account met**, and every counter on a device that kept none (a new install or browser profile, cleared site
   data, storage off). There, an account's older seat keys are not refused at the fold until the pages come back. A
@@ -494,6 +593,13 @@ No outside cryptographer has reviewed it.
   QUIC's round trip. The lower start is unit-tested there and builds for Linux and Windows, but no real capture ran it
   yet, and on encoders that cannot change their rate in place (the hardware ones) each level change rebuilds the
   encoder and sends a keyframe, the climb too.
+- **Under X11, a push-to-talk hold carried into another X window comes straight back on**: Xwayland lets go of held
+  keys and presses them again as the keyboard moves between windows, and the key hook hears that release and press
+  (0.5 ms apart) before the app's window hears its focus go, so the microphone stays open until the key is let go in
+  the other window. The key is the user's own, held down the whole time. Elsewhere a carried hold needs a new press.
+  Also under X11, after a focus change with push-to-talk held, the first press can be refused, and the next one works:
+  when the key was let go in a window the key hook does not hear (a Wayland window, without access to the input
+  devices), or within 50 ms of the focus change.
 - **The group key ran in end-to-end tests** of the relay with the apps' own key code, on SQLite and Postgres, and in the
   browser lanes of test-web.sh (Chromium, and a Chromium and Firefox pair). The desktop apps and Android were not tried
   against it by hand yet, nor keyholders on machines of their own, nor how long a browser's stepped builds take on a busy
@@ -515,9 +621,15 @@ No outside cryptographer has reviewed it.
   The desktop sender's screen-share nonces rest on its encoder never returning two packets of one kind in one call,
   which was not checked on hardware. There is no end-to-end test of a keyholder's pair swap through the relay, nor of a
   seed roll ended at its 24 h.
+- **A database outage of more than about 2 s that also loses a commit's answer** leaves the relay one head behind in
+  that channel until the relay restarts: it reads the head again for about 2 s to tell whether the commit landed, and
+  after that takes it as failed, so every later commit there is refused as built on another and the channel's keys
+  stall. Restarting the relay clears it.
 - **Kept keys** (`item.kept`): if an account first signs in with 1.14 and joins a channel's history within one vault
   round trip, a sharer that answers twice before the relay has its kept key gives it nothing at those chains. A vault
-  that loses `item.kept` does not get the rows made to the old one again. A sharer's rows to newcomers cost the relay
+  that loses `item.kept` does not get the rows made to the old one again. A keyholder of an epoch's set can have a member's kept
+  read write a self-row with a key of its choosing under an older seed it never held: it reads nothing more by it, but
+  that seed's history row is spoilt for the account. A sharer's rows to newcomers cost the relay
   1,629 B per newcomer at each of its chains no link reaches, and up to 4 more, where a 60 B row once did; a sharer
   that makes such chains on purpose can raise that to about 1.4 GB per newcomer at the default quota (GROUP-KEY.md §8).
   That bound is a little loose in two ways: two sessions answering one newcomer at the same moment can each store
@@ -539,6 +651,9 @@ Written for 1.13.0 (protocol 24), which was never released: these changes come w
   node is tried, an NVIDIA one never (its VAAPI driver only decodes). On an Intel UHD 770 at 1080p, against x264 as
   shipped: about a fifth of the processor, 2-10 dB sharper text at each rate, and a still screen settles to 20-40 kbit/s
   where x264 kept ~900. NVIDIA keeps NVENC. A machine where VAAPI does not open shares with x264 as before.
+  The AppImage carries its own libva 2.20 (from its Ubuntu 24.04 build), which finds drivers only in Ubuntu's path and
+  loads none newer than it: on a distribution with a newer libva (Arch, Fedora) or another driver path, the AppImage
+  shares with x264. The .deb and builds from source use the system's libva.
   `VOIPC_VIDEO_ENCODER=<FFmpeg encoder>` picks one encoder by name, for testing and support.
 - **The Windows share picker shows what each choice would share**: displays and windows are tiles with a picture of
   each (a still drawn by Windows itself, so no capture border flashes and nothing is captured until you start), and a

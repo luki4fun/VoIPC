@@ -101,6 +101,7 @@
   import type { ChannelInfo, ChatMessage, LobbyCursor, UserInfo } from "./lib/types.js";
   import { parseInviteFragment, parseJoinFragment } from "./lib/invite.js";
   import { roomAtDrop } from "./lib/rejoin-rules.js";
+  import { shareEndedLine } from "./lib/share-ended.js";
   import {
     channelListArrived,
     disconnectServer,
@@ -2283,9 +2284,9 @@
         stopPull();
         watchingUserId.set(null);
         currentFrame.set(null);
-        if (data.reason !== "requested") {
-          addNotification("Screen share ended: " + data.reason, "info");
-        }
+        // In words, not the relay's code (W-3); none for a watch we ended ourselves
+        const line = shareEndedLine(data.reason);
+        if (line) addNotification(line, "info");
       }),
 
       listenServer<{ viewer_count: number }>("viewer-count-changed", (server, data) => {

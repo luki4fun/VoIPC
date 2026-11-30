@@ -133,6 +133,8 @@ export interface SignalClient {
   gkTick(): GkOut;
   /** After the account's own calls: what they said for the group key. */
   gkNews(): GkOut;
+  /** Keyholder lines a list named a holder in for the first time: told again (A-1). */
+  gkAgain(): { name: string; payload: unknown }[];
   /** The keyholder's next upload's postcard bytes. */
   gkNextFrame(inCall: boolean): Uint8Array | undefined;
   /** One step of the keyholder's build; undefined when none waits. */

@@ -425,9 +425,9 @@ pub struct LocalGk {
     pub counters: SeenBook,
     /// The keyholder's own (C3c).
     pub holder: HolderKeep,
-    /// The group id each text channel was last followed under, where one was stored (a
-    /// relay that gives a channel another id gets a first generation told as made anew,
-    /// dive 1 F6), until it holds a floor under a memory id (`local_floor`).
+    /// The group id each text channel was last followed under (a relay that gives a channel
+    /// another id gets a first generation told as made anew, dive 1 F6), a memory id's too
+    /// once it holds a floor (`local_floor`): a move to or from a stored id is told.
     pub channels: BTreeMap<u32, String>,
     /// A signed-in account's: the highest counters this device raised in its book, or read
     /// from it, kept here as well as in the vault's pages (`Mirrored`, dive 1 F1). Bounded
@@ -871,7 +871,7 @@ impl GroupKeying {
         let group = t.group.clone();
         // `local.channels` takes the new id only once its group holds a floor (`local_floor`):
         // until then a reconnect still finds the old id and tells the move (review A-P1). A
-        // memory id's floor lets the stored id go (review R2b-F3)
+        // memory id's floor takes the stored id's place (review R2b-F3)
         self.channels.insert(t.channel_id, group.clone());
         let fresh = local.is_none();
         let mut m = Member::new(t, local);
@@ -1114,15 +1114,12 @@ impl GroupKeying {
         if let Some(f) = m.local_floor() {
             local.floors.insert(group.to_string(), f);
             if m.t.kind == GroupKind::Text {
-                if group.starts_with("c:") {
-                    local.channels.insert(m.t.channel_id, group.to_string());
-                } else {
-                    // A memory id holds a floor: the move from the stored id was taken (and
-                    // told at its first header). Kept, that stored id stayed the channel's "id
-                    // before" for good, and every relay start told the memory id's first
-                    // header as made anew (review R2b-F3)
-                    local.channels.remove(&m.t.channel_id);
-                }
+                // Any text group's id, a memory id's too: a stored id left behind stayed the
+                // channel's "id before" for good, and every relay start told the memory id's
+                // first header as made anew (review R2b-F3). Dropped instead, a later move back
+                // to a stored id was found by nothing and its new start went untold (follow-up
+                // item 1). An `r:` id before an `r:` id is no move (`track`)
+                local.channels.insert(m.t.channel_id, group.to_string());
             }
         }
     }

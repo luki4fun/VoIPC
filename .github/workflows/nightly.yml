@@ -26,7 +26,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [codec, compat, media_packets, video_assembly, ws, envelope, keys, log, file,
-                 vault, pair, jitter, opus, game, web_media, opus_decode, media, import]
+                 vault, pair, jitter, opus, game, web_media, opus_decode, media, import, group]
     env:
       NIGHTLY: nightly-2026-10-23
       CARGO_FUZZ_VERSION: '0.13.2'

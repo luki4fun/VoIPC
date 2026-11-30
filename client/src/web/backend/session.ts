@@ -1542,6 +1542,9 @@ export class Session implements SessionContext, AccountHost {
       for (const row of this.signal.liveNoteRows(users)) {
         if (row.identity) this.account?.checkIdentity(this, row.user_id, row.identity);
       }
+      // A keyholder line told before any list named its holders (after a relay restart) is
+      // told again, named (A-1)
+      for (const { name, payload } of this.signal.gkAgain()) this.emit(name, payload);
     } catch (e) {
       console.warn("could not read a list's rows:", e);
     }

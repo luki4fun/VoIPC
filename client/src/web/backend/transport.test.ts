@@ -342,14 +342,15 @@ test("the TCP fallback: a ping whose pong never came times nothing past PROBE_LO
  * A tunnel that carries `bps`, one queue in send order, `oneWay` ms each way: a ping's pong comes
  * once all handed before it crossed. The sharer hands a 5-record delta every 33 ms (a keyframe
  * of 20 records first) while its gate lets it, and a ping whenever uplinkTick says one is due.
+ * While `dropping.on` the relay drops each ping (no pong comes).
  */
-function tunnelAt(link: Transport, clock: { t: number }, bps: number, oneWay: number) {
+function tunnelAt(link: Transport, clock: { t: number }, bps: number, oneWay: number, dropping = { on: false }) {
   let linkDone = clock.t;
   let ping = -1;
   const pongs: [number, number][] = [];
   FakeSocket.last.send = (b: Uint8Array) => {
     linkDone = Math.max(linkDone, clock.t) + (b.length * 8000) / bps;
-    if (ping >= 0) pongs.push([linkDone + 2 * oneWay, ping]);
+    if (ping >= 0 && !dropping.on) pongs.push([linkDone + 2 * oneWay, ping]);
     ping = -1;
   };
   let stamp = 1000;
@@ -407,6 +408,41 @@ test("the TCP fallback: a share started again (a viewer left, another came) find
     now.mock.restore();
   }
 });
+
+// The same, with the pongs of the old share's last pings dropped by the relay: those pings stay
+// out, never answered, and are older than the new share's video (half a second older at least:
+// none of them says anything of it, however short the time between the shares)
+for (const [lost, between] of [
+  [400, 500],
+  [1_500, 30_000],
+]) {
+  test(`the TCP fallback: a share started again ${between / 1000} s after the relay dropped the pongs of the old share's last ${lost} ms finds a link at its limit as soon as the first did`, async () => {
+    const clock = { t: 10_000 };
+    const now = mock.method(performance, "now", () => clock.t);
+    try {
+      const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true });
+      link.uplinkPong(1, 2);
+      const dropping = { on: false };
+      const { share, idle } = tunnelAt(link, clock, 1_000_000, 1, dropping);
+      link.uplinkReset();
+      const first = share(8_000);
+      assert.ok(first > 0, "the first share finds the link's limit");
+      share(3_000, false);
+      dropping.on = true;
+      share(lost, false);
+      dropping.on = false;
+      idle(between);
+      link.uplinkReset();
+      const again = share(8_000);
+      // The merged fix round: 2.4 s against 1.0 s, the new share's first measure taking its
+      // first video from an old share's ping that never got its pong
+      assert.ok(again > 0 && again <= first + 500, `the first share found at ${first} ms, the one started again ${again > 0 ? `at ${again} ms` : "not in 8 s"}`);
+      await link.close();
+    } finally {
+      now.mock.restore();
+    }
+  });
+}
 
 const carriers = [
   {

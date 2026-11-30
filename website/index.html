@@ -480,7 +480,7 @@
       <div class="panel" id="p-chat" role="tabpanel" aria-labelledby="t-chat">
         <div>
           <h3>Chat &amp; servers</h3>
-          <p>Channel messages and direct messages ride the Signal Protocol: the relay passes on ciphertext it cannot read. History is optional and kept on your own disk, encrypted. A server with accounts can also keep end-to-end-encrypted copies for you, if you choose.</p>
+          <p>Direct messages ride the Signal Protocol, and channel messages a group epoch key that the channel's keyholders hand out: the relay passes on ciphertext it cannot read. History is optional and kept on your own disk, encrypted. A server with accounts can also keep end-to-end-encrypted copies for you, if you choose.</p>
           <ul>
             <li><svg aria-hidden="true"><use href="#i-check"/></svg>Several servers open at once; text channels are subscriptions, voice is one channel at a time</li>
             <li><svg aria-hidden="true"><use href="#i-check"/></svg>Password-protected channels, invites and pokes, encrypted too</li>
@@ -552,8 +552,8 @@
       <table class="rules">
         <thead><tr><th scope="col">Rule</th><th scope="col">Value</th><th scope="col">What it means</th></tr></thead>
         <tbody>
-          <tr><td class="key">relay.reads_messages</td><td class="val off">0</td><td class="what">Messages ride the Signal Protocol (X3DH, Double Ratchet, sender keys) through the official libsignal crate. The relay forwards ciphertext.</td></tr>
-          <tr><td class="key">relay.reads_media</td><td class="val off">0</td><td class="what">Voice, video and positions are AES-256-GCM per packet, with per-channel keys handed out over pairwise Signal sessions. The relay decodes nothing.</td></tr>
+          <tr><td class="key">relay.reads_messages</td><td class="val off">0</td><td class="what">Direct messages ride the Signal Protocol (X3DH, Double Ratchet) through the official libsignal crate. Channels use a group epoch key that the channel's keyholders hand to each member in a hybrid welcome (Kyber1024 and X25519); older relays use sender keys over pairwise Signal sessions. The relay forwards ciphertext.</td></tr>
+          <tr><td class="key">relay.reads_media</td><td class="val off">0</td><td class="what">Voice, video and positions are AES-256-GCM per packet, under keys drawn from the room's epoch key, which the room's keyholders hand to each joiner (on older relays, over pairwise Signal sessions). The relay decodes nothing.</td></tr>
           <tr><td class="key">relay.storage</td><td class="val">memory</td><td class="what">Without accounts it keeps nothing it can read. Messages, voice and positions pass through memory; files posted in chat sit on its disk only as ciphertext, for a day at most by default, and every restart wipes them. A restart is a clean slate, but for the bans an admin set.</td></tr>
           <tr><td class="key">accounts</td><td class="val">off · optional</td><td class="what">Turned on by the operator, it keeps a database: names, sign-ins, who wrote where and when, and ciphertext it cannot open.</td></tr>
           <tr><td class="key">transport</td><td class="val">tls 1.3</td><td class="what">Everything rides one QUIC connection; self-signed certificates are pinned on first connect, and a changed fingerprint stops the connection.</td></tr>
