@@ -89,6 +89,8 @@ class LinkQueue {
   private acks: [number, number][] = [];
   /** What arrives back at the sharer: [at, fn]. */
   readonly back: [number, () => void][] = [];
+  /** How many came back so far: an ack's promise needs a settle at its time, as the page runs it. */
+  cameBack = 0;
   voiceDelays: [number, number][] = [];
   shape: LinkShape;
   constructor(shape: LinkShape) {
@@ -156,7 +158,10 @@ class LinkQueue {
     // What comes back, in the order it was due (a stall holds it)
     if (!stall) {
       this.back.sort((a, b) => a[0] - b[0]);
-      while (this.back.length > 0 && this.back[0][0] <= t) this.back.shift()![1]();
+      while (this.back.length > 0 && this.back[0][0] <= t) {
+        this.back.shift()![1]();
+        this.cameBack++;
+      }
     }
   }
 }
@@ -509,8 +514,10 @@ export async function simulate(o: SimOptions): Promise<SimState & { timeline: Ti
     }
     let ran = false;
     const before = queue.back.length;
+    const came = queue.cameBack;
     queue.step(t, onPong);
-    if (queue.back.length !== before) ran = true;
+    // Something came back (an ack due as the next frame went out leaves the count as it was)
+    if (queue.back.length !== before || queue.cameBack !== came) ran = true;
     if (!o.tcp && ran) await settle();
     if (t >= nextKeep) {
       nextKeep = t + (sh.keepaliveMs?.(t) ?? 10_000);

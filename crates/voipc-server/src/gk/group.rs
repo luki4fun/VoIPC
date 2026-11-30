@@ -688,11 +688,26 @@ impl GroupState {
         }
         match v {
             Some(v) => {
+                // On again before its entry went: the resign of its off goes too
+                if let Some(was) = self.vols.get(&sid).filter(|w| w.off) {
+                    let r = was.by();
+                    self.resigns.retain(|x| *x != r);
+                }
                 self.vols.insert(sid, v);
             }
-            None => {
-                self.vols.remove(&sid);
-            }
+            // Off after its entry's resign ("Help hold keys" switched off, holder.rs
+            // `set_volunteer`): the entry stays online for its dues until another entry's
+            // Remove takes it, so a sole keyholder signs the promotion of the one that takes
+            // over (§5.6, the lane's g1e). Dropped, it left nothing online to sign either,
+            // and the group waited the hour of a Regenesis
+            None => match self.vols.get_mut(&sid) {
+                Some(w) if self.resigns.contains(&w.by()) && self.holders.entry_of(w).is_some() => {
+                    w.off = true;
+                }
+                _ => {
+                    self.vols.remove(&sid);
+                }
+            },
         }
         self.holders.seen(&self.vols, now);
         self.ask(now, out);
@@ -1837,6 +1852,10 @@ impl GroupState {
             }
             self.resigns
                 .retain(|r| set.iter().any(|k| HolderRef::of(k) == *r));
+            // A session that went off is done once its entry left
+            let holders = &self.holders;
+            self.vols
+                .retain(|_, v| !v.off || holders.entry_of(v).is_some());
             self.holders.seen(&self.vols, now);
         }
         self.rolls = a.rolls;

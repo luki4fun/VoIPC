@@ -81,3 +81,29 @@ for (const tcp of [false, true]) {
     );
   });
 }
+
+// Eight frames out and more past the least (a 60 fps share, or a big rise at 30 fps): while the
+// step's first acks are on their way, what is out climbs as behind a queue (rc.2 took it for
+// growth: 5-6 finds after the rise, 13-27 frames a second)
+for (const [fps, to, bytes] of [
+  [60, 400, 8_000],
+  [30, 600, 13_000],
+]) {
+  test(`WebTransport: a ${fps} fps share on a link with room whose round trip rises from 40 to ${to} ms keeps its frame rate`, async () => {
+    const rise = START + 15_000;
+    const ms = rise + 30_000;
+    const r = await simulate({
+      tcp: false,
+      link: { bps: () => 1e9, rttMs: (t) => (t < rise ? 40 : to) },
+      share: { fps, frameBytes: (_t, key) => (key ? bytes * 1.2 : bytes), talkFrom: START },
+      startAt: START,
+      ms,
+    });
+    const finds = r.link.uplinkFinds().filter((f) => f[0] >= rise);
+    const after = fpsIn(r.made, rise, ms);
+    assert.ok(
+      finds.length === 0 && after >= 0.9 * fps,
+      `${finds.length} finds after the rise, first ${JSON.stringify(finds[0])}; ${after.toFixed(1)} frames a second after it (${fps} before)`,
+    );
+  });
+}

@@ -808,6 +808,10 @@ struct Hold {
     /// `KX` of the pair this device holds keys with here now.
     kx: Option<[u8; 32]>,
     resigned: bool,
+    /// The entries (`KX`) of the set this connection first met its own entry in that every
+    /// set since still names: a guest or browser gives way only to an entry a header after
+    /// its promotion added (§5.6).
+    beside: Vec<[u8; 32]>,
     /// The sets the member holds were counted into `HolderKeep::desk_n` this connection.
     counted: bool,
 }
@@ -1365,6 +1369,11 @@ impl Duty {
         hold.kind = Some(kind);
         let set: &[Keyholder] = m.kh.as_ref().map_or(&[], |k| &k.header().keyholders);
         let mine = set.iter().find(|k| kxs.contains(&k.kx));
+        if mine.is_some() && !hold.in_set {
+            hold.beside = set.iter().map(|k| k.kx).collect();
+        }
+        // An entry that left and came back is one a later header added
+        hold.beside.retain(|kx| set.iter().any(|k| k.kx == *kx));
         hold.in_set = mine.is_some();
         hold.kx = mine.and(kxs.first().copied());
         // The desktop counters of every set the member holds of this group, kept while this
@@ -1398,11 +1407,18 @@ impl Duty {
                 adopt(hold, *b);
             }
         }
-        // A guest gives way to an account keyholder, a browser to a desktop (§5.6)
+        // A guest gives way to an account keyholder, a browser to a desktop (§5.6), one a
+        // header after its own promotion added: not one it was promoted beside, which is
+        // going off or away (the lane's g1e: a browser promoted by the only desktop as it
+        // went off resigned at once, and its stale resign later cost it its entry again)
         if let (Some(k), GroupKind::Text, false) = (mine, kind, hold.resigned) {
-            let guest = k.m.is_conn() && set.iter().any(|x| x.m.account().is_some());
+            let added = |x: &&Keyholder| !hold.beside.contains(&x.kx);
+            let guest = k.m.is_conn() && set.iter().filter(added).any(|x| x.m.account().is_some());
             let browser = who.platform == Platform::Browser
-                && set.iter().any(|x| x.origin == Origin::Desktop as u8);
+                && set
+                    .iter()
+                    .filter(added)
+                    .any(|x| x.origin == Origin::Desktop as u8);
             if guest || browser {
                 out.send.push(ClientMessage::KeyholdResign {
                     group: m.t.group.clone(),

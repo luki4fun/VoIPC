@@ -27,6 +27,11 @@ pub struct Volunteer {
     pub pair: Pair,
     /// Its own member seat, for a Genesis: the account's seat keys, or the connection pair.
     pub seat: Option<Joiner>,
+    /// Its offer taken back after its entry resigned ("Help hold keys" off): online for its
+    /// dues until a KeyholdersRemove takes the entry (it signs the promotion of whoever takes
+    /// over), but no volunteer: never promoted nor asked to start anew, asked a due last, and
+    /// an account desktop so keeps no browser or guest out (§5.6; `GroupState::volunteer`).
+    pub off: bool,
 }
 
 impl Volunteer {
@@ -35,6 +40,9 @@ impl Volunteer {
     /// `None` where it may not hold this kind of group's keys (a phone in text). A voice
     /// room ranks nobody: it picks by user id (§5.9).
     pub fn rank(&self, kind: GroupKind) -> Option<u8> {
+        if self.off {
+            return None;
+        }
         let guest = 3 * u8::from(self.m.is_conn());
         match (kind, self.platform) {
             (GroupKind::Voice, _) => Some(0),
@@ -461,7 +469,7 @@ where
     let desktop = vols
         .values()
         .filter(able)
-        .any(|v| !v.m.is_conn() && v.platform == platform::DESKTOP);
+        .any(|v| !v.m.is_conn() && v.platform == platform::DESKTOP && !v.off);
     let account = vols
         .values()
         .filter(able)

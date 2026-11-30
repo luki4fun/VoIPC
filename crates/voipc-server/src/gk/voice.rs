@@ -241,6 +241,7 @@ impl GroupState {
                     endorsement: pair.endorsement.clone(),
                     returning: false,
                 }),
+                off: false,
             },
         );
         self.holders.seen(&self.vols, now);

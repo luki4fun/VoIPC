@@ -67,11 +67,23 @@ struct Person {
     /// What its kept reads opened.
     texts: Vec<String>,
     online: bool,
+    /// The desktop's glue (gk_net.rs `account`, `gk_out`) instead of `pasts`' own: an asked
+    /// past epoch is forgotten until `GkOut::past_ready` names it.
+    desktop: bool,
+    /// Past epochs this glue handed to `GroupKeying::past_epoch`.
+    handed: usize,
+    /// A read told of kept entries it cannot open (`Event::Unopened`).
+    unopened: bool,
 }
 
 impl Person {
     fn took(&mut self, out: GkOut) {
         self.out.extend(out.send);
+        if self.desktop {
+            for (group, gen, epoch) in out.past_ready {
+                self.past(&group, gen, epoch);
+            }
+        }
         if !out.self_rows.is_empty() {
             let rows = self.sync.gk_self_rows(out.self_rows);
             self.out.extend(rows);
@@ -84,8 +96,12 @@ impl Person {
 
     fn events(&mut self, events: Vec<Event>) {
         for e in events {
-            if let Event::ChannelMessage { envelope, .. } = e {
-                self.texts.push(open_envelope(&envelope).text);
+            match e {
+                Event::ChannelMessage { envelope, .. } => {
+                    self.texts.push(open_envelope(&envelope).text);
+                }
+                Event::Unopened { .. } => self.unopened = true,
+                _ => {}
             }
         }
     }
@@ -129,6 +145,14 @@ impl Person {
     /// `GroupKeying::past_epoch`; what it has is handed back, what it asked for waits.
     fn pasts(&mut self) {
         let new = self.sync.take_gk_past();
+        if self.desktop {
+            for (group, gen, epoch) in new {
+                self.past(&group, gen, epoch);
+            }
+            let out = self.keying.past_asks();
+            self.took(out);
+            return;
+        }
         self.past.extend(new);
         for (group, gen, epoch) in std::mem::take(&mut self.past) {
             match self.keying.past_epoch(&group, gen, epoch) {
@@ -146,6 +170,24 @@ impl Person {
         }
         let out = self.keying.past_asks();
         self.took(out);
+    }
+
+    /// gk_net.rs `past`: a past epoch's key to the sync, or word that there is none; one still
+    /// asked comes back in `GkOut::past_ready`.
+    fn past(&mut self, group: &str, gen: [u8; 16], epoch: u32) {
+        self.handed += 1;
+        match self.keying.past_epoch(group, gen, epoch) {
+            PastEpoch::Ready(ep) => {
+                let (out, events) = self.sync.gk_past_in(&ep);
+                self.out.extend(out);
+                self.events(events);
+            }
+            PastEpoch::Unknown => {
+                let out = self.sync.gk_past_none(group, gen, epoch);
+                self.out.extend(out);
+            }
+            PastEpoch::Asked => {}
+        }
     }
 
     /// The head epoch it holds `CK` of.
@@ -490,12 +532,21 @@ impl World {
             past: vec![],
             texts: vec![],
             online: true,
+            desktop: false,
+            handed: 0,
+            unopened: false,
         });
         self.people.len() - 1
     }
 
     /// Once its seat keys are published, its `GroupKeying` starts and tracks the group.
     async fn start(&mut self, i: usize) {
+        self.start_keying(i).await;
+        self.track(i);
+    }
+
+    /// Once its seat keys are published, its `GroupKeying` starts (`GroupKeys`).
+    async fn start_keying(&mut self, i: usize) {
         let settled = self
             .until(15_000, |w| {
                 w.people[i].sync.seat_keys().is_some() && w.people[i].out.is_empty()
@@ -517,6 +568,11 @@ impl World {
             local: None,
             visible: true,
         });
+    }
+
+    /// Its `GroupKeying` tracks the group, and it follows the channel (`TextJoined`).
+    fn track(&mut self, i: usize) {
+        let p = &mut self.people[i];
         let out = p.keying.track(
             GkTrack {
                 channel_id: CHAN,
@@ -537,6 +593,12 @@ impl World {
     /// The account's app ends, and runs again on a new connection with nothing kept but
     /// what the relay holds (its vault, the log): a reinstall, a new browser.
     async fn reconnect(&mut self, i: usize) {
+        self.reconnect_untracked(i).await;
+        self.start(i).await;
+    }
+
+    /// `reconnect` up to the new connection, before its `GroupKeys`.
+    async fn reconnect_untracked(&mut self, i: usize) {
         let old = self.people[i].sid;
         self.people[i].online = false;
         self.state.gk.on_session_end(old);
@@ -565,7 +627,6 @@ impl World {
         let j = self.connect(a, signed).await;
         let back = self.people.remove(j);
         self.people[i] = back;
-        self.start(i).await;
     }
 
     /// Accounts that keep the log and follow nothing live: their identity and seat keys
@@ -1260,5 +1321,52 @@ async fn e2e_k2_d4r2_a_log_leave_asks_the_exit_before_its_membership_goes() {
         "exit asks as the membership row went: {asked}; the leaver's seat exits: {out}; with \
          no membership row left, a LogLeave still exits the seat: {out_again}; asks left: \
          {left:?}"
+    );
+}
+
+/// W-1 (1.14 rc.2 device run, both desktop lanes): a desktop app back on a new connection
+/// reads the other member's kept posts. The desktop asks its account's first reads as soon as
+/// it is signed in, so the read names its past epochs before the channel's join is answered
+/// and its group tracked; the glue is the desktop's (gk_net.rs `account`, `gk_out`): each past
+/// epoch to `GroupKeying::past_epoch` at once, `Unknown` to `gk_past_none`, one asked forgotten
+/// until `GkOut::past_ready` names it. Before the fix that epoch was `Unknown` (no group yet),
+/// given up for the connection, and only the app's own post came back (by its self-wrap).
+#[tokio::test]
+async fn e2e_k2_a_desktop_read_before_its_channel_is_tracked_opens_the_other_members_posts() {
+    let mut w = World::new().await;
+    let ann = w.person("ann").await;
+    let bob = w.person("bob").await;
+    let seated = w
+        .until(20_000, |w| (0..2).all(|i| w.people[i].epoch().is_some()))
+        .await;
+    assert!(seated, "seated");
+    w.read(bob);
+    w.post(ann, 1, "from ann", 1).await;
+    w.post(bob, 2, "from bob", 2).await;
+    // bob's app starts again: signed in, the group key started, its read going before the
+    // channel is tracked
+    w.reconnect_untracked(bob).await;
+    w.people[bob].desktop = true;
+    w.start_keying(bob).await;
+    w.read(bob);
+    let handed = w.until(15_000, |w| w.people[bob].handed > 0).await;
+    assert!(handed, "the read named a past epoch before the track");
+    // The read goes as far as it can before the join's answer (milliseconds on the desktop)
+    w.until(2_000, |_| false).await;
+    assert!(w.people[bob].texts.iter().all(|t| t != "from ann"));
+    // `TextJoined`: the channel is tracked
+    w.track(bob);
+    let read = w
+        .until(30_000, |w| {
+            w.people[bob].texts.iter().any(|t| t == "from ann")
+        })
+        .await;
+    let mut texts = w.people[bob].texts.clone();
+    texts.sort();
+    assert!(read, "the other member's kept post opened: {texts:?}");
+    assert_eq!(texts, ["from ann", "from bob"]);
+    assert!(
+        !w.people[bob].unopened,
+        "no \"can't be opened\" line for a channel whose posts all open"
     );
 }

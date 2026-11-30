@@ -686,6 +686,8 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
     uplinkReset() {
       uplink.reset(sentVideo);
       probesFrom = performance.now();
+      // The last share's video, sent after its last ping, is not this share's first
+      firstSince = NaN;
     },
     uplinkTick() {
       if (closed) return false;

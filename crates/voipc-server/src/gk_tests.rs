@@ -142,6 +142,7 @@ impl Person {
             ik: raw(&self.ik),
             pair: self.wire(),
             seat: Some(self.joiner()),
+            off: false,
         }
     }
 
@@ -1083,6 +1084,75 @@ fn a_browsers_offer_again_changes_its_rank_and_adds_no_volunteer() {
         assert_eq!(g.vols.len(), 1);
         assert_eq!(g.vols[&1].rank(GroupKind::Text), Some(rank));
     }
+}
+
+/// The Windows lane's g1e (fix w2): "Help hold keys" off on the only desktop keyholder. Its
+/// session resigns the entry and takes its offer back, but the entry stays online for the
+/// dues: the browser is wanted now (no account desktop volunteers), and the app is who a due
+/// goes to, so it signs that promotion. Dropped, the entry was offline at once, and no due
+/// went anywhere. On again, the resign goes.
+#[test]
+fn an_entry_whose_offer_goes_stays_on_duty_as_no_volunteer_until_its_removal() {
+    let text = GroupKind::Text;
+    let mut g = new_group(true);
+    let (desk, d) = desktop(1, [1; 16]);
+    let web = Person {
+        account: Some([2; 16]),
+        ..Person::guest(2)
+    };
+    let mut out = vec![];
+    let now = now_ms();
+    g.follow(1, Some([1; 16]));
+    g.follow(2, Some([2; 16]));
+    g.holders.set_to(vec![desk.entry()], |_| None);
+    g.volunteer(1, Some(d.clone()), now, &mut out);
+    g.volunteer(2, Some(web.volunteer(gk::platform::BROWSER)), now, &mut out);
+    assert!(
+        g.holders.promotion(text, &g.vols, false, 10).is_none(),
+        "no browser while the desktop volunteers"
+    );
+
+    // An offer taken back with no resign before it: the session is away, as before
+    g.volunteer(1, None, now, &mut out);
+    assert!(!g.is_keyholder(1));
+    g.volunteer(1, Some(d.clone()), now, &mut out);
+
+    // "Help hold keys" off: the resign, then the offer taken back (holder.rs `set_volunteer`)
+    g.resign(1, None, now, &mut out);
+    g.volunteer(1, None, now, &mut out);
+    assert!(g.is_keyholder(1), "still on duty");
+    assert_eq!(
+        g.holders
+            .online(&g.vols)
+            .iter()
+            .map(|v| v.sid)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(g.resigns, vec![HolderRef::of(&desk.entry())]);
+    assert_eq!(
+        g.holders.promotion(text, &g.vols, false, 10).map(|v| v.sid),
+        Some(2),
+        "the browser, the last resort now"
+    );
+    assert_eq!(
+        g.holders.pick(text, &g.vols, &[], now).map(|v| v.sid),
+        Some(1)
+    );
+    assert!(
+        crate::gk::holders::starter(text, &g.vols, false, &Default::default())
+            .is_some_and(|v| v.sid == 2),
+        "an entry gone off starts nothing anew"
+    );
+
+    // On again: no resign, a volunteer as before
+    g.volunteer(1, Some(d), now, &mut out);
+    assert!(g.resigns.is_empty());
+    assert!(g.holders.promotion(text, &g.vols, false, 10).is_none());
+
+    // A session whose pair is no entry goes off: it is simply gone
+    g.volunteer(2, None, now, &mut out);
+    assert!(!g.vols.contains_key(&2));
 }
 
 #[test]

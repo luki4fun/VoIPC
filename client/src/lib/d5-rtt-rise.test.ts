@@ -112,3 +112,50 @@ for (const [low, high] of [
     assert.equal(c.finds.length, 0, `found queued ${c.finds.length} times in a minute, first ${JSON.stringify(c.finds[0])}`);
   });
 }
+
+/**
+ * WebTransport on a link with room at any frame rate: frames of `bytes` every 1000 / `fps` ms,
+ * each acked `rtt(sent at, k)` after it left, the sharer's tick asking `pending` with what is
+ * still out, oldest first, as transport.ts does.
+ */
+function atFrameRate(fps: number, bytes: number, rtt: (t: number, k: number) => number, ms: number) {
+  const c = new UplinkControl(UPLINK_FLOOR_FRAMES, true);
+  c.base(rtt(0, 0), 0);
+  const gap = 1000 / fps;
+  const out: { at: number; ack: number }[] = [];
+  let delivered = 0;
+  for (let k = 0; 1000 + k * gap < ms; k++) {
+    const t = 1000 + k * gap;
+    out.sort((a, b) => a.ack - b.ack);
+    while (out.length > 0 && out[0].ack <= t) {
+      const f = out.shift()!;
+      delivered += bytes;
+      c.sample(f.ack - f.at, delivered, f.ack);
+    }
+    c.pending(out.map((f) => t - f.at).sort((a, b) => b - a), t);
+    c.rate(t);
+    out.push({ at: t, ack: t + rtt(t, k) });
+  }
+  return c;
+}
+
+// Eight frames out and more past the least: at 60 fps from a rise of about 280 ms, at 30 fps
+// from 400 ms. While the step's first acks are on their way, what is out climbs as behind a
+// queue (rc.2 took that climb for growth: 12 finds, the ladder down, 27 frames a second of 60)
+for (const [fps, to] of [
+  [60, 300],
+  [60, 400],
+  [30, 400],
+]) {
+  test(`WebTransport at ${fps} fps: a round trip that rises from 40 to ${to} ms on a link with room is no queue, frames out included`, () => {
+    const c = atFrameRate(fps, 4_000, (t) => (t < 3_000 ? 40 : to), 15_000);
+    assert.equal(c.finds.length, 0, `found ${c.finds.length} times, first ${JSON.stringify(c.finds[0])} (least ${Math.round(c.least())})`);
+  });
+}
+
+test("WebTransport: a rise from 45 to 145 ms with one frame acked mid-step (121 ms) is no queue", () => {
+  // The spell's first floor sets no lowest: that frame left just before the path got longer
+  let mid = -1;
+  const c = atFrameRate(30, 10_000, (t, k) => (t < 3_000 ? 45 : mid < 0 || k === mid ? ((mid = mid < 0 ? k : mid), 121) : 145), 10_000);
+  assert.equal(c.finds.length, 0, `found ${JSON.stringify(c.finds)}`);
+});

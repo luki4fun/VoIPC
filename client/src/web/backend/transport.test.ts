@@ -338,6 +338,76 @@ test("the TCP fallback: a ping whose pong never came times nothing past PROBE_LO
   }
 });
 
+/**
+ * A tunnel that carries `bps`, one queue in send order, `oneWay` ms each way: a ping's pong comes
+ * once all handed before it crossed. The sharer hands a 5-record delta every 33 ms (a keyframe
+ * of 20 records first) while its gate lets it, and a ping whenever uplinkTick says one is due.
+ */
+function tunnelAt(link: Transport, clock: { t: number }, bps: number, oneWay: number) {
+  let linkDone = clock.t;
+  let ping = -1;
+  const pongs: [number, number][] = [];
+  FakeSocket.last.send = (b: Uint8Array) => {
+    linkDone = Math.max(linkDone, clock.t) + (b.length * 8000) / bps;
+    if (ping >= 0) pongs.push([linkDone + 2 * oneWay, ping]);
+    ping = -1;
+  };
+  let stamp = 1000;
+  const answer = () => {
+    while (pongs.length > 0 && pongs[0][0] <= clock.t) link.uplinkPong(pongs.shift()![1], 0);
+  };
+  /** Shares for up to `ms`; ms from its start to its first find (-1 none), or on to the end. */
+  const share = (ms: number, untilFound = true): number => {
+    const from = clock.t;
+    const before = link.uplinkFinds().length;
+    for (let k = 0; k < ms; k++) {
+      clock.t++;
+      answer();
+      if (untilFound && link.uplinkFinds().length > before) return clock.t - from;
+      if (k % 33 !== 0) continue;
+      if (link.videoQueuedMs() <= PACE_GATE_MS) link.sendVideoFrame(frameOf(k === 0 ? 20 : 5), k === 0);
+      if (link.uplinkTick()) {
+        ping = stamp;
+        link.sendProbe(Uint8Array.of(3), stamp++);
+      }
+    }
+    return -1;
+  };
+  /** Nothing shared (no ticks, no frames): what is out comes back, the keepalive gives the least. */
+  const idle = (ms: number) => {
+    for (let k = 0; k < ms; k++) {
+      clock.t++;
+      answer();
+      if (k % 10_000 === 9_999) link.uplinkPong(1, 2 * oneWay);
+    }
+  };
+  return { share, idle };
+}
+
+test("the TCP fallback: a share started again (a viewer left, another came) finds a link at its limit as soon as the first did", async () => {
+  const clock = { t: 10_000 };
+  const now = mock.method(performance, "now", () => clock.t);
+  try {
+    const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true });
+    link.uplinkPong(1, 2);
+    const { share, idle } = tunnelAt(link, clock, 1_000_000, 1);
+    link.uplinkReset();
+    const first = share(8_000);
+    assert.ok(first > 0, "the first share finds the link's limit");
+    // Paced a while; the last viewer leaves (the capture stops: no ticks, no frames, so the last
+    // frames went after the last ping) and one comes 30 s later: the share starts again
+    share(3_000, false);
+    idle(30_000);
+    link.uplinkReset();
+    const again = share(8_000);
+    // rc.2: 2.4 s against 1.0 s, the new share's first measure spanning back to the old one's last frames
+    assert.ok(again > 0 && again <= first + 500, `the first share found at ${first} ms, the one started again ${again > 0 ? `at ${again} ms` : "not in 8 s"}`);
+    await link.close();
+  } finally {
+    now.mock.restore();
+  }
+});
+
 const carriers = [
   {
     name: "WebTransport",

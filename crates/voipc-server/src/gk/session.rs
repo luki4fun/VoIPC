@@ -441,6 +441,7 @@ impl Groups {
             ik,
             pair,
             seat,
+            off: false,
         })
     }
 }

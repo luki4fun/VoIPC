@@ -90,3 +90,14 @@ test("d5 F2: the same link, the share handing much and little in turn (as its ow
     `a minute at the link's limit, every ping ${Math.round(s.leastWait)} ms or more late, and no queue found; paced() ${s.c.paced()}`,
   );
 });
+
+// Open loop (the share hands the link's rate whatever the pacer says), so only the first 9 s
+// count: past 20-30 s the least windows take any standing queue for the path (older than 1.14)
+test("the TCP fallback: 9 s at the link's limit behind a queue the gate holds standing, and the least never becomes that queue", () => {
+  // A longer path is learnt only while the pongs keep the pings' pace: here the link sets it
+  for (const between of [[PING_EVERY * BYTES_PER_MS], [62_590, 28_160]]) {
+    const s = tunnelAtItsLimit(between, 9_000);
+    assert.ok(s.leastWait >= 250);
+    assert.ok(s.c.least() <= RTT + 5, `the least ${Math.round(s.c.least())} ms after 9 s of every ping ${Math.round(s.leastWait)} ms or more late (the path ${RTT} ms); ${s.c.finds.length} finds`);
+  }
+});

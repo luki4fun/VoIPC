@@ -208,8 +208,12 @@ export class UplinkControl {
   /** ...and the bytes delivered so far before the first of them. */
   private ackedBefore = 0;
   private lastDelivered = 0;
-  /** When the last frame was acked, and the gaps the link set between the last acks (NaN: none). */
+  /**
+   * When the last frame was acked, the time from the ack before to it, and the gaps the link
+   * set between the last acks (NaN: none).
+   */
   private lastAckAt = -Infinity;
+  private ackGap = Infinity;
   private gaps: number[] = [];
   /**
    * The tunnel's last answered ping of this share: [pong at, video handed before it, sent at,
@@ -275,6 +279,7 @@ export class UplinkControl {
     this.acked = [];
     this.ackedBefore = this.lastDelivered;
     this.lastAckAt = -Infinity;
+    this.ackGap = Infinity;
     this.gaps = [];
     this.answered = [-Infinity, handed, -Infinity, Infinity];
     this.measures = [];
@@ -335,6 +340,12 @@ export class UplinkControl {
     this.lastSample = ms;
     this.lastDelivered = deliveredBytes;
     if (this.steady) {
+      // Acks back after a gap of their own (PENDING_GROW_MS or more, twice the one before):
+      // frames out piled up while none came, behind a longer path's step as behind a queue. Their
+      // growth counts from here: a queue's go on piling up, a path's do not
+      const sinceAck = now - this.lastAckAt;
+      if (sinceAck >= PENDING_GROW_MS && sinceAck > 2 * this.ackGap) this.pendingMin = NaN;
+      this.ackGap = sinceAck;
       // A gap the link set: this frame left before the one before it was acked
       this.gaps.push(now - ms < this.lastAckAt ? now - this.lastAckAt : NaN);
       if (this.gaps.length >= UPLINK_FLOOR_FRAMES) this.gaps.shift();
@@ -415,6 +426,7 @@ export class UplinkControl {
       return;
     }
     // On WebTransport frames out pile up behind a queue of ours; behind a longer path they do not
+    // (they climb only while its first acks are on their way, and sample() starts the lowest over)
     if (this.steady && !(floor >= this.pendingMin + PENDING_GROW_MS)) {
       this.pendingMin = Math.min(floor, Number.isNaN(this.pendingMin) ? Infinity : this.pendingMin);
       return;

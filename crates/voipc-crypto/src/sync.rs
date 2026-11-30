@@ -3582,6 +3582,11 @@ impl AccountSync {
     pub fn adopt_gk(&mut self, kept: KeptGkFloors) {
         self.gk.floors.adopt(kept);
     }
+
+    /// The pin the book holds for `account`, 32 raw bytes.
+    fn stored_pin(&self, account: &[u8; 16]) -> Option<[u8; 32]> {
+        crate::group_state::raw_ik(self.pins.get(account)?)
+    }
 }
 
 /// An account's book for `GroupKeying` (3d): its pins, when it first saw each, and the
@@ -3591,12 +3596,27 @@ impl GkPins for AccountSync {
         self.pins_in() && self.gk.floors.pages_in() && self.gk.pins_timed
     }
 
+    /// This account's own is its identity, never a pin (`learn` takes none for it): a writer
+    /// blob, a joiner or a candidate for it under another key is not taken on its word.
     fn pin(&self, account: &[u8; 16]) -> Option<[u8; 32]> {
-        crate::group_state::raw_ik(self.pins.get(account)?)
+        if *account == self.me {
+            return self
+                .identity
+                .public_key()
+                .public_key_bytes()
+                .try_into()
+                .ok();
+        }
+        self.stored_pin(account)
     }
 
+    /// The book's pins with their times; this account's own only where the book holds its
+    /// identity (an rc of 1.14 pinned whatever key came first), as its identity alone has no
+    /// time from which it stood.
     fn pin_then(&self, account: &[u8; 16], time: u64) -> PinThen {
-        let pin = self.pin(account);
+        let pin = self
+            .stored_pin(account)
+            .filter(|p| *account != self.me || Some(*p) == self.pin(account));
         self.gk
             .floors
             .pin_then(account, pin.as_ref(), time)
@@ -3608,7 +3628,7 @@ impl GkPins for AccountSync {
     }
 
     fn pin_new(&mut self, account: [u8; 16], ik: [u8; 32], _now: u64) {
-        if self.pins.get(&account).is_some() {
+        if account == self.me || self.pins.get(&account).is_some() {
             return;
         }
         let Some(key) = crate::group_state::ik_serialized(&ik) else {
@@ -5954,6 +5974,52 @@ mod tests {
         GkPins::pin_new(&mut s, carol.id, raw_c, now);
         assert_eq!(GkPins::pin(&s, &carol.id), Some(raw_c));
         assert_eq!(GkPins::pin_then(&s, &carol.id, later), PinThen::Pin(raw_c));
+    }
+
+    /// A group key's writer blob, joiner or candidate for this account is checked against its
+    /// own identity, which `learn` never pins: one under another key is not pinned as this
+    /// account's, nor saved. Its time stays the book's (`pin_then`): none for a pin never made.
+    #[test]
+    fn this_accounts_own_pin_for_the_group_key_is_its_identity() {
+        let me = account(1);
+        let mut s = sync_for(&me);
+        let own = crate::group_state::raw_ik(&me.identity.public_key().serialize()).unwrap();
+        assert_eq!(GkPins::pin(&s, &me.id), Some(own));
+        let other = account(2);
+        let theirs = crate::group_state::raw_ik(&other.identity.public_key().serialize()).unwrap();
+        s.gk_on(true);
+        s.gk.send.clear();
+        let now = crate::time::now_millis() / 1000;
+        GkPins::pin_new(&mut s, me.id, theirs, now);
+        assert_eq!(
+            GkPins::pin(&s, &me.id),
+            Some(own),
+            "a foreign key pinned as ours"
+        );
+        assert!(s.pins.get(&me.id).is_none(), "our own account is not a pin");
+        assert!(s.gk.send.is_empty(), "nothing saved: {:?}", s.gk.send);
+        let later = now + 2 * crate::group_key::CLOCK_SLACK;
+        assert_eq!(GkPins::pin_then(&s, &me.id, later), PinThen::None);
+    }
+
+    /// A pin for this account an rc of 1.14 saved, from the first blob for it that came: a
+    /// foreign key there counts for nothing, at a blob or at a fold; this account's own
+    /// identity there keeps its time.
+    #[test]
+    fn a_foreign_pin_saved_for_this_account_counts_for_nothing() {
+        let later = crate::time::now_millis() / 1000 + 2 * crate::group_key::CLOCK_SLACK;
+        let me = account(1);
+        let own = crate::group_state::raw_ik(&me.identity.public_key().serialize()).unwrap();
+        let other = account(2);
+        let mut s = sync_for(&me);
+        s.check_peer(&me.id, "", &other.identity.public_key().serialize());
+        s.gk_on(true);
+        assert_eq!(GkPins::pin(&s, &me.id), Some(own));
+        assert_eq!(GkPins::pin_then(&s, &me.id, later), PinThen::None);
+        let mut s = sync_for(&me);
+        s.check_peer(&me.id, "", &me.identity.public_key().serialize());
+        s.gk_on(true);
+        assert_eq!(GkPins::pin_then(&s, &me.id, later), PinThen::Pin(own));
     }
 
     /// K1, part 4: kept history under the group key, writer and reader, and the re-seal at

@@ -140,8 +140,8 @@ pub(super) struct Kept {
     none: HashSet<(String, [u8; 16], u32)>,
     /// Self-rows a kept read wrote this run (`take`).
     wrote: HashSet<Wrote>,
-    /// Epochs answered with no anchor that wait for a try with one: when the first such answer
-    /// came (ms).
+    /// Epochs answered on the binding alone (no anchor of the ask reached them) that wait for
+    /// a try with one that does: when the first such answer came (ms).
     anchor_wait: HashMap<(String, [u8; 16], u32), u64>,
     pace: Pace,
 }
@@ -155,10 +155,10 @@ fn bad(why: &'static str) -> Refusal {
 
 /// `take`'s refusal on the binding alone where no key of our own opened: one an anchor may.
 const NOT_OURS: &str = "no key of the leaf's version of our own";
-/// How long an epoch answered with no anchor waits for a try with one, from its first such
-/// answer: the live answer brings the anchor within a few round trips, and the account's sync
-/// tries again every few ticks (`GK_PAST_TICKS`). Past it, or with a relay that withholds the
-/// live answer, the epoch is given up as before.
+/// How long an epoch answered on the binding alone waits for a try with an anchor that
+/// reaches it, from its first such answer: the live answer brings the anchor within a few
+/// round trips, and the account's sync tries again every few ticks (`GK_PAST_TICKS`). Past it,
+/// or with a relay that withholds the live answer, the epoch is given up as before.
 const ANCHOR_WAIT_MS: u64 = 20_000;
 
 impl Kept {
@@ -198,12 +198,20 @@ impl Kept {
             .is_some_and(|k| k.row.is_some() && k.welcome.is_none())
             && p.seed_welcome.is_none()
             && p.self_rows.is_empty();
-        // Sent with no anchor while the relay uses the group key (this run held no keyholder
-        // header of the floor yet: a sign-in's catch-up reads before the live answer) and keyed
-        // by what only an anchor lets count, a welcome or a seed welcome with no self-row to
-        // show its `s_m` ours: left unanswered too, for `ANCHOR_WAIT_MS`, so the sync's next
-        // try goes with the anchor. In `none` it was given up for the run (fix review P3-R1)
-        let wants_anchor = anchor.is_none()
+        // Taken on the binding alone while the relay uses the group key (`NOT_OURS`: no anchor
+        // of the ask reached the epoch, §5.10) and keyed by what only an anchor lets count, a
+        // welcome or a seed welcome with no self-row to show its `s_m` ours: left unanswered
+        // too, for `ANCHOR_WAIT_MS`, so the sync's next try goes with an anchor that reaches
+        // it. The ask went with none (this run held no keyholder header of the floor yet: a
+        // sign-in's catch-up reads before the live answer), or with one older than the
+        // epoch's set (a desktop's local floor, where the keyholders changed while it was
+        // away). In `none` it was given up for the run (fix review P3-R1, review R2b-F1). Not
+        // where this run holds the head and the next try goes with the same anchor: no answer
+        // brings a better one (an epoch of another generation)
+        let better = anchor.as_ref().is_none_or(|a| {
+            m.head.is_none() || anchor_of(who, m).is_none_or(|next| next.d() != a.d())
+        });
+        let wants_anchor = better
             && who.on
             && p.seat.as_ref().is_some_and(|k| {
                 k.welcome.is_some() || (k.row.is_some() && p.seed_welcome.is_some())
@@ -355,16 +363,7 @@ impl Kept {
             if due.is_empty() || due.len() > room || !self.pace.take(now) {
                 return;
             }
-            // `have` names the floor only with the keyholder header it names held here: the
-            // relay walks back from that header, and the walk is checked from it. With none
-            // held (a floor from the vault alone: a reloaded page before its live answer) the
-            // answer is taken on the binding alone, and the relay sends it so (a Join's set)
-            let anchor = m
-                .floor
-                .as_ref()
-                .filter(|_| who.on)
-                .and_then(|f| m.kh.as_ref().filter(|k| k.d() == f.kh))
-                .cloned();
+            let anchor = anchor_of(who, m).cloned();
             let have = m
                 .floor
                 .as_ref()
@@ -405,6 +404,17 @@ impl Kept {
         _out: &mut GkOut,
     ) {
     }
+}
+
+/// The anchor a kept ask goes with: `have` names the floor only with the keyholder header it
+/// names held here, as the relay walks back from that header, and the walk is checked from
+/// it. With none held (a floor from the vault alone: a reloaded page before its live answer)
+/// the answer is taken on the binding alone, and the relay sends it so (a Join's set).
+fn anchor_of<'a>(who: &Who, m: &'a Member) -> Option<&'a SignedHeader> {
+    m.floor
+        .as_ref()
+        .filter(|_| who.on)
+        .and_then(|f| m.kh.as_ref().filter(|k| k.d() == f.kh))
 }
 
 /// A past answer's `CK`, by C1's `take_past_at`, as the epoch asked for, walked back from
@@ -1739,6 +1749,163 @@ mod tests {
         assert!(d.keying.kept.anchor_wait.is_empty());
     }
 
+    /// The account's seat joined with another's, then a keyholder promoted, then the other's
+    /// exit re-keys our bucket by a row: the past epoch stands on a newer keyholder set than
+    /// the Genesis. With the Genesis and its set, as a desktop's local floor kept them from
+    /// before the promotion (`LocalFloor.kh`), and the past answer keyed by a row and a seed
+    /// welcome under the welcome's `s_m`, which only an anchor that reaches the epoch counts.
+    fn promoted_while_away(keys: &SeatKeys) -> (Case, SignedHeader, SignedHeader, gk::InPiece) {
+        use crate::group_key::build::world::Holder;
+        let mut w = World::text(true, false);
+        let genesis = w.head.clone();
+        let local_kh = w.kh.clone();
+        assert_eq!(
+            genesis.kh(),
+            local_kh.d(),
+            "harness: the genesis names its own set"
+        );
+        let ik = IdentityKeyPair::generate(&mut crate::rng());
+        let other_ik = IdentityKeyPair::generate(&mut crate::rng());
+        let other_keys = SeatKeys::generate(1, T0);
+        let mine = joiner(&ik, A, keys);
+        let other = joiner(&other_ik, [8; 16], &other_keys);
+        let (seat, gone) = (mine.seat, other.seat);
+        let due = Due {
+            joiners: vec![mine, other],
+            ..w.due(DueKind::Join)
+        };
+        let joined = w.build_join(&due, None).unwrap();
+        w.step(&due, &joined);
+        w.promote(Holder::desktop(2));
+        let due = w.exits(&[gone], DueKind::Exits);
+        let past = w.open(&due);
+        let c = Case {
+            w,
+            ik,
+            seat,
+            joined,
+            past,
+        };
+        assert_ne!(
+            c.past.header.kh(),
+            local_kh.d(),
+            "harness: the past epoch stands on a newer set than the local floor's"
+        );
+        let (s, s_m) = s_m(&c, keys);
+        let holder = &c.w.holders[0];
+        let public = keys.pair.public();
+        let to = Them {
+            m: MemberId::Account(A),
+            keys: &public,
+        };
+        let mut p = answer(&c, Vec::new());
+        p.seed_welcome = Some(gk::SeedWelcomeIn {
+            s,
+            from: holder.by().into(),
+            bytes: seed_welcome(&c.w.g, s, &holder.me(), &to, &s_m).unwrap(),
+        });
+        (c, genesis, local_kh, p)
+    }
+
+    /// Review R2b-F1: a desktop signing in holds its local floor and that floor's keyholder
+    /// header (`LocalFloor.kh`), so its catch-up kept asks go with `have`. Where the keyholder
+    /// set changed while it was away (here a KeyholdersAdd; in life a keyholder's 30-day
+    /// Replace), that anchor is older than the past epoch's set and reaches it by no backward
+    /// walk (`anchors`): the answer is taken on the binding alone, as an anchorless one, and
+    /// fails only for want of an anchor (`NOT_OURS`). It waits for the live answer's anchor as
+    /// the anchorless ask does (P3-R1). Given up into `none`, the epoch was never asked again
+    /// that run, and at a sign-in that rotates first the old seat's seed-welcome `s_m` was
+    /// never self-rowed before the old keys went.
+    #[test]
+    fn a_kept_read_sent_with_a_stale_local_anchor_waits_for_the_live_one() {
+        let keys = SeatKeys::generate(1, T0);
+        let (c, genesis, local_kh, p) = promoted_while_away(&keys);
+        let gen = c.w.g.gen();
+        let e = c.past.header.header().epoch;
+        let mut d = Device::new(c.ik, seat_keys::copy(&keys));
+        let m = d.keying.groups.get_mut(TEXT_ID).unwrap();
+        m.floor = Some(crate::group_key::Floor::after(None, &genesis, T0));
+        m.kh = Some(local_kh);
+        d.keying.past_epoch(TEXT_ID, gen, e);
+        let out = d.keying.past_asks();
+        assert!(
+            out.send.iter().any(
+                |m| matches!(m, ClientMessage::EpochFetch { have: Some(_), at, .. } if !at.is_empty())
+            ),
+            "harness: asked with the local floor as the anchor"
+        );
+        // The relay walks back from no header older than the epoch's set: no walk
+        let out = d.take(p.clone());
+        assert!(
+            out.past_ready.is_empty() && out.self_rows.is_empty(),
+            "a stale anchor's answer, on the binding alone, waits as an anchorless one: past_ready {:?}",
+            out.past_ready
+        );
+        assert!(
+            matches!(d.keying.past_epoch(TEXT_ID, gen, e), PastEpoch::Asked),
+            "asked again, not given up"
+        );
+        // The live answer brought the head and its set: the next try has a reaching anchor
+        let m = d.keying.groups.get_mut(TEXT_ID).unwrap();
+        m.floor = Some(crate::group_key::Floor::after(None, &c.past.header, T0));
+        m.kh = Some(c.w.kh.clone());
+        d.keying.past_asks();
+        let out = d.take(p);
+        assert_eq!(out.past_ready, vec![(TEXT_ID.to_string(), gen, e)]);
+        assert_eq!(out.self_rows.len(), 1, "and its self-row");
+        assert!(
+            d.keying.kept.anchor_wait.is_empty(),
+            "no wait kept once read"
+        );
+    }
+
+    /// The control for the test above: the same answer, asked with the reaching anchor from
+    /// the start, is read and self-rowed at once (only the stale anchor makes it wait).
+    #[test]
+    fn a_kept_read_asked_with_a_reaching_anchor_is_read_at_once() {
+        let keys = SeatKeys::generate(1, T0);
+        let (c, _genesis, _local_kh, p) = promoted_while_away(&keys);
+        let gen = c.w.g.gen();
+        let e = c.past.header.header().epoch;
+        let mut d = Device::new(c.ik, seat_keys::copy(&keys));
+        let m = d.keying.groups.get_mut(TEXT_ID).unwrap();
+        m.floor = Some(crate::group_key::Floor::after(None, &c.past.header, T0));
+        m.kh = Some(c.w.kh.clone());
+        d.keying.past_epoch(TEXT_ID, gen, e);
+        d.keying.past_asks();
+        let out = d.take(p);
+        assert_eq!(out.past_ready, vec![(TEXT_ID.to_string(), gen, e)]);
+        assert_eq!(out.self_rows.len(), 1, "and its self-row");
+    }
+
+    /// The bound on the wait above: an answer on the binding alone to an ask that went with
+    /// the anchor this run's head stands on, which the next try would carry again, is given up
+    /// at once, as before the wait. No later answer brings a better anchor (in life, an epoch of
+    /// another generation), so waiting would only hold the read.
+    #[test]
+    fn a_kept_read_asked_with_the_heads_own_anchor_is_given_up_at_once() {
+        let keys = SeatKeys::generate(1, T0);
+        let (c, genesis, local_kh, p) = promoted_while_away(&keys);
+        let gen = c.w.g.gen();
+        let e = c.past.header.header().epoch;
+        let mut d = Device::new(c.ik, seat_keys::copy(&keys));
+        let m = d.keying.groups.get_mut(TEXT_ID).unwrap();
+        m.floor = Some(crate::group_key::Floor::after(None, &genesis, T0));
+        m.kh = Some(local_kh);
+        // This run took that head: the live answer is in
+        m.head = Some(genesis);
+        d.keying.past_epoch(TEXT_ID, gen, e);
+        d.keying.past_asks();
+        let out = d.take(p);
+        assert_eq!(out.past_ready, vec![(TEXT_ID.to_string(), gen, e)]);
+        assert!(out.self_rows.is_empty());
+        assert!(matches!(
+            d.keying.past_epoch(TEXT_ID, gen, e),
+            PastEpoch::Unknown
+        ));
+        assert!(d.keying.kept.anchor_wait.is_empty());
+    }
+
     /// J9M (a reloaded page's kept read): a floor whose keyholder header this device does not
     /// hold (the vault's, before the live answer brings the header) is no anchor. The kept ask
     /// goes without `have`, so the relay answers it in the binding alone's shape (for a Join,
@@ -1825,7 +1992,8 @@ mod tests {
     }
 
     /// The asks out are paced: 16 a frame, four frames out at once, the next once 16 are
-    /// answered. A group not tracked has no past epoch here.
+    /// answered. A group not tracked has no past epoch here yet: it waits for its `track`
+    /// (W-1, `GroupKeying::past_epoch`).
     #[test]
     fn past_asks_go_sixteen_a_frame_four_frames_at_once() {
         let keys = SeatKeys::generate(1, T0);
@@ -1853,7 +2021,7 @@ mod tests {
         assert_eq!(asked(&d.not_stored()).len(), 16, "a whole frame");
         assert!(matches!(
             d.keying.past_epoch("c:other", [1; 16], 1),
-            PastEpoch::Unknown
+            PastEpoch::Asked
         ));
     }
     /// R2 refuses a fetch over its budget `RATE` as it reads it, and R1b answers `at` entries

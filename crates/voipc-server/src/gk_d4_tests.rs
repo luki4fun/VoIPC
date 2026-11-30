@@ -151,6 +151,7 @@ impl Person {
             ik: raw(&self.ik),
             pair: self.wire(),
             seat: Some(self.joiner()),
+            off: false,
         }
     }
 

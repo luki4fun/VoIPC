@@ -34,6 +34,8 @@ mod gk_e2e_d2;
 #[cfg(test)]
 mod gk_e2e_d3;
 #[cfg(test)]
+mod gk_e2e_g1e;
+#[cfg(test)]
 mod gk_e2e_j10b;
 #[cfg(test)]
 mod gk_e2e_j7;

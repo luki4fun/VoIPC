@@ -2973,3 +2973,241 @@ fn a_second_gate_flip_the_writer_was_not_shown_is_told_at_its_fold() {
     told += opened(&d.tick(w.now * 1000 + CHECK_WAIT_MS));
     assert_eq!(told, 1, "the second open stretch is told once, at the fold");
 }
+
+// ── Who a post is shown under ──
+
+/// A post's `account` is what the apps tag its row with, and an edit or a delete in it acts on
+/// that account's messages (`post_event` -> App.svelte `writerTag`, `authorKey`).
+const VICTIM: [u8; 16] = [0x77; 16];
+
+/// `msg` as the relay names an account writer: `writer: Account(a)`, `account: Some(a)`.
+fn as_account(msg: &mut ServerMessage, a: [u8; 16]) {
+    if let ServerMessage::EpochPostIn {
+        writer, account, ..
+    } = msg
+    {
+        *writer = gk::GkMember::Account(a);
+        *account = Some(a);
+    }
+}
+
+/// §5.8, §5.9: a connection writer's blob is checked against no account's pin, and the relay
+/// names a writer by its account wherever it has one (a room named by connection sends none),
+/// so a `Conn` post that names an account is refused, though the reader holds that account's
+/// real pin.
+#[test]
+fn a_connection_writers_post_naming_an_account_is_refused() {
+    let mut w = World::text(false, false);
+    let mut a = seated_guest(&mut w, 20);
+    let mut b = seated_guest(&mut w, 21);
+    a.take(push(&w), w.now);
+    let victim = IdentityKeyPair::generate(&mut crate::rng());
+    let pin: [u8; 32] = victim.public_key().public_key_bytes().try_into().unwrap();
+    b.pins.pin_new(VICTIM, pin, w.now * 1000);
+    let (blob, ct, epoch) =
+        posted(&a.post(1, b"words VICTIM never signed", w.now * 1000))[0].clone();
+    let mut forged = post_in(&w, &a, blob, ct, epoch);
+    if let ServerMessage::EpochPostIn {
+        account, username, ..
+    } = &mut forged
+    {
+        *account = Some(VICTIM);
+        *username = "victim".into();
+    }
+    let got = b.frame(&forged, w.now);
+    let shown: Vec<_> = got.posts.iter().map(|p| (p.account, &p.username)).collect();
+    assert!(
+        got.posts.is_empty(),
+        "a connection's post shown under an account: {shown:?}"
+    );
+}
+
+/// The same post as the relay sends it opens, with no account; relabelled through the account
+/// path (`writer: Account(VICTIM)`) it is refused, its blob bound to `Conn(20)`.
+#[test]
+fn an_honest_connection_post_opens_without_an_account_and_not_as_one() {
+    let mut w = World::text(false, false);
+    let mut a = seated_guest(&mut w, 20);
+    let mut b = seated_guest(&mut w, 21);
+    let mut c = seated_guest(&mut w, 22);
+    a.take(push(&w), w.now);
+    let (blob, ct, epoch) = posted(&a.post(1, b"one", w.now * 1000))[0].clone();
+    let mut relabelled = post_in(&w, &a, blob.clone(), ct.clone(), epoch);
+    as_account(&mut relabelled, VICTIM);
+    assert!(c.frame(&relabelled, w.now).posts.is_empty());
+    let got = b.frame(&post_in(&w, &a, blob, ct, epoch), w.now);
+    assert_eq!(got.posts.len(), 1);
+    assert_eq!(got.posts[0].account, None);
+}
+
+/// A CK holder's blob as `Conn(21)`, the reader's own user id, handed to that reader: the
+/// relay hands no writer its own post (its row shows at its send), and the old path drops
+/// one (`channel_state::text_post`), so it is refused; the apps would show it as the
+/// reader's own.
+#[test]
+fn a_post_under_the_readers_own_user_id_is_refused() {
+    let mut w = World::text(false, false);
+    let mut b = seated_guest(&mut w, 21);
+    let mut c = seated_guest(&mut w, 22);
+    c.take(push(&w), w.now);
+    b.take(push(&w), w.now);
+    c.keying.who.as_mut().unwrap().user_id = 21;
+    c.u = 21;
+    let (blob, ct, epoch) = posted(&c.post(1, b"not b's words", w.now * 1000))[0].clone();
+    let got = b.frame(&post_in(&w, &c, blob, ct, epoch), w.now);
+    let shown: Vec<_> = got.posts.iter().map(|p| p.user_id).collect();
+    assert!(
+        got.posts.is_empty(),
+        "another key's post shown under the reader's own user id: {shown:?}"
+    );
+}
+
+/// The same post's blob would land at the reader's own sender-key address (a guest writes at
+/// `g:21/21`), before its own chain there, and its own posts would not go for up to an hour:
+/// it is not installed, and the reader's next post goes and opens for another member.
+#[test]
+fn a_blob_at_the_readers_own_address_leaves_its_own_chain_working() {
+    let mut w = World::text(false, false);
+    let mut b = seated_guest(&mut w, 21);
+    let mut c = seated_guest(&mut w, 22);
+    let mut d = seated_guest(&mut w, 23);
+    b.take(push(&w), w.now);
+    c.take(push(&w), w.now);
+    let t = w.now * 1000;
+    let (blob, ct, epoch) = posted(&b.post(1, b"b one", t))[0].clone();
+    assert!(blob.is_some());
+    let got = d.frame(&post_in(&w, &b, blob.clone(), ct, epoch), w.now);
+    assert_eq!(got.posts.len(), 1);
+    c.keying.who.as_mut().unwrap().user_id = 21;
+    c.u = 21;
+    let (fblob, fct, fepoch) = posted(&c.post(9, b"forged", t + 1))[0].clone();
+    b.frame(&post_in(&w, &c, fblob, fct, fepoch), w.now);
+    let out = b.post(2, b"b two", t + 2);
+    let sent = posted(&out);
+    assert_eq!(sent.len(), 1, "its own post did not go: {:?}", out.events);
+    let (blob2, ct2, epoch2) = sent[0].clone();
+    let got = d.frame(&post_in(&w, &b, blob2.or(blob), ct2, epoch2), w.now);
+    assert_eq!(got.posts.len(), 1);
+    assert_eq!(got.posts[0].envelope, b"b two");
+}
+
+/// The same blob as an `EpochBlob` answer the reader never asked for, with no post: it is not
+/// installed at the reader's own address either.
+#[test]
+fn a_blob_answer_at_the_readers_own_address_leaves_its_own_chain_working() {
+    let mut w = World::text(false, false);
+    let mut b = seated_guest(&mut w, 21);
+    let mut c = seated_guest(&mut w, 22);
+    b.take(push(&w), w.now);
+    c.take(push(&w), w.now);
+    let t = w.now * 1000;
+    assert_eq!(posted(&b.post(1, b"b one", t)).len(), 1);
+    c.keying.who.as_mut().unwrap().user_id = 21;
+    let (fblob, _, fepoch) = posted(&c.post(9, b"forged", t + 1))[0].clone();
+    let answer = ServerMessage::EpochBlob {
+        group: TEXT_ID.into(),
+        gen: w.head.header().gen,
+        epoch: fepoch,
+        writer: gk::GkWriter {
+            m: gk::GkMember::Conn(21),
+            u: 21,
+        },
+        blobs: vec![fblob.unwrap()],
+    };
+    b.frame(&answer, w.now);
+    assert_eq!(posted(&b.post(2, b"b two", t + 2)).len(), 1);
+}
+
+/// A reader signed in as `ME`, with no pin for its own account (`AccountSync` holds none, and
+/// a guest's book none either): a CK holder's blob for `Account(ME)` under another user id,
+/// signed by its own key, is refused, its key checked against the reader's own identity.
+#[test]
+fn a_blob_for_this_account_signed_by_another_key_is_refused() {
+    const ME: [u8; 16] = [0x55; 16];
+    let mut w = World::text(false, false);
+    let mut b = seated_guest(&mut w, 21);
+    let mut c = seated_guest(&mut w, 22);
+    b.take(push(&w), w.now);
+    c.take(push(&w), w.now);
+    b.keying.who.as_mut().unwrap().account = Some(ME);
+    c.keying.who.as_mut().unwrap().account = Some(ME);
+    let (blob, ct, epoch) = posted(&c.post(1, b"not my words", w.now * 1000))[0].clone();
+    let mut msg = post_in(&w, &c, blob, ct, epoch);
+    as_account(&mut msg, ME);
+    let got = b.frame(&msg, w.now);
+    let shown: Vec<_> = got.posts.iter().map(|p| (p.user_id, p.account)).collect();
+    assert!(
+        got.posts.is_empty(),
+        "another key's post opened under our own account: {shown:?}"
+    );
+    assert_eq!(
+        b.pins.pin(&ME),
+        None,
+        "a foreign key pinned for our own account"
+    );
+}
+
+/// The same from another device of this account, signed by the account's identity: it opens,
+/// under the account, with that device's user id.
+#[test]
+fn a_post_of_another_device_of_this_account_opens_under_it() {
+    const ME: [u8; 16] = [0x55; 16];
+    let mut w = World::text(false, false);
+    let mut b = seated_guest(&mut w, 21);
+    let mut c = seated_guest(&mut w, 22);
+    b.take(push(&w), w.now);
+    c.take(push(&w), w.now);
+    b.keying.who.as_mut().unwrap().account = Some(ME);
+    let other = c.keying.who.as_mut().unwrap();
+    other.account = Some(ME);
+    other.identity = b.ik;
+    let (blob, ct, epoch) = posted(&c.post(1, b"from my phone", w.now * 1000))[0].clone();
+    let mut msg = post_in(&w, &c, blob, ct, epoch);
+    as_account(&mut msg, ME);
+    let got = b.frame(&msg, w.now);
+    assert_eq!(got.posts.len(), 1);
+    assert_eq!(got.posts[0].account, Some(ME));
+    assert_eq!(got.posts[0].user_id, 22);
+    assert_eq!(got.posts[0].envelope, b"from my phone");
+}
+
+/// W-1 (1.14 rc.2 device run): a kept read can name a past epoch of a stored group before the
+/// channel's join is answered (the desktop asks its account's first reads at once, and their
+/// answers often come first). That epoch waits for the group's `track`, which hands it back in
+/// `past_ready`, instead of being answered `Unknown`: the reader gives such an epoch up for the
+/// whole connection, every other writer's kept post under it unopened.
+#[test]
+fn a_past_epoch_asked_before_its_group_is_tracked_waits_for_the_track() {
+    let mut d = Device::account(20, [7; 16], SeatKeys::generate(1, T0));
+    let gen = [3; 16];
+    assert!(
+        matches!(d.keying.past_epoch(TEXT_ID, gen, 4), PastEpoch::Asked),
+        "not given up before its group is tracked"
+    );
+    // The reader's next try: still waiting, held once
+    assert!(matches!(
+        d.keying.past_epoch(TEXT_ID, gen, 4),
+        PastEpoch::Asked
+    ));
+    assert!(d.keying.past_asks().send.is_empty(), "nothing to ask yet");
+    // A memory group keeps nothing: no past epoch of one is to be had
+    assert!(matches!(
+        d.keying.past_epoch("r:11:1", gen, 4),
+        PastEpoch::Unknown
+    ));
+    let out = d.track(TEXT_ID, GroupKind::Text, VaultFloor::None);
+    assert_eq!(out.past_ready, vec![(TEXT_ID.to_string(), gen, 4)]);
+    // The host asks again on `past_ready`: asked of the relay now
+    assert!(matches!(
+        d.keying.past_epoch(TEXT_ID, gen, 4),
+        PastEpoch::Asked
+    ));
+    let asked = d.keying.past_asks().send.iter().any(|m| {
+        matches!(m, ClientMessage::EpochFetch { group, at, .. }
+            if group == TEXT_ID && at.iter().any(|e| e.gen == gen && e.epoch == 4))
+    });
+    assert!(asked, "the past epoch goes to the relay once tracked");
+    // Handed back once
+    let again = d.track(TEXT_ID, GroupKind::Text, VaultFloor::None);
+    assert!(again.past_ready.is_empty());
+}

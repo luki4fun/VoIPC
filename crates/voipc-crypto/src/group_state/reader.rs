@@ -1,8 +1,11 @@
 //! Opening posts under the epoch key (3f, §5.8). A post opens with `CK` of its epoch (else it
 //! waits, at most 256 a group for 60 s, and the keys are fetched), its writer's blob (attached,
-//! or asked with `EpochBlobWanted`), `IK_w` against the pin of the account it names or, for a
-//! connection writer, the key that connection first signed with, the sender key installed,
-//! and the post's prefix. A post read once never opens again (`group::open_once`).
+//! or asked with `EpochBlobWanted`), `IK_w` against the pin of the account it names (this
+//! device's own account: its own identity) or, for a connection writer, the key that
+//! connection first signed with, the sender key installed, and the post's prefix. A post read
+//! once never opens again (`group::open_once`). Never a post under this connection's own user
+//! id, nor a blob at its own writing address: the relay hands no writer its own post, and its
+//! row shows at its send.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
@@ -61,7 +64,7 @@ pub(super) fn post_in(
     c: &mut GkCtx,
     out: &mut GkOut,
 ) {
-    match open(m, st, tofu, msg, c, out) {
+    match open(m, who, st, tofu, msg, c, out) {
         Ok(()) => {}
         Err(Some(Wait::Key)) => {
             queue(m, msg, c.now);
@@ -82,14 +85,14 @@ fn queue(m: &mut Member, msg: &ServerMessage, now: u64) {
 /// What waits, once more: after a header, a blob.
 pub(super) fn retry(
     m: &mut Member,
-    _who: &mut Who,
+    who: &mut Who,
     st: &mut SignalStores,
     tofu: &mut Tofu,
     c: &mut GkCtx,
     out: &mut GkOut,
 ) {
     for (at, msg) in std::mem::take(&mut m.reader.queue) {
-        if let Err(Some(_)) = open(m, st, tofu, &msg, c, out) {
+        if let Err(Some(_)) = open(m, who, st, tofu, &msg, c, out) {
             m.reader.queue.push_back((at, msg));
         }
     }
@@ -121,7 +124,7 @@ pub(super) fn blob_in(
     };
     let mut installed = false;
     for blob in blobs.iter().take(gk::BLOBS_MAX) {
-        match install(m, st, tofu, gen, *epoch, &w, blob, c) {
+        match install(m, who, st, tofu, gen, *epoch, &w, blob, c) {
             Ok(()) => installed = true,
             Err(why) => tracing::debug!(group = %m.t.group, ?why, "a writer blob was not taken"),
         }
@@ -154,6 +157,7 @@ pub(super) fn tick(m: &mut Member, now: u64) {
 #[allow(clippy::too_many_arguments)]
 fn install(
     m: &Member,
+    who: &Who,
     st: &mut SignalStores,
     tofu: &mut Tofu,
     gen: &[u8; 16],
@@ -162,6 +166,13 @@ fn install(
     blob: &[u8],
     c: &mut GkCtx,
 ) -> anyhow::Result<()> {
+    // Never at this connection's own writing address (`writer::send`'s: its own user id under
+    // its seat or its connection): a chain installed there goes first in that address's
+    // record, and this connection's own posts would not go until it ages out
+    anyhow::ensure!(
+        w.u != who.user_id,
+        "a blob at this connection's own address"
+    );
     let key = m
         .key_of(gen, epoch)
         .ok_or_else(|| anyhow::anyhow!("no key"))?;
@@ -173,6 +184,12 @@ fn install(
     let opened = open_writer_blob(&g, &ep, w, &key.ck, blob)?;
     let ik: [u8; 32] = opened.ik.public_key().public_key_bytes().try_into()?;
     match w.m {
+        // This device's own account is pinned to its own identity, whatever the book holds:
+        // a blob for it signed by another key is not taken on its word
+        MemberId::Account(a) if who.account == Some(a) => {
+            let own = who.identity.public_key().public_key_bytes();
+            anyhow::ensure!(own == &ik[..], "not this account's own key");
+        }
         MemberId::Account(a) => match c.pins.pin(&a) {
             Some(pin) if pin != ik => anyhow::bail!("not the key pinned for its account"),
             Some(_) => {}
@@ -198,6 +215,7 @@ fn address(w: &Writer) -> ProtocolAddress {
 /// One post: opened, waiting (`Some`), or refused for good (`None`).
 fn open(
     m: &mut Member,
+    who: &Who,
     st: &mut SignalStores,
     tofu: &mut Tofu,
     msg: &ServerMessage,
@@ -227,15 +245,23 @@ fn open(
     if *channel_id != m.t.channel_id {
         return Err(None);
     }
+    // Never one under this connection's own user id: the relay hands no writer its own post
+    // (its row shows at its send), so one here was signed by another key, and the apps would
+    // show it as this user's own (as the old path drops it, `channel_state::text_post`)
+    if *user_id == who.user_id {
+        return Err(None);
+    }
     let w = Writer {
         m: (*writer).into(),
         u: *user_id,
     };
-    // A post names the account its blob is checked against, or none
-    if let MemberId::Account(a) = w.m {
-        if *account != Some(a) {
-            return Err(None);
-        }
+    // A post names the account its blob is checked against, or none: a connection writer's
+    // names none (the relay names a writer by its account where it has one, and in a room
+    // named by connection sends no account), since its blob is checked against no pin
+    match w.m {
+        MemberId::Account(a) if *account != Some(a) => return Err(None),
+        MemberId::Conn(_) if account.is_some() => return Err(None),
+        _ => {}
     }
     let Some(key) = m.key_of(gen, *epoch) else {
         return Err(Some(Wait::Key));
@@ -248,7 +274,7 @@ fn open(
         return Err(None);
     };
     if let Some(blob) = blob {
-        if let Err(why) = install(m, st, tofu, gen, *epoch, &w, blob, c) {
+        if let Err(why) = install(m, who, st, tofu, gen, *epoch, &w, blob, c) {
             tracing::debug!(group = %m.t.group, ?why, "a writer blob was not taken");
             return Err(None);
         }

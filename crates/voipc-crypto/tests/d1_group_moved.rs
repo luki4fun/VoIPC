@@ -355,3 +355,105 @@ fn a_move_is_told_though_the_vault_holds_a_floor_of_the_new_id() {
     assert!(d.at(MOVED, &e2), "the app follows the new id");
     assert_eq!(d.made_anew(), vec![Some(x.m)], "told: {:?}", d.events);
 }
+
+/// Review R2b-F3: `local.channels` kept only `c:` ids (`GroupKeying::local_floor`) and never
+/// let one go. A channel whose history was turned off (its group moves from `c:` to a memory
+/// `r:` id) is told once, as it should be. But the stale `c:` entry stayed the channel's "id
+/// before" for good: at the next relay start the memory id's run changes, which `track` says
+/// is a relay start "which starts those anew by design" (not told), yet the stale entry made
+/// it a move from a stored id, and the first header there was told as made anew again, at
+/// every relay start from then on. A memory id's floor now lets the stored id go.
+#[test]
+fn a_channel_moved_to_a_memory_id_is_not_told_anew_at_every_relay_start() {
+    let mut d = Device::new();
+    let t = followed(&mut d);
+    let run1 = [0x11u8; 16];
+    let r1 = format!("r:{}:{CHANNEL}", voipc_protocol::conv::hex(&run1));
+    d.track(&r1);
+    let x = holder([0x99; 16], t - 60);
+    let g1 = header(&r1, [8; 16], 1, t - 30, None, &x);
+    d.chain(&r1, &[&g1]);
+    assert!(d.at(&r1, &g1), "harness: the app follows the memory id");
+    assert_eq!(
+        d.made_anew(),
+        vec![Some(x.m)],
+        "the move from the stored id is told once: {:?}",
+        d.events
+    );
+    // The relay restarts: another run, so another memory id for the same channel
+    let run2 = [0x22u8; 16];
+    let local = d.keying.local().cloned();
+    let _ = d.keying.end();
+    let out = d.keying.start(GkStart {
+        on: true,
+        run: run2,
+        relay_clock: now_ms() / 1000,
+        platform: Platform::Desktop,
+        help_hold_keys: false,
+        user_id: 20,
+        identity: d.ik,
+        account: Some(WRITER),
+        seat_keys: Some(SeatKeys::generate(1, now_ms() / 1000)),
+        local,
+        visible: true,
+    });
+    d.took(out);
+    let r2 = format!("r:{}:{CHANNEL}", voipc_protocol::conv::hex(&run2));
+    d.track(&r2);
+    let y = holder([0x98; 16], t - 60);
+    let g2 = header(&r2, [9; 16], 1, t - 20, None, &y);
+    d.chain(&r2, &[&g2]);
+    assert!(
+        d.at(&r2, &g2),
+        "harness: the app follows the new run's memory id"
+    );
+    assert_eq!(
+        d.made_anew(),
+        vec![Some(x.m)],
+        "a memory id's run changing is a relay start, told to nobody by design; told: {:?}",
+        d.made_anew()
+    );
+}
+
+/// The control for the test above: a memory channel that was never kept, across the same
+/// relay start, is told nothing (the design the test above holds the moved channel to).
+#[test]
+fn a_memory_channel_never_kept_is_not_told_anew_at_a_relay_start() {
+    let mut d = Device::new();
+    let t = now_ms() / 1000;
+    let restart = |d: &mut Device, run: [u8; 16]| {
+        let local = d.keying.local().cloned();
+        let _ = d.keying.end();
+        let out = d.keying.start(GkStart {
+            on: true,
+            run,
+            relay_clock: now_ms() / 1000,
+            platform: Platform::Desktop,
+            help_hold_keys: false,
+            user_id: 20,
+            identity: d.ik,
+            account: Some(WRITER),
+            seat_keys: Some(SeatKeys::generate(1, now_ms() / 1000)),
+            local,
+            visible: true,
+        });
+        d.took(out);
+    };
+    let run1 = [0x11u8; 16];
+    restart(&mut d, run1);
+    let r1 = format!("r:{}:{CHANNEL}", voipc_protocol::conv::hex(&run1));
+    d.track(&r1);
+    let x = holder([0x99; 16], t - 60);
+    let g1 = header(&r1, [8; 16], 1, t - 30, None, &x);
+    d.chain(&r1, &[&g1]);
+    assert!(d.at(&r1, &g1));
+    let run2 = [0x22u8; 16];
+    restart(&mut d, run2);
+    let r2 = format!("r:{}:{CHANNEL}", voipc_protocol::conv::hex(&run2));
+    d.track(&r2);
+    let y = holder([0x98; 16], t - 60);
+    let g2 = header(&r2, [9; 16], 1, t - 20, None, &y);
+    d.chain(&r2, &[&g2]);
+    assert!(d.at(&r2, &g2));
+    assert_eq!(d.made_anew(), vec![], "told: {:?}", d.events);
+}

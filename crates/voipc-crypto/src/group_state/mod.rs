@@ -193,6 +193,36 @@ impl SeenBook {
         moved
     }
 
+    /// As `raise`, by the mirror's rule (`Mirrored`): the higher `n`, and of one `n` the
+    /// earlier `made` whatever the rotation flag. A counter this device checked through the
+    /// book is kept as the book answered it, with no flag the answer could tell, so a
+    /// rotation met later with a later `made` must not move it on (review R2b-F2). Whether it
+    /// raised what is held.
+    fn keep_earlier(&mut self, account: [u8; 16], seen: Seen, rotation: bool) -> bool {
+        let new = Counter {
+            n: seen.n,
+            made: seen.made,
+            rotation,
+        };
+        let held = self.0.get(&account).copied();
+        let merged = match held {
+            Some(h) if h.n == new.n => match h.made.cmp(&new.made) {
+                std::cmp::Ordering::Less => h,
+                std::cmp::Ordering::Greater => new,
+                std::cmp::Ordering::Equal => Counter {
+                    rotation: h.rotation || new.rotation,
+                    ..h
+                },
+            },
+            _ => higher_counter(held, Some(new)).expect("one is some"),
+        };
+        if held == Some(merged) {
+            return false;
+        }
+        self.0.insert(account, merged);
+        true
+    }
+
     /// Once it holds more than `most + slack` accounts, back to `most`: those whose counter
     /// is oldest (`made`) go, as on the vault's counter pages (`sync::gk_floors`). Whether
     /// any went. The slack spares a full book a pass over every row at each new account.
@@ -213,16 +243,19 @@ impl SeenBook {
 /// At most this many accounts in `LocalGk::mirror`: about what the vault's 32 counter pages
 /// hold (`sync::gk_floors::COUNTER_PAGES`, rows of 25 to 40 bytes on pages of 47 KiB).
 const MIRROR_MOST: usize = 32 * 1024;
+/// Past epochs held for stored groups not tracked yet (`GroupKeying::past_epoch`), at most.
+const EARLY_PAST_MOST: usize = 1024;
 
 /// A signed-in account's book (`AccountSync`) as `GroupKeying` checks against it on a
 /// device that keeps `LocalGk` (dive 1 F1): every counter the book answers and every one
 /// raised in it is copied into `mirror`, and `seen` answers the higher of the two. The
 /// book's counters live only in the vault's pages, and a relay that withholds them would
 /// otherwise take with them every counter this device met, and rule 8 with them, in folds,
-/// keyholder entries and a keyholder's checks alike. Of one `n` the earlier `made` stands, as
-/// `higher_counter` keeps it for two pair rows: a book row the relay let start afresh (the
-/// pages withheld, the row raised again from a new pair) must not move a counter this device
-/// met (review P1).
+/// keyholder entries and a keyholder's checks alike. Of one `n` the earlier `made` stands,
+/// whether a rotation or a pair raised it (`SeenBook::keep_earlier`): a book row the relay let
+/// start afresh (the pages withheld, the row raised again from a new pair) must not move a
+/// counter this device met (review P1), nor a rotation met again later one this device
+/// checked through the book (review R2b-F2).
 struct Mirrored<'a> {
     book: &'a mut dyn GkPins,
     /// `seen` takes `&self`, and keeps what the book answered.
@@ -232,7 +265,11 @@ struct Mirrored<'a> {
 
 impl Mirrored<'_> {
     fn keep(&self, account: [u8; 16], seen: Seen, rotation: bool) {
-        if self.mirror.borrow_mut().raise(account, seen, rotation) {
+        if self
+            .mirror
+            .borrow_mut()
+            .keep_earlier(account, seen, rotation)
+        {
             self.moved.set(true);
         }
     }
@@ -390,7 +427,7 @@ pub struct LocalGk {
     pub holder: HolderKeep,
     /// The group id each text channel was last followed under, where one was stored (a
     /// relay that gives a channel another id gets a first generation told as made anew,
-    /// dive 1 F6).
+    /// dive 1 F6), until it holds a floor under a memory id (`local_floor`).
     pub channels: BTreeMap<u32, String>,
     /// A signed-in account's: the highest counters this device raised in its book, or read
     /// from it, kept here as well as in the vault's pages (`Mirrored`, dive 1 F1). Bounded
@@ -400,10 +437,14 @@ pub struct LocalGk {
 
 impl LocalGk {
     /// Counters this device kept of the account apart from this `LocalGk` (the browser's,
-    /// past a reload) into `mirror`, the higher of each standing, and bounded as it is
-    /// (`MIRROR_MOST`). Whether it moved.
+    /// past a reload) into `mirror`, the higher of each standing, of one `n` the earlier
+    /// `made` (`SeenBook::keep_earlier`), and bounded as it is (`MIRROR_MOST`). Whether it
+    /// moved.
     pub fn mirror_in(&mut self, kept: &SeenBook) -> bool {
-        let moved = self.mirror.merge(kept);
+        let mut moved = false;
+        for (account, c) in &kept.0 {
+            moved |= self.mirror.keep_earlier(*account, c.seen(), c.rotation);
+        }
         self.mirror.bound(MIRROR_MOST, MIRROR_MOST / 16) || moved
     }
 }
@@ -689,7 +730,8 @@ pub struct GkOut {
     /// `local()` moved: save it (coalesced, but before anything sent under a new head goes).
     pub local_dirty: bool,
     pub voice: Vec<VoiceKeys>,
-    /// Past epochs asked by `past_epoch` that are in now (C4).
+    /// Past epochs asked by `past_epoch` that are in now (C4), or whose group is tracked now:
+    /// `past_epoch` says how.
     pub past_ready: Vec<(String, [u8; 16], u32)>,
     /// Self-rows to keep (`AccountSession::gk_self_rows`, as `SelfRowPut`).
     pub self_rows: Vec<gk::SelfRowIn>,
@@ -736,6 +778,9 @@ pub struct GroupKeying {
     skew: i64,
     /// Channels told this device's clock is off (`clock_note`).
     clock_told: std::collections::HashSet<u32>,
+    /// Past epochs a kept read asked for before their stored group was tracked: handed back
+    /// in `GkOut::past_ready` by `track`.
+    early_past: Vec<(String, [u8; 16], u32)>,
 }
 
 impl GroupKeying {
@@ -825,7 +870,8 @@ impl GroupKeying {
             .cloned();
         let group = t.group.clone();
         // `local.channels` takes the new id only once its group holds a floor (`local_floor`):
-        // until then a reconnect still finds the old id and tells the move (review A-P1)
+        // until then a reconnect still finds the old id and tells the move (review A-P1). A
+        // memory id's floor lets the stored id go (review R2b-F3)
         self.channels.insert(t.channel_id, group.clone());
         let fresh = local.is_none();
         let mut m = Member::new(t, local);
@@ -838,6 +884,12 @@ impl GroupKeying {
         if let Some(who) = self.who.as_mut() {
             m.fetch(who, crate::time::now_millis(), &mut out);
         }
+        // What a kept read asked for before this group was tracked: the host asks again now
+        let (early, rest) = std::mem::take(&mut self.early_past)
+            .into_iter()
+            .partition(|(g, ..)| *g == group);
+        self.early_past = rest;
+        out.past_ready.extend(early);
         self.groups.insert(group, m);
         out
     }
@@ -1061,8 +1113,16 @@ impl GroupKeying {
         };
         if let Some(f) = m.local_floor() {
             local.floors.insert(group.to_string(), f);
-            if m.t.kind == GroupKind::Text && group.starts_with("c:") {
-                local.channels.insert(m.t.channel_id, group.to_string());
+            if m.t.kind == GroupKind::Text {
+                if group.starts_with("c:") {
+                    local.channels.insert(m.t.channel_id, group.to_string());
+                } else {
+                    // A memory id holds a floor: the move from the stored id was taken (and
+                    // told at its first header). Kept, that stored id stayed the channel's "id
+                    // before" for good, and every relay start told the memory id's first
+                    // header as made anew (review R2b-F3)
+                    local.channels.remove(&m.t.channel_id);
+                }
             }
         }
     }
@@ -1200,10 +1260,21 @@ impl GroupKeying {
     }
 
     /// A past epoch's key, for a reader of kept history (C4): at once where it is held, else
-    /// asked (`GkOut::past_ready` says when it is in).
+    /// asked (`GkOut::past_ready` says when it is in). One of a stored group not tracked yet
+    /// waits for its `track`, which says so in `past_ready`: a sign-in's kept read can name
+    /// it before the channel's join is answered, and the reader gives up an `Unknown` epoch
+    /// for the whole connection (every other writer's post under it unopened).
     pub fn past_epoch(&mut self, group: &str, gen: [u8; 16], epoch: u32) -> PastEpoch {
         let (Some(who), Some(m)) = (self.who.as_mut(), self.groups.get_mut(group)) else {
-            return PastEpoch::Unknown;
+            let early = (group.to_string(), gen, epoch);
+            if self.early_past.contains(&early) {
+                return PastEpoch::Asked;
+            }
+            if !group.starts_with("c:") || self.early_past.len() >= EARLY_PAST_MOST {
+                return PastEpoch::Unknown;
+            }
+            self.early_past.push(early);
+            return PastEpoch::Asked;
         };
         if let Some(k) = m.epoch_key(&gen, epoch) {
             return PastEpoch::Ready(k);
@@ -1463,6 +1534,52 @@ mod mirror_tests {
         assert_eq!(a.seen(&[3; 16]), Some(seen(1, 7)));
         assert!(!a.merge(&b), "nothing new");
         assert!(!a.merge(&SeenBook::default()));
+    }
+
+    /// Review R2b-F2: a counter this device checked through the book (another device of the
+    /// account met the account's rotation, dated ahead, at 50, so its `made` counts from 50)
+    /// is kept as the book answered it, as no rotation (`keep(.., false)`). In a later run
+    /// the relay withholds the pages and shows the same vault seat at a fold at 900: names.rs
+    /// raises it with `made = min(made, now)` = 900 as a rotation. By `higher_counter` a
+    /// rotation's `made` won over a non-rotation's of the same `n`, so the mirror's 50 was
+    /// lost and rule 8 counted from 900: an old seat under counter 4 in a header made between
+    /// 50 and 900 (+ slack) passed. Of one `n` the earlier `made` stands, whatever the flag;
+    /// so too where a copy kept apart (a browser's, past a reload) comes in (`mirror_in`).
+    #[test]
+    fn a_counter_checked_through_the_book_keeps_its_made_when_its_rotation_is_met_later() {
+        let mut k = started(Some([1; 16]));
+        // Run 1: the book (another device's fold at 50) answers a check
+        let _ = read(&mut k, &mut book(&[(A, seen(5, 50))]), A);
+        // Run 2: the pages withheld; this device meets the dated-ahead rotation at a fold at 900
+        let mut withheld = MemoryPins::default();
+        let out = k.mirrored(
+            GkCtx {
+                pins: &mut withheld,
+                now: 0,
+            },
+            |_, c| {
+                c.pins.raise(A, seen(5, 900), true);
+                GkOut::default()
+            },
+        );
+        assert!(!out.local_dirty, "nothing moved");
+        assert_eq!(
+            read(&mut k, &mut withheld, A).0,
+            Some(seen(5, 50)),
+            "the made this device checked stands"
+        );
+        // A copy kept apart, its rotation met later: the earlier made stands too
+        let mut local = k.local().unwrap().clone();
+        let mut kept = SeenBook::default();
+        kept.raise(A, seen(5, 900), true);
+        assert!(!local.mirror_in(&kept), "nothing moved");
+        assert_eq!(local.mirror.seen(&A), Some(seen(5, 50)));
+        // And of one `n` an earlier `made` still comes in, a higher `n` still raises
+        kept.raise(A, seen(5, 40), true);
+        assert!(local.mirror_in(&kept));
+        assert_eq!(local.mirror.seen(&A), Some(seen(5, 40)));
+        assert!(local.mirror_in(&book(&[(A, seen(6, 2000))]).counters));
+        assert_eq!(local.mirror.seen(&A), Some(seen(6, 2000)));
     }
 
     /// What a host kept apart goes into the mirror, bounded as the mirror is.

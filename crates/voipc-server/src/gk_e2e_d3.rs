@@ -16,7 +16,8 @@ use voipc_crypto::account::{SignedIn, Vault};
 use voipc_crypto::envelope::{envelope, open_envelope};
 use voipc_crypto::group_key::{Endorsement, GroupKind, MemberId, Origin};
 use voipc_crypto::group_state::{
-    GkCtx, GkOut, GkStart, GkTrack, GroupKeying, MemoryPins, PastEpoch, Platform, VaultFloor,
+    GkCtx, GkOut, GkStart, GkTrack, GroupKeying, LocalGk, MemoryPins, PastEpoch, Platform,
+    VaultFloor,
 };
 use voipc_crypto::log::LogKey;
 use voipc_crypto::sync::{AccountSync, Event, LogMemory, Prefs, ITEM_LOGKEY};
@@ -66,6 +67,8 @@ struct Person {
     host_glue: bool,
     /// `GkOut::past_ready` since the last `pasts`.
     ready: Vec<(String, [u8; 16], u32)>,
+    /// What a desktop's last run kept (`gk_local.bin`), for `World::start`.
+    local: Option<LocalGk>,
 }
 
 impl Person {
@@ -254,6 +257,10 @@ struct World {
     row_instead: Option<([u8; 16], voipc_crypto::group_key::SeatRef)>,
     /// Accounts whose apps hand kept reads over as the hosts do (`Person::host_glue`).
     host_glue: Vec<[u8; 16]>,
+    /// Accounts whose app is a desktop: `reconnect` starts its group keying with what its
+    /// last run kept (`GroupKeying::local`, the desktop's `gk_local.bin`), its floors and
+    /// their keyholder headers among it.
+    desktops: Vec<[u8; 16]>,
 }
 
 impl Drop for World {
@@ -315,6 +322,7 @@ impl World {
             last_tick: 0,
             row_instead: None,
             host_glue: vec![],
+            desktops: vec![],
         };
         // A guest keyholder following the channel
         let ik = generate_identity_key_pair();
@@ -588,6 +596,7 @@ impl World {
             online: true,
             host_glue: self.host_glue.contains(&a),
             ready: vec![],
+            local: None,
         });
         self.people.len() - 1
     }
@@ -612,7 +621,7 @@ impl World {
             identity: p.signed.identity,
             account: Some(p.a),
             seat_keys: p.sync.seat_keys(),
-            local: None,
+            local: p.local.take(),
             visible: true,
         });
         let out = p.keying.track(
@@ -633,9 +642,14 @@ impl World {
     }
 
     /// The account's app ends, and runs again on a new connection with nothing kept but
-    /// what the relay holds (its vault, the log): a reinstall, a new browser.
+    /// what the relay holds (its vault, the log): a reinstall, a new browser. A desktop's
+    /// (`World::desktops`) keeps its group keying's local file too.
     async fn reconnect(&mut self, i: usize) {
         let old = self.people[i].sid;
+        let local = self.desktops.contains(&self.people[i].a).then(|| {
+            let _ = self.people[i].keying.end();
+            self.people[i].keying.local().cloned()
+        });
         self.people[i].online = false;
         self.state.gk.on_session_end(old);
         self.followers.retain(|s| *s != old);
@@ -663,6 +677,7 @@ impl World {
         let j = self.connect(a, signed).await;
         let back = self.people.remove(j);
         self.people[i] = back;
+        self.people[i].local = local.flatten();
         self.start(i).await;
     }
 
@@ -2490,5 +2505,212 @@ async fn e2e_d3_p3_an_eager_seat_back_with_seat_keys_due_reads_what_was_kept_bef
         p.keyed,
         p.read,
         w.people[p.bob].texts
+    );
+}
+
+// ── A desktop back with a local floor from before a keyholder change (review R2b-F1) ──
+
+impl World {
+    /// A second guest volunteer, promoted by the keyholder (`KeyholdersAdd`): the set the
+    /// head names changes. Its connection then ends, so the dues still go to the first.
+    async fn promote_a_second_keyholder(&mut self) {
+        use voipc_crypto::group_key::Kind;
+        let ik = generate_identity_key_pair();
+        let sid = self.session(&ik, None).await;
+        self.follow(sid, None);
+        let h = Holder::guest(sid, ik, CONV, true);
+        self.send(sid, h.volunteer()).await;
+        let added = self
+            .until(30_000, |w| {
+                w.holder.as_ref().is_some_and(|k| {
+                    k.holder.lock().unwrap().held.as_ref().is_some_and(|h| {
+                        let x = h.head.header();
+                        x.kind == Kind::KeyholdersAdd && x.keyholders.len() == 2
+                    })
+                })
+            })
+            .await;
+        assert!(added, "harness: the second volunteer is promoted");
+        self.state.gk.on_session_end(sid);
+        self.followers.retain(|s| *s != sid);
+    }
+}
+
+/// The R2b-F1 scene. bob follows the channel and keeps its history (its app read it once, so
+/// its account keeps the log); its self-row under seed 1 is stored. With `desktop`, bob's app keeps its group keying's local file
+/// (`gk_local.bin`): the channel's floor and the keyholder header that floor names. bob goes
+/// away. Meanwhile the keyholder set changes (a second keyholder is promoted) and the seed
+/// rolls 1 -> 2 by its age; ann posts "mid", kept, in an epoch in which bob's seat is keyed by
+/// a row under seed 2, whose `s_m` only the relay's seed welcome to bob's seat carries. bob
+/// comes back with its vault's seat keys 31 days old, so its app rotates them first (§5.11),
+/// and the rotation runs to its end with nothing read but the sign-in's own catch-up. Then a
+/// new device of bob reads "mid": only if the sign-in's kept read wrote the old seat's
+/// self-row under seed 2 (§3.11) before the old keys went, so the rotation's history rows
+/// cover that seed. Returns whether bob took the head's key back, and whether the new device
+/// read "mid".
+async fn back_with_a_local_floor_from_before_a_keyholder_change(
+    w: &mut World,
+    desktop: bool,
+) -> (bool, bool) {
+    let ann = w.person("ann").await;
+    let bob = w.person("bob").await;
+    let seated = w
+        .until(20_000, |w| (0..2).all(|i| w.people[i].epoch().is_some()))
+        .await;
+    assert!(seated, "seated");
+    let bob_a = w.people[bob].a;
+    if desktop {
+        w.desktops.push(bob_a);
+    }
+    let gen = w.people[ann].keying.current_epoch(CONV).unwrap().gen;
+    let bob_seat = w.people[bob]
+        .sync
+        .seat_keys()
+        .unwrap()
+        .pair
+        .public()
+        .seat(MemberId::Account(bob_a));
+    // bob's self-row under seed 1 reaches the relay
+    let mut written = false;
+    for _ in 0..100 {
+        w.until(100, |_| false).await;
+        let n: i64 = crate::accounts::raw(
+            w.relay(),
+            &format!(
+                "SELECT COUNT(*) FROM voipc_gk_self WHERE grp = '{CONV}' AND seed = 1 AND kind = 0"
+            ),
+        )
+        .await
+        .unwrap();
+        if n >= 2 {
+            written = true;
+            break;
+        }
+    }
+    assert!(
+        written,
+        "harness: ann's and bob's self-rows under seed 1 are stored"
+    );
+    // bob's app reads the channel's kept history: its account keeps the log, so its next
+    // sign-in catches up on it
+    w.read(bob);
+    w.until(1_000, |_| false).await;
+    let local_kh = w.people[bob]
+        .keying
+        .local()
+        .and_then(|l| l.floors.get(CONV))
+        .and_then(|f| f.kh.clone());
+    assert!(
+        local_kh.is_some(),
+        "harness: bob's app keeps the floor's keyholder header"
+    );
+    w.away(bob);
+
+    // While bob is away: the keyholders change, then the seed rolls
+    w.promote_a_second_keyholder().await;
+    let e_mid = seed_roll(w, ann, &gen, &bob_seat, 1, 10).await;
+    w.post(ann, 1, "mid", 1).await;
+    let p = past_piece(w, bob_a, gen, e_mid)
+        .await
+        .expect("a past answer for bob");
+    let k = p.seat.expect("a keying");
+    assert!(
+        k.row.is_some() && k.s == 2 && p.seed_welcome.is_some(),
+        "harness: at the epoch of \"mid\" bob's seat is keyed by a row under seed 2 (seed {}), with the seed welcome beside it",
+        k.s
+    );
+    let set_now = w.holder.as_ref().and_then(|k| {
+        let h = k.holder.lock().unwrap();
+        h.held.as_ref().map(|h| h.head.kh())
+    });
+    let local_set = local_kh.and_then(|(body, sig)| {
+        voipc_crypto::group_key::SignedHeader::decode(&body, &sig, GroupKind::Text, CONV)
+            .ok()
+            .map(|h| h.d())
+    });
+    assert!(
+        set_now.is_some() && set_now != local_set,
+        "harness: the head stands on a newer keyholder set than bob's local floor's"
+    );
+
+    // bob is back, its seat keys due: rotated first, the rotation run to its end
+    seat_keys_dated_back(w, bob, 31).await;
+    w.host_glue.push(bob_a);
+    w.reconnect(bob).await;
+    if desktop {
+        let kept = w.people[bob]
+            .keying
+            .local()
+            .and_then(|l| l.floors.get(CONV))
+            .is_some();
+        assert!(kept, "harness: bob's app signed in with its local floor");
+    }
+    let keyed = w.until(25_000, |w| w.people[bob].epoch().is_some()).await;
+    let ended = w
+        .until(90_000, |w| {
+            w.people[bob]
+                .sync
+                .seat_keys()
+                .is_some_and(|k| k.n == 2 && k.old.is_none())
+        })
+        .await;
+    assert!(
+        ended,
+        "harness: the rotation at the sign-in ran to its end: {:?}",
+        w.people[bob]
+            .sync
+            .seat_keys()
+            .map(|k| (k.n, k.old.is_some()))
+    );
+    w.until(1_000, |_| false).await;
+    // A new device of bob
+    w.desktops.retain(|a| *a != bob_a);
+    w.reconnect(bob).await;
+    let read = reads(w, bob, "mid", 30_000).await;
+    (keyed, read)
+}
+
+/// Review R2b-F1. bob's desktop signs in with its local floor, whose keyholder header is
+/// older than the set "mid"'s epoch stands on (a keyholder was promoted while bob was away),
+/// and its seat keys are due. Its catch-up kept read of "mid" goes with that header as the
+/// anchor; the relay walks back from no header older than the epoch's set, so the answer is
+/// taken on the binding alone, where the seed welcome counts for nothing. It waits for the
+/// live answer's anchor as an anchorless ask does (fix review P3-R1); given up at once, the
+/// old seat's self-row under seed 2 was never written, the rotation's history rows left that
+/// seed out, and "mid" was lost to the account for good.
+#[tokio::test]
+async fn e2e_d3_a_desktop_back_with_a_local_floor_from_before_a_keyholder_change_keeps_what_was_kept(
+) {
+    let mut w = World::new().await;
+    let (keyed, read) = back_with_a_local_floor_from_before_a_keyholder_change(&mut w, true).await;
+    let bob = w
+        .people
+        .iter()
+        .position(|p| p.signed.name == "bob")
+        .unwrap();
+    assert!(
+        keyed && read,
+        "bob's desktop, back with a local floor from before a keyholder change and seat keys due: took the head's key: {keyed}; after the rotation a new device read \"mid\": {read} (opened {:?})",
+        w.people[bob].texts
+    );
+}
+
+/// The control for the scene above: the same, but bob signs in from a device with no local
+/// file, so its catch-up kept read goes with no anchor (the P3-R1 wait). Passed before the
+/// fix too.
+#[tokio::test]
+async fn e2e_d3_control_a_device_back_with_no_local_floor_after_a_keyholder_change_keeps_what_was_kept(
+) {
+    let mut w = World::new().await;
+    let (keyed, read) = back_with_a_local_floor_from_before_a_keyholder_change(&mut w, false).await;
+    let bob = w
+        .people
+        .iter()
+        .position(|p| p.signed.name == "bob")
+        .unwrap();
+    assert!(
+        keyed && read,
+        "bob back on a fresh device after a keyholder change, seat keys due: took the head's key: {keyed}; after the rotation a new device read \"mid\": {read} (opened {:?})",
+        w.people[bob].texts
     );
 }
