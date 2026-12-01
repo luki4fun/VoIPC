@@ -101,13 +101,18 @@ const click = (selector) =>
 
 /** The relay lets one session make a channel every 5 s (`create_channel_rate`, burst 1, 0.2 a
  *  second): a page's next one waits out the rest, or the relay refuses it and the page stays
- *  where it was. A rule of the relay's, so a wait on the clock, not a sleep for an event. */
+ *  where it was. A rule of the relay's, so a wait on the clock, not a sleep for an event.
+ *  The 5 s count from when the relay took the create, which the barrier after the click is past
+ *  (the click sends it before it returns: channel-ui createChannel → commands create_channel).
+ *  Counted from the click it was short: soak 46665432499 (udp-blocked 4) sent the first create
+ *  0.43 s after its click and the next one at once, 4.77 s apart at the relay, which refused it. */
 const lastCreate = new WeakMap();
 const createChannel = async (tab) => {
   const since = Date.now() - (lastCreate.get(tab) ?? 0);
   if (since < 5_200) await sleep(5_200 - since);
-  lastCreate.set(tab, Date.now());
   await tab.evaluate(click(".create-form .create-btn"));
+  await barrier(SERVER, tab);
+  lastCreate.set(tab, Date.now());
 };
 
 /** Centre of an element in viewport coordinates, after scrolling it into view. */
