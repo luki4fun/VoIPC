@@ -11,6 +11,27 @@ import { moderation } from "./relay-rules.ts";
 import type { ChannelInfo, UserInfo } from "./types.ts";
 
 /**
+ * Whether a sidebar lists `channel`. Never the lobby, channel 0: it is where the server
+ * keeps everyone who is in no voice channel, not a place anybody goes (its people are the
+ * member list's "Online" group). A hidden channel only for whoever may manage it, which is
+ * `voipc:channels` or its creator (the relay's `may_manage`: they could hide it, so hiding
+ * it must not lose it for them), or is in it: the voice channel they stand in, a text
+ * channel they joined. The relay's `layout::for_session` lists categories by the same rule.
+ */
+export function listsChannel(
+  channel: Pick<ChannelInfo, "channel_id" | "hidden" | "created_by" | "text">,
+  me: number,
+  managesChannels: boolean,
+  current: number | null,
+  joinedText: ReadonlySet<number>,
+): boolean {
+  if (channel.channel_id === 0) return false;
+  if (!channel.hidden || managesChannels) return true;
+  if (me !== 0 && channel.created_by === me) return true;
+  return channel.text ? joinedText.has(channel.channel_id) : channel.channel_id === current;
+}
+
+/**
  * Would the server answer us about this channel?
  *
  * Mirrors `is_channel_public_or_member` in crates/voipc-server/src/state.rs: a

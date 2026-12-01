@@ -221,13 +221,17 @@ Make sure `cmake`, `nasm`, `protoc`, and LLVM are on your `PATH`. Or just run `.
 The CMake generator is detected through vswhere rather than hardcoded, so a
 machine on a newer Visual Studio than 2022 still builds.
 
-**Mind the FFmpeg version.** `ffmpeg-next` 9.0 builds against FFmpeg 9.x
-(libavcodec 63) and anything older, so an Ubuntu runner on 6.1, this project's
-Windows prebuilt on 8.1 and a rolling distribution on 9.0 all work from one pin.
-Only a *newer* FFmpeg breaks it, because the crate's exhaustive matches do not
-know the enum variants a new major adds. Every build path checks the major
-before compiling anything and stops with a message instead of a screenful of C
-errors ten minutes in. To build against another tree, point `FFMPEG_DIR` at an
+**Mind the FFmpeg version.** A Linux build compiles against the FFmpeg the system
+has installed: `ffmpeg-sys-next` generates its bindings from those headers, and
+`ffmpeg-next`'s exhaustive matches must know every enum variant they contain.
+`ffmpeg-next` 9.1 builds against FFmpeg 6.1 (the Ubuntu runner) up to 9.1
+(libavcodec 63), and this project's Windows prebuilt on 8.1. FFmpeg 4.x does not
+build: it lacks the VAAPI pixel format the encoder uses. A *newer* FFmpeg can break
+the build until the two crates catch up, and not only a new major: FFmpeg 9.1 (a
+minor) added CUDA types and enum variants that `ffmpeg-sys-next` 9.0.1 and
+`ffmpeg-next` 9.0.0 did not know. The fix is to update both crates. Every build
+path checks the major before compiling anything and stops with a message instead
+of a screenful of C errors ten minutes in; a minor release passes that check. To build against another tree, point `FFMPEG_DIR` at an
 `n8.x`- or `n9.x-win64-gpl-shared` build: it wins over the pinned download for
 headers, import libraries and the DLLs bundled with the app. An FFmpeg from vcpkg,
 which older versions of `setup.ps1` installed, is no longer used.

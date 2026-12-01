@@ -81,6 +81,8 @@ mod restrict;
 mod routing;
 mod session;
 mod settings;
+#[cfg(test)]
+mod site_config_tests;
 mod state;
 mod tunnel;
 mod update;

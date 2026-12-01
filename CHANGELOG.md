@@ -2,7 +2,7 @@
 
 All notable changes to VoIPC are documented here.
 
-## [1.14.0] - release candidate
+## [1.14.0] - 2026-12-01
 
 Protocol 26: a 1.14 relay admits only 1.14 apps, so update the apps first. A 1.14 app still talks to older relays,
 down to 1.0. 1.12.1 and 1.13.0 (protocol 24) were never released: their changes come with 1.14.0, listed at the end of
@@ -70,7 +70,6 @@ No outside cryptographer has reviewed it.
   of its 50 findings, 29 were confirmed (7 high), and each is fixed below or decided by the owner. §7 gives its answers.
   Six deep dives by a stronger model followed (2026-11-27): a hostile relay, liveness, kept history, restarts, the
   browser share's uplink watch and the microphone. Each finding came with a failing test, and each is fixed below.
-  The owner's review comes last.
 - **What that review found, fixed in 1.14.** Each fix has tests of its own (GROUP-KEY.md §7 names them).
   - A member took a channel's keys from whichever keyholder the relay named, and a relay seating a member of its own
     could make others keep a key it chose. Members now take keys only from a keyholder of the signed set, and
@@ -274,6 +273,12 @@ No outside cryptographer has reviewed it.
   of edges on machines of their own. The
   Load tab lists the edges, what each carries against its limits, and its last report. Setup and numbers in
   OPERATING.md §10a and §10b.
+- **A setup page for the relay** ([voipc.l4f.cc/config.html](https://voipc.l4f.cc/config.html)). Six questions write
+  `server.toml`, `server_settings.json` and a `setup.sh` that installs the relay as a systemd service, in Docker or in
+  a folder, with its certificate (Let's Encrypt, self-signed or your own), channels from a preset and the firewall;
+  Advanced sets every key. No secret is made on the page: each is written as `<generate>`, which the relay refuses,
+  and `setup.sh` fills it with `openssl rand -hex 32` on the server. OPERATING.md §13 lists every key, made from the
+  same data, and a relay test holds the page's keys, defaults and limits to the code and starts every file it writes.
 
 ### Changed
 - **Pairing a new device from another of yours needs 1.14 on both and on the server.** The vault key now goes sealed to
@@ -339,6 +344,9 @@ No outside cryptographer has reviewed it.
   own uplink took the rest (Fixed, below).
 
 ### Fixed
+- **The sample `server.toml` in OPERATING.md did not start**: its `admin_token = "change-me"` is shorter than the
+  16 characters a relay takes. The line is now commented out, with how to make one. ACCOUNTS.md's `[accounts]` block
+  lacked `signups_per_hour` and `public_url`.
 - **A relay's shutdown or self-update cut off the group key's last writes** (rc.1): it closed the database 500 ms after
   telling the clients, whatever a channel's keys still had queued, so an exit or a keyholder's removal could be lost.
   It now gives them up to 3 s to write it and logs a channel that took longer (OPERATING.md §3).
@@ -526,6 +534,15 @@ No outside cryptographer has reviewed it.
   and that word could reach the writer between the post and its key. The writer then refused the key to readers it had
   already named, so they waited for the writer's next post. Now the writer still hands that key, for up to 60 s, to
   whoever it named, and later posts go on a new key. CI hit this in 1 to 5 runs in 100.
+- **`npm run build` and `npm run release` work again on a distribution that ships FFmpeg 9.1.** FFmpeg 9.1 added CUDA
+  types that `ffmpeg-sys-next` 9.0.1 could not generate bindings for, and enum variants `ffmpeg-next` 9.0.0 did not
+  know, so a Linux build stopped in the bindings step. Both crates are updated (9.1.1 and 9.1.0). The released builds
+  were not affected: CI builds on Ubuntu's FFmpeg 6.1 and the Windows installer's pinned 8.1.
+- **A hidden channel disappeared from its own creator's sidebar** the moment they hid it, unless they stood in it
+  (a text channel, or a voice channel they had left), and from whoever had joined a hidden text channel, by an invite
+  link say. Only someone holding `voipc:channels` and whoever stood in the voice channel kept it. Now its creator and
+  its members keep it too, in the app's sidebar and in the relay's channel layout; everyone else still does not see
+  it.
 
 ### Known
 - **A browser share over WebTransport on a path whose round trip swings by a few times its length** (40 ms, then 140 ms

@@ -1,0 +1,50 @@
+# server.toml for voice.example.org
+# Made at https://voipc.l4f.cc/config.html
+# Only what differs from the defaults is here; the page's reference
+# lists every key.
+# <generate> marks a secret. setup.sh replaces each with its own
+# `openssl rand -hex 32`; by hand, do the same. The relay refuses to
+# start while one is left.
+
+# Connections one address may hold at once. A browser holds two, an app
+# one.
+max_connections_per_ip = 256
+
+# The TLS certificate (PEM). Required in every file. The unit hands it
+# to the relay with LoadCredential.
+cert_path = "/etc/letsencrypt/live/voice.example.org/fullchain.pem"
+
+# The certificate's private key (PEM). Required in every file. The unit
+# hands it to the relay with LoadCredential.
+key_path = "/etc/letsencrypt/live/voice.example.org/privkey.pem"
+
+# Turns a session into an admin. Unset: a new random one is printed in
+# the log at every start.
+admin_token = "<generate>"
+
+# While General holds at most this many, an app's list hears each join
+# there by name; above it, counts and pages.
+live_lobby = 0
+
+[media]
+
+# Viewers of one screen share this relay serves itself; one more is told
+# it is full.
+share_viewers = 1000
+
+# Video this relay sends, all shares together, counted at each share's
+# resolution.
+video_egress_mbit = 8000
+
+# People in a voice room that names no limit of its own; 0 for none.
+voice_room = 0
+
+[pool]
+
+# The first this many viewers of each share stay on this relay.
+local_first = 1000
+
+# Media edges for big screen shares: name = secret, one pair per edge.
+[pool.edges]
+fra1 = "<generate>"
+ams-2 = "<generate>"

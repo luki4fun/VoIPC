@@ -11,6 +11,8 @@ use voipc_protocol::types::{
 /// and an older server refuses a newer config rather than half-applying it.
 /// 1.x only ever adds keys.
 #[derive(Debug, Deserialize)]
+// Serialize for the setup page's test only (site_config_tests.rs): the defaults it reads
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// Gone since 0.5.0 (the page moved to `tcp_port`); still accepted so an
@@ -127,6 +129,7 @@ pub struct ServerConfig {
 /// this relay one copy per edge instead of one per viewer. Off while `edges` is empty: the
 /// edges' path is then not served at all.
 #[derive(Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 pub struct PoolConfig {
     /// `name = "secret"`, the same pair as the edge's edge.toml. The name is what the
@@ -181,6 +184,7 @@ pub fn edge_name_ok(name: &str) -> bool {
 /// `[media]`: what screen shares may cost this relay. One HD viewer is about 7.5 Mbit/s
 /// out, so a 1 Gbit port carries about 130 of them, whichever shares they watch.
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 pub struct MediaConfig {
     /// Viewers of one share: one more is told it is full.
@@ -206,6 +210,7 @@ impl Default for MediaConfig {
 
 /// Whether guests may stay when the relay has accounts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default, clap::ValueEnum)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum AccountsMode {
     /// No accounts, no database: the relay as it always was.
@@ -219,6 +224,7 @@ pub enum AccountsMode {
 
 /// Who may make an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum RegistrationMode {
     /// Anyone, behind a proof of work their client solves.
@@ -233,6 +239,7 @@ pub enum RegistrationMode {
 /// `[accounts]`. Unknown keys are refused, so a typo fails the start instead
 /// of quietly keeping a default.
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 pub struct AccountsConfig {
     pub mode: AccountsMode,
@@ -317,6 +324,7 @@ impl Default for AccountsConfig {
 /// after it arrived; a member who has the file uploads it again when someone
 /// asks after that. Everything here is wiped when the relay starts.
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 pub struct FilesConfig {
     pub enabled: bool,
@@ -367,6 +375,7 @@ impl Default for FilesConfig {
 /// decodes them (emotes.rs). Members' apps fetch every one, so the total is
 /// what each member downloads once.
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 pub struct EmotesConfig {
     pub enabled: bool,
@@ -395,6 +404,7 @@ impl Default for EmotesConfig {
 /// `[update]`: the relay replaces its own binary with a newer signed release
 /// of the same major version, and restarts into it (update.rs).
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 pub struct UpdateConfig {
     pub enabled: bool,

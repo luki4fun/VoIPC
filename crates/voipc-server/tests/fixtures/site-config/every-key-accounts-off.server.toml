@@ -1,0 +1,193 @@
+# server.toml for voice.example.org
+# Made at https://voipc.l4f.cc/config.html
+# Every key: the ones left at their default are commented out.
+# <generate> marks a secret. setup.sh replaces each with its own
+# `openssl rand -hex 32`; by hand, do the same. The relay refuses to
+# start while one is left.
+
+# Address to listen on. "::" serves IPv6 and IPv4 from one listener;
+# "0.0.0.0" is IPv4 only.
+# host = "::"
+
+# TCP port: the browser page, file transfers and the TCP fallback.
+# tcp_port = 9987
+
+# UDP port of the QUIC endpoint every client connects to.
+# udp_port = 9987
+
+# Let clients that cannot reach UDP carry the whole call over tcp_port.
+# tcp_fallback = false
+
+# Connections one address may hold at once. A browser holds two, an app
+# one.
+# max_connections_per_ip = 32
+
+# The TLS certificate (PEM). Required in every file. In /srv/voipc,
+# which the container sees as /data.
+cert_path = "cert.pem"
+
+# The certificate's private key (PEM). Required in every file. In
+# /srv/voipc, which the container sees as /data.
+key_path = "key.pem"
+
+# Turns a session into an admin. Unset: a new random one is printed in
+# the log at every start.
+admin_token = "<generate>"
+
+# People connected at once.
+# max_users = 64
+
+# While General holds at most this many, an app's list hears each join
+# there by name; above it, counts and pages.
+# live_lobby = 2000
+
+# The group epoch key in every text channel and voice room. false keeps
+# 1.12's paths.
+# group_key = true
+
+[media]
+
+# Viewers of one screen share this relay serves itself; one more is told
+# it is full.
+# share_viewers = 100
+
+# Video this relay sends, all shares together, counted at each share's
+# resolution.
+# video_egress_mbit = 1000
+
+# People in a voice room that names no limit of its own; 0 for none.
+# voice_room = 250
+
+[accounts]
+
+# off: no database at all. optional: accounts beside guests. required:
+# everybody signs in.
+# mode = "off"
+
+# sqlite://<file> for a small server, postgres://user:password@host/db
+# for a big one.
+# database = "sqlite://voipc.db"
+
+# Who may make an account: anyone, with an admin's invite code, or only
+# with a code made for that one name.
+# registration = "invite"
+
+# Members may keep encrypted copies of their messages here.
+# cloud = true
+
+# How long a kept message stays at most.
+# retention_days = 365
+
+# How long a row of the moderation log, and the names in it, stays.
+# modlog_days = 180
+
+# Per account: the vault and kept messages together.
+# quota_mb = 50
+
+# Messages a channel keeps: a copy goes once this many newer ones have
+# stood three days.
+# kept_window = 10000
+
+# Accounts a channel keeps messages for; 0 for no limit.
+# kept_seats = 5000
+
+# The master key: seals two-factor secrets. Made on first start, mode
+# 0600.
+# key_file = "voipc-accounts.key"
+
+# This relay's web address, for sign-in with Discord, Google or
+# Facebook. Empty: no provider sign-in.
+# public_url = ""
+
+# Connections to the database at most: how fast a restart signs everyone
+# back in.
+# db_connections = 32
+
+# Sign-ins of new devices with a password, everyone together, per 15
+# minutes.
+# password_sign_ins_per_15min = 1000
+
+# New accounts an hour at most.
+# signups_per_hour = 60
+
+# How long an account a move from Discord made waits to be opened; 0:
+# for good.
+# unclaimed_days = 90
+
+# Age at which what came from Discord is deleted; 0: kept until someone
+# removes it.
+# archive_days = 0
+
+[files]
+
+# The encrypted file cache. false: no cache, and the apps hide the
+# attach button.
+# enabled = true
+
+# Largest file a member may post.
+# max_size_mb = 10
+
+# A file nobody fetched for this long is deleted.
+# cache_mins = 30
+
+# Every file goes this long after it arrived, however often it is
+# fetched.
+# max_age_hours = 24
+
+# All files together on disk; when full, the least recently used goes.
+# max_total_mb = 1024
+
+# Upload per connection and per address (an IPv6 /64), an hour.
+# upload_mb_per_hour = 200
+
+# Download per connection and per address, an hour.
+# download_mb_per_hour = 2000
+
+# Where the files are kept, relative to the working directory.
+# dir = "files"
+
+# A moving picture is drawn at most this many pixels a side.
+# animation_side = 1024
+
+# Memory a moving picture's frames may take in each app.
+# animation_mb = 128
+
+[emotes]
+
+# The server's emotes and stickers, added by admins in the app. false:
+# the apps show none.
+# enabled = true
+
+# Largest emote file an admin may add.
+# max_emote_kb = 256
+
+# Largest sticker file an admin may add.
+# max_sticker_kb = 512
+
+# All of them together, held in memory; every member downloads each
+# once.
+# max_total_mb = 32
+
+# Where they are kept, relative to the working directory.
+# dir = "emotes"
+
+[pool]
+
+# The first this many viewers of each share stay on this relay.
+# local_first = 8
+
+# Media edges for big screen shares: name = secret, one pair per edge.
+[pool.edges]
+# fra1 = "a secret of 32 characters or more, as in that edge's edge.toml"
+
+[update]
+
+# The relay keeps itself on the newest signed release of its major
+# version.
+# enabled = false
+
+# Wait this long after first seeing a release.
+# delay_minutes = 5
+
+# Also take release candidates, and their finals.
+# release_candidates = false

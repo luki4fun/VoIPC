@@ -1,0 +1,10 @@
+{
+  "server_name": null,
+  "server_description": null,
+  "max_channels": 50,
+  "max_channel_name_len": 32,
+  "empty_channel_timeout_secs": 300,
+  "proximity_enabled": true,
+  "new_member_wait_mins": 0,
+  "game_token": null
+}

@@ -1,0 +1,36 @@
+# server.toml for voice.example.org
+# Made at https://voipc.l4f.cc/config.html
+# Only what differs from the defaults is here; the page's reference
+# lists every key.
+# <generate> marks a secret. setup.sh replaces each with its own
+# `openssl rand -hex 32`; by hand, do the same. The relay refuses to
+# start while one is left.
+
+# The TLS certificate (PEM). Required in every file. The unit hands it
+# to the relay with LoadCredential.
+cert_path = "/etc/letsencrypt/live/voice.example.org/fullchain.pem"
+
+# The certificate's private key (PEM). Required in every file. The unit
+# hands it to the relay with LoadCredential.
+key_path = "/etc/letsencrypt/live/voice.example.org/privkey.pem"
+
+# Turns a session into an admin. Unset: a new random one is printed in
+# the log at every start.
+admin_token = "<generate>"
+
+# People connected at once.
+max_users = 20000
+
+# The group epoch key in every text channel and voice room. false keeps
+# 1.12's paths.
+group_key = false
+
+[accounts]
+
+# off: no database at all. optional: accounts beside guests. required:
+# everybody signs in.
+mode = "optional"
+
+# sqlite://<file> for a small server, postgres://user:password@host/db
+# for a big one.
+database = "postgres://voipc:pa\"ss\\word@db.example.org/voipc?sslmode=verify-full"

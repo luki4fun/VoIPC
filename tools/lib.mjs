@@ -155,6 +155,14 @@ const VERSION_SITES = [
     optional: true,
   },
   {
+    // The setup page: its version (data-version, which its setup scripts download)
+    // and the status bar. The same guards as the home page.
+    file: join(ROOT, 'website', 'config.html'),
+    re: /(?<![\d.])\d+\.\d+\.\d+(?:-rc\.\d+)?(?![\d.]*\d)/g,
+    make: (v) => v,
+    optional: true,
+  },
+  {
     // The FiveM example resource. A stale version here is cosmetic — FiveM
     // only prints it — but it was hand-maintained and had already drifted.
     file: join(ROOT, 'sdk', 'fivem-voipc', 'fxmanifest.lua'),
@@ -252,15 +260,19 @@ export function writeTempConfig(config) {
   return { file, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-// The newest FFmpeg the pinned ffmpeg-next knows: 9.0 (see Cargo.lock) tops out
-// at FFmpeg 9.x / libavcodec 63. Older trees are fine — the crate compiles its
-// newer APIs out, which is how one build serves this machine, an Ubuntu runner
-// on 6.1 and the Windows prebuilt on 8.1. A *newer* one is not: its enums grow
+// The newest FFmpeg the pinned ffmpeg-next knows: 9.1 (see Cargo.lock) tops out
+// at FFmpeg 9.x / libavcodec 63. Older trees down to 6.1 are fine — the crate
+// compiles its newer APIs out, which is how one build serves this machine, an
+// Ubuntu runner on 6.1 and the Windows prebuilt on 8.1 (4.x is not: the encoder
+// uses the VAAPI pixel format). A *newer* one is not either: its enums grow
 // variants the crate's exhaustive matches do not cover, and the error arrives
 // as a screenful of C minutes into a build, naming nothing that leads back to
 // here. That is not hypothetical — vcpkg tracks FFmpeg head, and Arch moved to
 // 9.0 in September 2026, which is what silently broke `npm run build` here and
-// the Windows CI job before that.
+// the Windows CI job before that. This check reads the major only, and a minor
+// can break the build too: FFmpeg 9.1 (Arch, 2026-11-30) added CUDA types and enum
+// variants that ffmpeg-sys-next 9.0.1 and ffmpeg-next 9.0.0 did not know. The
+// fix then is the same: update both crates.
 export const MAX_AVCODEC_MAJOR = '63';
 
 /** LIBAVCODEC_VERSION_MAJOR from an FFmpeg tree's headers, or null. */

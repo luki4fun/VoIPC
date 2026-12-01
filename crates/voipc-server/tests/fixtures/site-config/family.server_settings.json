@@ -1,0 +1,8 @@
+{
+  "server_name": "The Millers",
+  "server_description": "Sunday calls, and the \"grown-ups\" corner",
+  "max_channels": 10,
+  "max_channel_name_len": 64,
+  "empty_channel_timeout_secs": 0,
+  "proximity_enabled": false
+}

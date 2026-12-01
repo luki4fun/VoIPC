@@ -82,6 +82,11 @@ jobs:
       - name: Version fields agree with Cargo.toml
         run: node tools/voipc.mjs version --check
 
+      # The website's setup page: its reference and the fixtures site_config_tests.rs
+      # start-checks, in step with website/config/schema.json; every setup.sh parses
+      - name: Setup page in step with its schema
+        run: node tools/voipc.mjs site-config --check
+
       # Through tools/ci-run.sh so a failure repeats its tail as an annotation:
       # Actions logs need admin rights to read through the API, annotations do
       # not, so this is the only part of a red run anyone can actually see.

@@ -1,0 +1,64 @@
+# server.toml for voice.example.org
+# Made at https://voipc.l4f.cc/config.html
+# Only what differs from the defaults is here; the page's reference
+# lists every key.
+# <generate> marks a secret. setup.sh replaces each with its own
+# `openssl rand -hex 32`; by hand, do the same. The relay refuses to
+# start while one is left.
+
+# The TLS certificate (PEM). Required in every file. The unit hands it
+# to the relay with LoadCredential.
+cert_path = "/etc/letsencrypt/live/voice.example.org/fullchain.pem"
+
+# The certificate's private key (PEM). Required in every file. The unit
+# hands it to the relay with LoadCredential.
+key_path = "/etc/letsencrypt/live/voice.example.org/privkey.pem"
+
+# Turns a session into an admin. Unset: a new random one is printed in
+# the log at every start.
+admin_token = "<generate>"
+
+[files]
+
+# Largest file a member may post.
+max_size_mb = 65
+
+# A file nobody fetched for this long is deleted.
+cache_mins = 60
+
+# Every file goes this long after it arrived, however often it is
+# fetched.
+max_age_hours = 1
+
+# All files together on disk; when full, the least recently used goes.
+max_total_mb = 65
+
+# Upload per connection and per address (an IPv6 /64), an hour.
+upload_mb_per_hour = 65
+
+# Download per connection and per address, an hour.
+download_mb_per_hour = 65
+
+# Where the files are kept, relative to the working directory.
+dir = "data/files"
+
+# A moving picture is drawn at most this many pixels a side.
+animation_side = 2560
+
+# Memory a moving picture's frames may take in each app.
+animation_mb = 512
+
+[emotes]
+
+# Largest emote file an admin may add.
+max_emote_kb = 1024
+
+# Largest sticker file an admin may add.
+max_sticker_kb = 1024
+
+# All of them together, held in memory; every member downloads each
+# once.
+max_total_mb = 1024
+
+# Where they are kept, relative to the working directory.
+dir = "data/emotes"

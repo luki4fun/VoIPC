@@ -39,7 +39,7 @@ import { can } from "./powers.js";
 import { olderRelay } from "./relay.js";
 import { channelRosters, textSeats } from "./rosters.js";
 import { speakingUsers, users, visibleMembers } from "./users.js";
-import { listedHere, rosterOf, summonOffered } from "../roster-rules.js";
+import { listedHere, listsChannel, rosterOf, summonOffered } from "../roster-rules.js";
 import { goesByList } from "../follow-rules.js";
 import { livePath } from "../relay-rules.js";
 import type { ChannelInfo, ChatMessage, UserInfo } from "../types.js";
@@ -97,16 +97,11 @@ export const displayChannelCreatorId: Readable<number | null> = derived(
   ($channel) => $channel?.created_by ?? null,
 );
 
-/**
- * The channels a sidebar lists. A hidden one is not listed, unless you manage
- * channels (`voipc:channels`, an admin) or stand in it. Nor is the lobby, channel 0: it is where the server
- * keeps everyone who is in no voice channel, which is not a place anybody
- * goes. Its people are the member list's "Online" group.
- */
+/** The channels a sidebar lists: roster-rules.ts `listsChannel`. */
 export const visibleChannels: Readable<ChannelInfo[]> = derived(
-  [channels, can, currentChannelId],
-  ([$channels, $can, $current]) =>
-    $channels.filter((c) => c.channel_id !== 0 && (!c.hidden || $can("voipc:channels") || c.channel_id === $current)),
+  [channels, can, currentChannelId, userId, joinedTextChannelIds],
+  ([$channels, $can, $current, $me, $joined]) =>
+    $channels.filter((c) => listsChannel(c, $me, $can("voipc:channels"), $current, $joined)),
 );
 
 /** On screen is a text channel with no list of its own: anyone online may read it, so they

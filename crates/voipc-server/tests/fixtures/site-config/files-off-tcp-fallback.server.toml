@@ -1,0 +1,51 @@
+# server.toml for voice.example.org
+# Made at https://voipc.l4f.cc/config.html
+# Only what differs from the defaults is here; the page's reference
+# lists every key.
+# <generate> marks a secret. setup.sh replaces each with its own
+# `openssl rand -hex 32`; by hand, do the same. The relay refuses to
+# start while one is left.
+
+# Address to listen on. "::" serves IPv6 and IPv4 from one listener;
+# "0.0.0.0" is IPv4 only.
+host = "0.0.0.0"
+
+# TCP port: the browser page, file transfers and the TCP fallback.
+tcp_port = 443
+
+# UDP port of the QUIC endpoint every client connects to.
+udp_port = 443
+
+# Let clients that cannot reach UDP carry the whole call over tcp_port.
+tcp_fallback = true
+
+# Connections one address may hold at once. A browser holds two, an app
+# one.
+max_connections_per_ip = 2
+
+# The TLS certificate (PEM). Required in every file. The unit hands it
+# to the relay with LoadCredential.
+cert_path = "/etc/letsencrypt/live/voice.example.org/fullchain.pem"
+
+# The certificate's private key (PEM). Required in every file. The unit
+# hands it to the relay with LoadCredential.
+key_path = "/etc/letsencrypt/live/voice.example.org/privkey.pem"
+
+# Turns a session into an admin. Unset: a new random one is printed in
+# the log at every start.
+admin_token = "<generate>"
+
+# People connected at once.
+max_users = 1
+
+[files]
+
+# The encrypted file cache. false: no cache, and the apps hide the
+# attach button.
+enabled = false
+
+[emotes]
+
+# The server's emotes and stickers, added by admins in the app. false:
+# the apps show none.
+enabled = false

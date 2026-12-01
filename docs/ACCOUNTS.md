@@ -30,9 +30,12 @@ kept_seats = 5000                 # accounts a channel keeps messages for; 0: no
 key_file = "voipc-accounts.key"   # made on first start; VOIPC_ACCOUNTS_KEY overrides it
 db_connections = 32               # to the database at most; how fast a restart signs everyone back in
 password_sign_ins_per_15min = 1000  # new devices, everyone together; remembered ones are not counted
+signups_per_hour = 60             # new accounts an hour at most; raise it for a move
+public_url = ""                   # https://host:port, for sign-in with a provider (below); empty: none
 ```
 
-`--accounts optional` and `--database <url>` do the same on the command line.
+`--accounts optional` and `--database <url>` do the same on the command line. What each key takes:
+[OPERATING.md, Every key](OPERATING.md#every-key).
 
 - **`mode`**: `off` (the default) opens no database at all. `optional` lets guests
   in next to accounts: an account's name is reserved, so a guest cannot use it, and

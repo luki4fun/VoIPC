@@ -443,7 +443,7 @@ The simplest way is a host directory that user 65532 owns:
     install -d -o 65532 -g 65532 -m 0700 /srv/voipc
     install -o 65532 -g 65532 -m 0600 server.toml cert.pem key.pem /srv/voipc/
     docker run -d --name voipc -v /srv/voipc:/data \
-      -p 9987:9987/tcp -p 9987:9987/udp ghcr.io/luki4fun/voipc-server:1.14.0-rc.3
+      -p 9987:9987/tcp -p 9987:9987/udp ghcr.io/luki4fun/voipc-server:1.14.0
     docker exec voipc /voipc-server --config /data/server.toml admin grant <name> admin
 
 With a named volume instead, copy the files in with a throwaway container first, then run the
@@ -1017,7 +1017,9 @@ dir = "emotes"             # kept across restarts; never [files] dir, nor inside
 The server listens on port **9987** by default: UDP for the QUIC endpoint every client
 connects to, TCP for the browser page. Configure it with a TOML file, which it reads only when
 started with `-c` (`voipc-server -c server.toml`; the `admin` and `db` commands need the same
-`-c server.toml`, before the command, and a media edge reads a file of its own, `voipc-server -c edge.toml edge`, §10b):
+`-c server.toml`, before the command, and a media edge reads a file of its own, `voipc-server -c edge.toml edge`, §10b).
+The [setup page](https://voipc.l4f.cc/config.html) writes this file, `server_settings.json` and a setup script
+for a service, a container or a folder from a few answers; [Every key](#every-key) below lists what it knows.
 
 ```toml
 host = "::"               # Bind address — "::" serves IPv6 and IPv4 from one listener; "0.0.0.0" for IPv4 only
@@ -1032,7 +1034,8 @@ max_connections_per_ip = 32   # A browser client holds two of these, a native cl
                               # (each 32 more also lets that address handshake and connect that much faster)
 cert_path = "certs/server.crt"
 key_path = "certs/server.key"
-admin_token = "change-me"  # optional; unset = a random token is printed in the log at every start (with accounts, only while no account is admin)
+# admin_token = "…"        # unset = a random token is printed in the log at every start (with accounts, only while no account is admin);
+                           # to keep one, at least 16 characters: `openssl rand -hex 32`. A shorter one stops the start
 
 [media]                    # what screen shares and voice rooms may cost (1.14, §10b)
 share_viewers = 100        # viewers of one share on this relay (its edges carry more); one more is told it is full
@@ -1049,6 +1052,10 @@ max_age_hours = 24         # no blob stays longer; all of them go at every start
 
 [emotes]                   # the server's emotes and stickers, on by default (§12)
 max_total_mb = 32          # all of them, held in memory; each member downloads each once
+
+[accounts]                 # off by default: no database at all (§6, ACCOUNTS.md has every key)
+mode = "off"               # off | optional | required
+database = "sqlite://voipc.db"   # or postgres://user:pass@host/db
 
 [update]                   # the relay updating itself, off by default (§14)
 enabled = false
@@ -1096,6 +1103,84 @@ their own limit of 64 characters.
 `proximity_enabled: false` switches proximity chat off for the whole server: every channel is served as non-positional, requests to enable it are refused, and position beacons are not relayed.
 
 `game_token` (unset by default) is a bearer token a **game server** may present to `POST /game/v1/routes`, which narrows who hears whom inside a channel whose `routed` flag is on. Unset, that endpoint answers 404 and this server has no idea games exist. It is not the admin token and is deliberately much weaker: no session list, no names, no kick, no bans — only "these players may hear each other, for the next few seconds", as opaque ids it forgets.
+
+### Every key
+
+Every key of `server.toml` and `server_settings.json`, its default and what the relay takes. `server.toml`
+refuses a key it does not know, in every table, so a typo stops the start; `server_settings.json` warns of one.
+The [setup page](https://voipc.l4f.cc/config.html) shows the same list.
+
+<!-- config-reference:start -->
+**`server.toml`**
+
+| Key | Default | Takes | What it does |
+|---|---|---|---|
+| `host` | `"::"` |  | Address to listen on. "::" serves IPv6 and IPv4 from one listener; "0.0.0.0" is IPv4 only. A host with IPv6 switched off falls back to 0.0.0.0 by itself. Set a concrete address only on a host with several, where the clients' domain resolves to one of them. Do not pin an IPv4 address while the domain publishes an AAAA record: browsers then fail while the apps still work. [more](#13-configuration-files) |
+| `tcp_port` | `9987` | 1 to 65535 | TCP port: the browser page, file transfers and the TCP fallback. Keep it equal to udp_port, so one host:port reaches both: the apps fetch files and dial the fallback on the port they were given. [more](#5-network) |
+| `udp_port` | `9987` | 1 to 65535 | UDP port of the QUIC endpoint every client connects to. Voice, video and chat ride this port. The relay warns at start when it differs from tcp_port while files or the TCP fallback are on. [more](#5-network) |
+| `tcp_fallback` | `false` |  | Let clients that cannot reach UDP carry the whole call over tcp_port. For hosts whose UDP is blocked by a provider firewall or an anti-DDoS filter. Clients try QUIC first and fall back after two seconds. TCP waits for every lost packet, so on a lossy network voice lags more than over QUIC. `tools/udp-diag.sh` finds where UDP packets die. [more](#5-network) |
+| `max_connections_per_ip` | `32` | at least 2 | Connections one address may hold at once. A browser holds two, an app one. 32 is sixteen browser users behind one NAT. Mobile carriers put thousands behind one address: raise it on a big public relay. Each 32 more also lets that address connect that much faster. [more](#13-configuration-files) |
+| `web_port` (gone) | unset |  | Gone since 0.5: the page moved to tcp_port. Still accepted, and ignored, so an old file starts. Do not write it. [more](COMPATIBILITY.md) |
+| `cert_path` | required |  | The TLS certificate (PEM). Required in every file. Read once, at start: a renewed certificate takes a restart. A relative path is relative to the working directory. `--cert` overrides it, as the systemd unit does with LoadCredential. [more](#4-tls) |
+| `key_path` | required |  | The certificate's private key (PEM). Required in every file. Readable by the relay's user only. `--key` overrides it. [more](#4-tls) |
+| `admin_token` | unset | 16 characters or more | Turns a session into an admin. Unset: a new random one is printed in the log at every start. At least 16 characters, or the relay refuses to start (`openssl rand -hex 32` makes one). With accounts, it only makes the first admin account, then is refused. `--admin-token` and VOIPC_ADMIN_TOKEN win over it. [more](#13-configuration-files) |
+| `max_users` | `64` | at least 1 | People connected at once. With accounts in SQLite, the relay warns above 10,000: use Postgres for that many. §10a has what one relay carries. [more](#10a-how-big-one-relay-goes) |
+| `live_lobby` | `2000` |  | While General holds at most this many, an app's list hears each join there by name; above it, counts and pages. Each join told is a message to every watcher, so a big relay lists the lobby in pages instead. [more](#13-configuration-files) |
+| `[media] share_viewers` (1.14) | `100` |  | Viewers of one screen share this relay serves itself; one more is told it is full. With media edges, this is the relay's own part of a share, not the whole. [more](#10b-big-screen-shares) |
+| `[media] video_egress_mbit` (1.14) | `1000` |  | Video this relay sends, all shares together, counted at each share's resolution. 7.5 Mbit/s a viewer at 1080p, 4 at 720p, 2 below, one copy per edge fed. Give it what the port carries with room for voice: about 8000 on a 10 Gbit port. [more](#10b-big-screen-shares) |
+| `[media] voice_room` (1.14) | `250` |  | People in a voice room that names no limit of its own; 0 for none. Each joiner trades keys with every member and every voice packet goes to each: 250 is a 15 s join. Routed rooms keep no such cap. [more](#13-configuration-files) |
+| `[accounts] mode` | `"off"` | off, optional, required | off: no database at all. optional: accounts beside guests. required: everybody signs in. With accounts the relay keeps a database: names, sign-ins, who wrote where and when, and ciphertext it cannot open. `--accounts` overrides it. [more](ACCOUNTS.md#turning-accounts-on) |
+| `[accounts] database` | `"sqlite://voipc.db"` |  | sqlite://<file> for a small server, postgres://user:password@host/db for a big one. Give a SQLite file a full path, or start the relay in its directory: from another working directory a relative one opens a new, empty database. Use sslmode=verify-full when Postgres is on another host. `--database` overrides it. [more](ACCOUNTS.md#turning-accounts-on) |
+| `[accounts] registration` | `"invite"` | open, invite, closed; with accounts on | Who may make an account: anyone, with an admin's invite code, or only with a code made for that one name. `voipc-server admin invite` prints a code, `--for <name>` one for a closed server. [more](ACCOUNTS.md#the-first-admin) |
+| `[accounts] cloud` | `true` |  | Members may keep encrypted copies of their messages here. A move from Discord needs it on. [more](ACCOUNTS.md) |
+| `[accounts] retention_days` | `365` | at least 1; with accounts on | How long a kept message stays at most. Sooner by its own destruction timer. [more](ACCOUNTS.md#turning-accounts-on) |
+| `[accounts] modlog_days` | `180` | at least 1; with accounts on | How long a row of the moderation log, and the names in it, stays. By time alone, whatever happened to the accounts it names. [more](#6-accounts) |
+| `[accounts] quota_mb` | `50` | at least 1; with accounts on | Per account: the vault and kept messages together. [more](ACCOUNTS.md#turning-accounts-on) |
+| `[accounts] kept_window` | `10000` | at least 1; with accounts on | Messages a channel keeps: a copy goes once this many newer ones have stood three days. A flood cleaned up in time takes nothing. Direct conversations have no such limit. Lower it on a big server: keys grow with it, and lowering it later only takes more. [more](ACCOUNTS.md#turning-accounts-on) |
+| `[accounts] kept_seats` | `5000` |  | Accounts a channel keeps messages for; 0 for no limit. Half of them take a seat by following; the rest by asking, or by a first post there. [more](ACCOUNTS.md#turning-accounts-on) |
+| `[accounts] key_file` | `"voipc-accounts.key"` |  | The master key: seals two-factor secrets. Made on first start, mode 0600. Back it up with the database: without it nobody's two-factor codes work. A database refuses another key, and an existing database without its key file stops the start. VOIPC_ACCOUNTS_KEY wins over it. [more](#6-accounts) |
+| `[accounts] public_url` | `""` | https://host[:port], no path; with accounts on | This relay's web address, for sign-in with Discord, Google or Facebook. Empty: no provider sign-in. Like https://voice.example.org:9987, with no path or trailing slash, and a certificate browsers accept. Each provider also needs VOIPC_OAUTH_<PROVIDER>_ID and _SECRET in the environment; the redirect address is https://<host:port>/account/oauth/<provider>/cb. [more](ACCOUNTS.md#signing-in-with-discord-google-or-facebook) |
+| `[accounts] db_connections` | `32` |  | Connections to the database at most: how fast a restart signs everyone back in. Postgres' own max_connections (100 by default) has to hold it, with everything else on that database. 0 reads as 1. [more](#6-accounts) |
+| `[accounts] password_sign_ins_per_15min` | `1000` | at least 1; with accounts on | Sign-ins of new devices with a password, everyone together, per 15 minutes. A remembered device signs with its key and is not counted. It holds off guessing spread over many addresses; per address it stays 30. Raise it for a move or a big first evening. [more](#6-accounts) |
+| `[accounts] signups_per_hour` | `60` | at least 1; with accounts on | New accounts an hour at most. Raise it for a move if newcomers are expected. An account the move made is not counted. [more](#6-accounts) |
+| `[accounts] unclaimed_days` | `90` |  | How long an account a move from Discord made waits to be opened; 0: for good. Counted from the first import. When it goes, its name is free again. [more](MOVING.md) |
+| `[accounts] archive_days` | `0` |  | Age at which what came from Discord is deleted; 0: kept until someone removes it. By when it was written. Deleting cannot be undone, so tell your members first. [more](#6-accounts) |
+| `[files] enabled` | `true` |  | The encrypted file cache. false: no cache, and the apps hide the attach button. Files are sealed by the sender's app; the relay holds ciphertext it has no key for, and wipes it at every start. [more](#11-the-file-cache) |
+| `[files] max_size_mb` | `10` | 1 to 65; while [files] is on | Largest file a member may post. The file, deflated where that helps, plus 32 bytes and 16 per 64 KiB. Files go up to 64 MiB, so 65 carries every one. [more](#11-the-file-cache) |
+| `[files] cache_mins` | `30` | at least 1; while [files] is on | A file nobody fetched for this long is deleted. A member who still has the file uploads it again when someone asks after that. [more](#11-the-file-cache) |
+| `[files] max_age_hours` | `24` | at least 1; while [files] is on | Every file goes this long after it arrived, however often it is fetched. Must be at least cache_mins: a file would go before it could be fetched again. [more](#11-the-file-cache) |
+| `[files] max_total_mb` | `1024` | at least max_size_mb; while [files] is on | All files together on disk; when full, the least recently used goes. At least max_size_mb. Uploads in progress count. [more](#11-the-file-cache) |
+| `[files] upload_mb_per_hour` | `200` | at least max_size_mb; while [files] is on | Upload per connection and per address (an IPv6 /64), an hour. At least max_size_mb. [more](#11-the-file-cache) |
+| `[files] download_mb_per_hour` | `2000` | at least max_size_mb; while [files] is on | Download per connection and per address, an hour. At least max_size_mb. [more](#11-the-file-cache) |
+| `[files] dir` | `"files"` | not empty; while [files] is on | Where the files are kept, relative to the working directory. Made with mode 0700. Only file blobs are wiped from it at start, never anything else there; give it a directory of its own anyway. [more](#11-the-file-cache) |
+| `[files] animation_side` | `1024` | 256 to 2560; while [files] is on | A moving picture is drawn at most this many pixels a side. GIF, APNG and animated WebP. A still picture is always drawn up to 2560. [more](#11-the-file-cache) |
+| `[files] animation_mb` | `128` | 16 to 512; while [files] is on | Memory a moving picture's frames may take in each app. A larger one keeps every other frame: choppier, never refused. [more](#11-the-file-cache) |
+| `[emotes] enabled` | `true` |  | The server's emotes and stickers, added by admins in the app. false: the apps show none. Kept as the files came, across restarts, and never decoded by the relay. [more](#12-emotes-and-stickers) |
+| `[emotes] max_emote_kb` | `256` | 1 to 1024; while [emotes] is on | Largest emote file an admin may add. [more](#12-emotes-and-stickers) |
+| `[emotes] max_sticker_kb` | `512` | 1 to 1024; while [emotes] is on | Largest sticker file an admin may add. [more](#12-emotes-and-stickers) |
+| `[emotes] max_total_mb` | `32` | 1 to 1024; while [emotes] is on | All of them together, held in memory; every member downloads each once. [more](#12-emotes-and-stickers) |
+| `[emotes] dir` | `"emotes"` | not empty; while [emotes] is on | Where they are kept, relative to the working directory. Never [files] dir, nor inside or around it: that one is wiped at every start. [more](#12-emotes-and-stickers) |
+| `[pool] local_first` (1.14) | `8` | at most media share_viewers; while edges are set | The first this many viewers of each share stay on this relay. At most [media] share_viewers. Read only while edges are set. [more](#10b-big-screen-shares) |
+| `[pool] edges` (1.14) | none | names 1 to 32 of a-z, 0-9, -; secrets 32+ characters | Media edges for big screen shares: name = secret, one pair per edge. A name is 1 to 32 of a-z, 0-9 and -; a secret at least 32 characters, each edge its own, the same pair as in that edge's edge.toml. Keep this file 0600. [more](#10b-big-screen-shares) |
+| `[update] enabled` | `false` |  | The relay keeps itself on the newest signed release of its major version. Needs the linux-x86_64 binary, kept where the relay's user can replace it, and outbound HTTPS to github.com. Refused in the container. A new major version is never taken on its own. [more](#14-self-update) |
+| `[update] delay_minutes` | `5` |  | Wait this long after first seeing a release. [more](#14-self-update) |
+| `[update] release_candidates` | `false` |  | Also take release candidates, and their finals. [more](#14-self-update) |
+| `group_key` (1.14) | `true` |  | The group epoch key in every text channel and voice room. false keeps 1.12's paths. Read at start. Off, the relay refuses the key's messages and serves the history it kept read-only. Leave it on unless GROUP-KEY.md says otherwise for your case. [more](GROUP-KEY.md) |
+
+**`server_settings.json`**
+
+| Key | Default | Takes | What it does |
+|---|---|---|---|
+| `server_name` | unset |  | What the server calls itself, shown above its address. Read on a relay without accounts; with accounts an admin sets it in the app, which goes first. Over 32 characters, or shaped like an address, the apps show none. [more](#13-configuration-files) |
+| `server_description` | unset |  | One line about the server, shown with its name. Like server_name, read on a relay without accounts. [more](#13-configuration-files) |
+| `max_channels` | `50` |  | Temporary channels members may make. Channels from channels.json and the admin panel do not count. The family and community presets lower it to 10. [more](#13-configuration-files) |
+| `max_channel_name_len` | `32` | 1 to 64 | Longest name of a temporary channel, in characters. Channels from channels.json, the admin panel and a move go by their own limit of 64. [more](#13-configuration-files) |
+| `empty_channel_timeout_secs` | `300` |  | Seconds an empty temporary channel stays before it goes. Channels from channels.json stay for good. [more](#13-configuration-files) |
+| `proximity_enabled` | `true` |  | false switches proximity chat off for the whole server. Every channel is then served as non-positional, requests to turn it on are refused, and position beacons are not relayed. [more](#13-configuration-files) |
+| `new_member_wait_mins` | `0` | 0 to 10080 | Minutes a new member waits before speaking, posting or writing directly, against raids. 0: no wait. At most 10080, a week; read at start. An account counts from when it was made, a guest from when that address first came. Admins and anyone in a group other than the built-in user do not wait. [more](#13-configuration-files) |
+| `game_token` | unset | 16 characters or more | Lets a game server narrow who hears whom in routed channels. Unset: that endpoint answers 404. At least 16 characters. Much weaker than the admin token: no session list, no names, no kick, no bans. It goes into the game server's VoIPC settings, never in front of players. The roleplay preset needs one. [more](SDK.md) |
+
+<!-- config-reference:end -->
 
 **Persistent channels** (optional): drop a `channels.json` in the directory the server runs from (or pass `--channels <path>`) to pre-create long-lived rooms that survive restarts. See [channels.example.json](../channels.example.json) — plaintext `password` fields are hashed to SHA-256 on first load and the file is rewritten atomically. A holder of `voipc:channels` standing in such a room can change its password, and can invite someone past it. Per channel:
 

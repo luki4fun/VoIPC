@@ -25946,6 +25946,63 @@ mod layout_limits {
         assert!(shows(bea).await, "and whoever stands in it");
     }
 
+    /// 2026-12-01 (ivy): whoever hid their own channel lost it, and so did a member of a
+    /// hidden text channel, who is in it without standing in it. The app's sidebar
+    /// (roster-rules.ts `listsChannel`) lists it for both; so does this.
+    #[tokio::test]
+    async fn a_category_of_hidden_channels_shows_for_its_creator_and_who_joined_it() {
+        let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+        let (_kim, ki) = register(&state, "kim").await;
+        let sid = sid_of(&state, ki.id);
+        grant(&state, sid, &["voipc:channels"]);
+        let cat = crate::layout::category_save(&state, sid, None, "Side")
+            .await
+            .unwrap();
+        let id = crate::layout::channel_save(
+            &state,
+            sid,
+            None,
+            "nook",
+            "",
+            true,
+            false,
+            Some(cat),
+            None,
+        )
+        .await
+        .unwrap();
+        let (_bea, bi) = register(&state, "bea").await;
+        let bea = sid_of(&state, bi.id);
+        let her = state.sessions.get(&bea).unwrap().user_id;
+        let shows = || {
+            let state = state.clone();
+            async move {
+                let (categories, _) = layout_of(&state, bea).await;
+                categories.iter().any(|c| c.id == cat)
+            }
+        };
+        let set = |creator: Option<UserId>, member: bool| {
+            let state = state.clone();
+            async move {
+                let mut channels = state.channels.write().await;
+                let nook = channels.get_mut(&id).unwrap();
+                nook.info.hidden = true;
+                nook.info.created_by = creator;
+                if member {
+                    nook.members.insert(her);
+                } else {
+                    nook.members.remove(&her);
+                }
+            }
+        };
+        set(None, false).await;
+        assert!(!shows().await, "the control: hidden, and nothing of hers");
+        set(Some(her), false).await;
+        assert!(shows().await, "its creator, who could hide it");
+        set(None, true).await;
+        assert!(shows().await, "and who joined it, a text channel");
+    }
+
     #[tokio::test]
     async fn a_category_of_hidden_channels_does_not_exist_for_a_manager_outside_the_gate() {
         let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;

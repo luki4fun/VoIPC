@@ -6,9 +6,9 @@ apps' state machines, kept history and voice are in the code (`voipc-crypto` `gr
 `gk.rs`). Where this text and the code disagree, the code is right and this text is a bug.
 **No outside cryptographer has reviewed this design or its code** (owner, 2026-11-17: no external
 review). Instead the built version got an adversarial review of our own (RV, 2026-11-21), which
-worked through section 7's questions against the code; the owner's review comes once everything is
-done. Section 7 gives its answers, what it found, and the 1.14 fix or the owner's decision for each
-finding. The release notes say plainly that no outside cryptographer reviewed it.
+worked through section 7's questions against the code, and six deep dives by a stronger model followed
+(2026-11-27). Section 7 gives its answers, what they found, and the 1.14 fix or the owner's decision for
+each finding. The release notes say plainly that no outside cryptographer reviewed it.
 
 It was first planned for 1.16 / protocol 27, after the media edge pool (1.15 / protocol 26). Neither
 1.14 nor 1.15 shipped on its own, so the group key went into protocol 26 beside the edges, and the
@@ -3429,7 +3429,7 @@ and about 0.6 MB of headers at one per exit batch). That is about 90 MB over the
   the 20 lows no verifier ran checked in their fix area first. §7 has its answers and, for each
   finding, the fix with its tests, the owner's decision, or that it stays open.
   Then six deep dives by a stronger model (2026-11-27, §7), each finding fixed with a failing test
-  first. Then the owner's review.
+  first.
 
 ## 11. Encodings
 

@@ -233,12 +233,23 @@ pub async fn for_session(state: &ServerState, session_id: SessionId) -> ServerMe
         .collect();
     seen.sort_by_key(|(position, p)| (*position, p.channel_id));
     let manages = state.can(session_id, Powers::CHANNELS);
-    // What this person's sidebar lists (`visibleChannels`): a hidden channel only for
-    // whoever manages channels or stands in it. A category of hidden ones showed everyone
-    // else its name over nothing (W3-20)
-    let here = state.sessions.get(&session_id).map(|s| s.channel_id);
+    // What this person's sidebar lists (roster-rules.ts `listsChannel`): a hidden channel
+    // only for whoever may manage it (`voipc:channels`, or its creator, who could hide it)
+    // or is in it (stands in it, or joined it: a text channel's members). A category of
+    // hidden ones showed everyone else its name over nothing (W3-20)
+    let (here, me) = state
+        .sessions
+        .get(&session_id)
+        .map(|s| (s.channel_id, s.user_id))
+        .unzip();
     let listed = |id: ChannelId| {
-        manages || here == Some(id) || channels.get(&id).is_some_and(|c| !c.info.hidden)
+        manages
+            || here == Some(id)
+            || channels.get(&id).is_some_and(|c| {
+                !c.info.hidden
+                    || me.is_some_and(|u| c.members.contains(&u))
+                    || state.may_manage(session_id, c.info.created_by)
+            })
     };
     ServerMessage::ChannelLayout {
         categories: layout
