@@ -40,7 +40,7 @@ struct Dib {
 
 impl Dib {
     unsafe fn new(w: i32, h: i32, like: HDC) -> Option<Dib> {
-        let dc = CreateCompatibleDC(like);
+        let dc = CreateCompatibleDC(Some(like));
         if dc.is_invalid() {
             return None;
         }
@@ -57,16 +57,16 @@ impl Dib {
             ..Default::default()
         };
         let mut bits: *mut c_void = std::ptr::null_mut();
-        let Ok(bmp) = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        let Ok(bmp) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
             let _ = DeleteDC(dc);
             return None;
         };
         if bits.is_null() {
-            let _ = DeleteObject(bmp);
+            let _ = DeleteObject(bmp.into());
             let _ = DeleteDC(dc);
             return None;
         }
-        let old = SelectObject(dc, bmp);
+        let old = SelectObject(dc, bmp.into());
         Some(Dib {
             dc,
             bmp,
@@ -92,7 +92,7 @@ impl Drop for Dib {
     fn drop(&mut self) {
         unsafe {
             SelectObject(self.dc, self.old);
-            let _ = DeleteObject(self.bmp);
+            let _ = DeleteObject(self.bmp.into());
             let _ = DeleteDC(self.dc);
         }
     }
@@ -113,18 +113,28 @@ unsafe fn display_still(hmon: HMONITOR) -> Option<(Vec<u8>, u32, u32)> {
         return None;
     }
     let (pw, ph) = preview_size(mw as u32, mh as u32);
-    let screen = GetDC(HWND::default());
+    let screen = GetDC(None);
     let dib = Dib::new(pw as i32, ph as i32, screen);
     let out = dib.and_then(|dib| {
         SetStretchBltMode(dib.dc, HALFTONE);
         let _ = SetBrushOrgEx(dib.dc, 0, 0, None);
         StretchBlt(
-            dib.dc, 0, 0, pw as i32, ph as i32, screen, r.left, r.top, mw, mh, SRCCOPY,
+            dib.dc,
+            0,
+            0,
+            pw as i32,
+            ph as i32,
+            Some(screen),
+            r.left,
+            r.top,
+            mw,
+            mh,
+            SRCCOPY,
         )
         .as_bool()
         .then(|| (dib.pixels().to_vec(), pw, ph))
     });
-    ReleaseDC(HWND::default(), screen);
+    ReleaseDC(None, screen);
     out
 }
 
@@ -148,9 +158,9 @@ unsafe fn window_still(hwnd: HWND) -> Option<(Vec<u8>, u32, u32)> {
         &mut fr as *mut RECT as *mut c_void,
         std::mem::size_of::<RECT>() as u32,
     );
-    let screen = GetDC(HWND::default());
+    let screen = GetDC(None);
     let dib = Dib::new(ww, wh, screen);
-    ReleaseDC(HWND::default(), screen);
+    ReleaseDC(None, screen);
     let dib = dib?;
     if !PrintWindow(hwnd, dib.dc, PW_RENDERFULLCONTENT).as_bool() {
         return None;
@@ -199,7 +209,7 @@ unsafe fn window_icon(hwnd: HWND) -> Option<String> {
         return None;
     }
     let icon = HICON(handle as *mut c_void);
-    let screen = GetDC(HWND::default());
+    let screen = GetDC(None);
     let on = |fill: u8| -> Option<Vec<u8>> {
         let mut dib = Dib::new(ICON_SIDE, ICON_SIDE, screen)?;
         dib.pixels_mut().fill(fill);
@@ -207,7 +217,7 @@ unsafe fn window_icon(hwnd: HWND) -> Option<String> {
         Some(dib.pixels().to_vec())
     };
     let (black, white) = (on(0), on(255));
-    ReleaseDC(HWND::default(), screen);
+    ReleaseDC(None, screen);
     let (black, white) = (black?, white?);
     let mut rgba = Vec::with_capacity(black.len());
     for (b, w) in black.chunks_exact(4).zip(white.chunks_exact(4)) {

@@ -640,7 +640,8 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
 
   const send = (data: Uint8Array) => {
     try {
-      ws.send(data);
+      // Frames are never over a SharedArrayBuffer; TypeScript 6 types send() for ArrayBuffer views only
+      ws.send(data as Uint8Array<ArrayBuffer>);
     } catch (e) {
       finish(`Write error: ${message(e)}`);
     }

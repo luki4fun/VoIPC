@@ -15,7 +15,7 @@ members = [
 exclude = ["crates/voipc-web", "crates/voipc-opus-wasm", "crates/voipc-media-wasm", "fuzz"]
 
 [workspace.package]
-version = "1.14.0"
+version = "1.14.1-rc.1"
 edition = "2021"
 license = "MIT"
 # The toolchain CI tests with (rust-toolchain.toml)
@@ -34,7 +34,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 
-cpal = "0.15"
+cpal = "0.18"
 audiopus = "0.3.0-rc.0"
 
 tracing = "0.1"

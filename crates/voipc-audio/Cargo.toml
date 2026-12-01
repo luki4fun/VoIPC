@@ -14,13 +14,13 @@ serde = { workspace = true }
 speexdsp-resampler = "0.1"
 tracing = { workspace = true }
 tokio = { workspace = true }
-ringbuf = "0.5"
+ringbuf = "0.6"
 nnnoiseless = { version = "0.5", default-features = false }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 cpal = { workspace = true }
 # Echo cancellation (AEC3 + AGC2); Android uses the platform's
-sonora = "=0.2.0"
+sonora = "=0.3.0"
 
 [target.'cfg(target_os = "android")'.dependencies]
 oboe = { version = "0.6", features = ["java-interface"] }

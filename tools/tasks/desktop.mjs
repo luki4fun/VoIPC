@@ -5,49 +5,11 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  CLIENT, ROOT, MAX_AVCODEC_MAJOR, IS_WINDOWS, avcodecMajor, capture, checkFfmpegAbi, checkTrayLib, fail,
+  CLIENT, ROOT, IS_WINDOWS, capture, checkFfmpegAbi, checkTrayLib, fail,
   head, info, npmInstall, ok, run, syncVersion, writeTempConfig,
 } from '../lib.mjs';
 import { writeNotices } from './notices.mjs';
-import { downloadFfmpeg } from './windows-cross.mjs';
-
-/**
- * Refuse to start a Linux build against an FFmpeg the bindings cannot use.
- *
- * Only a *newer* FFmpeg breaks: ffmpeg-next compiles its optional features out
- * against an older one (Ubuntu 24.04 ships libavcodec 60 and CI builds there
- * happily), while a newer one adds enum variants its exhaustive matches do not
- * cover. The Windows paths have always checked this against a pinned tree;
- * Linux did not, because for a long time no distribution shipped anything
- * newer. Rolling ones now do, and the failure is fourteen screens of
- * `non-exhaustive patterns` inside generated bindings, minutes in, with nothing
- * in it naming FFmpeg. One line now, before anything is compiled.
- */
-function checkLinuxFfmpegAbi() {
-  // Whatever the build will actually compile against: an explicit tree, or
-  // whatever pkg-config resolves.
-  const major = process.env.FFMPEG_DIR
-    ? avcodecMajor(process.env.FFMPEG_DIR)
-    : (capture('pkg-config', ['--modversion', 'libavcodec']) || '').split('.')[0];
-  if (!major) return; // nothing to judge; the build's own probe will complain
-  if (Number(major) <= Number(MAX_AVCODEC_MAJOR)) {
-    ok(`FFmpeg libavcodec ${major} — ffmpeg-next builds against this major`);
-    return;
-  }
-  fail(`FFmpeg is libavcodec ${major}; ffmpeg-next supports up to ${MAX_AVCODEC_MAJOR}.`,
-    'The Rust bindings will not compile against it: a newer FFmpeg adds enum\n'
-    + '     variants the crate does not know.\n'
-    + '     Either bump ffmpeg-next (crates/voipc-video/Cargo.toml) to a release that\n'
-    + '     knows this FFmpeg, or keep an older tree beside the system one and point\n'
-    + '     FFMPEG_DIR at its prefix. On Arch an older package is often still cached:\n'
-    + '       mkdir -p ~/.local/share/voipc/ffmpeg && tar -C ~/.local/share/voipc/ffmpeg \\\n'
-    + '         --zstd -xf /var/cache/pacman/pkg/ffmpeg-*.pkg.tar.zst usr/include usr/lib\n'
-    + '       FFMPEG_DIR=~/.local/share/voipc/ffmpeg/usr npm run build\n'
-    + '     If a build already ran against the newer one, its generated bindings stay\n'
-    + '     in the target directory and get reused even once FFMPEG_DIR is set.\n'
-    + '     `cargo clean -p ffmpeg-sys-next` does not reach them; delete them:\n'
-    + '       rm -rf target/release/build/ffmpeg-sys-next-* target/release/build/ffmpeg-next-*');
-}
+import { FFMPEG_HINT, LINUX_LIB_DIR, fetchFfmpeg, linkLinuxLibs } from './ffmpeg.mjs';
 
 /** Newest entry of a directory, by name. */
 function newestDir(dir) {
@@ -74,9 +36,9 @@ function windowsMsvcEnv() {
   // FFmpeg head past what ffmpeg-next supports. An explicit FFMPEG_DIR wins,
   // and its ABI is checked before anything is compiled against it rather than
   // ten minutes later inside the bindings.
-  const ffmpegRoot = process.env.FFMPEG_DIR || downloadFfmpeg();
+  const ffmpegRoot = process.env.FFMPEG_DIR || fetchFfmpeg('win64');
   checkFfmpegAbi(ffmpegRoot,
-    'Point FFMPEG_DIR at an FFmpeg 8.x tree — an "n8.x-win64-gpl-shared" build from\n'
+    'Point FFMPEG_DIR at an FFmpeg 8.x or 9.x tree — an "n9.x-win64-gpl-shared" build from\n'
     + '     https://github.com/BtbN/FFmpeg-Builds/releases has the headers and .lib files.');
   env.FFMPEG_DIR = ffmpegRoot;
   // Only point bindgen at a libclang that is actually there. Setting this to a
@@ -177,13 +139,16 @@ function stageWindowsDlls(ffmpegBin) {
 
   if (!existsSync(ffmpegBin)) {
     fail(`FFmpeg binaries not found at ${ffmpegBin}`,
-      'Set FFMPEG_DIR to a prebuilt FFmpeg 8.x tree, or unset it to use the pinned download.');
+      'Set FFMPEG_DIR to a prebuilt FFmpeg 8.x or 9.x tree, or unset it to use the pinned download.');
   }
 
-  // FFmpeg, and x264/x265 and the Intel oneVPL dispatcher where a build ships
-  // them as DLLs. NVENC and AMF need none; they load from the GPU driver.
-  const patterns = [/^av.*\.dll$/i, /^sw.*\.dll$/i, /^(lib)?x26[45].*\.dll$/i,
-    /^postproc.*\.dll$/i, /^(lib)?vpl.*\.dll$/i];
+  // The FFmpeg libraries the exe loads (voipc-video links codecs and scaling;
+  // the Windows linker keeps libavformat's import, which Linux's --as-needed
+  // drops), and x264/x265 and the Intel oneVPL dispatcher where a build
+  // ships them as DLLs. NVENC and AMF need none; they load from the GPU driver.
+  // The cross build's auditImports() fails if the exe imports one not here.
+  const patterns = [/^(avcodec|avformat|avutil|swscale|swresample)-\d+\.dll$/i,
+    /^(lib)?x26[45].*\.dll$/i, /^(lib)?vpl.*\.dll$/i];
   let staged = 0;
   for (const name of readdirSync(ffmpegBin)) {
     if (patterns.some((re) => re.test(name))) {
@@ -228,22 +193,39 @@ export default function desktop(task, args) {
       if (!userPickedBundles) config.bundle.targets = ['nsis'];
     }
   } else {
-    checkLinuxFfmpegAbi();
+    // The pinned FFmpeg of ffmpeg.mjs, never the distribution's: a
+    // distribution update used to break this build. FFMPEG_DIR names another.
+    const ffmpegRoot = process.env.FFMPEG_DIR || fetchFfmpeg('linux64');
+    checkFfmpegAbi(ffmpegRoot, FFMPEG_HINT);
+    env.FFMPEG_DIR = ffmpegRoot;
+    // The binary looks for it in $ORIGIN/../lib/voipc (client/src-tauri/build.rs):
+    // this link when it runs from target/, /usr/lib/voipc in the .deb. Tauri's
+    // dev run, bundle-libs and linuxdeploy find it through LD_LIBRARY_PATH.
+    linkLinuxLibs(ffmpegRoot);
+    const ffmpegLib = join(ffmpegRoot, 'lib');
+    env.LD_LIBRARY_PATH = [ffmpegLib, process.env.LD_LIBRARY_PATH].filter(Boolean).join(':');
     // bindgen's bundled clang cannot find the GCC system headers on its own.
     const gccInclude = capture('gcc', ['-print-file-name=include']);
     if (gccInclude) env.BINDGEN_EXTRA_CLANG_ARGS = `-I${gccInclude}`;
 
     if (!isDev) {
       checkTrayLib();
+      // bundle-libs fills it with the FFmpeg libraries the binary loads; Tauri
+      // wants the mapped directory to exist either way.
+      mkdirSync(join(CLIENT, 'src-tauri', 'deb-libs'), { recursive: true });
 
       // bundle-libs stages the app's shared libraries into appimage-libs/;
       // this mapping is what copies them into the AppImage. It used to be set
       // through TAURI_CONFIG, which the v2 CLI ignores, so the staged
-      // libraries were silently dropped.
+      // libraries were silently dropped. The .deb carries FFmpeg the same way,
+      // in the directory the binary's rpath names.
       config = {
         bundle: {
           active: true,
-          linux: { appimage: { files: { '/usr/lib': 'appimage-libs/' } } },
+          linux: {
+            appimage: { files: { '/usr/lib': 'appimage-libs/' } },
+            deb: { files: { [`/usr/${LINUX_LIB_DIR}`]: 'deb-libs/' } },
+          },
         },
       };
       // rpm is not built: it needs rpmbuild and nothing in the project ships one.

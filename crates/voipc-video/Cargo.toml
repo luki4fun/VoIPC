@@ -13,4 +13,7 @@ tracing = { workspace = true }
 voipc-protocol = { path = "../voipc-protocol" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-ffmpeg-next = "9.1"
+# Codecs and scaling: no filters or device inputs are linked or loaded, so the
+# packages leave out libavfilter and libavdevice. ffmpeg-next's codec module
+# does not compile without its `format` feature, so libavformat stays linked.
+ffmpeg-next = { version = "9.1", default-features = false, features = ["format", "codec", "software-scaling"] }

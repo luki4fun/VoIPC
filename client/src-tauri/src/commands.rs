@@ -4409,10 +4409,12 @@ fn play_audio_file(path: std::path::PathBuf) {
         let slot = Slot;
         std::thread::spawn(move || {
             let _slot = slot;
-            let Ok((_stream, handle)) = rodio::OutputStream::try_default() else {
+            let Ok(mut device_sink) = rodio::DeviceSinkBuilder::open_default_sink() else {
                 tracing::warn!("Failed to open audio output for notification sound");
                 return;
             };
+            // It prints a warning when dropped, which here is after every sound
+            device_sink.log_on_drop(false);
             let Ok(file) = std::fs::File::open(&path) else {
                 tracing::warn!("Failed to open sound file: {}", path.display());
                 return;
@@ -4421,12 +4423,9 @@ fn play_audio_file(path: std::path::PathBuf) {
                 tracing::warn!("Failed to decode sound file: {}", path.display());
                 return;
             };
-            let Ok(sink) = rodio::Sink::try_new(&handle) else {
-                tracing::warn!("Failed to create audio sink for notification");
-                return;
-            };
-            sink.append(source);
-            sink.sleep_until_end();
+            let player = rodio::Player::connect_new(device_sink.mixer());
+            player.append(source);
+            player.sleep_until_end();
         });
     }
     #[cfg(target_os = "android")]
