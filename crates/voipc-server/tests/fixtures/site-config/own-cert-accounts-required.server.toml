@@ -1,0 +1,75 @@
+# server.toml for voice.example.org
+# Made at https://voipc.l4f.cc/config.html
+# Only what differs from the defaults is here; the page's reference
+# lists every key.
+# <generate> marks a secret. setup.sh replaces each with its own
+# `openssl rand -hex 32`; by hand, do the same. The relay refuses to
+# start while one is left.
+
+# The TLS certificate (PEM). Required in every file. The unit hands it
+# to the relay with LoadCredential.
+cert_path = "/etc/ssl/voipc/fullchain.pem"
+
+# The certificate's private key (PEM). Required in every file. The unit
+# hands it to the relay with LoadCredential.
+key_path = "/etc/ssl/voipc/privkey.pem"
+
+# Turns a session into an admin. Unset: a new random one is printed in
+# the log at every start.
+admin_token = "<generate>"
+
+[accounts]
+
+# off: no database at all. optional: accounts beside guests. required:
+# everybody signs in.
+mode = "required"
+
+# Who may make an account: anyone, with an admin's invite code, or only
+# with a code made for that one name.
+registration = "open"
+
+# Members may keep encrypted copies of their messages here.
+cloud = false
+
+# How long a kept message stays at most.
+retention_days = 1
+
+# How long a row of the moderation log, and the names in it, stays.
+modlog_days = 1
+
+# Per account: the vault and kept messages together.
+quota_mb = 1
+
+# Messages a channel keeps: a copy goes once this many newer ones have
+# stood three days.
+kept_window = 1
+
+# Accounts a channel keeps messages for; 0 for no limit.
+kept_seats = 0
+
+# The master key: seals two-factor secrets. Made on first start, mode
+# 0600.
+key_file = "/var/lib/voipc/voipc-accounts.key"
+
+# This relay's web address, for sign-in with Discord, Google or
+# Facebook. Empty: no provider sign-in.
+public_url = "https://voice.example.org:9987"
+
+# Connections to the database at most: how fast a restart signs everyone
+# back in.
+db_connections = 64
+
+# Sign-ins of new devices with a password, everyone together, per 15
+# minutes.
+password_sign_ins_per_15min = 1
+
+# New accounts an hour at most.
+signups_per_hour = 1
+
+# How long an account a move from Discord made waits to be opened; 0:
+# for good.
+unclaimed_days = 0
+
+# Age at which what came from Discord is deleted; 0: kept until someone
+# removes it.
+archive_days = 3650

@@ -434,3 +434,186 @@ fn a_1_11_account_reads_its_paged_pins_prefs_and_blocks() {
     let blocks: Vec<(String, String)> = serde_json::from_value(k["blocks"].clone()).unwrap();
     assert_eq!(sync.blocks(), blocks);
 }
+
+// ── 1.14.0: the group key's vault items ──
+
+fn kat_1_14() -> serde_json::Value {
+    let path = format!(
+        "{}/tests/fixtures/1.14.0/kat.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("fixture json")
+}
+
+/// The floor 1.14's writer kept for `c:hall`, and its names floor: fixed values.
+fn floor_1_14() -> (
+    voipc_crypto::group_key::Floor,
+    voipc_crypto::group_key::NamesFloor,
+) {
+    use voipc_crypto::group_key::{Floor, NamesFloor};
+    let floor = Floor {
+        gen: [0x31; 16],
+        gen_time: 1_764_000_000,
+        epoch: 7,
+        join: 2,
+        d: [0x32; 32],
+        d_e: [0x33; 32],
+        kh: [0x34; 32],
+        time: 1_764_000_100,
+        gated: true,
+        gens: vec![([0x30; 16], 1_763_000_000), ([0x31; 16], 1_764_000_000)],
+    };
+    let names = NamesFloor {
+        gen: [0x31; 16],
+        epoch: 7,
+        join: 2,
+        names_hash: [0x35; 32],
+        time: 1_764_000_100,
+    };
+    (floor, names)
+}
+
+/// The vault 1.14 leaves (`fixtures/1.14.0/kat.json`) opened, and the account as it signs in.
+fn signed_1_14(k: &serde_json::Value) -> voipc_crypto::account::SignedIn {
+    let relay = arr::<16>(s(k, "relay_id"));
+    let name = s(k, "name");
+    let blobs = blobs_1_11(k);
+    let vault = Vault::open_with_password(
+        relay,
+        name,
+        &blobs,
+        &derive(s(k, "password"), &relay, name).vault_key,
+    )
+    .expect("password opens");
+    let identity =
+        IdentityKeyPair::try_from(&vault.open_item(&blobs, ITEM_IDENTITY).unwrap().payload[..])
+            .unwrap();
+    voipc_crypto::account::SignedIn {
+        relay_id: relay,
+        name: name.into(),
+        vault,
+        identity,
+        recovery: None,
+        binding: None,
+        keyed: false,
+        login_key: None,
+        blobs,
+    }
+}
+
+/// The group key's items in 1.14's vault open at the layout, format and generation 1.14 wrote:
+/// `item.seat_kem` (the seat keys, Kyber1024 + X25519, their counter and date), `item.kept`
+/// (the account's kept keys, Kyber1024 + X25519), `item.gk_floors` (the index) and its pages
+/// `gkf.0` (floors) and `gkc.0` (counters and pin times). Pin times live in the counter pages:
+/// the group key keeps no pins of its own, `item.pins` holds them.
+#[test]
+fn a_1_14_group_key_vault_items_open_at_their_layout() {
+    use voipc_crypto::group_key::{SeatKeys, ITEM_SEAT_KEM};
+    use voipc_crypto::log::KeptKeys;
+    use voipc_crypto::sync::{GkIndex, ITEM_GK_FLOORS, ITEM_KEPT};
+    let k = kat_1_14();
+    let signed = signed_1_14(&k);
+    let blobs = &signed.blobs;
+    let vault = &signed.vault;
+    let seat = vault
+        .open_item(blobs, ITEM_SEAT_KEM)
+        .expect("item.seat_kem");
+    let keys = SeatKeys::from_bytes(&seat.payload).expect("the seat keys read");
+    let public = keys.pair.public();
+    assert_eq!(hex(&public.kem_bytes()), s(&k["seat"], "kem"));
+    assert_eq!(hex(&public.dh_bytes()), s(&k["seat"], "dh"));
+    assert_eq!(Some(keys.n as u64), k["seat"]["n"].as_u64());
+    assert_eq!(Some(keys.made), k["seat"]["made"].as_u64());
+    assert!(keys.old.is_none());
+    let kept = vault.open_item(blobs, ITEM_KEPT).expect("item.kept");
+    let kept = KeptKeys::from_bytes(&kept.payload).expect("the kept keys read");
+    assert_eq!(hex(&kept.kem_public()), s(&k, "kept_kem"));
+    let index = vault
+        .open_item(blobs, ITEM_GK_FLOORS)
+        .expect("item.gk_floors");
+    let index = GkIndex::from_bytes(&index.payload).expect("the index reads");
+    assert_eq!(serde_json::to_value(&index).unwrap(), k["index"]);
+    for b in blobs {
+        if b.k.starts_with("slot.") {
+            continue;
+        }
+        assert_eq!(b.v[0], 2, "{}: the item layout", b.k);
+        let item = vault.open_item(blobs, &b.k).expect(&b.k);
+        if let Some(gen) = k["vault_gens"][&b.k].as_u64() {
+            assert_eq!(item.gen, gen, "{}", b.k);
+        }
+    }
+    for page in ["gkf.0", "gkc.0"] {
+        assert!(blobs.iter().any(|b| b.k == page), "{page}");
+    }
+}
+
+/// Signed in again with the group key on: the pages come in with no problem, the floor of
+/// `c:hall` is the one kept, the counter seen for the peer and its rotation's date are the
+/// ones kept, and the peer's pin stood from its pin time on.
+#[test]
+fn a_1_14_account_reads_its_floors_counters_and_pin_times() {
+    use voipc_crypto::group_key::{PinThen, Seen};
+    use voipc_crypto::group_state::{GkPins, VaultFloor};
+    use voipc_crypto::sync::{AccountSync, Event, LogMemory};
+    use voipc_protocol::messages::{AccountReply, AccountRequest, ClientMessage};
+    let k = kat_1_14();
+    let signed = signed_1_14(&k);
+    let blobs = signed.blobs.clone();
+    let mut memory = LogMemory::default();
+    for (item, gen) in k["vault_gens"].as_object().unwrap() {
+        memory
+            .vault_gens
+            .insert(item.clone(), gen.as_u64().unwrap());
+    }
+    let (mut sync, _) = AccountSync::start(&signed, arr::<16>(s(&k, "me")), memory, false);
+    sync.set_protocol(voipc_protocol::codec::PROTOCOL_VERSION);
+    let mut problems = vec![];
+    let mut out = sync.pins_first();
+    out.extend(sync.gk_on(true));
+    while let Some(m) = out.pop() {
+        let ClientMessage::Account(AccountRequest::VaultPage { k: page }) = m else {
+            continue;
+        };
+        let blob = blobs.iter().find(|b| b.k == page).cloned();
+        let (more, events) = sync
+            .on_reply(&AccountReply::VaultPageFound { k: page, blob })
+            .unwrap();
+        out.extend(more);
+        problems.extend(events.into_iter().filter_map(|e| match e {
+            Event::VaultProblem { item, problem } => Some((item, problem)),
+            _ => None,
+        }));
+    }
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(GkPins::ready(&sync), "the pages are in");
+    let (floor, names) = floor_1_14();
+    match sync.gk_floor("c:hall") {
+        VaultFloor::Some(f, n) => {
+            assert_eq!(*f, floor);
+            assert_eq!(n, Some(names));
+        }
+        other => panic!("{other:?}"),
+    }
+    let peer = arr::<16>(s(&k["peer"], "account"));
+    let c = &k["counter"];
+    assert_eq!(
+        GkPins::seen(&sync, &peer),
+        Some(Seen {
+            n: c["n"].as_u64().unwrap() as u32,
+            made: c["made"].as_u64().unwrap(),
+        })
+    );
+    // Timed when it was met: unknown for a header before, the pin for one after
+    let raw = arr::<32>(s(&k["peer"], "raw"));
+    let slack = voipc_crypto::group_key::CLOCK_SLACK;
+    let (after, by) = (
+        k["peer"]["pinned_after"].as_u64().unwrap(),
+        k["peer"]["pinned_by"].as_u64().unwrap(),
+    );
+    assert_eq!(GkPins::pin_then(&sync, &peer, after), PinThen::Unknown);
+    assert_eq!(
+        GkPins::pin_then(&sync, &peer, by + slack + 1),
+        PinThen::Pin(raw)
+    );
+}

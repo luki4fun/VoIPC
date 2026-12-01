@@ -1,0 +1,31 @@
+# server.toml for voice.example.org
+# Made at https://voipc.l4f.cc/config.html
+# Only what differs from the defaults is here; the page's reference
+# lists every key.
+# <generate> marks a secret. setup.sh replaces each with its own
+# `openssl rand -hex 32`; by hand, do the same. The relay refuses to
+# start while one is left.
+
+# The TLS certificate (PEM). Required in every file. The unit hands it
+# to the relay with LoadCredential.
+cert_path = "/etc/letsencrypt/live/voice.example.org/fullchain.pem"
+
+# The certificate's private key (PEM). Required in every file. The unit
+# hands it to the relay with LoadCredential.
+key_path = "/etc/letsencrypt/live/voice.example.org/privkey.pem"
+
+# Turns a session into an admin. Unset: a new random one is printed in
+# the log at every start.
+admin_token = "<generate>"
+
+[update]
+
+# The relay keeps itself on the newest signed release of its major
+# version.
+enabled = true
+
+# Wait this long after first seeing a release.
+delay_minutes = 60
+
+# Also take release candidates, and their finals.
+release_candidates = true

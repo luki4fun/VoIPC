@@ -8,7 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { rosterForRow, rosterOf, summonOffered, takesSwitch, trustRosterCount, worthAsking } from "./roster-rules.ts";
+import { listsChannel, rosterForRow, rosterOf, summonOffered, takesSwitch, trustRosterCount, worthAsking } from "./roster-rules.ts";
 import type { ChannelInfo, UserInfo } from "./types.ts";
 
 function channel(over: Partial<ChannelInfo> = {}): ChannelInfo {
@@ -44,6 +44,12 @@ function user(id: number, name: string): UserInfo {
     shares_history: false,
   };
 }
+
+test("the lobby is never asked whole where it comes in pages (protocol 25)", () => {
+  assert.equal(worthAsking(channel({ channel_id: 0 }), 5, false, new Set(), true, true), false);
+  assert.equal(worthAsking(channel({ channel_id: 0 }), 5, true, new Set(), true, true), false, "not for an admin either");
+  assert.equal(worthAsking(channel({ channel_id: 0 }), 5, false, new Set(), true, false), true, "an older relay's is");
+});
 
 test("an ordinary channel is worth asking about", () => {
   assert.equal(worthAsking(channel(), 0, false), true);
@@ -161,4 +167,64 @@ test("a pseudonym's row never takes the sharing switch, but its owner's and an a
   assert.equal(takesSwitch(anonymous, 7, 1, true), true, "an admin's view");
   assert.equal(takesSwitch({ anonymous: false }, 7, 1, false), true, "the control: a row under the name");
   assert.equal(takesSwitch(undefined, 7, 1, false), true, "a channel not listed here");
+});
+
+// Dive 6 F11: the mute mark on the user's own row was whatever the relay said (`UserList`,
+// `UserMuted`), so a relay could show "muted" on the user's own name while the microphone was
+// open. The own row takes this device's flags; everybody else's stay the relay's word.
+test("the user's own row shows this device's mute and deafen, never the relay's", async () => {
+  const { shownMarks } = await import("./roster-rules.ts");
+  const row = (user_id: number, is_muted: boolean, is_deafened: boolean) => ({ user_id, is_muted, is_deafened });
+  // The relay says the user is muted and deafened; on this device they are neither
+  assert.deepEqual(shownMarks(row(4, true, true), 4, false, false), { muted: false, deafened: false });
+  assert.deepEqual(shownMarks(row(4, false, false), 4, true, false), { muted: true, deafened: false });
+  // Somebody else's is the relay's
+  assert.deepEqual(shownMarks(row(5, true, false), 4, false, true), { muted: true, deafened: false });
+  // Not signed in (0): a row of nobody (0, a count in a hidden room) is not ours
+  assert.deepEqual(shownMarks(row(0, true, false), 0, false, false), { muted: true, deafened: false });
+  // The lists draw it: each of them, for the own row
+  const { readFileSync } = await import("node:fs");
+  for (const [file, name] of [
+    ["./components/modern/MemberList.svelte", "user"],
+    ["./components/modern/ChannelSidebar.svelte", "member"],
+    ["./components/stage/SpeakerTile.svelte", "user"],
+  ]) {
+    const source = readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.match(source, new RegExp(`shownMarks\\(${name}, \\$userId, \\$isMuted, \\$isDeafened\\)`), file);
+    assert.doesNotMatch(source, new RegExp(`${name}\\.is_(muted|deafened)\\b`), `${file} draws the relay's word`);
+  }
+});
+
+// A hidden channel is listed for whoever may manage it or is in it (the relay's
+// `layout::for_session` holds the same rule). Found 2026-12-01 on ivy: a guest who made
+// a text channel and hid it lost it from their own sidebar at once.
+test("a hidden channel stays listed for its creator, a manager and whoever is in it", () => {
+  const none = new Set<number>();
+  const hiddenText = channel({ channel_id: 7, hidden: true, text: true, created_by: 42 });
+  const hiddenVoice = channel({ channel_id: 8, hidden: true, created_by: 42 });
+  // its creator: they could hide it, so they still see it, text or voice, in it or not
+  assert.equal(listsChannel(hiddenText, 42, false, null, none), true);
+  assert.equal(listsChannel(hiddenVoice, 42, false, 3, none), true);
+  // someone else: not in it, no power over channels
+  assert.equal(listsChannel(hiddenText, 5, false, null, none), false);
+  assert.equal(listsChannel(hiddenVoice, 5, false, 3, none), false);
+  // `voipc:channels` (an admin) sees every hidden channel
+  assert.equal(listsChannel(hiddenText, 5, true, null, none), true);
+  // in it: the voice channel one stands in, a text channel one joined (by invite, say)
+  assert.equal(listsChannel(hiddenVoice, 5, false, 8, none), true);
+  assert.equal(listsChannel(hiddenText, 5, false, null, new Set([7])), true);
+  // joining a text channel is not standing in a voice one, nor the other way round
+  assert.equal(listsChannel(hiddenVoice, 5, false, null, new Set([8])), false);
+  // a channel nobody made (from the relay's config) is no one's to keep by creation;
+  // before the hello, `me` is 0
+  assert.equal(listsChannel(channel({ channel_id: 9, hidden: true, created_by: null }), 0, false, null, none), false);
+  // not hidden: everyone; the lobby, channel 0: no one
+  assert.equal(listsChannel(channel({ channel_id: 10 }), 5, false, null, none), true);
+  assert.equal(listsChannel(channel({ channel_id: 0 }), 5, true, 0, none), false);
+});
+
+test("the sidebars list channels by listsChannel", async () => {
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync(new URL("./stores/roster.ts", import.meta.url), "utf8");
+  assert.match(source, /listsChannel\(c, \$me, \$can\("voipc:channels"\), \$current, \$joined\)/);
 });

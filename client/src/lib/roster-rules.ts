@@ -11,6 +11,27 @@ import { moderation } from "./relay-rules.ts";
 import type { ChannelInfo, UserInfo } from "./types.ts";
 
 /**
+ * Whether a sidebar lists `channel`. Never the lobby, channel 0: it is where the server
+ * keeps everyone who is in no voice channel, not a place anybody goes (its people are the
+ * member list's "Online" group). A hidden channel only for whoever may manage it, which is
+ * `voipc:channels` or its creator (the relay's `may_manage`: they could hide it, so hiding
+ * it must not lose it for them), or is in it: the voice channel they stand in, a text
+ * channel they joined. The relay's `layout::for_session` lists categories by the same rule.
+ */
+export function listsChannel(
+  channel: Pick<ChannelInfo, "channel_id" | "hidden" | "created_by" | "text">,
+  me: number,
+  managesChannels: boolean,
+  current: number | null,
+  joinedText: ReadonlySet<number>,
+): boolean {
+  if (channel.channel_id === 0) return false;
+  if (!channel.hidden || managesChannels) return true;
+  if (me !== 0 && channel.created_by === me) return true;
+  return channel.text ? joinedText.has(channel.channel_id) : channel.channel_id === current;
+}
+
+/**
  * Would the server answer us about this channel?
  *
  * Mirrors `is_channel_public_or_member` in crates/voipc-server/src/state.rs: a
@@ -28,8 +49,11 @@ export function worthAsking(
   admin: boolean,
   joinedTextChannelIds: ReadonlySet<number> = new Set(),
   live = false,
+  lazy = false,
 ): boolean {
   if (channel.channel_id === currentChannelId) return false;
+  // The lobby comes a page at a time since 25 (stores/lobby.ts): asked whole it is nobody
+  if (lazy && channel.channel_id === 0) return false;
   // On the live path nothing asks about a text channel by itself: an ask says which one a
   // person looks at. An open one's list is who is online, and the sweep keeps the others.
   if (live && channel.text) return false;
@@ -204,4 +228,20 @@ export function takesSwitch(channel: Pick<ChannelInfo, "anonymous"> | undefined,
 
 export function summonOffered(room: ChannelInfo | undefined, holds: boolean, protocol: number | null): boolean {
   return holds && moderation(protocol) && !!room && room.channel_id !== 0 && !room.anonymous;
+}
+
+/**
+ * The mute and deafen marks a row is drawn with. The user's own row shows this device's own
+ * flags, which only the user changes, never the relay's word (`UserList`, `UserMuted`): a
+ * relay could otherwise mark the user muted in every list while their microphone is open
+ * (dive 6 F11). Everybody else's are what the relay said. `me` 0 is not signed in.
+ */
+export function shownMarks(
+  row: Pick<UserInfo, "user_id" | "is_muted" | "is_deafened">,
+  me: number,
+  muted: boolean,
+  deafened: boolean,
+): { muted: boolean; deafened: boolean } {
+  if (me !== 0 && row.user_id === me) return { muted, deafened };
+  return { muted: row.is_muted, deafened: row.is_deafened };
 }

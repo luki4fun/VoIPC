@@ -221,13 +221,17 @@ Make sure `cmake`, `nasm`, `protoc`, and LLVM are on your `PATH`. Or just run `.
 The CMake generator is detected through vswhere rather than hardcoded, so a
 machine on a newer Visual Studio than 2022 still builds.
 
-**Mind the FFmpeg version.** `ffmpeg-next` 9.0 builds against FFmpeg 9.x
-(libavcodec 63) and anything older, so an Ubuntu runner on 6.1, this project's
-Windows prebuilt on 8.1 and a rolling distribution on 9.0 all work from one pin.
-Only a *newer* FFmpeg breaks it, because the crate's exhaustive matches do not
-know the enum variants a new major adds. Every build path checks the major
-before compiling anything and stops with a message instead of a screenful of C
-errors ten minutes in. To build against another tree, point `FFMPEG_DIR` at an
+**Mind the FFmpeg version.** A Linux build compiles against the FFmpeg the system
+has installed: `ffmpeg-sys-next` generates its bindings from those headers, and
+`ffmpeg-next`'s exhaustive matches must know every enum variant they contain.
+`ffmpeg-next` 9.1 builds against FFmpeg 6.1 (the Ubuntu runner) up to 9.1
+(libavcodec 63), and this project's Windows prebuilt on 8.1. FFmpeg 4.x does not
+build: it lacks the VAAPI pixel format the encoder uses. A *newer* FFmpeg can break
+the build until the two crates catch up, and not only a new major: FFmpeg 9.1 (a
+minor) added CUDA types and enum variants that `ffmpeg-sys-next` 9.0.1 and
+`ffmpeg-next` 9.0.0 did not know. The fix is to update both crates. Every build
+path checks the major before compiling anything and stops with a message instead
+of a screenful of C errors ten minutes in; a minor release passes that check. To build against another tree, point `FFMPEG_DIR` at an
 `n8.x`- or `n9.x-win64-gpl-shared` build: it wins over the pinned download for
 headers, import libraries and the DLLs bundled with the app. An FFmpeg from vcpkg,
 which older versions of `setup.ps1` installed, is no longer used.
@@ -355,8 +359,9 @@ container image and updates the release-candidate updater feed.
 1. Set `version` in `[workspace.package]` of the root `Cargo.toml`.
 2. `npm run version:sync` copies it to every other version site (`npm run version:check`
    confirms).
-3. `cargo update --workspace` in `.`, `crates/voipc-web` and `fuzz`: only our own crates'
-   lock lines change. A stale root or voipc-web lock fails the tag run in its first minute; a
+3. `cargo update --workspace` in `.`, `crates/voipc-web`, `crates/voipc-media-wasm` and `fuzz`:
+   only our own crates' lock lines change. The tag run fetches `crates/voipc-media-wasm` with
+   `--locked` too. A stale root or voipc-web lock fails the tag run in its first minute; a
    stale `fuzz/Cargo.lock` fails only the nightly fuzz job, after the merge.
 4. The `## [x.y.z]` section of `CHANGELOG.md`. One section serves every release candidate of
    that version, because their notes fall back to it.
@@ -544,7 +549,8 @@ cd .. && cargo build -p voipc-server --release
 
 The web end-to-end test starts a server on test ports with a throwaway certificate, runs two headless
 browsers with a fake microphone through the in-page self-test, and checks that they see each
-other, exchange the media key over Signal, hear each other's voice, read each other's channel
+other, get the voice room's media key (from the room's epoch key under the group key, over Signal with
+`GK=0`), hear each other's voice, read each other's channel
 messages and DMs, and that one watches the other's screen share (an animated canvas stands in
 for the display, so no real capture is needed). Set `CHROME=/path/to/chrome` if Chromium is not
 on `PATH`.
@@ -554,6 +560,7 @@ npm run test:web                                  # Chromium on both sides
 BROWSER=firefox ./test-web.sh                     # Firefox on both sides
 BROWSER_ALICE=chromium BROWSER_BOB=firefox ./test-web.sh   # Chromium shares H.264, Firefox watches
 BROWSER_ALICE=firefox BROWSER_BOB=chromium ./test-web.sh   # Firefox shares VP9, Chromium watches
+GK=0 ./test-web.sh                                # the same with the group key off (the live path)
 ```
 
 The Firefox lane needs `certutil` (Arch: `nss`, Debian/Ubuntu: `libnss3-tools`) to trust the

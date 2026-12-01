@@ -1,0 +1,92 @@
+{
+  "alice": "c73af4d183b1114b093763a3864e537e",
+  "alice_identity": "0599d65306af81fe61cb3b465a2f4aa8033c9f0375f38b3d4ac2814c0a9a6d8f6b",
+  "bob": "40ced2858516c57ecfb867a2eafcf6fc",
+  "bob_identity": "0599116122be8be5d6265707c6201d91542884917ea3702702327fc0818b1c5f47",
+  "bob_self_rows": [
+    {
+      "gen": "33370db74c1a8a54a358b84c3e3f7d9d",
+      "group": "c:k2hall",
+      "kind": 0,
+      "sealed": "bdefc4f9212a02a3f77f0bbaf483b423c54b853533c2a72144be6fc8e8ca48e316b65e80fce4db3e19a7ebca73fe3e60231767f7a3f203a139c596a5",
+      "seed": 1,
+      "sk": "8ee646839075b6f2",
+      "sx": "9356210b59deb5c4"
+    }
+  ],
+  "chain_keys": [
+    {
+      "chain": 1048576,
+      "epoch": 2,
+      "gen": "33370db74c1a8a54a358b84c3e3f7d9d",
+      "group": "c:k2hall",
+      "index": 0,
+      "owner": "c73af4d183b1114b093763a3864e537e",
+      "sealed": "9d691ddef582c64ecc3b579a720f4cecee46f91f1e25205468e4467ccb2e471d7e0474db5714ef3a2a0daa55194723a167fdb2a795ab1d16d25fd69a"
+    },
+    {
+      "chain": 1048576,
+      "epoch": 3,
+      "gen": "33370db74c1a8a54a358b84c3e3f7d9d",
+      "group": "c:k2hall",
+      "index": 0,
+      "owner": "40ced2858516c57ecfb867a2eafcf6fc",
+      "sealed": "c5f86ab4aa0251f4469a3e9cafe06b4015003f078f457263397ef8caaecb5d6f5bf77feb122143ccc424e3c23b5af20c4e11c9488fd61fde9197351f"
+    }
+  ],
+  "conv": "c:k2hall",
+  "crowd": [
+    "f809f1b3bf18f46ca427184babcd0160",
+    "fd6f7b90c523c4b98314e3901b6597c5",
+    "cc902dd5f2e7e5ac5c31699170e08185"
+  ],
+  "entries": [
+    {
+      "ct": "b926d5cfb2152caaaacac974f1422ab01355fae85cce2541855ece76fa9b3eea4f08a7e1b1d7e82aa92e8fb2f8802f8dd840f0617387c7b5b0456c7770f822d2db364d0c3d4b4db559ba526a1521431d75cb5c14b8ae8cace82045b4f782d84648aa35d426e463a93edd96e86b433e54d514f30db5ce693b7daff3829ecdae52e686d886226810aa7945cd7111ac89",
+      "epoch": 2097152,
+      "sender": "c73af4d183b1114b093763a3864e537e",
+      "seq": 1
+    },
+    {
+      "ct": "af4e5be7f6086590abad98749af90cecf64b52363344d9ad9ccd4421e0085439e59283b94958363bcf656a9636f7513621bcf22ee1cd044a9144cfbddfa8c7faefefee6939ea9e4dda3a67c43cf708153353b5a9731c0ee78f0bfe5b4ded8dbb8ecbbbde4217c6d0bc35a9a0cf5dbb6f5a166f761118b81b9a17259cf0951c0a3d909d5dbd76fcfee4750bd20bf5ae3e4211b48ce568",
+      "epoch": 2097152,
+      "sender": "40ced2858516c57ecfb867a2eafcf6fc",
+      "seq": 2
+    }
+  ],
+  "epoch": 3,
+  "gen": "33370db74c1a8a54a358b84c3e3f7d9d",
+  "gk_incarnation": "d9aa6288bb2eaea652b0c0bb2a236e0d",
+  "late": "83495d10b3e6a8c2099f7747f55b7873",
+  "made_by": "voipc 1.14.0 (v1.14.0-rc.2 8bac2ab with the final fixes), crates/voipc-server/src/gk_e2e_k2.rs write_1_14_fixture",
+  "named": "9e78a29841bc4825febdf5dbdb90e7f7",
+  "password": "correct horse battery",
+  "relay_id": "f4a2836fb86326666d6ca82bc3812e06",
+  "tables": {
+    "voipc_gk_chains": 2,
+    "voipc_gk_eager": 1,
+    "voipc_gk_exit_asks": 1,
+    "voipc_gk_exits": 1,
+    "voipc_gk_gens": 1,
+    "voipc_gk_groups": 1,
+    "voipc_gk_headers": 6,
+    "voipc_gk_holders": 1,
+    "voipc_gk_keyring": 6,
+    "voipc_gk_krk": 1,
+    "voipc_gk_lists": 5,
+    "voipc_gk_names": 2,
+    "voipc_gk_pending": 1,
+    "voipc_gk_rows": 9,
+    "voipc_gk_seals": 10,
+    "voipc_gk_seatkeys": 8,
+    "voipc_gk_seats": 6,
+    "voipc_gk_self": 2,
+    "voipc_gk_vids": 5,
+    "voipc_gk_welcomes": 10,
+    "voipc_log_kems": 2
+  },
+  "texts": [
+    "kept by 1.14.0",
+    "kept by 1.14.0, gated"
+  ]
+}

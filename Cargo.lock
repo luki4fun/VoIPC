@@ -318,9 +318,9 @@ dependencies = [
 
 [[package]]
 name = "async-executor"
-version = "1.14.0"
+version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c96bf972d85afc50bf5ab8fe2d54d1586b4e0b46c97c50a0c9e71e2f7bcd812a"
+checksum = "f426a31126c735126297bc5ea7a521263c9faff4f63ca415267ee625651c4f37"
 dependencies = [
  "async-task",
  "concurrent-queue",
@@ -852,9 +852,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.8.0"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6651c9ed80effdc7db0ff72512157f901af5e3549e341e24b1dd4887d836d838"
+checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -1084,9 +1084,9 @@ checksum = "18f12cc9948ed9604230cdddc7c86e270f9401ccbe3c2e98a4378c5e7632212f"
 
 [[package]]
 name = "cookie"
-version = "0.18.2"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "time",
  "version_check",
@@ -1426,9 +1426,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -1528,7 +1528,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.8",
 ]
 
 [[package]]
@@ -1997,9 +1997,9 @@ dependencies = [
 
 [[package]]
 name = "ffmpeg-next"
-version = "9.0.0"
+version = "9.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6380599799e175191eb7ffe82c97f36a2a90a36cbc54c738a903e5287d7f516a"
+checksum = "041fc1d1e9e6f62e03f52d8a2b1cc138d799defbaf7a9d69ddde78c97fb06e97"
 dependencies = [
  "bitflags 2.13.2",
  "ffmpeg-sys-next",
@@ -2008,9 +2008,9 @@ dependencies = [
 
 [[package]]
 name = "ffmpeg-sys-next"
-version = "9.0.1"
+version = "9.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6f932d8c1cede016c65d4f1435f323369c99c74df55143b18676aa10e7603f9"
+checksum = "226c264da7fce6bd034bfc0b20f87ce4ecc97b3294c407503557910c05e43588"
 dependencies = [
  "bindgen 0.73.2",
  "cc",
@@ -2048,9 +2048,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.14"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
+checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "fixedbitset"
@@ -2142,9 +2142,9 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -3396,7 +3396,7 @@ dependencies = [
 [[package]]
 name = "l4f-accounts"
 version = "0.1.0"
-source = "git+https://github.com/luki4fun/l4f-accounts.git?tag=v0.14.1#9c07090c588d6bdd8bbbec6331a13698d10dab71"
+source = "git+https://github.com/luki4fun/l4f-accounts.git?tag=v0.15.0#e4d1c3b3384c4dc3b0f91557bd34139f5ba5e180"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -4927,7 +4927,7 @@ version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "itertools 0.14.0",
  "log",
  "multimap",
@@ -6575,7 +6575,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b64191b275b66ffe2469e8af2c1cfe3bafa67b529ead792a6d0160888b4237"
 dependencies = [
  "proc-macro2",
- "quote",
  "unicode-ident",
 ]
 
@@ -7640,9 +7639,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -7720,7 +7719,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voipc-audio"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "anyhow",
  "audiopus",
@@ -7739,7 +7738,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-client"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "anyhow",
  "ashpd 0.9.3",
@@ -7753,6 +7752,7 @@ dependencies = [
  "pipewire",
  "postcard",
  "rand 0.8.8",
+ "raw-window-handle",
  "rcgen",
  "rdev",
  "reqwest",
@@ -7788,7 +7788,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-crypto"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7812,7 +7812,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-import"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "postcard",
  "serde",
@@ -7823,7 +7823,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-media"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "gif",
  "image-webp",
@@ -7835,7 +7835,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-protocol"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "bytes",
  "postcard",
@@ -7848,7 +7848,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-server"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7891,7 +7891,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-video"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "anyhow",
  "ffmpeg-next",
@@ -8745,8 +8745,7 @@ dependencies = [
 [[package]]
 name = "wtransport"
 version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4273ce3157a3262a68665f8d3f20a0ac0c5b8a69ffd67f05ae986832ebec036"
+source = "git+https://github.com/luki4fun/wtransport.git?tag=0.7.2-voipc.1#3a749b0349d4fb0fcdc23afcbe2a6af439c25b1c"
 dependencies = [
  "bytes",
  "pem 3.0.6",
@@ -8769,8 +8768,7 @@ dependencies = [
 [[package]]
 name = "wtransport-proto"
 version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aad9059572c7dbd6901ccef37f3b7321678cd708dcf58a64b1921dbeab7bfede"
+source = "git+https://github.com/luki4fun/wtransport.git?tag=0.7.2-voipc.1#3a749b0349d4fb0fcdc23afcbe2a6af439c25b1c"
 dependencies = [
  "httlib-huffman",
  "octets",

@@ -13,6 +13,7 @@
     muteKey,
     deafenKey,
     chatHistoryDisabled,
+    chatHistoryLater,
     pttHoldMode,
     noiseSuppression,
     rememberConnection,
@@ -41,17 +42,19 @@
   import { marksChannel, type QuietMode } from "../follow-rules.js";
   import { confirmAction } from "../stores/confirm.js";
   import { addNotification } from "../stores/notifications.js";
-  import { isMobile, isWeb, volumeKeyPtt } from "../stores/platform.js";
+  import { isAndroidApp, isMobile, isWeb, volumeKeyPtt } from "../stores/platform.js";
   import {
     micMonitor,
     shareChannelHistory,
+    helpHoldKeys,
     maxConversations,
     spatialAudio,
     screenAudioSpatial,
     audioSetupRequested,
   } from "../stores/settings.js";
   import {
-    defaultDeviceName,
+    deviceChoice,
+    devicesLoaded,
     inputDevices,
     loadDevices as loadDeviceLists,
     outputDevices,
@@ -559,6 +562,11 @@
 
   // --- Mic test (settings-panel level meter, independent of VAD/calls) ---
 
+  // A saved device that is not connected is said, and shown in the box (`deviceChoice`): the
+  // backend's own "is not connected" sends the user here to choose another one
+  const mic = $derived(deviceChoice($inputDevices, $inputDevice, $devicesLoaded));
+  const speakers = $derived(deviceChoice($outputDevices, $outputDevice, $devicesLoaded));
+
   let micLevelPercent = $derived(
     Math.max(0, Math.min(100, (($micTestLevel + 60) / 60) * 100)),
   );
@@ -742,7 +750,13 @@
           <!-- Bound to what is saved, not to `is_default`: a device somebody
                chose on purpose was shown as unselected, so the panel claimed
                they were on the system default when they were not. -->
-          <select value={$inputDevice || defaultDeviceName($inputDevices)} onchange={changeInputDevice}>
+          {#if mic.missing}
+            <span class="toggle-hint device-missing" role="note">“{mic.missing}” is not connected. Plug it in, or pick another one.</span>
+          {/if}
+          <select value={mic.value} onchange={changeInputDevice}>
+            {#if mic.missing}
+              <option value={mic.missing} disabled>{mic.missing} (not connected)</option>
+            {/if}
             {#each $inputDevices as device}
               <option value={device.name}>
                 {device.name}
@@ -778,7 +792,13 @@
 
         <div class="section">
           <h4>Audio output</h4>
-          <select value={$outputDevice || defaultDeviceName($outputDevices)} onchange={changeOutputDevice}>
+          {#if speakers.missing}
+            <span class="toggle-hint device-missing" role="note">“{speakers.missing}” is not connected. Plug it in, or pick another one.</span>
+          {/if}
+          <select value={speakers.value} onchange={changeOutputDevice}>
+            {#if speakers.missing}
+              <option value={speakers.missing} disabled>{speakers.missing} (not connected)</option>
+            {/if}
             {#each $outputDevices as device}
               <option value={device.name}>
                 {device.name}
@@ -1255,7 +1275,9 @@
           <span class="toggle-hint">
             {$chatHistoryDisabled
               ? "Off — chat is kept in memory only and lost on exit"
-              : "Saved on this device, encrypted with your password"}
+              : $chatHistoryLater
+                ? "Not opened this session — chat is kept in memory until the next start asks for the password"
+                : "Saved on this device, encrypted with your password"}
           </span>
         </label>
         {/if}
@@ -1284,6 +1306,26 @@
             <span class="toggle-hint share-reach">{shareReach}</span>
           {/if}
         </label>
+        {#if !isWeb && !isAndroidApp}
+        <label class="toggle-row">
+          <input
+            type="checkbox"
+            checked={$helpHoldKeys}
+            onchange={(e) => {
+              const enabled = (e.target as HTMLInputElement).checked;
+              helpHoldKeys.set(enabled);
+              invoke("set_config_bool", { key: "help_hold_keys", value: enabled }).catch((err: any) => {
+                addNotification(`Failed to save setting: ${err}`, "error");
+              });
+              invoke("set_help_hold_keys", { enabled }).catch(() => {});
+            }}
+          />
+          <span class="toggle-label">Help hold keys for text channels</span>
+          <span class="toggle-hint">
+            Your app keeps the keys of text channels you are in and gives them to new members, so the channels work while others are offline. Voice rooms always share this among the people in them.
+          </span>
+        </label>
+        {/if}
         {#if $connectionState === "connected" && livePath($olderRelay?.protocol ?? null)}
           <div class="ptt-config quiet-mode">
             <span class="hotkey-label">Quiet mode on this server</span>
@@ -1549,6 +1591,12 @@
 </div>
 
 <style>
+  .toggle-hint.device-missing {
+    padding-left: 0;
+    margin-bottom: 6px;
+    color: var(--warning);
+  }
+
   .update-warning {
     color: var(--warning);
   }

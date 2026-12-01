@@ -16,6 +16,8 @@
     "release": "node tools/voipc.mjs release",
     "test:web": "node tools/voipc.mjs test:web",
     "version:sync": "node tools/voipc.mjs version",
-    "version:check": "node tools/voipc.mjs version --check"
+    "version:check": "node tools/voipc.mjs version --check",
+    "site:config": "node tools/voipc.mjs site-config",
+    "site:check": "node tools/voipc.mjs site-config --check"
   }
 }

@@ -8,9 +8,12 @@ mod app_state;
 mod commands;
 mod config;
 mod crypto;
+mod edge_view;
 mod emote_sources;
 mod emotes;
 mod files;
+mod gk_local;
+mod gk_net;
 mod global_keys;
 mod import;
 mod media;
@@ -23,6 +26,8 @@ mod transport;
 mod updater;
 #[cfg(test)]
 mod upgrade_fixtures;
+mod view_queue;
+mod view_timing;
 
 use app_state::AppState;
 use tauri::Manager;
@@ -119,7 +124,13 @@ pub fn run() {
             tauri::plugin::Builder::<tauri::Wry>::new("no-file-pages")
                 .on_navigation(|_, url| page_may_open(url))
                 .build(),
-        );
+        )
+        // A watched share's frames, as bytes, for a WebView that decodes them (1.13)
+        .register_asynchronous_uri_scheme_protocol(view_queue::SCHEME, |_, request, responder| {
+            tauri::async_runtime::spawn(async move {
+                responder.respond(view_queue::serve(request).await);
+            });
+        });
     // No `updater:*` capability: the page reaches it only through updater.rs
     #[cfg(not(target_os = "android"))]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
@@ -348,6 +359,14 @@ pub fn run() {
                     request_quit(window.app_handle());
                 }
             }
+            // A push-to-talk key held in the window loses its key-up to the
+            // window that takes focus (dive 6 F2, global_keys.rs)
+            #[cfg(not(target_os = "android"))]
+            if let tauri::WindowEvent::Focused(false) = event {
+                if window.label() == "main" {
+                    global_keys::window_lost_focus(window.app_handle());
+                }
+            }
             #[cfg(target_os = "android")]
             let _ = (window, event);
         })
@@ -386,6 +405,9 @@ pub fn run() {
             commands::join_text_channels,
             commands::set_quiet,
             commands::request_channel_page,
+            commands::request_lobby_page,
+            commands::lookup_users,
+            commands::watch_lobby,
             commands::set_metered,
             commands::key_job_answer,
             commands::create_channel,
@@ -435,6 +457,7 @@ pub fn run() {
             files::set_file_cache_mb,
             files::save_file,
             commands::set_history_sharing,
+            commands::set_help_hold_keys,
             commands::request_channel_history,
             commands::start_transmit,
             commands::stop_transmit,
@@ -448,6 +471,12 @@ pub fn run() {
             commands::set_volume,
             commands::set_input_gain,
             commands::get_voice_stats,
+            commands::report_view_timing,
+            commands::set_view_decoder,
+            commands::share_again_known,
+            commands::source_preview,
+            commands::forget_share_again,
+            commands::view_fallback,
             commands::set_mute_key,
             commands::set_deafen_key,
             commands::set_chat_history_disabled,
@@ -519,6 +548,7 @@ pub fn run() {
             commands::admin_unban,
             commands::admin_ban_account,
             commands::admin_list_bans,
+            commands::admin_load,
             commands::admin_bans_page,
             // Persistent config
             commands::load_config,
@@ -569,13 +599,15 @@ pub fn run() {
 
 /// Quit once the front end has handed over the chat it has not saved yet: it
 /// hears `quit-requested`, saves, and calls `quit_app`. One that does not
-/// answer is not waited for long.
+/// answer is not waited for long. Either way the servers hear it first
+/// (`network::quit_all`, L-5).
 #[cfg(not(target_os = "android"))]
 fn request_quit(app: &tauri::AppHandle) {
     let _ = tauri::Emitter::emit(app, "quit-requested", ());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        network::quit_all(&app.state::<AppState>(), &app).await;
         app.exit(0);
     });
 }
@@ -596,5 +628,22 @@ mod tests {
         ] {
             assert!(super::page_may_open(&url(ours)), "{ours}");
         }
+    }
+
+    /// L-5: both ways out, the page's `quit_app` and the 3 s fallback beside it, tell the
+    /// servers before the exit; a quit used to leave every session to the relay's idle
+    /// timeout.
+    #[test]
+    fn every_quit_says_goodbye_to_the_servers_before_it_exits() {
+        let quit = |src: &'static str, from: &str| {
+            let at = src.find(from).expect(from);
+            let body = &src[at..];
+            let body = &body[..body.find("\n}\n").expect("the end of the fn")];
+            let bye = body.find("network::quit_all(").unwrap_or(usize::MAX);
+            let exit = body.find("app.exit(0)").expect("an exit");
+            assert!(bye < exit, "{from} exits without telling the servers");
+        };
+        quit(include_str!("commands.rs"), "pub async fn quit_app(");
+        quit(include_str!("lib.rs"), "fn request_quit(");
     }
 }

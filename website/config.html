@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="en" data-version="1.14.0">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Set up a VoIPC server — server.toml, certificate, service</title>
+  <meta name="description" content="Six answers write a VoIPC relay's server.toml, server_settings.json and a setup script for a systemd service, Docker or a folder. Every key, with its default and what the relay takes.">
+  <meta name="theme-color" content="#0f1114">
+  <meta name="color-scheme" content="dark">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <style>
+    /* Self-hosted, licences beside them (fonts/OFL-*.txt). The page makes no
+       request anywhere but here, and keeps nothing: no cookies, no storage. */
+    @font-face { font-family: "Barlow Semi Condensed"; src: url("fonts/barlow-semi-condensed-500.woff2") format("woff2"); font-weight: 500; font-display: swap; }
+    @font-face { font-family: "Barlow Semi Condensed"; src: url("fonts/barlow-semi-condensed-600.woff2") format("woff2"); font-weight: 600; font-display: swap; }
+    @font-face { font-family: "Barlow Semi Condensed"; src: url("fonts/barlow-semi-condensed-700.woff2") format("woff2"); font-weight: 700; font-display: swap; }
+    @font-face { font-family: "JetBrains Mono"; src: url("fonts/jetbrains-mono.woff2") format("woff2"); font-weight: 400 700; font-display: swap; }
+
+    /* The site's palette (index.html, from client/src/lib/theme.ts, VoIPC night).
+       Every choice here is ink; mint is spent on Copy setup script alone. */
+    :root {
+      --deep: #0f1114;
+      --panel: #16181d;
+      --surface: #1c1f24;
+      --raised: #262a31;
+      --line: #2a2e36;
+      --ink: #e3e6ea;
+      --ink-2: #a3aab4;
+      --ink-3: #8b939e;
+      --mint: #3ddbb0;
+      --mint-2: #5fe6c2;
+      --on-mint: #06231b;
+      --danger: #f2555a;
+      --warning: #f2b84b;
+      --display: "Barlow Semi Condensed", system-ui, sans-serif;
+      --body: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --data: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      --row: 52px;
+      --gutter: clamp(16px, 3vw, 28px);
+      --bar: 49px;
+      color-scheme: dark;
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html { scroll-padding-top: 64px; scrollbar-color: var(--raised) var(--deep); }
+    body { background: var(--deep); color: var(--ink); font: 400 1rem/1.6 var(--body); -webkit-font-smoothing: antialiased; caret-color: var(--mint); }
+    ::selection { background: var(--mint); color: var(--on-mint); }
+    a { color: var(--ink); text-decoration: underline; text-decoration-color: var(--ink-3); text-underline-offset: 3px; }
+    a:hover { text-decoration-color: var(--ink); }
+    :focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; border-radius: 4px; }
+    code { font-family: var(--data); font-size: 0.88em; padding: 1px 6px; background: var(--raised); border-radius: 4px; }
+    .icon { width: 18px; height: 18px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    p, li { text-wrap: pretty; }
+
+    /* ── The window and its chrome, as on index.html ── */
+    .window { max-width: 1240px; margin: clamp(0px, 3vw, 40px) auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: clip; }
+    @media (max-width: 720px) { .window { margin: 0; border: 0; border-radius: 0; } }
+    .titlebar { display: flex; align-items: center; gap: 12px; padding: 12px var(--gutter); background: var(--deep); border-bottom: 1px solid var(--line); }
+    .titlebar img { width: 28px; height: 28px; }
+    .titlebar .title { font: 700 1.25rem/1 var(--display); letter-spacing: 0.01em; color: var(--ink); text-decoration: none; }
+    .titlebar .sub { font: 500 1rem/1 var(--display); color: var(--ink-3); }
+    .titlebar .spacer { flex: 1; }
+    .titlebar a.gh { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; font: 600 0.875rem/1 var(--display); color: var(--ink-2); text-decoration: none; border: 1px solid var(--line); border-radius: 4px; }
+    .titlebar a.gh:hover { color: var(--ink); border-color: var(--ink-3); }
+    .tabs { position: sticky; top: 0; z-index: 10; display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; padding: 0 var(--gutter); background: var(--panel); border-bottom: 1px solid var(--line); }
+    .fade-end { mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent); }
+    .fade-start { mask-image: linear-gradient(to left, #000 calc(100% - 40px), transparent); }
+    .fade-start.fade-end { mask-image: linear-gradient(to right, transparent, #000 40px, #000 calc(100% - 40px), transparent); }
+    .tabs a { display: inline-flex; align-items: center; min-height: 48px; padding: 0 14px; font: 600 1rem/1 var(--display); letter-spacing: 0.02em; white-space: nowrap; color: var(--ink-2); text-decoration: none; border-bottom: 2px solid transparent; }
+    .tabs a:hover { color: var(--ink); }
+    .tabs a[aria-current="page"] { color: var(--ink); border-bottom-color: var(--ink); background: var(--surface); }
+
+    /* The dialog's own header row: the title, and how much to set */
+    .head { display: flex; align-items: center; gap: 12px 20px; flex-wrap: wrap; min-height: var(--row); padding: 10px var(--gutter); background: var(--deep); border-bottom: 1px solid var(--line); }
+    .head h1 { font: 700 1.5rem/1.1 var(--display); letter-spacing: 0.005em; }
+    .head p { color: var(--ink-3); font-size: 0.875rem; }
+    .modes { display: flex; margin-left: auto; border: 1px solid var(--line); border-radius: 4px; }
+    .modes button { min-height: 36px; padding: 0 16px; font: 600 1rem/1 var(--display); letter-spacing: 0.02em; color: var(--ink-2); background: none; border: 0; cursor: pointer; }
+    .modes button + button { border-left: 1px solid var(--line); }
+    .modes button:hover { color: var(--ink); }
+    .modes button[aria-selected="true"] { color: var(--ink); background: var(--raised); }
+
+    /* ── Settings left, the server's files right ── */
+    .setup { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); align-items: start; background: var(--surface); }
+    .setup.wide { grid-template-columns: minmax(0, 1fr); }
+    .setup.wide .out { display: none; }
+    .form { min-width: 0; border-right: 1px solid var(--line); }
+    .setup.wide .form { border-right: 0; }
+    .js [role="tabpanel"][hidden], .out[hidden], .paths[hidden] { display: none; }
+    .needs-js { padding: 16px var(--gutter); color: var(--ink-2); border-bottom: 1px solid var(--line); }
+    .js .needs-js { display: none; }
+    /* Without the script there is nothing to answer: the reference alone, full width */
+    html:not(.js) .setup { grid-template-columns: minmax(0, 1fr); }
+    html:not(.js) .form { border-right: 0; }
+    html:not(.js) #p-quick > :not(.needs-js), html:not(.js) #p-advanced > :not(.needs-js), html:not(.js) .modes { display: none; }
+
+    .row { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: 8px 20px; padding: 10px var(--gutter); border-bottom: 1px solid var(--line); }
+    .row > .label { padding-top: 10px; font: 600 1rem/1.3 var(--display); letter-spacing: 0.02em; color: var(--ink-2); }
+    .row > .ctl { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+    .help { font-size: 0.875rem; line-height: 1.5; color: var(--ink-3); }
+    .msg { font-size: 0.875rem; line-height: 1.5; }
+    .msg:empty { display: none; }
+    .msg.err { color: var(--danger); }
+    .msg.warn { color: var(--warning); }
+
+    .field { width: 100%; min-height: 40px; padding: 8px 12px; font: 400 1rem/1.4 var(--data); color: var(--ink); background: var(--deep); border: 1px solid var(--line); border-radius: 4px; }
+    .field.prose { font-family: var(--body); }
+    .field::placeholder { color: var(--ink-3); }
+    .field:hover { border-color: var(--ink-3); }
+    .field:focus-visible { outline-offset: 0; }
+    .field[aria-invalid="true"] { border-color: var(--danger); }
+    select.field { appearance: none; padding-right: 36px; font-family: var(--body); background: var(--deep) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a3aab4' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 10px center / 16px; cursor: pointer; }
+    input[type="number"].field { max-width: 12rem; }
+    .paths { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 12px; align-items: center; }
+    .paths label { font-size: 0.875rem; color: var(--ink-2); }
+
+    /* A choice of a few: one bordered strip, the chosen part raised in ink */
+    .seg { display: flex; flex-wrap: wrap; width: max-content; max-width: 100%; border: 1px solid var(--line); border-radius: 4px; }
+    .seg label { position: relative; display: inline-flex; align-items: center; min-height: 40px; padding: 0 12px; font-size: 1rem; color: var(--ink-2); cursor: pointer; }
+    .seg label + label { border-left: 1px solid var(--line); }
+    .seg label:hover { color: var(--ink); }
+    .seg input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+    .seg label.on { color: var(--ink); background: var(--raised); }
+    .seg label:has(input:focus-visible) { outline: 2px solid var(--mint); outline-offset: -2px; border-radius: 4px; }
+
+    .defaults { padding: 8px var(--gutter) 18px; font-size: 0.875rem; color: var(--ink-3); }
+    .defaults ul { margin-top: 6px; list-style: none; display: flex; flex-wrap: wrap; gap: 4px; }
+    .chip { display: inline-flex; align-items: center; min-height: 28px; padding: 0 10px; font: 400 0.8125rem/1 var(--data); color: var(--ink-2); background: none; border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
+    .chip:hover { color: var(--ink); border-color: var(--ink-3); }
+
+    /* ── Advanced: every key, by the table it lives in ── */
+    .adv-top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 14px var(--gutter); border-bottom: 1px solid var(--line); color: var(--ink-2); font-size: 0.875rem; }
+    .check { display: inline-flex; align-items: center; gap: 10px; min-height: 32px; cursor: pointer; color: var(--ink-2); font-size: 1rem; }
+    .check input { width: 18px; height: 18px; accent-color: var(--ink); cursor: pointer; }
+    .group-head { display: flex; align-items: baseline; gap: 12px; padding: 18px var(--gutter) 10px; border-bottom: 1px solid var(--line); background: var(--panel); }
+    .group-head h3 { font: 700 1.25rem/1.1 var(--display); }
+    .group-head span { font: 400 0.8125rem/1 var(--data); color: var(--ink-3); }
+    .group-head .count { margin-left: auto; font: 600 0.875rem/1 var(--display); letter-spacing: 0.02em; color: var(--ink-2); }
+    .key { display: grid; grid-template-columns: minmax(0, 13rem) minmax(0, 1fr); gap: 6px 20px; padding: 12px var(--gutter); border-bottom: 1px solid var(--line); }
+    .key > .k { padding-top: 10px; font: 400 0.875rem/1.4 var(--data); color: var(--ink); overflow-wrap: anywhere; }
+    .key > .k a { color: inherit; text-decoration-color: var(--line); }
+    .key > .k a:hover { text-decoration-color: var(--ink-3); }
+    .key.changed > .k::after { content: " · changed"; font-family: var(--body); font-size: 0.8125rem; color: var(--ink-2); }
+    .key.idle > .k { color: var(--ink-3); }
+    .key .def { font-size: 0.8125rem; color: var(--ink-3); }
+    .key .def code { font-size: 0.8125rem; }
+    .key output { font: 400 0.875rem/1.4 var(--data); color: var(--ink-2); padding-top: 10px; overflow-wrap: anywhere; }
+    .edges { display: flex; flex-wrap: wrap; gap: 6px; }
+    .edges .chip { gap: 8px; }
+    .edges .chip .icon { width: 14px; height: 14px; color: var(--ink-3); }
+    .add { display: flex; gap: 8px; }
+    .add .field { max-width: 16rem; }
+
+    /* ── Reference ── */
+    .ref { width: 100%; border-collapse: collapse; }
+    .ref .ref-head th { padding: 18px var(--gutter) 10px; text-align: left; font: 700 1.25rem/1.1 var(--display); background: var(--panel); border-bottom: 1px solid var(--line); }
+    .ref .ref-head th span { margin-left: 10px; font: 400 0.8125rem/1 var(--data); color: var(--ink-3); }
+    .ref tr:not(.ref-head) > * { padding: 12px 14px; text-align: left; vertical-align: top; font-size: 0.875rem; border-bottom: 1px solid var(--line); }
+    .ref tr:not(.ref-head) > th { width: 1%; padding-left: var(--gutter); white-space: nowrap; font-weight: 400; }
+    .ref tr:not(.ref-head) > :last-child { padding-right: var(--gutter); color: var(--ink-2); }
+    .ref th code, .ref td.def code { background: none; padding: 0; font-size: 0.8125rem; color: var(--ink); }
+    .ref td.def { width: 1%; min-width: 9rem; color: var(--ink-2); }
+    .ref td.def span { display: block; margin-top: 4px; color: var(--ink-3); }
+    .ref .since { font: 600 0.75rem/1 var(--display); letter-spacing: 0.04em; color: var(--ink-3); }
+    .ref tr.old th code { color: var(--ink-3); text-decoration: line-through; }
+    .ref tr:target > * { background: var(--raised); }
+    @media (max-width: 720px) {
+      .ref tr:not(.ref-head) { display: grid; grid-template-columns: 1fr; padding: 12px var(--gutter); border-bottom: 1px solid var(--line); }
+      .ref tr:not(.ref-head) > * { padding: 0; border: 0; width: auto; white-space: normal; }
+      .ref tr:not(.ref-head) > th { padding: 0; }
+      .ref td.def { margin: 4px 0 6px; }
+      .ref .ref-head th { display: block; }
+    }
+
+    /* ── The server's files ── */
+    .out { position: sticky; top: var(--bar); display: flex; flex-direction: column; gap: 12px; min-width: 0; max-height: calc(100vh - var(--bar)); padding: 18px var(--gutter) 22px; }
+    .problems { padding: 12px 14px; font-size: 0.875rem; color: var(--ink-2); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+    .problems:empty { display: none; }
+    .problems strong { display: flex; align-items: center; gap: 8px; font: 700 1rem/1.2 var(--display); letter-spacing: 0.02em; color: var(--ink); }
+    .problems strong .icon { color: var(--danger); width: 16px; height: 16px; }
+    .problems.warn strong .icon { color: var(--warning); }
+    .problems ul { list-style: none; margin-top: 6px; display: grid; gap: 4px; }
+    .problems button { font: inherit; color: var(--ink); background: none; border: 0; padding: 0; text-decoration: underline; text-decoration-color: var(--ink-3); text-underline-offset: 3px; cursor: pointer; }
+    .file-bar { display: flex; align-items: flex-end; gap: 8px; border-bottom: 1px solid var(--line); }
+    .files { display: flex; gap: 2px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+    .files button { min-height: 40px; padding: 0 12px; font: 600 1rem/1 var(--display); letter-spacing: 0.02em; white-space: nowrap; color: var(--ink-2); background: none; border: 0; border-bottom: 2px solid transparent; cursor: pointer; }
+    .files button:hover { color: var(--ink); }
+    .files button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); }
+    .out > * { flex-shrink: 0; }
+    .where { font-size: 0.875rem; color: var(--ink-3); overflow-wrap: anywhere; }
+    .where code { color: var(--ink-2); }
+    /* Tall enough to read, short enough that Copy setup script stays in the first screen */
+    .console-wrap { position: relative; display: flex; height: max(14rem, calc(100vh - 400px)); }
+    .console { position: relative; flex: 1; overflow: auto; background: var(--deep); border: 1px solid var(--line); border-radius: 8px; scrollbar-color: var(--raised) var(--deep); }
+    .console pre { padding: 14px 0 18px; font: 400 0.8125rem/1.7 var(--data); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+    /* A wrapped line hangs under its own start, so it never reads as a new one */
+    .console .ln { display: block; padding: 0 18px 0 calc(18px + 6ch); text-indent: -6ch; }
+    .console .cm { color: var(--ink-3); }
+    /* The line the last answer changed: raised, and raised until it has been seen */
+    .console .lit { background: var(--raised); }
+    @media (prefers-reduced-motion: no-preference) { .console .ln { transition: background-color 600ms cubic-bezier(0.2, 0.8, 0.2, 1); } }
+    .copy { flex-shrink: 0; margin-bottom: 4px; display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 10px; font: 600 0.875rem/1 var(--display); color: var(--ink-2); background: var(--panel); border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
+    .copy:hover { color: var(--ink); border-color: var(--ink-3); }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .btn { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 18px; font: 700 1rem/1 var(--display); letter-spacing: 0.03em; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 4px; cursor: pointer; text-decoration: none; }
+    .btn:hover { border-color: var(--ink-3); }
+    .btn.go { color: var(--on-mint); background: var(--mint); border-color: var(--mint); }
+    .btn.go:hover { background: var(--mint-2); border-color: var(--mint-2); }
+    .out .note { font-size: 0.875rem; color: var(--ink-3); }
+    .out .note code { color: var(--ink-2); }
+
+    .statusbar { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; padding: 12px var(--gutter); background: var(--deep); color: var(--ink-3); font-size: 0.875rem; border-top: 1px solid var(--line); }
+    .statusbar a { color: var(--ink-2); }
+    .statusbar .num { font-family: var(--data); font-variant-numeric: tabular-nums; }
+
+    @media (max-width: 980px) {
+      .setup { grid-template-columns: minmax(0, 1fr); }
+      .form { border-right: 0; }
+      .out { position: static; max-height: none; border-top: 1px solid var(--line); }
+      .console-wrap { height: auto; }
+      .console { max-height: 70vh; }
+    }
+    @media (max-width: 720px) {
+      .modes { margin-left: 0; width: 100%; }
+      .file-bar { flex-wrap: wrap; }
+      .files { flex-basis: 100%; }
+      .copy { margin: 6px 0 6px auto; }
+      .modes button { flex: 1; min-height: 44px; }
+      .row, .key { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+      .row > .label, .key > .k { padding-top: 0; }
+      .seg { width: 100%; }
+      .seg label { flex: 1 1 auto; justify-content: center; min-height: 44px; }
+      .btn { flex: 1 1 auto; justify-content: center; }
+    }
+    @media (pointer: coarse) { .chip, .copy, .files button { min-height: 44px; } }
+  </style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-gh" viewBox="0 0 24 24"><path d="M9 19c-4 1.5-4-2-6-2.5m12 5v-3.5a3 3 0 0 0-1-2.3c3.2-.4 6.5-1.6 6.5-7a5.4 5.4 0 0 0-1.5-3.8 5 5 0 0 0-.1-3.8s-1.2-.4-3.9 1.5a13.4 13.4 0 0 0-7 0C6.3 1.7 5.1 2.1 5.1 2.1a5 5 0 0 0-.1 3.8A5.4 5.4 0 0 0 3.5 9.7c0 5.4 3.3 6.6 6.5 7a3 3 0 0 0-1 2.3V22"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v12m0 0-5-5m5 5 5-5M5 20h14"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3 2 21h20L12 3z"/><path d="M12 10v4M12 17.5v.5"/></symbol>
+</svg>
+
+<div class="window">
+  <header class="titlebar">
+    <img src="favicon.png" width="28" height="28" alt="">
+    <a class="title" href="index.html">VoIPC</a>
+    <span class="sub">server browser</span>
+    <span class="spacer"></span>
+    <a class="gh" href="https://github.com/luki4fun/voipc"><svg class="icon"><use href="#i-gh"/></svg>Source</a>
+  </header>
+
+  <nav class="tabs" aria-label="Sections">
+    <a href="index.html#top">Servers</a>
+    <a href="index.html#info">Server info</a>
+    <a href="index.html#rules">Rules</a>
+    <a href="index.html#compare">Compared</a>
+    <a href="index.html#clients">Clients</a>
+    <a href="index.html#host">Host one</a>
+    <a href="config.html" aria-current="page">Set up</a>
+  </nav>
+
+  <main>
+    <div class="head">
+      <h1>Set up a server</h1>
+      <p id="head-note">Six answers; the relay's files appear beside them.</p>
+      <div class="modes" role="tablist" aria-label="How much to set">
+        <button role="tab" id="t-quick" aria-controls="p-quick" aria-selected="true">Quick</button>
+        <button role="tab" id="t-advanced" aria-controls="p-advanced" aria-selected="false">Advanced</button>
+        <button role="tab" id="t-reference" aria-controls="p-reference" aria-selected="false">Reference</button>
+      </div>
+    </div>
+
+    <div class="setup" id="setup">
+      <div class="form">
+        <section id="p-quick" role="tabpanel" aria-labelledby="t-quick">
+          <p class="needs-js">Quick and Advanced write the files in your browser, which needs JavaScript. Every key, its default and what the relay takes are in the reference below, and in <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#every-key">OPERATING.md</a>.</p>
+
+          <div class="row">
+            <label class="label" for="q-address">Address</label>
+            <div class="ctl">
+              <input class="field" id="q-address" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="voice.example.org" aria-describedby="h-address m-address">
+              <p class="help" id="h-address">The name or IP people type; it must point here.</p>
+              <p class="msg" id="m-address" role="alert"></p>
+            </div>
+          </div>
+
+          <div class="row">
+            <span class="label" id="l-target">Where it runs</span>
+            <div class="ctl">
+              <div class="seg" role="radiogroup" aria-labelledby="l-target" aria-describedby="h-target">
+                <label><input type="radio" name="target" value="systemd">Linux service</label>
+                <label><input type="radio" name="target" value="docker">Docker</label>
+                <label><input type="radio" name="target" value="folder">A folder, to try</label>
+              </div>
+              <p class="help" id="h-target"></p>
+              <p class="msg" id="m-target" role="alert"></p>
+            </div>
+          </div>
+
+          <div class="row">
+            <span class="label" id="l-cert">Certificate</span>
+            <div class="ctl">
+              <div class="seg" role="radiogroup" aria-labelledby="l-cert" aria-describedby="h-cert m-cert">
+                <label><input type="radio" name="cert" value="letsencrypt">Let's Encrypt</label>
+                <label><input type="radio" name="cert" value="selfsigned">Self-signed</label>
+                <label><input type="radio" name="cert" value="own">My own files</label>
+              </div>
+              <div class="paths" id="own-paths" hidden>
+                <label for="q-own-cert">Certificate</label>
+                <input class="field" id="q-own-cert" type="text" autocomplete="off" spellcheck="false" placeholder="/etc/ssl/voipc/fullchain.pem" aria-describedby="m-ownCert">
+                <label for="q-own-key">Key</label>
+                <input class="field" id="q-own-key" type="text" autocomplete="off" spellcheck="false" placeholder="/etc/ssl/voipc/privkey.pem" aria-describedby="m-ownKey">
+              </div>
+              <p class="help" id="h-cert"></p>
+              <p class="msg" id="m-cert" role="alert"></p>
+              <p class="msg" id="m-ownCert" role="alert"></p>
+              <p class="msg" id="m-ownKey" role="alert"></p>
+            </div>
+          </div>
+
+          <div class="row">
+            <label class="label" for="q-name">Server name</label>
+            <div class="ctl">
+              <input class="field" id="q-name" type="text" autocomplete="off" placeholder="Friday crew" aria-describedby="h-name m-server_name">
+              <p class="help" id="h-name">Shown above the address in the apps. Optional.</p>
+              <p class="msg" id="m-server_name" role="alert"></p>
+            </div>
+          </div>
+
+          <div class="row">
+            <label class="label" for="q-preset">Channels</label>
+            <div class="ctl">
+              <select class="field" id="q-preset" aria-describedby="h-preset m-preset"></select>
+              <p class="help" id="h-preset"></p>
+              <p class="msg" id="m-preset" role="alert"></p>
+            </div>
+          </div>
+
+          <div class="row">
+            <span class="label" id="l-accounts">Accounts</span>
+            <div class="ctl">
+              <div class="seg" role="radiogroup" aria-labelledby="l-accounts" aria-describedby="h-accounts">
+                <label><input type="radio" name="accounts" value="off">Off</label>
+                <label><input type="radio" name="accounts" value="optional">Optional</label>
+                <label><input type="radio" name="accounts" value="required">Required</label>
+              </div>
+              <p class="help" id="h-accounts"></p>
+            </div>
+          </div>
+
+          <div class="defaults" id="defaults"></div>
+        </section>
+
+        <section id="p-advanced" role="tabpanel" aria-labelledby="t-advanced" hidden>
+          <p class="needs-js">Advanced needs JavaScript; the reference below has every key.</p>
+          <div class="adv-top">
+            <label class="check"><input type="checkbox" id="every-key">Write every key into server.toml, the ones at their default commented out</label>
+          </div>
+          <div id="advanced"></div>
+        </section>
+
+        <section id="p-reference" role="tabpanel" aria-labelledby="t-reference">
+          <h2 class="sr-only">Every key</h2>
+          <table class="ref" id="reference">
+            <caption class="sr-only">Every key of server.toml and server_settings.json, its default, what the relay takes, and what it does</caption>
+<!-- config-reference:start -->
+<tbody id="ref-group-network">
+<tr class="ref-head"><th scope="rowgroup" colspan="3">Network <span>server.toml</span></th></tr>
+<tr id="ref-host"><th scope="row"><code>host</code></th><td class="def"><code>&quot;::&quot;</code></td><td>Address to listen on. &quot;::&quot; serves IPv6 and IPv4 from one listener; &quot;0.0.0.0&quot; is IPv4 only. A host with IPv6 switched off falls back to 0.0.0.0 by itself. Set a concrete address only on a host with several, where the clients' domain resolves to one of them. Do not pin an IPv4 address while the domain publishes an AAAA record: browsers then fail while the apps still work. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#13-configuration-files">OPERATING.md</a></td></tr>
+<tr id="ref-tcp_port"><th scope="row"><code>tcp_port</code></th><td class="def"><code>9987</code><span>1 to 65535</span></td><td>TCP port: the browser page, file transfers and the TCP fallback. Keep it equal to udp_port, so one host:port reaches both: the apps fetch files and dial the fallback on the port they were given. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#5-network">OPERATING.md</a></td></tr>
+<tr id="ref-udp_port"><th scope="row"><code>udp_port</code></th><td class="def"><code>9987</code><span>1 to 65535</span></td><td>UDP port of the QUIC endpoint every client connects to. Voice, video and chat ride this port. The relay warns at start when it differs from tcp_port while files or the TCP fallback are on. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#5-network">OPERATING.md</a></td></tr>
+<tr id="ref-tcp_fallback"><th scope="row"><code>tcp_fallback</code></th><td class="def"><code>false</code></td><td>Let clients that cannot reach UDP carry the whole call over tcp_port. For hosts whose UDP is blocked by a provider firewall or an anti-DDoS filter. Clients try QUIC first and fall back after two seconds. TCP waits for every lost packet, so on a lossy network voice lags more than over QUIC. <code>tools/udp-diag.sh</code> finds where UDP packets die. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#5-network">OPERATING.md</a></td></tr>
+<tr id="ref-max_connections_per_ip"><th scope="row"><code>max_connections_per_ip</code></th><td class="def"><code>32</code><span>at least 2</span></td><td>Connections one address may hold at once. A browser holds two, an app one. 32 is sixteen browser users behind one NAT. Mobile carriers put thousands behind one address: raise it on a big public relay. Each 32 more also lets that address connect that much faster. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#13-configuration-files">OPERATING.md</a></td></tr>
+<tr id="ref-web_port" class="old"><th scope="row"><code>web_port</code></th><td class="def">unset</td><td>Gone since 0.5: the page moved to tcp_port. Still accepted, and ignored, so an old file starts. Do not write it. <a href="https://github.com/luki4fun/voipc/blob/main/docs/COMPATIBILITY.md">COMPATIBILITY.md</a></td></tr>
+</tbody>
+<tbody id="ref-group-tls">
+<tr class="ref-head"><th scope="rowgroup" colspan="3">Certificate <span>server.toml</span></th></tr>
+<tr id="ref-cert_path"><th scope="row"><code>cert_path</code></th><td class="def">required</td><td>The TLS certificate (PEM). Required in every file. Read once, at start: a renewed certificate takes a restart. A relative path is relative to the working directory. <code>--cert</code> overrides it, as the systemd unit does with LoadCredential. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#4-tls">OPERATING.md</a></td></tr>
+<tr id="ref-key_path"><th scope="row"><code>key_path</code></th><td class="def">required</td><td>The certificate's private key (PEM). Required in every file. Readable by the relay's user only. <code>--key</code> overrides it. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#4-tls">OPERATING.md</a></td></tr>
+</tbody>
+<tbody id="ref-group-admin">
+<tr class="ref-head"><th scope="rowgroup" colspan="3">Admin token <span>server.toml</span></th></tr>
+<tr id="ref-admin_token"><th scope="row"><code>admin_token</code></th><td class="def">unset<span>16 characters or more</span></td><td>Turns a session into an admin. Unset: a new random one is printed in the log at every start. At least 16 characters, or the relay refuses to start (<code>openssl rand -hex 32</code> makes one). With accounts, it only makes the first admin account, then is refused. <code>--admin-token</code> and VOIPC_ADMIN_TOKEN win over it. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#13-configuration-files">OPERATING.md</a></td></tr>
+</tbody>
+<tbody id="ref-group-capacity">
+<tr class="ref-head"><th scope="rowgroup" colspan="3">Capacity <span>server.toml</span></th></tr>
+<tr id="ref-max_users"><th scope="row"><code>max_users</code></th><td class="def"><code>64</code><span>at least 1</span></td><td>People connected at once. With accounts in SQLite, the relay warns above 10,000: use Postgres for that many. §10a has what one relay carries. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#10a-how-big-one-relay-goes">OPERATING.md</a></td></tr>
+<tr id="ref-live_lobby"><th scope="row"><code>live_lobby</code></th><td class="def"><code>2000</code></td><td>While General holds at most this many, an app's list hears each join there by name; above it, counts and pages. Each join told is a message to every watcher, so a big relay lists the lobby in pages instead. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#13-configuration-files">OPERATING.md</a></td></tr>
+<tr id="ref-media.share_viewers"><th scope="row"><code>[media] share_viewers</code> <span class="since">1.14</span></th><td class="def"><code>100</code></td><td>Viewers of one screen share this relay serves itself; one more is told it is full. With media edges, this is the relay's own part of a share, not the whole. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#10b-big-screen-shares">OPERATING.md</a></td></tr>
+<tr id="ref-media.video_egress_mbit"><th scope="row"><code>[media] video_egress_mbit</code> <span class="since">1.14</span></th><td class="def"><code>1000</code></td><td>Video this relay sends, all shares together, counted at each share's resolution. 7.5 Mbit/s a viewer at 1080p, 4 at 720p, 2 below, one copy per edge fed. Give it what the port carries with room for voice: about 8000 on a 10 Gbit port. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#10b-big-screen-shares">OPERATING.md</a></td></tr>
+<tr id="ref-media.voice_room"><th scope="row"><code>[media] voice_room</code> <span class="since">1.14</span></th><td class="def"><code>250</code></td><td>People in a voice room that names no limit of its own; 0 for none. Each joiner trades keys with every member and every voice packet goes to each: 250 is a 15 s join. Routed rooms keep no such cap. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#13-configuration-files">OPERATING.md</a></td></tr>
+</tbody>
+<tbody id="ref-group-settings">
+<tr class="ref-head"><th scope="rowgroup" colspan="3">Server settings <span>server_settings.json</span></th></tr>
+<tr id="ref-server_name"><th scope="row"><code>server_name</code></th><td class="def">unset</td><td>What the server calls itself, shown above its address. Read on a relay without accounts; with accounts an admin sets it in the app, which goes first. Over 32 characters, or shaped like an address, the apps show none. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#13-configuration-files">OPERATING.md</a></td></tr>
+<tr id="ref-server_description"><th scope="row"><code>server_description</code></th><td class="def">unset</td><td>One line about the server, shown with its name. Like server_name, read on a relay without accounts. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#13-configuration-files">OPERATING.md</a></td></tr>
+<tr id="ref-max_channels"><th scope="row"><code>max_channels</code></th><td class="def"><code>50</code></td><td>Temporary channels members may make. Channels from channels.json and the admin panel do not count. The family and community presets lower it to 10. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#13-configuration-files">OPERATING.md</a></td></tr>
+<tr id="ref-max_channel_name_len"><th scope="row"><code>max_channel_name_len</code></th><td class="def"><code>32</code><span>1 to 64</span></td><td>Longest name of a temporary channel, in characters. Channels from channels.json, the admin panel and a move go by their own limit of 64. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#13-configuration-files">OPERATING.md</a></td></tr>
+<tr id="ref-empty_channel_timeout_secs"><th scope="row"><code>empty_channel_timeout_secs</code></th><td class="def"><code>300</code></td><td>Seconds an empty temporary channel stays before it goes. Channels from channels.json stay for good. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#13-configuration-files">OPERATING.md</a></td></tr>
+<tr id="ref-proximity_enabled"><th scope="row"><code>proximity_enabled</code></th><td class="def"><code>true</code></td><td>false switches proximity chat off for the whole server. Every channel is then served as non-positional, requests to turn it on are refused, and position beacons are not relayed. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#13-configuration-files">OPERATING.md</a></td></tr>
+<tr id="ref-new_member_wait_mins"><th scope="row"><code>new_member_wait_mins</code></th><td class="def"><code>0</code><span>0 to 10080</span></td><td>Minutes a new member waits before speaking, posting or writing directly, against raids. 0: no wait. At most 10080, a week; read at start. An account counts from when it was made, a guest from when that address first came. Admins and anyone in a group other than the built-in user do not wait. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#13-configuration-files">OPERATING.md</a></td></tr>
+<tr id="ref-game_token"><th scope="row"><code>game_token</code></th><td class="def">unset<span>16 characters or more</span></td><td>Lets a game server narrow who hears whom in routed channels. Unset: that endpoint answers 404. At least 16 characters. Much weaker than the admin token: no session list, no names, no kick, no bans. It goes into the game server's VoIPC settings, never in front of players. The roleplay preset needs one. <a href="https://github.com/luki4fun/voipc/blob/main/docs/SDK.md">SDK.md</a></td></tr>
+</tbody>
+<tbody id="ref-group-accounts">
+<tr class="ref-head"><th scope="rowgroup" colspan="3">Accounts <span>server.toml</span></th></tr>
+<tr id="ref-accounts.mode"><th scope="row"><code>[accounts] mode</code></th><td class="def"><code>&quot;off&quot;</code><span>off, optional, required</span></td><td>off: no database at all. optional: accounts beside guests. required: everybody signs in. With accounts the relay keeps a database: names, sign-ins, who wrote where and when, and ciphertext it cannot open. <code>--accounts</code> overrides it. <a href="https://github.com/luki4fun/voipc/blob/main/docs/ACCOUNTS.md#turning-accounts-on">ACCOUNTS.md</a></td></tr>
+<tr id="ref-accounts.database"><th scope="row"><code>[accounts] database</code></th><td class="def"><code>&quot;sqlite://voipc.db&quot;</code></td><td>sqlite://&lt;file&gt; for a small server, postgres://user:password@host/db for a big one. Give a SQLite file a full path, or start the relay in its directory: from another working directory a relative one opens a new, empty database. Use sslmode=verify-full when Postgres is on another host. <code>--database</code> overrides it. <a href="https://github.com/luki4fun/voipc/blob/main/docs/ACCOUNTS.md#turning-accounts-on">ACCOUNTS.md</a></td></tr>
+<tr id="ref-accounts.registration"><th scope="row"><code>[accounts] registration</code></th><td class="def"><code>&quot;invite&quot;</code><span>open, invite, closed; with accounts on</span></td><td>Who may make an account: anyone, with an admin's invite code, or only with a code made for that one name. <code>voipc-server admin invite</code> prints a code, <code>--for &lt;name&gt;</code> one for a closed server. <a href="https://github.com/luki4fun/voipc/blob/main/docs/ACCOUNTS.md#the-first-admin">ACCOUNTS.md</a></td></tr>
+<tr id="ref-accounts.cloud"><th scope="row"><code>[accounts] cloud</code></th><td class="def"><code>true</code></td><td>Members may keep encrypted copies of their messages here. A move from Discord needs it on. <a href="https://github.com/luki4fun/voipc/blob/main/docs/ACCOUNTS.md">ACCOUNTS.md</a></td></tr>
+<tr id="ref-accounts.retention_days"><th scope="row"><code>[accounts] retention_days</code></th><td class="def"><code>365</code><span>at least 1; with accounts on</span></td><td>How long a kept message stays at most. Sooner by its own destruction timer. <a href="https://github.com/luki4fun/voipc/blob/main/docs/ACCOUNTS.md#turning-accounts-on">ACCOUNTS.md</a></td></tr>
+<tr id="ref-accounts.modlog_days"><th scope="row"><code>[accounts] modlog_days</code></th><td class="def"><code>180</code><span>at least 1; with accounts on</span></td><td>How long a row of the moderation log, and the names in it, stays. By time alone, whatever happened to the accounts it names. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#6-accounts">OPERATING.md</a></td></tr>
+<tr id="ref-accounts.quota_mb"><th scope="row"><code>[accounts] quota_mb</code></th><td class="def"><code>50</code><span>at least 1; with accounts on</span></td><td>Per account: the vault and kept messages together. <a href="https://github.com/luki4fun/voipc/blob/main/docs/ACCOUNTS.md#turning-accounts-on">ACCOUNTS.md</a></td></tr>
+<tr id="ref-accounts.kept_window"><th scope="row"><code>[accounts] kept_window</code></th><td class="def"><code>10000</code><span>at least 1; with accounts on</span></td><td>Messages a channel keeps: a copy goes once this many newer ones have stood three days. A flood cleaned up in time takes nothing. Direct conversations have no such limit. Lower it on a big server: keys grow with it, and lowering it later only takes more. <a href="https://github.com/luki4fun/voipc/blob/main/docs/ACCOUNTS.md#turning-accounts-on">ACCOUNTS.md</a></td></tr>
+<tr id="ref-accounts.kept_seats"><th scope="row"><code>[accounts] kept_seats</code></th><td class="def"><code>5000</code></td><td>Accounts a channel keeps messages for; 0 for no limit. Half of them take a seat by following; the rest by asking, or by a first post there. <a href="https://github.com/luki4fun/voipc/blob/main/docs/ACCOUNTS.md#turning-accounts-on">ACCOUNTS.md</a></td></tr>
+<tr id="ref-accounts.key_file"><th scope="row"><code>[accounts] key_file</code></th><td class="def"><code>&quot;voipc-accounts.key&quot;</code></td><td>The master key: seals two-factor secrets. Made on first start, mode 0600. Back it up with the database: without it nobody's two-factor codes work. A database refuses another key, and an existing database without its key file stops the start. VOIPC_ACCOUNTS_KEY wins over it. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#6-accounts">OPERATING.md</a></td></tr>
+<tr id="ref-accounts.public_url"><th scope="row"><code>[accounts] public_url</code></th><td class="def"><code>&quot;&quot;</code><span>https://host[:port], no path; with accounts on</span></td><td>This relay's web address, for sign-in with Discord, Google or Facebook. Empty: no provider sign-in. Like https://voice.example.org:9987, with no path or trailing slash, and a certificate browsers accept. Each provider also needs VOIPC_OAUTH_&lt;PROVIDER&gt;_ID and _SECRET in the environment; the redirect address is https://&lt;host:port&gt;/account/oauth/&lt;provider&gt;/cb. <a href="https://github.com/luki4fun/voipc/blob/main/docs/ACCOUNTS.md#signing-in-with-discord-google-or-facebook">ACCOUNTS.md</a></td></tr>
+<tr id="ref-accounts.db_connections"><th scope="row"><code>[accounts] db_connections</code></th><td class="def"><code>32</code></td><td>Connections to the database at most: how fast a restart signs everyone back in. Postgres' own max_connections (100 by default) has to hold it, with everything else on that database. 0 reads as 1. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#6-accounts">OPERATING.md</a></td></tr>
+<tr id="ref-accounts.password_sign_ins_per_15min"><th scope="row"><code>[accounts] password_sign_ins_per_15min</code></th><td class="def"><code>1000</code><span>at least 1; with accounts on</span></td><td>Sign-ins of new devices with a password, everyone together, per 15 minutes. A remembered device signs with its key and is not counted. It holds off guessing spread over many addresses; per address it stays 30. Raise it for a move or a big first evening. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#6-accounts">OPERATING.md</a></td></tr>
+<tr id="ref-accounts.signups_per_hour"><th scope="row"><code>[accounts] signups_per_hour</code></th><td class="def"><code>60</code><span>at least 1; with accounts on</span></td><td>New accounts an hour at most. Raise it for a move if newcomers are expected. An account the move made is not counted. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#6-accounts">OPERATING.md</a></td></tr>
+<tr id="ref-accounts.unclaimed_days"><th scope="row"><code>[accounts] unclaimed_days</code></th><td class="def"><code>90</code></td><td>How long an account a move from Discord made waits to be opened; 0: for good. Counted from the first import. When it goes, its name is free again. <a href="https://github.com/luki4fun/voipc/blob/main/docs/MOVING.md">MOVING.md</a></td></tr>
+<tr id="ref-accounts.archive_days"><th scope="row"><code>[accounts] archive_days</code></th><td class="def"><code>0</code></td><td>Age at which what came from Discord is deleted; 0: kept until someone removes it. By when it was written. Deleting cannot be undone, so tell your members first. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#6-accounts">OPERATING.md</a></td></tr>
+</tbody>
+<tbody id="ref-group-files">
+<tr class="ref-head"><th scope="rowgroup" colspan="3">File cache <span>server.toml</span></th></tr>
+<tr id="ref-files.enabled"><th scope="row"><code>[files] enabled</code></th><td class="def"><code>true</code></td><td>The encrypted file cache. false: no cache, and the apps hide the attach button. Files are sealed by the sender's app; the relay holds ciphertext it has no key for, and wipes it at every start. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#11-the-file-cache">OPERATING.md</a></td></tr>
+<tr id="ref-files.max_size_mb"><th scope="row"><code>[files] max_size_mb</code></th><td class="def"><code>10</code><span>1 to 65; while [files] is on</span></td><td>Largest file a member may post. The file, deflated where that helps, plus 32 bytes and 16 per 64 KiB. Files go up to 64 MiB, so 65 carries every one. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#11-the-file-cache">OPERATING.md</a></td></tr>
+<tr id="ref-files.cache_mins"><th scope="row"><code>[files] cache_mins</code></th><td class="def"><code>30</code><span>at least 1; while [files] is on</span></td><td>A file nobody fetched for this long is deleted. A member who still has the file uploads it again when someone asks after that. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#11-the-file-cache">OPERATING.md</a></td></tr>
+<tr id="ref-files.max_age_hours"><th scope="row"><code>[files] max_age_hours</code></th><td class="def"><code>24</code><span>at least 1; while [files] is on</span></td><td>Every file goes this long after it arrived, however often it is fetched. Must be at least cache_mins: a file would go before it could be fetched again. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#11-the-file-cache">OPERATING.md</a></td></tr>
+<tr id="ref-files.max_total_mb"><th scope="row"><code>[files] max_total_mb</code></th><td class="def"><code>1024</code><span>at least max_size_mb; while [files] is on</span></td><td>All files together on disk; when full, the least recently used goes. At least max_size_mb. Uploads in progress count. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#11-the-file-cache">OPERATING.md</a></td></tr>
+<tr id="ref-files.upload_mb_per_hour"><th scope="row"><code>[files] upload_mb_per_hour</code></th><td class="def"><code>200</code><span>at least max_size_mb; while [files] is on</span></td><td>Upload per connection and per address (an IPv6 /64), an hour. At least max_size_mb. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#11-the-file-cache">OPERATING.md</a></td></tr>
+<tr id="ref-files.download_mb_per_hour"><th scope="row"><code>[files] download_mb_per_hour</code></th><td class="def"><code>2000</code><span>at least max_size_mb; while [files] is on</span></td><td>Download per connection and per address, an hour. At least max_size_mb. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#11-the-file-cache">OPERATING.md</a></td></tr>
+<tr id="ref-files.dir"><th scope="row"><code>[files] dir</code></th><td class="def"><code>&quot;files&quot;</code><span>not empty; while [files] is on</span></td><td>Where the files are kept, relative to the working directory. Made with mode 0700. Only file blobs are wiped from it at start, never anything else there; give it a directory of its own anyway. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#11-the-file-cache">OPERATING.md</a></td></tr>
+<tr id="ref-files.animation_side"><th scope="row"><code>[files] animation_side</code></th><td class="def"><code>1024</code><span>256 to 2560; while [files] is on</span></td><td>A moving picture is drawn at most this many pixels a side. GIF, APNG and animated WebP. A still picture is always drawn up to 2560. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#11-the-file-cache">OPERATING.md</a></td></tr>
+<tr id="ref-files.animation_mb"><th scope="row"><code>[files] animation_mb</code></th><td class="def"><code>128</code><span>16 to 512; while [files] is on</span></td><td>Memory a moving picture's frames may take in each app. A larger one keeps every other frame: choppier, never refused. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#11-the-file-cache">OPERATING.md</a></td></tr>
+</tbody>
+<tbody id="ref-group-emotes">
+<tr class="ref-head"><th scope="rowgroup" colspan="3">Emotes and stickers <span>server.toml</span></th></tr>
+<tr id="ref-emotes.enabled"><th scope="row"><code>[emotes] enabled</code></th><td class="def"><code>true</code></td><td>The server's emotes and stickers, added by admins in the app. false: the apps show none. Kept as the files came, across restarts, and never decoded by the relay. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#12-emotes-and-stickers">OPERATING.md</a></td></tr>
+<tr id="ref-emotes.max_emote_kb"><th scope="row"><code>[emotes] max_emote_kb</code></th><td class="def"><code>256</code><span>1 to 1024; while [emotes] is on</span></td><td>Largest emote file an admin may add. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#12-emotes-and-stickers">OPERATING.md</a></td></tr>
+<tr id="ref-emotes.max_sticker_kb"><th scope="row"><code>[emotes] max_sticker_kb</code></th><td class="def"><code>512</code><span>1 to 1024; while [emotes] is on</span></td><td>Largest sticker file an admin may add. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#12-emotes-and-stickers">OPERATING.md</a></td></tr>
+<tr id="ref-emotes.max_total_mb"><th scope="row"><code>[emotes] max_total_mb</code></th><td class="def"><code>32</code><span>1 to 1024; while [emotes] is on</span></td><td>All of them together, held in memory; every member downloads each once. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#12-emotes-and-stickers">OPERATING.md</a></td></tr>
+<tr id="ref-emotes.dir"><th scope="row"><code>[emotes] dir</code></th><td class="def"><code>&quot;emotes&quot;</code><span>not empty; while [emotes] is on</span></td><td>Where they are kept, relative to the working directory. Never [files] dir, nor inside or around it: that one is wiped at every start. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#12-emotes-and-stickers">OPERATING.md</a></td></tr>
+</tbody>
+<tbody id="ref-group-edges">
+<tr class="ref-head"><th scope="rowgroup" colspan="3">Media edges <span>server.toml</span></th></tr>
+<tr id="ref-pool.local_first"><th scope="row"><code>[pool] local_first</code> <span class="since">1.14</span></th><td class="def"><code>8</code><span>at most media share_viewers; while edges are set</span></td><td>The first this many viewers of each share stay on this relay. At most [media] share_viewers. Read only while edges are set. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#10b-big-screen-shares">OPERATING.md</a></td></tr>
+<tr id="ref-pool.edges"><th scope="row"><code>[pool] edges</code> <span class="since">1.14</span></th><td class="def">none<span>names 1 to 32 of a-z, 0-9, -; secrets 32+ characters</span></td><td>Media edges for big screen shares: name = secret, one pair per edge. A name is 1 to 32 of a-z, 0-9 and -; a secret at least 32 characters, each edge its own, the same pair as in that edge's edge.toml. Keep this file 0600. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#10b-big-screen-shares">OPERATING.md</a></td></tr>
+</tbody>
+<tbody id="ref-group-update">
+<tr class="ref-head"><th scope="rowgroup" colspan="3">Self-update <span>server.toml</span></th></tr>
+<tr id="ref-update.enabled"><th scope="row"><code>[update] enabled</code></th><td class="def"><code>false</code></td><td>The relay keeps itself on the newest signed release of its major version. Needs the linux-x86_64 binary, kept where the relay's user can replace it, and outbound HTTPS to github.com. Refused in the container. A new major version is never taken on its own. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#14-self-update">OPERATING.md</a></td></tr>
+<tr id="ref-update.delay_minutes"><th scope="row"><code>[update] delay_minutes</code></th><td class="def"><code>5</code></td><td>Wait this long after first seeing a release. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#14-self-update">OPERATING.md</a></td></tr>
+<tr id="ref-update.release_candidates"><th scope="row"><code>[update] release_candidates</code></th><td class="def"><code>false</code></td><td>Also take release candidates, and their finals. <a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md#14-self-update">OPERATING.md</a></td></tr>
+</tbody>
+<tbody id="ref-group-groupkey">
+<tr class="ref-head"><th scope="rowgroup" colspan="3">Group key <span>server.toml</span></th></tr>
+<tr id="ref-group_key"><th scope="row"><code>group_key</code> <span class="since">1.14</span></th><td class="def"><code>true</code></td><td>The group epoch key in every text channel and voice room. false keeps 1.12's paths. Read at start. Off, the relay refuses the key's messages and serves the history it kept read-only. Leave it on unless GROUP-KEY.md says otherwise for your case. <a href="https://github.com/luki4fun/voipc/blob/main/docs/GROUP-KEY.md">GROUP-KEY.md</a></td></tr>
+</tbody>
+<!-- config-reference:end -->
+          </table>
+        </section>
+      </div>
+
+      <aside class="out" aria-label="Your files" hidden>
+        <div class="problems" id="problems" role="status"></div>
+        <div class="file-bar">
+          <div class="files" role="tablist" aria-label="Files" id="files"></div>
+          <button class="copy" type="button" id="copy-file"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+        </div>
+        <p class="where" id="where"></p>
+        <div class="console-wrap">
+          <div class="console" id="console" role="tabpanel" tabindex="0" aria-label="File"><pre id="text"></pre></div>
+        </div>
+        <div class="actions">
+          <button class="btn go" type="button" id="copy-script"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy setup script</span></button>
+          <button class="btn" type="button" id="download"><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg><span>Download</span></button>
+        </div>
+        <p class="note" id="run-note"></p>
+        <p class="note" id="secret-note"></p>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="statusbar">
+    <span id="status">Reference</span>
+    <span>VoIPC <span class="num">1.14.0</span></span>
+    <span>Secrets are made on your server, never on this page. No analytics, no cookies.</span>
+    <span><a href="https://github.com/luki4fun/voipc/blob/main/docs/OPERATING.md">OPERATING.md</a> · <a href="index.html">Home</a></span>
+  </footer>
+</div>
+
+<!-- config-schema:start -->
+<script type="application/json" id="config-schema">{"about":"Every key of server.toml and server_settings.json, as the relay reads them (crates/voipc-server/src/config.rs, settings.rs). The setup page, the reference on it and the reference in docs/OPERATING.md are all made from this file: change it with the structs, then run `npm run site:config`. A test in the relay (site_config_tests.rs) holds the keys, defaults and limits here to the code.","docs":"https://github.com/luki4fun/voipc/blob/main/docs/","groups":[{"id":"network","title":"Network","file":"toml"},{"id":"tls","title":"Certificate","file":"toml"},{"id":"admin","title":"Admin token","file":"toml"},{"id":"capacity","title":"Capacity","file":"toml"},{"id":"settings","title":"Server settings","file":"settings"},{"id":"accounts","title":"Accounts","file":"toml"},{"id":"files","title":"File cache","file":"toml"},{"id":"emotes","title":"Emotes and stickers","file":"toml"},{"id":"edges","title":"Media edges","file":"toml"},{"id":"update","title":"Self-update","file":"toml"},{"id":"groupkey","title":"Group key","file":"toml"}],"keys":[{"key":"host","file":"toml","group":"network","type":"string","default":"::","help":"Address to listen on. \"::\" serves IPv6 and IPv4 from one listener; \"0.0.0.0\" is IPv4 only.","ref":"A host with IPv6 switched off falls back to 0.0.0.0 by itself. Set a concrete address only on a host with several, where the clients' domain resolves to one of them. Do not pin an IPv4 address while the domain publishes an AAAA record: browsers then fail while the apps still work.","doc":"OPERATING.md#13-configuration-files"},{"key":"tcp_port","file":"toml","group":"network","type":"int","default":9987,"min":1,"relayMin":0,"max":65535,"help":"TCP port: the browser page, file transfers and the TCP fallback.","ref":"Keep it equal to udp_port, so one host:port reaches both: the apps fetch files and dial the fallback on the port they were given.","doc":"OPERATING.md#5-network"},{"key":"udp_port","file":"toml","group":"network","type":"int","default":9987,"min":1,"relayMin":0,"max":65535,"help":"UDP port of the QUIC endpoint every client connects to.","ref":"Voice, video and chat ride this port. The relay warns at start when it differs from tcp_port while files or the TCP fallback are on.","doc":"OPERATING.md#5-network"},{"key":"tcp_fallback","file":"toml","group":"network","type":"bool","default":false,"help":"Let clients that cannot reach UDP carry the whole call over tcp_port.","ref":"For hosts whose UDP is blocked by a provider firewall or an anti-DDoS filter. Clients try QUIC first and fall back after two seconds. TCP waits for every lost packet, so on a lossy network voice lags more than over QUIC. `tools/udp-diag.sh` finds where UDP packets die.","doc":"OPERATING.md#5-network"},{"key":"max_connections_per_ip","file":"toml","group":"network","type":"int","default":32,"min":2,"help":"Connections one address may hold at once. A browser holds two, an app one.","ref":"32 is sixteen browser users behind one NAT. Mobile carriers put thousands behind one address: raise it on a big public relay. Each 32 more also lets that address connect that much faster.","doc":"OPERATING.md#13-configuration-files"},{"key":"web_port","file":"toml","group":"network","type":"int","default":null,"deprecated":true,"help":"Gone since 0.5: the page moved to tcp_port. Still accepted, and ignored, so an old file starts.","ref":"Do not write it.","doc":"COMPATIBILITY.md"},{"key":"cert_path","file":"toml","group":"tls","type":"path","default":null,"required":true,"example":"certs/server.crt","help":"The TLS certificate (PEM). Required in every file.","ref":"Read once, at start: a renewed certificate takes a restart. A relative path is relative to the working directory. `--cert` overrides it, as the systemd unit does with LoadCredential.","doc":"OPERATING.md#4-tls"},{"key":"key_path","file":"toml","group":"tls","type":"path","default":null,"required":true,"example":"certs/server.key","help":"The certificate's private key (PEM). Required in every file.","ref":"Readable by the relay's user only. `--key` overrides it.","doc":"OPERATING.md#4-tls"},{"key":"admin_token","file":"toml","group":"admin","type":"secret","default":null,"minLength":16,"help":"Turns a session into an admin. Unset: a new random one is printed in the log at every start.","ref":"At least 16 characters, or the relay refuses to start (`openssl rand -hex 32` makes one). With accounts, it only makes the first admin account, then is refused. `--admin-token` and VOIPC_ADMIN_TOKEN win over it.","doc":"OPERATING.md#13-configuration-files"},{"key":"max_users","file":"toml","group":"capacity","type":"int","default":64,"min":1,"help":"People connected at once.","ref":"With accounts in SQLite, the relay warns above 10,000: use Postgres for that many. §10a has what one relay carries.","doc":"OPERATING.md#10a-how-big-one-relay-goes"},{"key":"live_lobby","file":"toml","group":"capacity","type":"int","default":2000,"min":0,"help":"While General holds at most this many, an app's list hears each join there by name; above it, counts and pages.","ref":"Each join told is a message to every watcher, so a big relay lists the lobby in pages instead.","doc":"OPERATING.md#13-configuration-files"},{"key":"media.share_viewers","file":"toml","group":"capacity","type":"int","default":100,"min":0,"since":"1.14","help":"Viewers of one screen share this relay serves itself; one more is told it is full.","ref":"With media edges, this is the relay's own part of a share, not the whole.","doc":"OPERATING.md#10b-big-screen-shares"},{"key":"media.video_egress_mbit","file":"toml","group":"capacity","type":"int","default":1000,"min":0,"unit":"Mbit/s","since":"1.14","help":"Video this relay sends, all shares together, counted at each share's resolution.","ref":"7.5 Mbit/s a viewer at 1080p, 4 at 720p, 2 below, one copy per edge fed. Give it what the port carries with room for voice: about 8000 on a 10 Gbit port.","doc":"OPERATING.md#10b-big-screen-shares"},{"key":"media.voice_room","file":"toml","group":"capacity","type":"int","default":250,"min":0,"since":"1.14","help":"People in a voice room that names no limit of its own; 0 for none.","ref":"Each joiner trades keys with every member and every voice packet goes to each: 250 is a 15 s join. Routed rooms keep no such cap.","doc":"OPERATING.md#13-configuration-files"},{"key":"server_name","file":"settings","group":"settings","type":"string","default":null,"warnMaxLength":32,"help":"What the server calls itself, shown above its address.","ref":"Read on a relay without accounts; with accounts an admin sets it in the app, which goes first. Over 32 characters, or shaped like an address, the apps show none.","doc":"OPERATING.md#13-configuration-files"},{"key":"server_description","file":"settings","group":"settings","type":"string","default":null,"help":"One line about the server, shown with its name.","ref":"Like server_name, read on a relay without accounts.","doc":"OPERATING.md#13-configuration-files"},{"key":"max_channels","file":"settings","group":"settings","type":"int","default":50,"min":0,"help":"Temporary channels members may make. Channels from channels.json and the admin panel do not count.","ref":"The family and community presets lower it to 10.","doc":"OPERATING.md#13-configuration-files"},{"key":"max_channel_name_len","file":"settings","group":"settings","type":"int","default":32,"min":1,"max":64,"help":"Longest name of a temporary channel, in characters.","ref":"Channels from channels.json, the admin panel and a move go by their own limit of 64.","doc":"OPERATING.md#13-configuration-files"},{"key":"empty_channel_timeout_secs","file":"settings","group":"settings","type":"int","default":300,"min":0,"unit":"s","help":"Seconds an empty temporary channel stays before it goes.","ref":"Channels from channels.json stay for good.","doc":"OPERATING.md#13-configuration-files"},{"key":"proximity_enabled","file":"settings","group":"settings","type":"bool","default":true,"help":"false switches proximity chat off for the whole server.","ref":"Every channel is then served as non-positional, requests to turn it on are refused, and position beacons are not relayed.","doc":"OPERATING.md#13-configuration-files"},{"key":"new_member_wait_mins","file":"settings","group":"settings","type":"int","default":0,"min":0,"max":10080,"unit":"min","help":"Minutes a new member waits before speaking, posting or writing directly, against raids. 0: no wait.","ref":"At most 10080, a week; read at start. An account counts from when it was made, a guest from when that address first came. Admins and anyone in a group other than the built-in user do not wait.","doc":"OPERATING.md#13-configuration-files"},{"key":"game_token","file":"settings","group":"settings","type":"secret","default":null,"minLength":16,"help":"Lets a game server narrow who hears whom in routed channels. Unset: that endpoint answers 404.","ref":"At least 16 characters. Much weaker than the admin token: no session list, no names, no kick, no bans. It goes into the game server's VoIPC settings, never in front of players. The roleplay preset needs one.","doc":"SDK.md"},{"key":"accounts.mode","file":"toml","group":"accounts","type":"enum","default":"off","values":["off","optional","required"],"help":"off: no database at all. optional: accounts beside guests. required: everybody signs in.","ref":"With accounts the relay keeps a database: names, sign-ins, who wrote where and when, and ciphertext it cannot open. `--accounts` overrides it.","doc":"ACCOUNTS.md#turning-accounts-on"},{"key":"accounts.database","file":"toml","group":"accounts","type":"string","default":"sqlite://voipc.db","when":"accounts","help":"sqlite://\u003cfile> for a small server, postgres://user:password@host/db for a big one.","ref":"Give a SQLite file a full path, or start the relay in its directory: from another working directory a relative one opens a new, empty database. Use sslmode=verify-full when Postgres is on another host. `--database` overrides it.","doc":"ACCOUNTS.md#turning-accounts-on"},{"key":"accounts.registration","file":"toml","group":"accounts","type":"enum","default":"invite","values":["open","invite","closed"],"when":"accounts","help":"Who may make an account: anyone, with an admin's invite code, or only with a code made for that one name.","ref":"`voipc-server admin invite` prints a code, `--for \u003cname>` one for a closed server.","doc":"ACCOUNTS.md#the-first-admin"},{"key":"accounts.cloud","file":"toml","group":"accounts","type":"bool","default":true,"when":"accounts","help":"Members may keep encrypted copies of their messages here.","ref":"A move from Discord needs it on.","doc":"ACCOUNTS.md"},{"key":"accounts.retention_days","file":"toml","group":"accounts","type":"int","default":365,"min":1,"when":"accounts","unit":"days","help":"How long a kept message stays at most.","ref":"Sooner by its own destruction timer.","doc":"ACCOUNTS.md#turning-accounts-on"},{"key":"accounts.modlog_days","file":"toml","group":"accounts","type":"int","default":180,"min":1,"when":"accounts","unit":"days","help":"How long a row of the moderation log, and the names in it, stays.","ref":"By time alone, whatever happened to the accounts it names.","doc":"OPERATING.md#6-accounts"},{"key":"accounts.quota_mb","file":"toml","group":"accounts","type":"int","default":50,"min":1,"when":"accounts","unit":"MiB","help":"Per account: the vault and kept messages together.","ref":"","doc":"ACCOUNTS.md#turning-accounts-on"},{"key":"accounts.kept_window","file":"toml","group":"accounts","type":"int","default":10000,"min":1,"when":"accounts","help":"Messages a channel keeps: a copy goes once this many newer ones have stood three days.","ref":"A flood cleaned up in time takes nothing. Direct conversations have no such limit. Lower it on a big server: keys grow with it, and lowering it later only takes more.","doc":"ACCOUNTS.md#turning-accounts-on"},{"key":"accounts.kept_seats","file":"toml","group":"accounts","type":"int","default":5000,"min":0,"when":"accounts","help":"Accounts a channel keeps messages for; 0 for no limit.","ref":"Half of them take a seat by following; the rest by asking, or by a first post there.","doc":"ACCOUNTS.md#turning-accounts-on"},{"key":"accounts.key_file","file":"toml","group":"accounts","type":"path","default":"voipc-accounts.key","when":"accounts","help":"The master key: seals two-factor secrets. Made on first start, mode 0600.","ref":"Back it up with the database: without it nobody's two-factor codes work. A database refuses another key, and an existing database without its key file stops the start. VOIPC_ACCOUNTS_KEY wins over it.","doc":"OPERATING.md#6-accounts"},{"key":"accounts.public_url","file":"toml","group":"accounts","type":"url","default":"","when":"accounts","help":"This relay's web address, for sign-in with Discord, Google or Facebook. Empty: no provider sign-in.","ref":"Like https://voice.example.org:9987, with no path or trailing slash, and a certificate browsers accept. Each provider also needs VOIPC_OAUTH_\u003cPROVIDER>_ID and _SECRET in the environment; the redirect address is https://\u003chost:port>/account/oauth/\u003cprovider>/cb.","doc":"ACCOUNTS.md#signing-in-with-discord-google-or-facebook"},{"key":"accounts.db_connections","file":"toml","group":"accounts","type":"int","default":32,"min":0,"when":"accounts","help":"Connections to the database at most: how fast a restart signs everyone back in.","ref":"Postgres' own max_connections (100 by default) has to hold it, with everything else on that database. 0 reads as 1.","doc":"OPERATING.md#6-accounts"},{"key":"accounts.password_sign_ins_per_15min","file":"toml","group":"accounts","type":"int","default":1000,"min":1,"when":"accounts","help":"Sign-ins of new devices with a password, everyone together, per 15 minutes.","ref":"A remembered device signs with its key and is not counted. It holds off guessing spread over many addresses; per address it stays 30. Raise it for a move or a big first evening.","doc":"OPERATING.md#6-accounts"},{"key":"accounts.signups_per_hour","file":"toml","group":"accounts","type":"int","default":60,"min":1,"when":"accounts","help":"New accounts an hour at most.","ref":"Raise it for a move if newcomers are expected. An account the move made is not counted.","doc":"OPERATING.md#6-accounts"},{"key":"accounts.unclaimed_days","file":"toml","group":"accounts","type":"int","default":90,"min":0,"when":"accounts","unit":"days","help":"How long an account a move from Discord made waits to be opened; 0: for good.","ref":"Counted from the first import. When it goes, its name is free again.","doc":"MOVING.md"},{"key":"accounts.archive_days","file":"toml","group":"accounts","type":"int","default":0,"min":0,"when":"accounts","unit":"days","help":"Age at which what came from Discord is deleted; 0: kept until someone removes it.","ref":"By when it was written. Deleting cannot be undone, so tell your members first.","doc":"OPERATING.md#6-accounts"},{"key":"files.enabled","file":"toml","group":"files","type":"bool","default":true,"help":"The encrypted file cache. false: no cache, and the apps hide the attach button.","ref":"Files are sealed by the sender's app; the relay holds ciphertext it has no key for, and wipes it at every start.","doc":"OPERATING.md#11-the-file-cache"},{"key":"files.max_size_mb","file":"toml","group":"files","type":"int","default":10,"min":1,"max":65,"when":"files","unit":"MiB","help":"Largest file a member may post.","ref":"The file, deflated where that helps, plus 32 bytes and 16 per 64 KiB. Files go up to 64 MiB, so 65 carries every one.","doc":"OPERATING.md#11-the-file-cache"},{"key":"files.cache_mins","file":"toml","group":"files","type":"int","default":30,"min":1,"when":"files","unit":"min","help":"A file nobody fetched for this long is deleted.","ref":"A member who still has the file uploads it again when someone asks after that.","doc":"OPERATING.md#11-the-file-cache"},{"key":"files.max_age_hours","file":"toml","group":"files","type":"int","default":24,"min":1,"when":"files","unit":"h","help":"Every file goes this long after it arrived, however often it is fetched.","ref":"Must be at least cache_mins: a file would go before it could be fetched again.","doc":"OPERATING.md#11-the-file-cache"},{"key":"files.max_total_mb","file":"toml","group":"files","type":"int","default":1024,"atLeast":"files.max_size_mb","when":"files","unit":"MiB","help":"All files together on disk; when full, the least recently used goes.","ref":"At least max_size_mb. Uploads in progress count.","doc":"OPERATING.md#11-the-file-cache"},{"key":"files.upload_mb_per_hour","file":"toml","group":"files","type":"int","default":200,"atLeast":"files.max_size_mb","when":"files","unit":"MiB","help":"Upload per connection and per address (an IPv6 /64), an hour.","ref":"At least max_size_mb.","doc":"OPERATING.md#11-the-file-cache"},{"key":"files.download_mb_per_hour","file":"toml","group":"files","type":"int","default":2000,"atLeast":"files.max_size_mb","when":"files","unit":"MiB","help":"Download per connection and per address, an hour.","ref":"At least max_size_mb.","doc":"OPERATING.md#11-the-file-cache"},{"key":"files.dir","file":"toml","group":"files","type":"path","default":"files","nonEmpty":true,"when":"files","help":"Where the files are kept, relative to the working directory.","ref":"Made with mode 0700. Only file blobs are wiped from it at start, never anything else there; give it a directory of its own anyway.","doc":"OPERATING.md#11-the-file-cache"},{"key":"files.animation_side","file":"toml","group":"files","type":"int","default":1024,"min":256,"max":2560,"when":"files","unit":"px","help":"A moving picture is drawn at most this many pixels a side.","ref":"GIF, APNG and animated WebP. A still picture is always drawn up to 2560.","doc":"OPERATING.md#11-the-file-cache"},{"key":"files.animation_mb","file":"toml","group":"files","type":"int","default":128,"min":16,"max":512,"when":"files","unit":"MiB","help":"Memory a moving picture's frames may take in each app.","ref":"A larger one keeps every other frame: choppier, never refused.","doc":"OPERATING.md#11-the-file-cache"},{"key":"emotes.enabled","file":"toml","group":"emotes","type":"bool","default":true,"help":"The server's emotes and stickers, added by admins in the app. false: the apps show none.","ref":"Kept as the files came, across restarts, and never decoded by the relay.","doc":"OPERATING.md#12-emotes-and-stickers"},{"key":"emotes.max_emote_kb","file":"toml","group":"emotes","type":"int","default":256,"min":1,"max":1024,"when":"emotes","unit":"KiB","help":"Largest emote file an admin may add.","ref":"","doc":"OPERATING.md#12-emotes-and-stickers"},{"key":"emotes.max_sticker_kb","file":"toml","group":"emotes","type":"int","default":512,"min":1,"max":1024,"when":"emotes","unit":"KiB","help":"Largest sticker file an admin may add.","ref":"","doc":"OPERATING.md#12-emotes-and-stickers"},{"key":"emotes.max_total_mb","file":"toml","group":"emotes","type":"int","default":32,"min":1,"max":1024,"when":"emotes","unit":"MiB","help":"All of them together, held in memory; every member downloads each once.","ref":"","doc":"OPERATING.md#12-emotes-and-stickers"},{"key":"emotes.dir","file":"toml","group":"emotes","type":"path","default":"emotes","nonEmpty":true,"when":"emotes","help":"Where they are kept, relative to the working directory.","ref":"Never [files] dir, nor inside or around it: that one is wiped at every start.","doc":"OPERATING.md#12-emotes-and-stickers"},{"key":"pool.local_first","file":"toml","group":"edges","type":"int","default":8,"min":0,"atMost":"media.share_viewers","when":"edges","since":"1.14","help":"The first this many viewers of each share stay on this relay.","ref":"At most [media] share_viewers. Read only while edges are set.","doc":"OPERATING.md#10b-big-screen-shares"},{"key":"pool.edges","file":"toml","group":"edges","type":"edges","default":{},"since":"1.14","nameMaxLength":32,"secretMinLength":32,"help":"Media edges for big screen shares: name = secret, one pair per edge.","ref":"A name is 1 to 32 of a-z, 0-9 and -; a secret at least 32 characters, each edge its own, the same pair as in that edge's edge.toml. Keep this file 0600.","doc":"OPERATING.md#10b-big-screen-shares"},{"key":"update.enabled","file":"toml","group":"update","type":"bool","default":false,"help":"The relay keeps itself on the newest signed release of its major version.","ref":"Needs the linux-x86_64 binary, kept where the relay's user can replace it, and outbound HTTPS to github.com. Refused in the container. A new major version is never taken on its own.","doc":"OPERATING.md#14-self-update"},{"key":"update.delay_minutes","file":"toml","group":"update","type":"int","default":5,"min":0,"unit":"min","help":"Wait this long after first seeing a release.","ref":"","doc":"OPERATING.md#14-self-update"},{"key":"update.release_candidates","file":"toml","group":"update","type":"bool","default":false,"help":"Also take release candidates, and their finals.","ref":"","doc":"OPERATING.md#14-self-update"},{"key":"group_key","file":"toml","group":"groupkey","type":"bool","default":true,"since":"1.14","help":"The group epoch key in every text channel and voice room. false keeps 1.12's paths.","ref":"Read at start. Off, the relay refuses the key's messages and serves the history it kept read-only. Leave it on unless GROUP-KEY.md says otherwise for your case.","doc":"GROUP-KEY.md"}],"rules":[{"id":"files-age","when":"files","keys":["files.max_age_hours","files.cache_mins"],"text":"max_age_hours must be at least cache_mins: a file would go before it could be fetched again."},{"id":"emotes-dir","when":"emotes","keys":["emotes.dir","files.dir"],"text":"emotes dir must not be the files dir, nor inside it or around it: that one is wiped at every start."},{"id":"update-container","keys":["update.enabled"],"text":"Self-update is refused in the container: pull a new image tag instead."},{"id":"ports-differ","warn":true,"keys":["tcp_port","udp_port"],"text":"tcp_port and udp_port differ: the apps fetch files and dial the TCP fallback on the port they were given."},{"id":"sqlite-big","warn":true,"keys":["accounts.database","max_users"],"text":"SQLite with more than 10,000 users: the relay warns; use Postgres."},{"id":"public-url-cert","warn":true,"keys":["accounts.public_url"],"text":"Provider sign-in needs a certificate browsers accept: Let's Encrypt, or your own from a public CA."},{"id":"public-url-providers","warn":true,"keys":["accounts.public_url"],"text":"public_url is set but no provider is chosen: nobody can sign in with one until VOIPC_OAUTH_* is filled in."}],"providers":[{"id":"discord","label":"Discord","env":"VOIPC_OAUTH_DISCORD"},{"id":"google","label":"Google","env":"VOIPC_OAUTH_GOOGLE"},{"id":"facebook","label":"Facebook (untested)","env":"VOIPC_OAUTH_FACEBOOK"}],"presets":[{"id":"starter","label":"Starter — a small all-round server","summary":"One chat everybody lands in, a couple of rooms to talk in, and somewhere to park.","settings":{}},{"id":"gaming","label":"Gaming — a friend group or multi-game community","summary":"Game rooms, a stream room, a proximity campfire and a looking-for-group board.","settings":{}},{"id":"family","label":"Family and friends","summary":"A chat and a plans channel for everyone, a living room, movie and game nights, and a corner for the grown-ups.","settings":{"max_channels":10}},{"id":"community","label":"Community — creators, streamers, a game in the making","summary":"Announcements only moderators post in, feedback and bug reports, a stage for events, playtests, and a locked 18+ area.","settings":{"max_channels":10}},{"id":"roleplay","label":"Role-play — a game server with in-game proximity voice","summary":"An in-game channel the game drives (positions, radio, phone), out-of-character rooms, support and staff.","settings":{"game_token":"\u003cgenerate>"}},{"id":"mmo","label":"RPG guild or clan — WoW, Final Fantasy XIV and co","summary":"Guild hall, raid comms, party rooms, sign-ups that expire with the weekly lockout, and an officers' corner.","settings":{}},{"id":"competitive","label":"Shooter or MOBA — 2v2, 3v3, 5v5 and in-houses","summary":"Rooms sized for duos, trios, squads and five-stacks, an in-house lobby that splits into two teams, and VOD review.","settings":{}},{"id":"tabletop","label":"Tabletop — pen & paper, D&D and co","summary":"A proximity table the game master can share a map at, a whisper corner, a tavern, and channels for lore and characters.","settings":{}},{"id":"study","label":"Study group or co-working","summary":"A silent room to work in company, a proximity library, small group rooms and one-to-one tutoring.","settings":{}},{"id":"project","label":"Project or team — Slack-style organisation","summary":"Announcements, team channels and written stand-ups, meeting rooms with screen sharing, and a proximity virtual office.","settings":{}},{"id":"lan","label":"LAN party or tournament","summary":"Event info and brackets only the orga posts in, match rooms per team, casters, a help desk and an orga room.","settings":{}}]}</script>
+<!-- config-schema:end -->
+<script src="config/generate.js"></script>
+<script src="config/ui.js"></script>
+</body>
+</html>

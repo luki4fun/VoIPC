@@ -1,0 +1,10 @@
+# server.toml for localhost
+# Made at https://voipc.l4f.cc/config.html
+# Only what differs from the defaults is here; the page's reference
+# lists every key.
+
+# The TLS certificate (PEM). Required in every file.
+cert_path = "certs/server.crt"
+
+# The certificate's private key (PEM). Required in every file.
+key_path = "certs/server.key"

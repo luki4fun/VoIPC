@@ -1,0 +1,25 @@
+# server.toml for 203.0.113.7
+# Made at https://voipc.l4f.cc/config.html
+# Only what differs from the defaults is here; the page's reference
+# lists every key.
+# <generate> marks a secret. setup.sh replaces each with its own
+# `openssl rand -hex 32`; by hand, do the same. The relay refuses to
+# start while one is left.
+
+# The TLS certificate (PEM). Required in every file. In /srv/voipc,
+# which the container sees as /data.
+cert_path = "cert.pem"
+
+# The certificate's private key (PEM). Required in every file. In
+# /srv/voipc, which the container sees as /data.
+key_path = "key.pem"
+
+# Turns a session into an admin. Unset: a new random one is printed in
+# the log at every start.
+admin_token = "<generate>"
+
+[accounts]
+
+# off: no database at all. optional: accounts beside guests. required:
+# everybody signs in.
+mode = "optional"

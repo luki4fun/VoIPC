@@ -536,9 +536,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-audio"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "anyhow",
  "audiopus",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-crypto"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-import"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "postcard",
  "serde",
@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-media"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "gif",
  "image-webp",
@@ -2608,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-protocol"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "bytes",
  "postcard",
@@ -2619,7 +2619,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-web"
-version = "1.12.0"
+version = "1.14.0"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",

@@ -31,7 +31,7 @@ function checkLinuxFfmpegAbi() {
     : (capture('pkg-config', ['--modversion', 'libavcodec']) || '').split('.')[0];
   if (!major) return; // nothing to judge; the build's own probe will complain
   if (Number(major) <= Number(MAX_AVCODEC_MAJOR)) {
-    ok(`FFmpeg libavcodec ${major} — ffmpeg-next 8.1 builds against this`);
+    ok(`FFmpeg libavcodec ${major} — ffmpeg-next builds against this major`);
     return;
   }
   fail(`FFmpeg is libavcodec ${major}; ffmpeg-next supports up to ${MAX_AVCODEC_MAJOR}.`,
