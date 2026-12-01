@@ -102,9 +102,19 @@ pub fn start_playback(
     let device = device::get_output_device(device_name)?;
     let config = device.default_output_config()?;
     let channels = config.channels() as usize;
-    let sample_format = config.sample_format();
+    let sample_format = device::pick_format(
+        config.sample_format(),
+        config.channels(),
+        &device::offered_output(&device),
+    )
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "the output device offers no sample format VoIPC reads (its default is {:?})",
+            config.sample_format()
+        )
+    })?;
 
-    let default_rate = config.sample_rate().0;
+    let default_rate = config.sample_rate();
     let actual_rate = if default_rate == TARGET_SAMPLE_RATE
         || device::output_supports_rate(
             &device,
@@ -122,12 +132,12 @@ pub fn start_playback(
     };
     let stream_config = StreamConfig {
         channels: config.channels(),
-        sample_rate: cpal::SampleRate(actual_rate),
+        sample_rate: actual_rate,
         buffer_size: cpal::BufferSize::Default,
     };
 
     info!(
-        device = device.name().unwrap_or_default(),
+        device = device::device_name(&device).unwrap_or_default(),
         sample_rate = actual_rate,
         channels,
         format = ?sample_format,
@@ -168,7 +178,7 @@ pub fn start_playback(
             let mut scratch: Vec<f32> = Vec::new();
             let mut first = true;
             device.build_output_stream(
-                &stream_config,
+                stream_config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                     let first = std::mem::take(&mut first);
                     fill_output(&mut consumer, data, channels, &mut scratch, report, first);
@@ -185,7 +195,7 @@ pub fn start_playback(
             let mut frames_f32: Vec<f32> = Vec::new();
             let mut first = true;
             device.build_output_stream(
-                &stream_config,
+                stream_config,
                 move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                     frames_f32.clear();
                     frames_f32.resize(data.len(), 0.0);

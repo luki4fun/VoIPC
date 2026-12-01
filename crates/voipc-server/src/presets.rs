@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
-use rand::Rng;
+use rand::RngExt;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -102,13 +102,13 @@ pub fn by_id(id: &str) -> Option<Preset> {
 /// Twelve characters as `xxxx-xxxx-xxxx`: about 59 bits, and short enough to
 /// read out to somebody.
 pub fn generate_password() -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut out = String::with_capacity(14);
     for i in 0..12 {
         if i > 0 && i % 4 == 0 {
             out.push('-');
         }
-        out.push(PASSWORD_ALPHABET[rng.gen_range(0..PASSWORD_ALPHABET.len())] as char);
+        out.push(PASSWORD_ALPHABET[rng.random_range(0..PASSWORD_ALPHABET.len())] as char);
     }
     out
 }

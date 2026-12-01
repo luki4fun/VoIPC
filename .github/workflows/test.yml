@@ -49,18 +49,37 @@ jobs:
         # No token left in .git/config for build scripts to find
         with: { persist-credentials: false }
 
-      # The same list the Linux release job installs; voipc-video links FFmpeg
-      # and voipc-client links the desktop stack even for `cargo test`.
+      # The same list the Linux release job installs: voipc-client links the
+      # desktop stack even for `cargo test`. FFmpeg is the pinned build below.
       - name: System dependencies
         run: |
           bash tools/ci-apt.sh \
             build-essential curl ca-certificates pkg-config nasm cmake protobuf-compiler \
-            libavcodec-dev libavformat-dev libavfilter-dev libavdevice-dev \
-            libavutil-dev libswscale-dev libx264-dev libx265-dev \
             libpipewire-0.3-dev libgbm-dev libasound2-dev libturbojpeg0-dev \
             libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
             libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev \
             libssl-dev libclang-dev
+
+      # The pinned FFmpeg every build compiles against and ships
+      # (tools/tasks/ffmpeg.mjs), not Ubuntu's: FFMPEG_DIR and LD_LIBRARY_PATH
+      # for every later step. The key is the pin file's hash.
+      - name: Restore the pinned FFmpeg
+        id: ffmpeg
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/voipc/ffmpeg-linux64
+          key: voipc-ffmpeg-linux64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
+
+      - name: FFmpeg
+        run: node tools/voipc.mjs ffmpeg linux64 --github-env
+
+      - name: Save the pinned FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/voipc/ffmpeg-linux64
+          key: voipc-ffmpeg-linux64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
 
       - name: Rust toolchain
         run: rustup toolchain install
@@ -143,12 +162,31 @@ jobs:
         run: |
           bash tools/ci-apt.sh \
             build-essential curl ca-certificates pkg-config nasm cmake protobuf-compiler \
-            libavcodec-dev libavformat-dev libavfilter-dev libavdevice-dev \
-            libavutil-dev libswscale-dev libx264-dev libx265-dev \
             libpipewire-0.3-dev libgbm-dev libasound2-dev libturbojpeg0-dev \
             libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
             libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev \
             libssl-dev libclang-dev
+
+      # The pinned FFmpeg every build compiles against and ships
+      # (tools/tasks/ffmpeg.mjs), not Ubuntu's: FFMPEG_DIR and LD_LIBRARY_PATH
+      # for every later step. The key is the pin file's hash.
+      - name: Restore the pinned FFmpeg
+        id: ffmpeg
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/voipc/ffmpeg-linux64
+          key: voipc-ffmpeg-linux64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
+
+      - name: FFmpeg
+        run: node tools/voipc.mjs ffmpeg linux64 --github-env
+
+      - name: Save the pinned FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/voipc/ffmpeg-linux64
+          key: voipc-ffmpeg-linux64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
 
       - name: Rust toolchain
         run: rustup toolchain install && rustup target add wasm32-unknown-unknown
@@ -284,8 +322,6 @@ jobs:
         run: |
           bash tools/ci-apt.sh \
             build-essential curl ca-certificates pkg-config nasm cmake protobuf-compiler \
-            libavcodec-dev libavformat-dev libavfilter-dev libavdevice-dev \
-            libavutil-dev libswscale-dev libx264-dev libx265-dev \
             libpipewire-0.3-dev libgbm-dev libasound2-dev libturbojpeg0-dev \
             libssl-dev libclang-dev \
             libnss3-tools \
@@ -605,7 +641,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/share/voipc/ffmpeg-win64
-          key: voipc-ffmpeg-win64-${{ hashFiles('tools/tasks/windows-cross.mjs') }}
+          key: voipc-ffmpeg-win64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
 
       # check:windows downloads FFmpeg only on a cache miss, checked against
       # its pinned SHA-256. A miss is the usual case: caches are scoped by ref,

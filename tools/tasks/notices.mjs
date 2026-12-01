@@ -458,12 +458,12 @@ first in its line; "offered" shows the package's own expression.`, '='));
   the app's emoji cut from Noto Color Emoji 2.055, Copyright 2021-2022
   Google Inc., under the SIL Open Font License 1.1. The licence text goes
   beside it, at fonts/OFL-NotoColorEmoji.txt.
-- The Windows installer carries FFmpeg (GPL), BtbN's gpl-shared build, with
-  x264 and x265 built in.
-- The AppImage carries the shared libraries the app links from Ubuntu 24.04:
-  FFmpeg, x264 and x265 (GPL), GTK, WebKitGTK and GLib (LGPL), PipeWire, ALSA
-  and the libraries under them, each under its own licence. Their source is
-  Ubuntu's: apt-get source <package>, or https://launchpad.net/ubuntu/noble.
+- The Windows installer, the AppImage and the .deb carry FFmpeg (GPL),
+  BtbN's gpl-shared build, with x264 and x265 built in.
+- The AppImage carries the other shared libraries the app links from Ubuntu
+  24.04: GTK, WebKitGTK and GLib (LGPL), PipeWire, ALSA and the libraries
+  under them, each under its own licence. Their source is Ubuntu's:
+  apt-get source <package>, or https://launchpad.net/ubuntu/noble.
   The .deb uses the system's own.
 - Each release's notes name the exact FFmpeg build and link its source, and
   libsignal's (AGPL-3.0-only, below).${android.length ? `

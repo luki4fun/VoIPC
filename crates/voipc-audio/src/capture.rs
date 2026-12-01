@@ -77,12 +77,22 @@ pub fn start_capture(
     let device = device::get_input_device(device_name)?;
     let config = device.default_input_config()?;
     let channels = config.channels() as usize;
-    let sample_format = config.sample_format();
+    let sample_format = device::pick_format(
+        config.sample_format(),
+        config.channels(),
+        &device::offered_input(&device),
+    )
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "the microphone offers no sample format VoIPC reads (its default is {:?})",
+            config.sample_format()
+        )
+    })?;
 
     let rb = HeapRb::<f32>::new(CAPTURE_BUFFER_SIZE);
     let (mut producer, consumer) = rb.split();
 
-    let default_rate = config.sample_rate().0;
+    let default_rate = config.sample_rate();
     let actual_rate = if default_rate == TARGET_SAMPLE_RATE
         || device::input_supports_rate(
             &device,
@@ -100,12 +110,12 @@ pub fn start_capture(
     };
     let stream_config = StreamConfig {
         channels: config.channels(),
-        sample_rate: cpal::SampleRate(actual_rate),
+        sample_rate: actual_rate,
         buffer_size: cpal::BufferSize::Default,
     };
 
     info!(
-        device = device.name().unwrap_or_default(),
+        device = device::device_name(&device).unwrap_or_default(),
         sample_rate = actual_rate,
         channels,
         format = ?sample_format,
@@ -127,7 +137,7 @@ pub fn start_capture(
 
     let stream = match sample_format {
         SampleFormat::F32 => device.build_input_stream(
-            &stream_config,
+            stream_config,
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
                 let g = f32::from_bits(gain.load(Ordering::Relaxed));
                 push_input(
@@ -146,7 +156,7 @@ pub fn start_capture(
         SampleFormat::I16 => {
             let mut converted: Vec<f32> = Vec::new();
             device.build_input_stream(
-                &stream_config,
+                stream_config,
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
                     converted.clear();
                     if channels == 1 {

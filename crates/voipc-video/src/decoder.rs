@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use ffmpeg::codec::{self, decoder};
-use ffmpeg::format::Pixel;
+use ffmpeg::util::format::Pixel;
 use ffmpeg::util::frame::video::Video;
 use ffmpeg_next as ffmpeg;
 use std::sync::Once;

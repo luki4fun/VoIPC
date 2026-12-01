@@ -23,7 +23,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use l4f_accounts::model::{AccountId, NewUser, User};
 use l4f_accounts::store::{Store, StoreConn};
 use rand::rngs::StdRng;
-use rand::{Rng, RngCore, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng};
 use sqlx::AssertSqlSafe;
 use tokio::task::JoinSet;
 use voipc_crypto::log::{chain_epoch, OWN_ROW_BYTES, ROW_BYTES};
@@ -258,7 +258,7 @@ fn millis(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
 
-fn bytes(rng: &mut impl RngCore, n: usize) -> Vec<u8> {
+fn bytes(rng: &mut impl Rng, n: usize) -> Vec<u8> {
     let mut v = vec![0; n];
     rng.fill_bytes(&mut v);
     v
@@ -306,7 +306,7 @@ impl Pair {
         frames[0].self_wrap = Some(bytes(rng, ROW_BYTES));
         for chunk in seats.chunks(bucket_seats) {
             let bucket = Bucket {
-                id: rng.gen::<u64>() >> 1,
+                id: rng.random::<u64>() >> 1,
                 version: 0,
                 seats: chunk.to_vec(),
             };
@@ -460,7 +460,7 @@ async fn migrate(store: &Store) -> Result<()> {
 async fn accounts(store: &Store, n: usize, first: usize, rng: &mut StdRng) -> Result<Vec<Id>> {
     let mut ids = Vec::with_capacity(n);
     for i in first..first + n {
-        let id: Id = rng.gen();
+        let id: Id = rng.random();
         store
             .create_user(
                 &NewUser {
@@ -845,7 +845,7 @@ async fn fill(
             for e in 0..entries_here {
                 let chain = 1 + (e as u64 * chains / entries_here as u64) as u32;
                 let server_at = now - every_ms * (entries_here - e) as i64;
-                let len = rng.gen_range(150..350);
+                let len = rng.random_range(150..350);
                 rows.push(EntryRow {
                     conv: conv.clone(),
                     sender: here[e % here.len()],
@@ -1126,7 +1126,7 @@ async fn main() -> Result<()> {
     // A kept post, by writers all over
     let mut times = Vec::new();
     for _ in 0..2000 {
-        let p = &pairs[rng.gen_range(0..pairs.len())];
+        let p = &pairs[rng.random_range(0..pairs.len())];
         let ct = bytes(&mut rng, 250);
         let at = Instant::now();
         post(relay.as_ref(), (&p.conv, p.me, p.epoch), &ct).await?;
@@ -1141,7 +1141,7 @@ async fn main() -> Result<()> {
     lines.check("kept post p95, ms", post_p95, POST_P95_MS + floor_p95);
     let mut times = Vec::new();
     for _ in 0..1000 {
-        let p = &pairs[rng.gen_range(0..pairs.len())];
+        let p = &pairs[rng.random_range(0..pairs.len())];
         let ct = bytes(&mut rng, 250);
         let at = Instant::now();
         post(&fast, (&p.conv, p.me, p.epoch), &ct).await?;
@@ -1266,7 +1266,7 @@ async fn main() -> Result<()> {
             let mut rng = StdRng::seed_from_u64(9000 + t);
             let reader = by[0].me;
             while !stop.load(Ordering::Relaxed) {
-                let p = &by[rng.gen_range(0..by.len())];
+                let p = &by[rng.random_range(0..by.len())];
                 let ct = bytes(&mut rng, 250);
                 let at = Instant::now();
                 let done = if t % 2 == 0 {
@@ -1433,7 +1433,7 @@ async fn main() -> Result<()> {
     let keep_until = log::now_ms() + relay.retention_ms;
     let mut rows = Vec::with_capacity(2000);
     for e in 0..HEAVY_ENTRIES {
-        let len = rng.gen_range(150..350);
+        let len = rng.random_range(150..350);
         rows.push(EntryRow {
             conv: "c:heavy".to_string(),
             sender: heavy.me,
@@ -1506,7 +1506,7 @@ async fn main() -> Result<()> {
         tokio::spawn(async move {
             let mut rng = StdRng::seed_from_u64(9200);
             while !stop.load(Ordering::Relaxed) {
-                let p = &by_now[rng.gen_range(0..by_now.len())];
+                let p = &by_now[rng.random_range(0..by_now.len())];
                 let ct = bytes(&mut rng, 250);
                 let at = Instant::now();
                 // A newcomer above waits for this writer's step: its answer is the cost too

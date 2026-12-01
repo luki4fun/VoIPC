@@ -3,8 +3,8 @@
 // f32 multiplies/divides on every pixel.
 
 use anyhow::{bail, Context as _, Result};
-pub use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling;
+pub use ffmpeg::util::format::Pixel;
 use ffmpeg::util::frame::video::Video;
 use ffmpeg_next as ffmpeg;
 

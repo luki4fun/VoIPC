@@ -310,7 +310,7 @@ Client-side data at rest:
 | **Serialization** | postcard | Binary, no_std compatible, minimal overhead |
 | **Server Runtime** | Tokio | Async, single-binary, DashMap lock-free concurrency |
 | **Client Backend** | Tauri 2 (Rust) | Native IPC, audio/video/crypto all in Rust |
-| **Client Frontend** | Svelte 5 + TypeScript | Runes ($state, $derived, $effect), Vite 6 |
+| **Client Frontend** | Svelte 5 + TypeScript | Runes ($state, $derived, $effect), Vite 8 |
 | **Web Client** | WebAssembly + WebCodecs | Same Svelte UI; Signal + media crypto in wasm, Opus and video via WebCodecs, WebTransport for control and media |
 | **Audio I/O** | cpal / Oboe | ALSA (Linux), WASAPI (Windows), Oboe (Android) |
 | **Screen Capture** | Platform-native | PipeWire ScreenCast (Linux), Windows.Graphics.Capture (Windows) |
@@ -604,9 +604,9 @@ does so under those terms as well:
 - **[libsignal](https://github.com/signalapp/libsignal)**, the end-to-end encryption, is
   **AGPL-3.0-only**. It is linked into the desktop and Android clients, the server and the
   browser client's WebAssembly.
-- **FFmpeg** is **GPL** in the builds VoIPC bundles: the Windows installer ships BtbN's
-  `gpl-shared` build, and the AppImage carries FFmpeg with x264 and x265. The `.deb` uses the
-  system's FFmpeg. Each release's notes name the exact FFmpeg build and link its source.
+- **FFmpeg** is **GPL** in the builds VoIPC bundles: the Windows installer, the AppImage and
+  the `.deb` ship BtbN's `gpl-shared` build, with x264 and x265 built in. Each release's notes
+  name the exact FFmpeg build and link its source.
 
 Every build carries `THIRD-PARTY-NOTICES.txt` beside its page: each Rust crate and npm package
 in it, the licence VoIPC uses it under, and the copyright and licence texts those licences ask
