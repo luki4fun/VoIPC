@@ -33,6 +33,7 @@
   import ChatPanel from "../ChatPanel.svelte";
   import MobilePTT from "../MobilePTT.svelte";
   import ReconnectOverlay from "../ReconnectOverlay.svelte";
+  import AudioResumeBanner from "../AudioResumeBanner.svelte";
   import VoiceControls from "../VoiceControls.svelte";
   import Icon from "../Icons.svelte";
 
@@ -258,6 +259,9 @@
     </div>
   </div>
 {/if}
+
+<!-- The browser paused the call's sound: a click turns it back on (web only) -->
+<AudioResumeBanner />
 
 <!-- The talk button draws over an activity: it leaves that much room -->
 <ActivityOverlay pttSpace={showPtt ? pttHeight + 16 : 0} />

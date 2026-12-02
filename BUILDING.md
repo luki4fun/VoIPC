@@ -196,7 +196,7 @@ export BINDGEN_EXTRA_CLANG_ARGS="-I$(gcc -print-file-name=include)"
 1. **Rust** via [rustup](https://rustup.rs/) (select the MSVC toolchain)
 2. **Visual Studio Build Tools** (or full Visual Studio) with the "Desktop development with C++" workload — provides MSVC compiler and Windows SDK
 3. **Node.js** (for the Svelte frontend)
-4. **CMake** — builds the vendored Opus (`audiopus_sys`) and libjpeg-turbo (`turbojpeg-sys`) ([cmake.org](https://cmake.org/download/))
+4. **CMake** — builds the pinned libopus (`third_party/audiopus_sys`) and libjpeg-turbo (`turbojpeg-sys`) ([cmake.org](https://cmake.org/download/))
 5. **NASM** — required for SIMD optimizations in libjpeg-turbo and x265 ([nasm.us](https://www.nasm.us/))
 6. **LLVM** — required by bindgen to generate FFmpeg Rust bindings (`winget install LLVM.LLVM`)
 7. **protoc** — required by the `libsignal-protocol` build (`winget install Google.Protobuf`)
@@ -319,12 +319,11 @@ The FFmpeg build must be a **`-shared`** one (those ship `include/` and the MSVC
 
 - **NSIS installers only.** MSI needs WiX, which only runs on Windows. Releases
   ship the NSIS installer; no MSI is built anywhere.
-- **Opus loses its SSE4.1/AVX paths.** Opus only applies the per-file `-msse4.1`
-  those sources need `if(NOT MSVC)`, and clang-cl sets `MSVC` while still
-  requiring the flag. `xwin-msvc-toolchain.cmake` disables those dispatch paths
-  rather than enabling SSE4.1 globally, which would silently raise the app's CPU
-  requirement. Opus falls back to its C/SSE2 paths; the cost is a fraction of a
-  percent of one core for 48 kHz voice.
+- **Opus keeps its SIMD paths (since 1.15).** libopus 1.6.1
+  (`third_party/audiopus_sys`) knows clang-cl and gives its SSE4.1 and AVX2
+  sources the flags they need per file, choosing the path at runtime from the
+  CPU, as on Linux. Before, the old vendored copy needed
+  `xwin-msvc-toolchain.cmake` to switch those paths off.
 - **The installer is unsigned**, same as the native build.
 - **Untestable on Linux:** WASAPI audio, Windows.Graphics.Capture, and the
   NVENC/AMF/QSV encoders. WebView2 also does not work under Wine, so `wine

@@ -655,6 +655,8 @@ pub struct ActiveConnection {
     /// Voice frames played / concealed (jitter-buffer loss) — for the quality indicator.
     pub voice_frames_played: Arc<AtomicU32>,
     pub voice_frames_lost: Arc<AtomicU32>,
+    /// What the connection bars show: voice lanes' frames, concealed and lost.
+    pub voice_quality: Arc<crate::network::VoiceQuality>,
     /// Output device override read by the mixer when rebuilding playback.
     pub output_device_live: Arc<std::sync::Mutex<Option<String>>>,
     /// Set to make the mixer (re)build the playback stream — by the cpal

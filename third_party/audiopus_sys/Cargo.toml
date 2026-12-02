@@ -1,0 +1,25 @@
+[package]
+name = "audiopus_sys"
+# audiopus_sys 0.2.2's bindings over the libopus in opus/ (README.md). The
+# version stays 0.2.x so that [patch.crates-io] meets audiopus 0.3's
+# requirement; the build metadata names the libopus inside.
+version = "0.2.2+opus.1.6.1"
+edition = "2021"
+license = "BSD-3-Clause AND ISC"
+description = "audiopus_sys 0.2.2's bindings, linked statically against xiph's libopus 1.6.1 (pinned by SHA-256)"
+repository = "https://github.com/lakelezz/audiopus_sys"
+homepage = "https://opus-codec.org"
+publish = false
+# One libopus per build: cargo refuses a second crate that links "opus".
+links = "opus"
+
+[build-dependencies]
+cmake = "0.1.58"
+flate2 = "1.1.11"
+sha2 = "0.11.1"
+tar = "0.4.46"
+
+# tools/tasks/notices.mjs lists this path crate with the third-party code,
+# with its licence files and opus/COPYING.
+[package.metadata.voipc]
+third-party = true

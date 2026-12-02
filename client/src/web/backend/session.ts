@@ -1386,6 +1386,12 @@ export class Session implements SessionContext, AccountHost {
         // Above 8 viewers, in place of each one's report: a majority steps it down
         if (this === voiceOwner) share.onLossSummary(b.reporters, b.viewers);
         break;
+      case "VoiceLossSummary":
+        // The relay's count of our voice's last second (protocol 27): the uplink figure and
+        // the lossy listeners (the stats panel). The browser cannot send DRED, so nothing
+        // switches here.
+        if (this === voiceOwner) audio.onVoiceLossSummary(b.uplink_permille, b.listeners, b.lossy_listeners);
+        break;
       case "ScreenShareError":
         // A refused StartScreenShare (already sharing, not in voice) must also
         // tear down the capture the browser already granted us.

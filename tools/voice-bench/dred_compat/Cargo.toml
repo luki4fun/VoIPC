@@ -1,0 +1,17 @@
+# The decoders a 1.14 listener plays 1.15 voice with, outside the workspace (whose
+# [patch.crates-io] would swap in the pinned libopus): crates.io audiopus_sys 0.2.2, built
+# from its vendored libopus as the 1.14 releases were (OPUS_STATIC=1 OPUS_NO_PKG=1), and
+# the browser's decoder (rusty-opus, called as crates/voipc-opus-wasm calls it; that crate
+# itself exports C symbols named like libopus's, so it cannot link beside it: its own test,
+# crates/voipc-opus-wasm/tests/dred_packets.rs, covers it). Run by ../dred_compat.sh.
+[package]
+name = "dred-compat"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+audiopus_sys = "=0.2.2"
+rusty-opus = "=1.2.1"

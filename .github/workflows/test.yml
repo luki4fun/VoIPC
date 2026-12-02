@@ -134,6 +134,15 @@ jobs:
       - name: Client unit tests
         run: bash tools/ci-run.sh "client unit tests" npm --prefix client test
 
+      # The voice bench's synthetic rows (no downloaded assets, no Python scorer), in
+      # virtual time: a release build of the bench, ten runs of 60-120 s of call in a few
+      # seconds, and its own deterministic counters checked against
+      # tools/voice-bench/gate-limits.json (glitches, holes, concealment, jitter depth,
+      # the one packet size). A crack the bench can see fails here, not on a phone.
+      - name: Voice bench gate
+        timeout-minutes: 10
+        run: bash tools/ci-run.sh "voice bench gate" bash tools/voice-bench/ci-gate.sh target/voice-bench/gate
+
       # Separate workspace (wasm-only dependencies), so it needs its own run.
       - name: Test the wasm crate on the host
         run: bash ../../tools/ci-run.sh "wasm crate test" cargo test --locked

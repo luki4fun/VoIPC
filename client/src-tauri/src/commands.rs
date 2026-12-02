@@ -8,7 +8,6 @@ use tauri::{Emitter, State};
 use voipc_audio::spatial::Listener;
 use voipc_protocol::messages::ClientMessage;
 use voipc_protocol::types::{ProximityMode, LIVE_PATH_SINCE};
-use voipc_protocol::voice::VoicePacket;
 
 use crate::app_state::{
     conn, conn_mut, encrypt_group, encrypt_pairwise, voice, voice_mut, with_keys, AppState,
@@ -1334,7 +1333,30 @@ pub(crate) async fn do_start_transmit(
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     state.ptt_user.store(true, Ordering::Relaxed);
-    start_capture(state, app_handle).await
+    // Stamped before anything opens: a microphone opened for this press, or
+    // already open between presses, sends from here on (network.rs PttGate)
+    network::PTT_KEYS.set(true);
+    let started = start_capture(state, app_handle, network::MicOpener::Press).await;
+    if started.is_err() {
+        forget_failed_press(&state.ptt_user, &state.ptt_sdk, &network::PTT_KEYS);
+    }
+    started
+}
+
+/// A press whose microphone did not open holds nothing (w3-warm review F1).
+/// The UI shows no "Talking" for it and so never sends its release
+/// (voice.ts), and a key left down would be one nothing lets go of. A game's
+/// hold is the game's to release (its own release, its deadline, its
+/// disconnect).
+fn forget_failed_press(
+    ptt_user: &std::sync::atomic::AtomicBool,
+    ptt_sdk: &std::sync::atomic::AtomicBool,
+    keys: &voipc_audio::voice_send::KeyLog,
+) {
+    ptt_user.store(false, Ordering::Relaxed);
+    if !ptt_sdk.load(Ordering::Relaxed) {
+        keys.set(false);
+    }
 }
 
 /// The user let go. The microphone only actually closes if a game is not also
@@ -1345,7 +1367,93 @@ pub(crate) async fn do_stop_transmit(state: &AppState) -> Result<(), String> {
     if state.ptt_sdk.load(Ordering::Relaxed) {
         return Ok(());
     }
+    network::PTT_KEYS.set(false);
+    release_capture(state).await
+}
+
+/// What push-to-talk does with the microphone in a voice channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MicPlan {
+    /// Open between presses (desktop, 1.15).
+    Open,
+    /// Closed now: muted, deafened, or lent to the mic test.
+    Close,
+    /// Left as it is: another mode's, a press still held on a deafened
+    /// call (it closes at the release), or a host that opens per press.
+    Leave,
+}
+
+/// The push-to-talk microphone's rule (owner decision 1 for 1.15: "muted"
+/// means "microphone off", and the OS indicator says so). In push-to-talk on
+/// desktop the microphone stays open between presses, unless muted, deafened
+/// or lent to the mic test. Mute closes it even under a held key; deafen and
+/// the mic test wait for the release.
+fn ptt_mic_plan(
+    warm: bool,
+    mode: crate::app_state::VoiceMode,
+    muted: bool,
+    deafened: bool,
+    mic_test: bool,
+    held: bool,
+) -> MicPlan {
+    if !warm || mode != crate::app_state::VoiceMode::Ptt {
+        MicPlan::Leave
+    } else if muted {
+        MicPlan::Close
+    } else if deafened || mic_test {
+        if held {
+            MicPlan::Leave
+        } else {
+            MicPlan::Close
+        }
+    } else {
+        MicPlan::Open
+    }
+}
+
+fn mic_plan(state: &AppState) -> MicPlan {
+    ptt_mic_plan(
+        network::WARM_PTT,
+        crate::app_state::VoiceMode::from_u8(state.voice_mode.load(Ordering::Relaxed)),
+        state.is_muted.load(Ordering::Relaxed),
+        state.is_deafened.load(Ordering::Relaxed),
+        state.mic_test_active.load(Ordering::Relaxed),
+        network::PTT_KEYS.held(),
+    )
+}
+
+/// Whether push-to-talk keeps the microphone open between presses now.
+fn keep_mic_open(state: &AppState) -> bool {
+    mic_plan(state) == MicPlan::Open
+}
+
+/// The key came up (the user's, or the last game's hold). A microphone kept
+/// open for the call stays open: its capture task sends what was captured
+/// before the release, then the end of the transmission, by itself. Any
+/// other closes now, as it always did.
+async fn release_capture(state: &AppState) -> Result<(), String> {
+    if keep_mic_open(state) {
+        return Ok(());
+    }
     stop_capture(state).await
+}
+
+/// Push-to-talk on desktop keeps the microphone open in a voice channel, and
+/// closed while muted, deafened or lent to the mic test. This brings it there
+/// after any of those changed: the seat confirmed, mute, deafen, the mode,
+/// the mic test. A deafen while the key is down closes it at the release.
+pub(crate) async fn settle_ptt_mic(state: &AppState, app_handle: tauri::AppHandle) {
+    match mic_plan(state) {
+        // Refused, and rightly, outside a voice channel. Opened for the
+        // call, not for a press: it sends from the next press it sees
+        MicPlan::Open => {
+            let _ = start_capture(state, app_handle, network::MicOpener::Call).await;
+        }
+        MicPlan::Close => {
+            let _ = stop_capture(state).await;
+        }
+        MicPlan::Leave => {}
+    }
 }
 
 /// A game pressing (or releasing) push-to-talk for the user, because they
@@ -1368,15 +1476,21 @@ pub(crate) async fn sdk_set_transmit(
     // out of a mod merely connecting. `sdk-transmit` is the game's indicator.
     let _ = app_handle.emit("sdk-transmit", serde_json::json!({ "held": on }));
     if on {
-        start_capture(state, app_handle).await
+        network::PTT_KEYS.set(true);
+        start_capture(state, app_handle, network::MicOpener::Press).await
     } else if state.ptt_user.load(Ordering::Relaxed) {
         Ok(()) // the user is still holding their own key
     } else {
-        stop_capture(state).await
+        network::PTT_KEYS.set(false);
+        release_capture(state).await
     }
 }
 
-async fn start_capture(state: &AppState, app_handle: tauri::AppHandle) -> Result<(), String> {
+async fn start_capture(
+    state: &AppState,
+    app_handle: tauri::AppHandle,
+    opener: network::MicOpener,
+) -> Result<(), String> {
     let _gate = state.mic_gate.lock().await;
     let mut conns = state.connections.write().await;
     let connection = voice_mut(state, &mut conns)?;
@@ -1415,6 +1529,7 @@ async fn start_capture(state: &AppState, app_handle: tauri::AppHandle) -> Result
         state.input_gain.clone(),
         app_handle,
         std::sync::Arc::from(connection.server_address.as_str()),
+        opener,
         opened_tx,
     );
     connection.capture_task = Some(task);
@@ -1426,7 +1541,7 @@ async fn start_capture(state: &AppState, app_handle: tauri::AppHandle) -> Result
     {
         return Err(why);
     }
-    tracing::info!("PTT pressed — capture started");
+    tracing::info!("microphone open — capture started");
     Ok(())
 }
 
@@ -1434,7 +1549,7 @@ async fn start_capture(state: &AppState, app_handle: tauri::AppHandle) -> Result
 /// transmitting is already stopped, and voice may have moved on since.
 async fn stop_capture(state: &AppState) -> Result<(), String> {
     let _gate = state.mic_gate.lock().await;
-    let (task, session_id, voice_tx) = {
+    let (task, session_id, voice_tx, voice_sequence) = {
         let mut conns = state.connections.write().await;
         let Some(connection) = conns
             .values_mut()
@@ -1448,6 +1563,7 @@ async fn stop_capture(state: &AppState) -> Result<(), String> {
             connection.capture_task.take(),
             connection.session_id,
             connection.voice_tx.clone(),
+            connection.voice_sequence.clone(),
         )
     };
 
@@ -1457,11 +1573,12 @@ async fn stop_capture(state: &AppState) -> Result<(), String> {
     }
 
     // Send EndOfTransmission so other clients know we stopped talking. After
-    // the join, so it lands behind the last voice frame.
-    let eot = VoicePacket::end_of_transmission(session_id, 0);
-    let _ = voice_tx.send(eot.to_bytes()).await;
+    // the join, so it lands behind the last voice frame. It says where the
+    // next phrase starts, and is repeated (network.rs `end_of_transmission`).
+    let eot = crate::network::end_of_transmission(session_id, &voice_sequence, &voice_tx);
+    let _ = voice_tx.send(eot).await;
 
-    tracing::info!("PTT released — capture stopped");
+    tracing::info!("microphone closed — capture stopped");
     Ok(())
 }
 
@@ -1700,13 +1817,47 @@ pub async fn set_ptt_hold_mode(state: State<'_, AppState>, hold_mode: bool) -> R
 /// Toggle self-mute. One flag for every server, and each of them is told:
 /// the user is muted, not their seat on one server.
 #[tauri::command]
-pub async fn toggle_mute(state: State<'_, AppState>) -> Result<bool, String> {
+pub async fn toggle_mute(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<bool, String> {
     let new_muted = !state.is_muted.fetch_xor(true, Ordering::Relaxed);
+    mute_changed(&state, app, new_muted).await;
+    Ok(new_muted)
+}
+
+/// Set self-mute (it never toggles, so asking twice is the same as once).
+/// Android mutes for a phone call through this: a toggle there could
+/// unmute somebody whose own tap raced it (1.15 wave 4).
+#[tauri::command]
+pub async fn set_mute(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    muted: bool,
+) -> Result<bool, String> {
+    if set_flag(&state.is_muted, muted) {
+        mute_changed(&state, app, muted).await;
+    }
+    Ok(muted)
+}
+
+/// Set a flag; whether it changed. One atomic step, so a toggle racing it
+/// lands wholly before or wholly after it, never in between.
+fn set_flag(flag: &std::sync::atomic::AtomicBool, value: bool) -> bool {
+    flag.swap(value, Ordering::Relaxed) != value
+}
+
+/// What follows a change of the mute flag: the microphone, the SDK, every
+/// server, the config.
+async fn mute_changed(state: &AppState, app: tauri::AppHandle, new_muted: bool) {
+    // Push-to-talk: muted closes the microphone (the OS indicator goes off),
+    // unmuted opens it again for the next press
+    settle_ptt_mic(state, app).await;
     {
         let conns = state.connections.read().await;
         // A game showing a muted marker learns about it here; the server's
         // own broadcast never comes back to us
-        if let Ok(v) = voice(&state, &conns) {
+        if let Ok(v) = voice(state, &conns) {
             state.sdk_event(crate::app_state::SdkEvent::Muted {
                 user_id: v.user_id,
                 muted: new_muted,
@@ -1728,13 +1879,17 @@ pub async fn toggle_mute(state: State<'_, AppState>) -> Result<bool, String> {
             tracing::warn!("Failed to save config: {e}");
         }
     }
-    Ok(new_muted)
 }
 
 /// Toggle self-deafen, on every server alike (see `toggle_mute`).
 #[tauri::command]
-pub async fn toggle_deafen(state: State<'_, AppState>) -> Result<bool, String> {
+pub async fn toggle_deafen(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<bool, String> {
     let new_deafened = !state.is_deafened.fetch_xor(true, Ordering::Relaxed);
+    // Push-to-talk: deafened closes the microphone between presses
+    settle_ptt_mic(&state, app).await;
     {
         let conns = state.connections.read().await;
         if let Ok(v) = voice(&state, &conns) {
@@ -1815,6 +1970,8 @@ pub async fn set_input_device(
             tracing::warn!("Failed to save config: {e}");
         }
     }
+    // A capture running now moves to it (network.rs; the call goes on)
+    network::INPUT_DEVICE_CHANGES.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -1894,15 +2051,95 @@ pub async fn view_fallback() {
     crate::view_queue::native();
 }
 
-/// Voice receive stats: (frames_played, frames_lost) since connect.
-/// The UI polls this and computes a windowed loss percentage.
+/// (played, lost, voice frames, concealed, network-lost, uplink percent)
+type VoiceStats = (u32, u32, u32, u32, u32, Option<u32>);
+
+/// Voice receive stats since connect: (frames_played, frames_lost) of every
+/// lane, screen-share audio included, as before 1.15.0 (the self-test's lanes
+/// read these two); then the connection bars' counts of voice lanes only:
+/// (voice frames, of those concealed, of those lost by the network), see
+/// `network::VoiceQuality`; then our own voice's loss on the way to the server,
+/// percent (1.15.0). The UI polls this and judges 2 s windows.
 #[tauri::command]
-pub async fn get_voice_stats(state: State<'_, AppState>) -> Result<(u32, u32), String> {
+pub async fn get_voice_stats(state: State<'_, AppState>) -> Result<VoiceStats, String> {
     let conns = state.connections.read().await;
     let connection = voice(&state, &conns)?;
+    let q = &connection.voice_quality;
     Ok((
         connection.voice_frames_played.load(Ordering::Relaxed),
         connection.voice_frames_lost.load(Ordering::Relaxed),
+        q.frames.load(Ordering::Relaxed),
+        q.concealed.load(Ordering::Relaxed),
+        q.network_lost.load(Ordering::Relaxed),
+        // Our voice lost on the way to the server, percent, as the relay counts it
+        // (protocol 27); none from an older relay or while we are not talking
+        q.uplink_percent(crate::screenshare::epoch_ms()),
+    ))
+}
+
+/// The call's numbers for the stats panel (1.15 T5.1): counts since this
+/// connection was made, all from this device; nothing here goes on the wire.
+#[derive(serde::Serialize, Debug, Default, PartialEq, Eq)]
+pub struct CallStats {
+    /// Voice frames played: decoded, rebuilt, or concealed.
+    pub frames: u32,
+    /// Of those, frames whose own packet the network lost.
+    pub network_lost: u32,
+    /// Lost frames rebuilt from the next packet's in-band FEC.
+    pub fec: u32,
+    /// Lost frames rebuilt from a later packet's DRED.
+    pub dred: u32,
+    /// Lost frames concealed (Opus PLC), stalls not included.
+    pub plc: u32,
+    /// Frames concealed while a late packet was not here yet.
+    pub stall: u32,
+    /// Stalls that ran past the bridge (the lane buffered again).
+    pub rebuffers: u32,
+    /// Holes the playback device found (each once, empty reads included).
+    pub underruns: u32,
+    /// The deepest voice lane's jitter buffer target now, in milliseconds.
+    pub jitter_ms: u32,
+    /// Our voice lost on the way to the server, percent; none from an older
+    /// relay or while we are not talking.
+    pub uplink_percent: Option<u32>,
+    /// The same summary's listeners of our voice, and of those the lossy ones.
+    pub listeners: Option<u32>,
+    pub lossy_listeners: Option<u32>,
+}
+
+impl CallStats {
+    pub(crate) fn of(q: &crate::network::VoiceQuality, now_ms: u64) -> Self {
+        let load = |a: &std::sync::atomic::AtomicU32| a.load(Ordering::Relaxed);
+        let rebuilt = load(&q.rebuilt);
+        let dred = load(&q.dred).min(rebuilt);
+        let concealed = load(&q.concealed);
+        let stall = load(&q.stalls).min(concealed);
+        let listeners = q.listeners(now_ms);
+        Self {
+            frames: load(&q.frames),
+            network_lost: load(&q.network_lost),
+            fec: rebuilt - dred,
+            dred,
+            plc: concealed - stall,
+            stall,
+            rebuffers: load(&q.rebuffers),
+            underruns: load(&q.underruns),
+            jitter_ms: load(&q.jitter_frames) * 20,
+            uplink_percent: q.uplink_percent(now_ms),
+            listeners: listeners.map(|l| l.0),
+            lossy_listeners: listeners.map(|l| l.1),
+        }
+    }
+}
+
+/// The call's numbers for the stats panel ([`CallStats`]).
+#[tauri::command]
+pub async fn get_call_stats(state: State<'_, AppState>) -> Result<CallStats, String> {
+    let conns = state.connections.read().await;
+    let connection = voice(&state, &conns)?;
+    Ok(CallStats::of(
+        &connection.voice_quality,
+        crate::screenshare::epoch_ms(),
     ))
 }
 
@@ -2491,7 +2728,11 @@ pub async fn set_share_preview(state: State<'_, AppState>, on: bool) -> Result<(
 
 /// Set voice mode: "ptt", "vad", or "always_on".
 #[tauri::command]
-pub async fn set_voice_mode(state: State<'_, AppState>, mode: String) -> Result<(), String> {
+pub async fn set_voice_mode(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    mode: String,
+) -> Result<(), String> {
     // Always persist (even when disconnected)
     {
         let mut config = state.config();
@@ -2503,6 +2744,9 @@ pub async fn set_voice_mode(state: State<'_, AppState>, mode: String) -> Result<
     // Live: every connection reads the shared flag
     let vm = crate::app_state::VoiceMode::from_str(&mode);
     state.voice_mode.store(vm as u8, Ordering::Relaxed);
+    // Into push-to-talk: a microphone already open stays open for the next
+    // press, unless muted or deafened
+    settle_ptt_mic(&state, app).await;
     Ok(())
 }
 
@@ -2540,6 +2784,35 @@ pub async fn get_audio_level(state: State<'_, AppState>) -> Result<f32, String> 
     Ok(raw as f32 / 100.0)
 }
 
+/// What the microphone test's chain reads: the call's own settings.
+#[cfg(not(target_os = "android"))]
+struct TestMic<'a> {
+    noise_suppression: &'a std::sync::atomic::AtomicBool,
+    vad_threshold_db: &'a std::sync::atomic::AtomicI32,
+    sender_lane: &'a std::sync::atomic::AtomicU32,
+    input_gain: &'a std::sync::atomic::AtomicU32,
+    level: f32,
+}
+
+#[cfg(not(target_os = "android"))]
+impl voipc_audio::voice_send::MicControls for TestMic<'_> {
+    fn noise_suppression(&self) -> bool {
+        self.noise_suppression.load(Ordering::Relaxed)
+    }
+    fn vad_threshold_db(&self) -> f32 {
+        self.vad_threshold_db.load(Ordering::Relaxed) as f32
+    }
+    fn sender_lane(&self) -> u32 {
+        self.sender_lane.load(Ordering::Relaxed)
+    }
+    fn input_gain(&self) -> f32 {
+        f32::from_bits(self.input_gain.load(Ordering::Relaxed))
+    }
+    fn level(&mut self, db: f32) {
+        self.level = db;
+    }
+}
+
 /// Start the settings-panel mic test: captures from the current input device
 /// and emits `mic-test-level` events ({"db": dBFS}, ~20 Hz) until stopped.
 /// Refused while transmitting — the capture device is in use.
@@ -2556,14 +2829,21 @@ pub async fn start_mic_test(
     }
     #[cfg(not(target_os = "android"))]
     {
-        if state
+        let open = state
             .connections
             .read()
             .await
             .values()
-            .any(|c| c.transmitting.load(Ordering::Relaxed))
-        {
-            return Err("Cannot test microphone while transmitting".into());
+            .any(|c| c.transmitting.load(Ordering::Relaxed));
+        if open {
+            // A push-to-talk microphone open between presses lends the
+            // device to the test (stop_mic_test opens it again); one that is
+            // sending does not
+            if mic_plan(&state) == MicPlan::Open && !network::PTT_KEYS.held() {
+                stop_capture(&state).await?;
+            } else {
+                return Err("Cannot test microphone while transmitting".into());
+            }
         }
         if state.mic_test_active.swap(true, Ordering::Relaxed) {
             return Ok(()); // already running
@@ -2571,6 +2851,8 @@ pub async fn start_mic_test(
         let active = state.mic_test_active.clone();
         let gain = state.input_gain.clone();
         let sender_lane = state.sender_lane.clone();
+        let noise_suppression = state.noise_suppression.clone();
+        let vad_threshold_db = state.vad_threshold_db.clone();
         let (device, output_device) = {
             let config = state.config();
             (config.input_device.clone(), config.output_device.clone())
@@ -2580,8 +2862,10 @@ pub async fn start_mic_test(
             use ringbuf::traits::Producer as _;
             use tauri::Emitter as _;
             let error_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // At unity: the input gain is the chain's, as in a call (T2.6)
+            let unity = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits()));
             let (_stream, mut consumer) =
-                match voipc_audio::capture::start_capture(device.as_deref(), error_flag, gain) {
+                match voipc_audio::capture::start_capture(device.as_deref(), error_flag, unity) {
                     Ok(r) => r,
                     Err(e) => {
                         active.store(false, Ordering::Relaxed);
@@ -2621,13 +2905,27 @@ pub async fn start_mic_test(
                     }
                 }
             }
-            // The whole lane, not just its effect: the same `SourceChain` the
-            // capture task renders our voice through, so the audition answers
-            // "what will they hear" rather than "what would they hear if the
-            // muffle, the reverb and the water were off".
-            let mut mic_chain = voipc_audio::mixer::SourceChain::default();
-            let mut mono: Vec<f32> = Vec::new();
+            // The call's own chain up to the gate (1.15 T2.8): the input gain,
+            // RNNoise, the automatic gain, the voice detector, then our own
+            // lane. The meter shows the level the gate judges and whether
+            // the gate is open, not the raw microphone, which read 20+ dB
+            // off in a noisy room (FA-2 F15). No echo canceller: the test
+            // plays nothing but the monitor. Nothing is encoded or sent.
+            let mut chain = voipc_audio::voice_send::CaptureChain::new(
+                voipc_audio::voice_send::NoEncoder,
+                vad_threshold_db.load(Ordering::Relaxed) as f32,
+            );
+            let mut controls = TestMic {
+                noise_suppression: &noise_suppression,
+                vad_threshold_db: &vad_threshold_db,
+                sender_lane: &sender_lane,
+                input_gain: &gain,
+                level: -100.0,
+            };
+            let mut pending: Vec<f32> = Vec::new();
+            let mut frame = vec![0.0f32; voipc_protocol::voice::OPUS_FRAME_SIZE];
             let mut scratch: Vec<f32> = Vec::new();
+            let mut fx = voipc_audio::spatial::Effect::None;
 
             // The whole capture ring, so each pass drains everything captured
             // since the last one: a fixed 50 ms read per 50-ms-and-a-bit pass
@@ -2636,49 +2934,43 @@ pub async fn start_mic_test(
             while active.load(Ordering::Relaxed) {
                 let read = ringbuf::traits::Consumer::pop_slice(&mut consumer, &mut buf);
                 if read > 0 {
-                    let rms = (buf[..read].iter().map(|s| s * s).sum::<f32>() / read as f32).sqrt();
-                    let db = if rms > 0.0 {
-                        20.0 * rms.log10()
-                    } else {
-                        -100.0
-                    };
-                    let _ = app.emit("mic-test-level", serde_json::json!({"db": db}));
-
-                    if let Some((_, producer)) = monitoring.as_mut() {
-                        // The same chain, in the same order, with the same four
-                        // controls the capture task reads out of `sender_lane`
-                        let packed = sender_lane.load(Ordering::Relaxed);
-                        let fx = voipc_audio::spatial::Effect::from_u8((packed & 0xff) as u8);
-                        let muffle = ((packed >> 8) & 0xff) as u8;
-                        mono.clear();
-                        mono.extend_from_slice(&buf[..read]);
-                        mic_chain.render_mono(
-                            &mut mono,
-                            fx,
-                            if muffle > 0 {
-                                voipc_audio::spatial::muffle_lp_a(muffle)
-                            } else {
-                                1.0
-                            },
-                            ((packed >> 24) & 0xff) as u8,
-                            ((packed >> 16) & 0xff) as u8,
-                        );
-                        scratch.clear();
-                        scratch.resize(read * 2, 0.0);
-                        for (i, &s) in mono.iter().enumerate() {
-                            scratch[2 * i] = s;
-                            scratch[2 * i + 1] = s;
+                    // Clipping happens at the microphone: its raw peak
+                    let peak = buf[..read].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                    pending.extend_from_slice(&buf[..read]);
+                    let (mut db, mut open, mut frames) = (-100.0f32, false, 0);
+                    let n = frame.len();
+                    let mut used = 0;
+                    while pending.len() - used >= n {
+                        frame.copy_from_slice(&pending[used..used + n]);
+                        used += n;
+                        let mic = chain.process(&mut frame, &mut controls);
+                        fx = mic.fx;
+                        db = db.max(controls.level);
+                        open |= mic.voice;
+                        frames += 1;
+                        if let Some((_, producer)) = monitoring.as_mut() {
+                            scratch.clear();
+                            scratch.extend(frame.iter().flat_map(|&s| [s, s]));
+                            voipc_audio::mixer::clamp(&mut scratch);
+                            producer.push_slice(&scratch);
                         }
-                        voipc_audio::mixer::clamp(&mut scratch);
-                        producer.push_slice(&scratch);
+                    }
+                    pending.drain(..used);
+                    if frames > 0 {
+                        let _ = app.emit(
+                            "mic-test-level",
+                            serde_json::json!({
+                                "db": db,
+                                "voice": open,
+                                "clip": peak >= 0.999,
+                            }),
+                        );
                     }
                 } else if monitoring.is_some() {
                     // Nothing captured: close the transmission so a radio
                     // squelches shut and opens again on the next word, exactly
                     // as the capture task does when the gate closes.
-                    let packed = sender_lane.load(Ordering::Relaxed);
-                    let fx = voipc_audio::spatial::Effect::from_u8((packed & 0xff) as u8);
-                    mic_chain.stop(&mut [], fx, true, 0, 0);
+                    chain.hold(fx);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -2689,8 +2981,11 @@ pub async fn start_mic_test(
 
 /// Stop the mic test (no-op if not running).
 #[tauri::command]
-pub fn stop_mic_test(state: State<'_, AppState>) {
+pub async fn stop_mic_test(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), ()> {
     state.mic_test_active.store(false, Ordering::Relaxed);
+    // Push-to-talk in a call: the microphone the test borrowed opens again
+    settle_ptt_mic(&state, app).await;
+    Ok(())
 }
 
 /// How long the output test spends in each ear before swapping.
@@ -2824,15 +3119,25 @@ pub async fn toggle_noise_suppression(state: State<'_, AppState>) -> Result<bool
     // From the config, which holds it even when disconnected
     let new_val = !state.config().noise_suppression;
 
-    {
+    // A voice-activation threshold still at one setting's default moves to
+    // the other's: with noise suppression off the level bar decides alone,
+    // and the -50 dBFS that suits it on lets a noisy room's own noise out
+    // (W4R-3). The UI reads the threshold back after the switch
+    let threshold_db = {
         let mut config = state.config();
         config.noise_suppression = new_val;
+        config.vad_threshold_db =
+            crate::config::vad_threshold_after_ns_switch(new_val, config.vad_threshold_db);
         if let Err(e) = crate::config::save_config(&config) {
             tracing::warn!("Failed to save config: {e}");
         }
-    }
+        config.vad_threshold_db
+    };
 
-    // Live: every connection reads the shared flag
+    // Live: every connection reads the shared values
+    state
+        .vad_threshold_db
+        .store(threshold_db as i32, Ordering::Relaxed);
     state.noise_suppression.store(new_val, Ordering::Relaxed);
     Ok(new_val)
 }
@@ -4537,6 +4842,131 @@ pub fn set_config_u32(state: State<'_, AppState>, key: String, value: u32) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// set_mute sets, never toggles: twice muted stays muted, and a user's
+    /// own tap that lands before it cannot leave it unmuted (one atomic
+    /// step: a tap is wholly before or after it). The phone-call hook's old
+    /// read-then-toggle did unmute in that interleaving (the control).
+    #[test]
+    fn set_mute_sets_and_a_racing_toggle_cannot_unmute_it() {
+        use std::sync::atomic::AtomicBool;
+        let f = AtomicBool::new(false);
+        assert!(set_flag(&f, true));
+        assert!(!set_flag(&f, true), "the second call changes nothing");
+        assert!(f.load(Ordering::Relaxed));
+
+        // The interleaving the hook lost: read unmuted, the user mutes, then
+        // the hook acts. A set leaves it muted, a toggle unmuted.
+        let f = AtomicBool::new(false);
+        let read = f.load(Ordering::Relaxed);
+        f.fetch_xor(true, Ordering::Relaxed); // the user's tap
+        assert!(!read);
+        set_flag(&f, true);
+        assert!(f.load(Ordering::Relaxed), "set_mute(true) after a tap");
+        let g = AtomicBool::new(false);
+        let read = g.load(Ordering::Relaxed);
+        g.fetch_xor(true, Ordering::Relaxed);
+        if !read {
+            g.fetch_xor(true, Ordering::Relaxed); // the old hook's toggle
+        }
+        assert!(!g.load(Ordering::Relaxed), "control: the old hook unmuted");
+    }
+
+    /// Mic privacy (1.15, warm push-to-talk): muted closes the microphone
+    /// whatever the key does, so nothing runs while muted (the capture task
+    /// that holds the device ends, and with it the stream's callbacks);
+    /// unmuted opens it again, which is the cold start an unmute pays.
+    /// Deafen and the mic test close it between presses; voice activation
+    /// and always-on keep 1.14's rules, and so does a host without capture
+    /// timestamps (Android).
+    #[test]
+    fn muted_means_the_microphone_is_off() {
+        use crate::app_state::VoiceMode::{AlwaysOn, Ptt, Vad};
+        for held in [false, true] {
+            assert_eq!(
+                ptt_mic_plan(true, Ptt, true, false, false, held),
+                MicPlan::Close
+            );
+            assert_eq!(
+                ptt_mic_plan(true, Ptt, true, true, true, held),
+                MicPlan::Close
+            );
+        }
+        assert_eq!(
+            ptt_mic_plan(true, Ptt, false, false, false, false),
+            MicPlan::Open
+        );
+        assert_eq!(
+            ptt_mic_plan(true, Ptt, false, false, false, true),
+            MicPlan::Open
+        );
+        // deafened, or lent to the mic test: closed between presses, a held
+        // press keeps it until its release
+        for (deaf, test) in [(true, false), (false, true)] {
+            assert_eq!(
+                ptt_mic_plan(true, Ptt, false, deaf, test, false),
+                MicPlan::Close
+            );
+            assert_eq!(
+                ptt_mic_plan(true, Ptt, false, deaf, test, true),
+                MicPlan::Leave
+            );
+        }
+        for mode in [Vad, AlwaysOn] {
+            for muted in [false, true] {
+                assert_eq!(
+                    ptt_mic_plan(true, mode, muted, false, false, false),
+                    MicPlan::Leave
+                );
+            }
+        }
+        assert_eq!(
+            ptt_mic_plan(false, Ptt, false, false, false, false),
+            MicPlan::Leave
+        );
+        assert_eq!(
+            ptt_mic_plan(false, Ptt, true, false, false, false),
+            MicPlan::Leave
+        );
+    }
+
+    /// Mic privacy (w3-warm review F1): a press whose microphone did not
+    /// open leaves no key down, since the UI sends no release for it; a
+    /// game's hold stays the game's to release.
+    #[test]
+    fn a_press_that_failed_to_open_holds_nothing() {
+        use std::sync::atomic::AtomicBool;
+        let keys = voipc_audio::voice_send::KeyLog::new();
+        let (user, game) = (AtomicBool::new(true), AtomicBool::new(false));
+        keys.set(true);
+        forget_failed_press(&user, &game, &keys);
+        assert!(!keys.held() && !user.load(Ordering::Relaxed));
+
+        let (user, game) = (AtomicBool::new(true), AtomicBool::new(true));
+        keys.set(true);
+        forget_failed_press(&user, &game, &keys);
+        assert!(keys.held() && !user.load(Ordering::Relaxed));
+    }
+
+    /// F1's wiring (w3-warm review), as the source says it: the microphone
+    /// opened for the call is opened as the call's (its gate starts closed),
+    /// a failed press is forgotten, and the presses open as presses.
+    #[test]
+    fn the_calls_microphone_and_a_failed_press_are_wired() {
+        let src = include_str!("commands.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests {").expect("the tests")];
+        let body = |from: &str| -> &str {
+            let at = code.find(from).expect(from);
+            let body = &code[at..];
+            &body[..body.find("\n}\n").expect("the end of the fn")]
+        };
+        let settle = body("pub(crate) async fn settle_ptt_mic(");
+        assert!(settle.contains("MicOpener::Call") && !settle.contains("MicOpener::Press"));
+        let press = body("pub(crate) async fn do_start_transmit(");
+        assert!(press.contains("MicOpener::Press") && press.contains("forget_failed_press("));
+        let game = body("pub(crate) async fn sdk_set_transmit(");
+        assert!(game.contains("MicOpener::Press") && !game.contains("MicOpener::Call"));
+    }
 
     /// R2-04: deleting or clearing the history takes the copies an update
     /// kept for an older VoIPC with it, and nothing else beside it.

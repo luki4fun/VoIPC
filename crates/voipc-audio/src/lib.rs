@@ -1,5 +1,6 @@
 #[cfg(not(target_os = "android"))]
 pub mod capture;
+pub mod clock;
 pub mod decoder;
 pub mod denoise;
 #[cfg(not(target_os = "android"))]
@@ -11,12 +12,16 @@ pub mod encoder;
 pub mod fuzz;
 pub mod game;
 pub mod jitter;
+pub mod libopus;
+pub mod mix_thread;
 pub mod mixer;
 #[cfg(not(target_os = "android"))]
 pub mod playback;
 pub mod resample;
 pub mod spatial;
 pub mod vad;
+pub mod voice_mix;
+pub mod voice_send;
 
 // ── Playback stats ───────────────────────────────────────────────────────
 //
@@ -55,19 +60,56 @@ pub fn take_request_max() -> u32 {
     REQUEST_MAX.swap(0, Ordering::Relaxed)
 }
 
+/// The largest callback since the last [`take_request_max`], without
+/// resetting it: the cushion reads the device's appetite as it happens
+/// instead of only at the next statistics roll (B1-F3).
+pub(crate) fn peek_request_max() -> u32 {
+    REQUEST_MAX.load(Ordering::Relaxed)
+}
+
 /// Forget both, e.g. when a new stream is opened on a different device.
 pub fn reset_playback_stats() {
     UNDERRUNS.store(0, Ordering::Relaxed);
     REQUEST_MAX.store(0, Ordering::Relaxed);
 }
 
+/// The playback stats are process-wide, so every test that renders through
+/// them or reads them holds this: a render beside a read skews it.
+#[cfg(test)]
+pub(crate) static PLAYBACK_STATS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // Android audio via Oboe (AAudio/OpenSL ES)
+/// The capture chain counts every sample as 48 kHz: a microphone that
+/// delivers another rate would go out at the wrong pitch and tempo. Android
+/// asks Oboe to convert (op P13, T4.4); this refuses whatever still is not
+/// 48 kHz, so the open fails loudly instead.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn check_capture_rate(rate: u32) -> anyhow::Result<()> {
+    if rate == 48_000 {
+        Ok(())
+    } else {
+        anyhow::bail!("the microphone opened at {rate} Hz, not 48000 Hz")
+    }
+}
+
+#[cfg(test)]
+mod capture_rate_tests {
+    #[test]
+    fn a_capture_at_another_rate_is_refused() {
+        assert!(super::check_capture_rate(48_000).is_ok());
+        for r in [16_000, 44_100, 8_000, 96_000] {
+            assert!(super::check_capture_rate(r).is_err(), "{r}");
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 pub mod capture {
     use anyhow::Result;
     use oboe::{
         AudioInputCallback, AudioInputStreamSafe, AudioStream, AudioStreamBase, AudioStreamBuilder,
-        DataCallbackResult, InputPreset, Mono, PerformanceMode, SharingMode,
+        DataCallbackResult, InputPreset, Mono, PerformanceMode, SampleRateConversionQuality,
+        SharingMode,
     };
     use ringbuf::traits::{Producer, Split};
     use ringbuf::HeapRb;
@@ -164,12 +206,19 @@ pub mod capture {
             .set_performance_mode(PerformanceMode::LowLatency)
             .set_sharing_mode(SharingMode::Shared)
             .set_input_preset(InputPreset::VoiceCommunication)
+            // A route that opens at another rate (Bluetooth SCO at 16 kHz,
+            // some devices at 44.1 kHz) is converted to 48 kHz by Oboe; the
+            // chain counts every sample as 48 kHz (op P13, T4.4)
+            .set_sample_rate_conversion_quality(SampleRateConversionQuality::Medium)
             .set_callback(callback)
             .open_stream()
             .map_err(|e| anyhow::anyhow!("Failed to open Oboe input stream: {:?}", e))?;
 
         let actual_rate = stream.get_sample_rate() as u32;
         tracing::info!("Oboe capture: opened at {}Hz", actual_rate);
+        // Never a call at the wrong pitch: a stream that still delivers
+        // another rate fails the open loudly instead
+        super::check_capture_rate(actual_rate)?;
 
         stream
             .start()
@@ -212,7 +261,8 @@ pub mod playback {
     use ringbuf::traits::{Consumer, Producer, Split};
     use ringbuf::HeapRb;
     use std::sync::Arc;
-    use tokio::sync::Notify;
+
+    use crate::mix_thread::MixWake;
 
     const TARGET_SAMPLE_RATE: u32 = 48_000;
     // ~200ms of interleaved stereo samples
@@ -225,11 +275,13 @@ pub mod playback {
         /// Told after every callback so the mixer runs on the device clock;
         /// `None` for a stream that is not the voice mixer's, which also
         /// leaves the playback stats alone.
-        wake: Option<Arc<Notify>>,
+        wake: Option<Arc<MixWake>>,
         /// No callback yet: its outsized ask is covered by the prime.
         first: bool,
         /// Raised when the stream dies; the mixer then reopens it.
         error: Arc<std::sync::atomic::AtomicBool>,
+        /// The output's fades across holes (the desktop's, voice_mix.rs).
+        fade: crate::voice_mix::OutputFade,
     }
 
     impl AudioOutputCallback for OboePlayback {
@@ -253,26 +305,16 @@ pub mod playback {
             self.scratch.clear();
             self.scratch.resize(frames * 2, 0.0);
             let read = self.consumer.pop_slice(&mut self.scratch) / 2;
-
-            for i in 0..read {
-                audio_data[i] = 0.5 * (self.scratch[2 * i] + self.scratch[2 * i + 1]);
+            // A short read fades out, a dry ring decays, the sound after a
+            // hole fades in; each hole counted once
+            if self.fade.apply(&mut self.scratch, read) && report {
+                crate::note_underrun();
             }
-            if read < frames {
-                // Underrun: fade out last samples to avoid clicks, then silence
-                if read > 0 && report {
-                    crate::note_underrun();
-                }
-                let fade_len = read.min(32);
-                for i in 0..fade_len {
-                    let factor = 1.0 - (i as f32 / fade_len as f32);
-                    audio_data[read - fade_len + i] *= factor;
-                }
-                for sample in &mut audio_data[read..] {
-                    *sample = 0.0;
-                }
+            for (out, pair) in audio_data.iter_mut().zip(self.scratch.as_chunks::<2>().0) {
+                *out = 0.5 * (pair[0] + pair[1]);
             }
             if let Some(wake) = &self.wake {
-                wake.notify_one();
+                wake.notify();
             }
             DataCallbackResult::Continue
         }
@@ -300,7 +342,7 @@ pub mod playback {
     pub fn start_playback(
         _device_name: Option<&str>,
         error_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        wake: Option<Arc<Notify>>,
+        wake: Option<Arc<MixWake>>,
     ) -> Result<(PlaybackStream, ringbuf::HeapProd<f32>)> {
         if wake.is_some() {
             crate::reset_playback_stats();
@@ -320,6 +362,7 @@ pub mod playback {
             wake,
             first: true,
             error: error_flag,
+            fade: Default::default(),
         };
 
         let mut stream = AudioStreamBuilder::default()

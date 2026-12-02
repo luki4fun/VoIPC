@@ -2,6 +2,7 @@
 // protocol + Signal orchestration) owns the connection; audio.ts and video.ts
 // own the media pipelines and only see the session through `SessionContext`.
 
+import type { CallStats } from "../../lib/call-stats";
 import type { MediaKeys } from "./wasm";
 import type { ProximityMode } from "../../lib/spatial";
 
@@ -123,6 +124,7 @@ export interface SessionContext {
 }
 
 /** audio.ts — implemented by class AudioEngine. */
+
 export interface AudioApi {
   /** Bind to the voice session (session.ts, once a server confirms a voice channel). */
   attach(ctx: SessionContext): void;
@@ -204,9 +206,16 @@ export interface AudioApi {
   canPickOutput(): boolean;
   /** Ask for the microphone, and throw the refusal rather than swallow it. */
   requestMicrophone(): Promise<void>;
-  /** [frames_played, frames_lost] cumulative, for get_voice_stats. */
   voiceDecoder(): "worklet" | "webcodecs";
-  getVoiceStats(): [number, number];
+  /** [frames_played, frames_lost] of every lane, then the voice lanes' [frames, concealed,
+   *  network-lost], cumulative, then our voice's loss on the way to the server in percent
+   *  (null with no recent VoiceLossSummary), for get_voice_stats (connection-quality.ts). */
+  getVoiceStats(): [number, number, number, number, number, number | null];
+  /** The call's numbers for the stats panel (get_call_stats, call-stats.ts). */
+  getCallStats(): CallStats;
+  /** The relay's VoiceLossSummary for our voice (protocol 27): the uplink figure, and the
+   *  listeners of our voice with how many of them have a lossy path (the stats panel). */
+  onVoiceLossSummary(uplinkPermille: number, listeners?: number, lossyListeners?: number): void;
   /** [send_count, recv_count] cumulative screen-audio packets, for get_screen_audio_status. */
   getScreenAudioStatus(): [number, number];
   /** Send the desktop audio of a share we host (share.ts); no-op without an audio track. */
@@ -287,3 +296,5 @@ export interface ShareApi {
   /** [frames_sent, bytes_sent] for get_screen_share_stats. */
   getStats(): [number, number];
 }
+
+export type { CallStats };

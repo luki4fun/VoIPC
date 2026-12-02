@@ -42,6 +42,10 @@
 //                        (1 MiB of text, which deflates, then random bytes);
 //                        the peer fetches it and checks it byte for byte. Both
 //                        report the main thread's long tasks meanwhile.
+//   bench=1              the voice bench (tools/voice-bench/live-browser.sh, selftest-bench.ts):
+//                        no lane or mic effects, the talker's sent audio and the listener's
+//                        mixer output recorded for the driver, each side's loop ending with
+//                        the talk; bench_apm=0 asks the talker's getUserMedia for no AEC/NS/AGC
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -49,6 +53,7 @@ import { parseInviteFragment } from "../lib/invite";
 import { checkGoldenValues, testLabel, type ProximityMode } from "../lib/spatial";
 import { share, type ShareSender } from "./backend/share";
 import { traceFrames, traceLag, traceLagStart, traceVoiceIn, traceVoiceOut, traceWrites } from "./backend/share-trace";
+import { installBench } from "./selftest-bench";
 
 interface ChannelInfo { channel_id: number; name: string; text?: boolean }
 interface UserInfo { user_id: number; username: string; channel_id: number; is_screen_sharing?: boolean }
@@ -270,6 +275,9 @@ export async function run(params: URLSearchParams): Promise<void> {
       log("error", { message: `file fetch: ${String(e)}` });
     }
   }
+
+  // The voice bench, before connect: it wraps the worklet nodes the app builds on joining
+  const bench = params.get("bench") === "1" ? installBench(role, params, () => myUserId, log) : null;
 
   const watched = [
     "channel-list", "user-list", "user-joined", "user-left", "media-key-installed",
@@ -614,7 +622,7 @@ export async function run(params: URLSearchParams): Promise<void> {
     // an exception anywhere in the worklet's mix stops the stats message this
     // run asserts on. Deliberately not its own check line — one that cannot
     // fail is worse than none.
-    if (!effectsSet && peers.length > 0) {
+    if (!effectsSet && peers.length > 0 && !bench) {
       effectsSet = true;
       try {
         await invoke("set_user_fx", {
@@ -724,7 +732,15 @@ export async function run(params: URLSearchParams): Promise<void> {
         log("error", { message: `transmit: ${String(e)}` });
       }
     }
+    // The voice bench: the talker stays 3 s after her talk (its last packets are on their way),
+    // the listener until that talk is over
+    if (bench && role === "talker" && talked) {
+      await sleep(3000);
+      break;
+    }
+    if (bench?.listenerDone()) break;
   }
+  if (bench) await bench.finish();
 
   // Everything this side can read in the text channel, named rather than
   // counted: a missing group key shows up here as the message that is absent.

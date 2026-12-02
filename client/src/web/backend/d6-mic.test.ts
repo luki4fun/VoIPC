@@ -104,13 +104,17 @@ test("F9: a release and a press while the retry opens the device leave no captur
     // The retry's open lands now
     opens[1].land();
     await flush();
-    // The key goes up for good
+    // The key goes up for good: push-to-talk keeps the one microphone the engine holds open
+    // for the next press (1.15), and nothing else
     await e.stopTransmit();
     assert.deepEqual(
       opens.map((o) => o.cap.closed),
-      [true, true, true],
+      [true, true, false],
       "a microphone is still open with the key up and nothing left to close it",
     );
+    assert.equal(e.capture, opens[2].cap, "the one left open is the engine's own");
+    await e.closeForLeave();
+    assert.ok(opens.every((o) => o.cap.closed), "leaving closes it");
   } finally {
     mock.timers.reset();
   }
@@ -170,6 +174,9 @@ test("F8: while the chosen one is gone, another chosen in Settings is what the r
     opens[1].land();
     await flush();
     await e.stopTransmit();
+    assert.ok(opens[0].cap.closed);
+    assert.equal(e.capture, opens[1].cap, "push-to-talk keeps the new one open between presses");
+    await e.closeForLeave();
     assert.ok(opens.every((o) => o.cap.closed));
   } finally {
     mock.timers.reset();

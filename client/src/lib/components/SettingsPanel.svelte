@@ -27,7 +27,7 @@
     defaultSoundSettings,
     savedServers,
   } from "../stores/settings.js";
-  import type { SoundSettings } from "../stores/settings.js";
+  import type { AppConfig, SoundSettings } from "../stores/settings.js";
   import { voiceMode, vadThreshold, setVoiceMode, type VoiceMode } from "../stores/voice.js";
   import {
     connectionState,
@@ -425,7 +425,8 @@
       inputDevice.set("");
       outputDevice.set("");
       voiceMode.set("ptt");
-      vadThreshold.set(-40);
+      // The default differs by host (desktop -50, browser -40): take what the reset wrote
+      vadThreshold.set((await invoke<AppConfig>("load_config")).vad_threshold_db);
       noiseSuppression.set(true);
       // The backend closed the microphone (the default mode is push-to-talk)
       // and told every server about the mute and deafen: our own rows follow.

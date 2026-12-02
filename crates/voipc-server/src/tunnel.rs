@@ -41,6 +41,7 @@ use tokio::io::{
 };
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use voipc_protocol::types::SessionId;
@@ -69,8 +70,45 @@ const CONTROL_CHUNK: usize = 16 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(310);
 const _: () = assert!(IDLE_TIMEOUT.as_secs() > crate::accounts::provider::CHOICE_WAIT.as_secs());
 /// Datagram lane, in packets: voice from every speaker, pongs, screen audio.
-/// A full lane drops the new packet, as UDP would.
+/// A full lane drops the new packet, as UDP would, and the writer drops what
+/// waited too long ([`MEDIA_MAX_AGE`]).
 const DATAGRAM_LANE: usize = 64;
+/// Media that waited longer than this in the datagram lane is not sent: it
+/// would only reach the listener as stale voice, played late or evicted. A
+/// stalled socket used to end in a burst of the lane's 64 packets, the oldest
+/// first, over a second of one speaker's voice (1.15.0). Pongs are the
+/// exception: they time the link, the stall included.
+pub(crate) const MEDIA_MAX_AGE: Duration = Duration::from_millis(200);
+
+/// The tunnel's datagram lane: each packet is stamped as it goes in, so the
+/// writer can drop what waited too long ([`MEDIA_MAX_AGE`]).
+pub(crate) struct DatagramLane(mpsc::Sender<(Instant, Bytes)>);
+
+impl DatagramLane {
+    /// A lane of `room` packets and its writer's end.
+    pub(crate) fn channel(room: usize) -> (Self, mpsc::Receiver<(Instant, Bytes)>) {
+        let (tx, rx) = mpsc::channel(room);
+        (Self(tx), rx)
+    }
+
+    /// Queue a packet, or give it back: the lane is full (drop it, as UDP
+    /// would) or gone.
+    pub(crate) fn try_send(&self, packet: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        use mpsc::error::TrySendError;
+        self.0
+            .try_send((Instant::now(), packet))
+            .map_err(|e| match e {
+                TrySendError::Full((_, p)) => TrySendError::Full(p),
+                TrySendError::Closed((_, p)) => TrySendError::Closed(p),
+            })
+    }
+}
+
+/// Whether a media packet queued at `queued` is too old for the wire now.
+fn media_too_old(queued: Instant, packet: &[u8]) -> bool {
+    packet.first() != Some(&(voipc_protocol::voice::VoicePacketType::Pong as u8))
+        && queued.elapsed() > MEDIA_MAX_AGE
+}
 /// Video lane, in fragments. `VideoAdmission` admits a delta only with room
 /// left for a whole keyframe (255 fragments) behind it, as in the QUIC bridge.
 const VIDEO_LANE: usize = 512;
@@ -251,7 +289,7 @@ async fn run<S>(
     } = web::start_session(&label, peer.ip(), &state, binding);
     let (bridge_read, bridge_write) = tokio::io::split(bridge);
     let (stream_read, stream_write) = tokio::io::split(stream);
-    let (datagram_tx, datagram_rx) = mpsc::channel(DATAGRAM_LANE);
+    let (datagram_tx, datagram_rx) = DatagramLane::channel(DATAGRAM_LANE);
     let (video_tx, video_rx) = mpsc::channel(VIDEO_LANE);
 
     let mut reader = tokio::spawn(read_side(
@@ -387,7 +425,7 @@ async fn read_side<R: AsyncRead + Unpin>(
 async fn write_side<W: AsyncWrite + Unpin>(
     mut stream: W,
     mut bridge: ReadHalf<DuplexStream>,
-    mut datagrams: mpsc::Receiver<Bytes>,
+    mut datagrams: mpsc::Receiver<(Instant, Bytes)>,
     mut video: mpsc::Receiver<Bytes>,
 ) {
     let mut control = vec![0u8; CONTROL_CHUNK];
@@ -401,7 +439,12 @@ async fn write_side<W: AsyncWrite + Unpin>(
         tokio::select! {
             biased;
             packet = datagrams.recv(), if datagrams_open => match packet {
-                Some(packet) => ws::encode_frame(&mut out, ws::OP_BINARY, &[&packet], None),
+                Some((queued, packet)) => {
+                    if media_too_old(queued, &packet) {
+                        continue;
+                    }
+                    ws::encode_frame(&mut out, ws::OP_BINARY, &[&packet], None)
+                }
                 None => {
                     datagrams_open = false;
                     continue;
@@ -766,15 +809,14 @@ mod tests {
         let (handler_end, bridge) = tokio::io::duplex(1024);
         let (bridge_read, _bridge_write) = tokio::io::split(bridge);
         let (handler_read, mut handler_write) = tokio::io::split(handler_end);
-        let (datagram_tx, datagram_rx) = mpsc::channel(8);
+        let (datagram_tx, datagram_rx) = DatagramLane::channel(8);
         let (video_tx, video_rx) = mpsc::channel(8);
         for i in 0..3u8 {
             video_tx.send(Bytes::from(vec![0x13, i])).await.unwrap();
         }
         handler_write.write_all(b"ctl").await.unwrap();
         datagram_tx
-            .send(Bytes::from_static(&[0x05, 9]))
-            .await
+            .try_send(Bytes::from_static(&[0x05, 9]))
             .unwrap();
 
         let (mut client, server) = tokio::io::duplex(1 << 16);
@@ -817,6 +859,42 @@ mod tests {
             }
         }
         writer.await.unwrap();
+    }
+
+    /// Voice that waited in the datagram lane past MEDIA_MAX_AGE (a stalled
+    /// socket) is not sent: a stall no longer ends in a burst of stale voice.
+    /// A pong is sent however long it waited, it times the link.
+    #[tokio::test]
+    async fn the_writer_drops_voice_that_waited_too_long() {
+        let (_handler_end, bridge) = tokio::io::duplex(1024);
+        let (bridge_read, _bridge_write) = tokio::io::split(bridge);
+        let (datagram_tx, datagram_rx) = DatagramLane::channel(8);
+        let (_video_tx, video_rx) = mpsc::channel(8);
+        let stale = Instant::now() - MEDIA_MAX_AGE - Duration::from_millis(1);
+        for packet in [[0x05, 1], [0x04, 2], [0x15, 3]] {
+            datagram_tx
+                .0
+                .try_send((stale, Bytes::copy_from_slice(&packet)))
+                .unwrap();
+        }
+        datagram_tx
+            .try_send(Bytes::from_static(&[0x05, 4]))
+            .unwrap();
+
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let _writer = tokio::spawn(write_side(server, bridge_read, datagram_rx, video_rx));
+        let mut decoder = Decoder::new(false, MAX_MESSAGE);
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while got.len() < 2 {
+            let n = client.read(&mut chunk).await.unwrap();
+            decoder.feed(&chunk[..n]);
+            while let Some(message) = decoder.next().unwrap() {
+                got.push(message);
+            }
+        }
+        let binary = |b: &[u8]| Message::Binary(b.to_vec());
+        assert_eq!(got, [binary(&[0x04, 2]), binary(&[0x05, 4])]);
     }
 
     // ── Files on http/1.1 ────────────────────────────────────────────────

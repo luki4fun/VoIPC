@@ -164,11 +164,11 @@ export default function desktop(task, args) {
   const version = syncVersion();
   head(`${isDev ? 'Running' : 'Building'} VoIPC ${version} for ${process.platform}`);
 
-  // CMake 4 removed compatibility with project files declaring < 3.5, which
-  // libopus does — treat them as 3.5 instead of hard-erroring. Every task that
-  // can reach a CMake-based crate needs this: the cross build and the Android
-  // build set it too. It only bites where the vendored Opus is actually built,
-  // so a Linux host that resolves libopus through pkg-config never sees it.
+  // CMake 4 removed compatibility with project files declaring < 3.5, as
+  // CMake-built C libraries of crates may (the old vendored libopus did) —
+  // treat them as 3.5 instead of hard-erroring. Every task that can reach a
+  // CMake-based crate sets it: the cross build and the Android build too. The
+  // pinned libopus (third_party/audiopus_sys) declares 3.16 and needs nothing.
   const env = { CMAKE_POLICY_VERSION_MINIMUM: '3.5' };
   let config;
   // tauri.conf.json leaves bundle.active unset, which means "off" — so without

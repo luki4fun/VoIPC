@@ -290,12 +290,14 @@ function crates() {
     }
     for (const id of seen) {
       const p = byId.get(id);
-      if (!p.source) continue; // a path dependency: VoIPC's own
+      // A path dependency is VoIPC's own, unless it says it is third-party
+      // code kept in the repository (third_party/audiopus_sys: libopus)
+      if (!p.source && !p.metadata?.voipc?.['third-party']) continue;
       const key = `${p.name} ${p.version}`;
       if (out.has(key)) continue;
       const { files, bundled } = crateFiles(p);
       // A git dependency's source is that commit (libsignal's, for the AGPL)
-      const git = p.source.match(/^git\+([^?#]+)(?:\?[^#]*)?#([0-9a-f]+)$/);
+      const git = p.source?.match(/^git\+([^?#]+)(?:\?[^#]*)?#([0-9a-f]+)$/);
       out.set(key, {
         name: p.name,
         version: p.version,
@@ -393,6 +395,8 @@ function resolveTexts(pkg, problems) {
     const pick = own.length ? own : unread;
     if (pick.length) {
       for (const f of pick) texts.push({ label: f.name, text: f.text });
+    } else if (pkg.bundled.some((f) => f.kinds.includes(id))) {
+      // The C library a -sys crate carries brings this text (added below)
     } else if (TEMPLATE[id]) {
       const who = pkg.authors.length ? pkg.authors.join(', ') : `the ${pkg.name} authors`;
       const template = TEMPLATE[id] ?? TEMPLATE['BSD-3-Clause'];

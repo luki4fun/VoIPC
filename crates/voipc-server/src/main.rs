@@ -88,6 +88,7 @@ mod tunnel;
 mod update;
 #[cfg(test)]
 mod upgrade_fixtures;
+mod voice_loss;
 mod web;
 
 use config::ServerConfig;
@@ -1354,6 +1355,17 @@ async fn main() -> Result<()> {
         loop {
             every.tick().await;
             ticking.share_tick();
+        }
+    });
+    // What each talker on air hears of its voice's loss, each second (protocol v27). Asks
+    // for nothing while nobody talks.
+    let ticking = state.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(1));
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            voice_loss::tick(&ticking).await;
         }
     });
     // Exits each second, so a ban across many channels is one frame per writer; quiet

@@ -100,6 +100,19 @@ pub fn run() {
             .init();
     }
 
+    // The codec every call runs through: one pinned libopus, linked
+    // statically (1.15.0). Before, a stale target directory or a build host
+    // with its own libopus could put another one in without a word.
+    if voipc_audio::libopus::is_pinned() {
+        tracing::info!("Opus codec: {}", voipc_audio::libopus::version());
+    } else {
+        tracing::error!(
+            "Opus codec: {}, but this build pins {}: calls will not sound like a release build",
+            voipc_audio::libopus::version(),
+            voipc_audio::libopus::pinned()
+        );
+    }
+
     // A binary built with a bare `cargo build` has no embedded front end: the
     // window loads `devUrl` (the Vite dev server) instead, and with no dev
     // server running it shows nothing but "Could not connect to localhost:
@@ -462,6 +475,7 @@ pub fn run() {
             commands::start_transmit,
             commands::stop_transmit,
             commands::toggle_mute,
+            commands::set_mute,
             commands::toggle_deafen,
             commands::ping,
             commands::get_input_devices,
@@ -471,6 +485,7 @@ pub fn run() {
             commands::set_volume,
             commands::set_input_gain,
             commands::get_voice_stats,
+            commands::get_call_stats,
             commands::report_view_timing,
             commands::set_view_decoder,
             commands::share_again_known,

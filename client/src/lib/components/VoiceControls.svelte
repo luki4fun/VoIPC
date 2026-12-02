@@ -22,6 +22,7 @@
   import { micLane } from "../stores/mixer.js";
   import {
     audioLevel,
+    headsetRoute,
     leaveVoice,
     setVoiceMode,
     speakerMode,
@@ -224,12 +225,13 @@
       </button>
 
       {#if $isMobile}
-        <button aria-label="Speaker" aria-pressed={$speakerMode}
+        <button aria-label="Speaker" aria-pressed={$speakerMode && !$headsetRoute}
           class="icon-btn"
-          class:on={$speakerMode}
-          class:ns-off={!$speakerMode}
+          class:on={$speakerMode && !$headsetRoute}
+          class:ns-off={!$speakerMode || $headsetRoute}
+          disabled={$headsetRoute}
           onclick={toggleSpeaker}
-          title={$speakerMode ? "Switch to earpiece" : "Switch to speaker"}
+          title={$headsetRoute ? "The headset has the call" : $speakerMode ? "Switch to earpiece" : "Switch to speaker"}
         >
           <Icon name="volume" size={18} />
         </button>

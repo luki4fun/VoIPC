@@ -137,7 +137,8 @@ function requireOrHint(tools) {
 
 /**
  * .cargo/config.toml links ucrtd.lib for this target unconditionally — a
- * workaround for audiopus_sys' CMake picking the debug CRT in *debug* builds.
+ * workaround for the old audiopus_sys' CMake picking the debug CRT in *debug*
+ * builds (third_party/audiopus_sys builds Opus as Release in every profile).
  * Here CMake builds Opus with -MD, so no debug-CRT symbol is ever referenced,
  * but the flag still has to resolve, and cargo merges the config rustflags with
  * cargo-xwin's, so it cannot be dropped from the environment.
@@ -228,15 +229,14 @@ function crossEnv() {
     CXXFLAGS: undefined,
 
     FFMPEG_DIR: ffmpegDir(),
-    // audiopus_sys decides static-vs-dynamic Opus from the *host* OS, so on
-    // Linux it would link dynamically and probe the host's pkg-config.
-    OPUS_STATIC: '1',
-    OPUS_NO_PKG: '1',
+    // Opus needs nothing here: third_party/audiopus_sys always builds the
+    // pinned libopus statically and never asks pkg-config.
     // The CMake crates (Opus, libjpeg-turbo) go through cargo-xwin's generated
     // toolchain file, which needs Ninja.
     CMAKE_GENERATOR: 'Ninja',
-    // CMake 4 removed compatibility with project files declaring < 3.5, which
-    // libopus does. Same workaround as the Android build.
+    // CMake 4 removed compatibility with project files declaring < 3.5, as
+    // CMake-built C libraries of crates may (the old vendored libopus did).
+    // Same workaround as the Android build.
     CMAKE_POLICY_VERSION_MINIMUM: '3.5',
     XWIN_ARCH: 'x86_64',
     XWIN_CACHE_DIR: xwinCacheDir(),
