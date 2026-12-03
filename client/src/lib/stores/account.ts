@@ -199,3 +199,9 @@ export function dropPrompts(server: string): void {
   const now = get(accountPrompt);
   if (now && now.server === server && !ONCE.includes(now.kind)) closePrompt();
 }
+
+/** Our own account on `server` (hex), which names what we wrote across connects. */
+export function ownAccount(server: string): string | undefined {
+  const own = get(account.peek(server));
+  return own ? accountHex(own.info.id) : undefined;
+}

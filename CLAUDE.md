@@ -67,6 +67,7 @@ Update it in the same change that adds, splits or moves a module.
 | `crates/voipc-opus-wasm`, `crates/voipc-media-wasm` | wasm builds of the Opus decoder and the picture sanitizer. |
 | `client/src-tauri/src` | Native app backend: connection, E2E messaging, voice and share glue, Tauri commands. |
 | `client/src/web/backend` | Browser backend, which mirrors `client/src-tauri/src` by domain. |
+| `web/backend/commands.ts` + `commands/` | The browser's command table: one handler map per area (`connection`, `accounts`, `chat`, `voice`, …), spread together. `commands/args.ts` holds the shared argument checks. |
 | `client/src/lib` | Svelte UI: components, stores, and pure rules (`*-rules.ts`). |
 
 **The `l4f-*` libraries live in their own repositories** (github.com/luki4fun/l4f-*), pinned by

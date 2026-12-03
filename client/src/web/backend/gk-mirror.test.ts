@@ -87,14 +87,15 @@ const idb = new FakeIdb();
 (globalThis as any).indexedDB = idb;
 (globalThis as any).localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 await import("../../lib/stores/node-stores.mjs");
-// commands.ts's session.ts: its live connections, as the case sets them (`live`)
+// The command table's session.ts: its live connections, as the case sets them (`live`)
 const LIVE = `
   export const forgetKept = () => {};
   export const forgetMirrorOf = (server, name) => globalThis.__live?.(server, name) ?? null;
 `;
 registerHooks({
   resolve(specifier, context, next) {
-    if (specifier === "./session" && context.parentURL?.endsWith("/web/backend/commands.ts")) return { url: "live-stand-in:session", shortCircuit: true };
+    // The command table is split by area (commands/*.ts); each of them reaches session.ts
+    if (specifier === "../session" && context.parentURL?.includes("/web/backend/commands/")) return { url: "live-stand-in:session", shortCircuit: true };
     return next(specifier, context);
   },
   load(url, context, next) {

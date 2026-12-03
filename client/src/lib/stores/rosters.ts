@@ -26,6 +26,7 @@ import { applyRosterChanges, onlineIn, rosterOf, trustRosterCount, worthAsking, 
 import { lazyLobby, livePath } from "../relay-rules.js";
 import { olderRelay } from "./relay.js";
 import type { UserInfo } from "../types.js";
+import { userId } from "./connection.js";
 
 /** channel_id → who is in it, as far as this client is allowed to know; per server. */
 export const channelRosters = scoped<Map<number, UserInfo[]>>(() => new Map());
@@ -320,4 +321,25 @@ export function currentRosterOf(server: string, channelId: number): UserInfo[] {
     get(currentChannelId.peek(server)),
     get(users.peek(server)),
   );
+}
+
+/**
+ * The name a channel knows us by. Our own messages are echoed locally under
+ * the name we connected with, which in an anonymous channel is not the one
+ * anyone else sees; the roster carries the right one.
+ *
+ * Per channel, because a pseudonym belongs to the channel that minted it,
+ * and a message names the channel it was sent in. Only a voice channel can
+ * be anonymous, so in practice this is the roster of the channel we stand
+ * in — but reading the name off the roster the message belongs to is what
+ * keeps it true if that ever changes.
+ */
+export function ownDisplayName(server: string, fallback: string, channelId?: number): string {
+  const own = get(users.peek(server));
+  const roster =
+    channelId === undefined || channelId === get(currentChannelId.peek(server))
+      ? own
+      : (get(channelRosters.peek(server)).get(channelId) ?? own);
+  const me = get(userId.peek(server));
+  return roster.find((u) => u.user_id === me)?.username ?? fallback;
 }

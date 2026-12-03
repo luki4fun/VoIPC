@@ -17,7 +17,7 @@ import { levelOf, nextLevel, type NotifyLevel } from "../notify-rules.js";
 import { adminOps, livePath } from "../relay-rules.js";
 import { marksChannel, toFollow } from "../follow-rules.js";
 
-import { channelLayout, channels, currentChannelId, previewChannelId, previewUsers, voiceServer } from "./channels.js";
+import { channelLayout, channelName, channels, currentChannelId, previewChannelId, previewUsers, voiceServer } from "./channels.js";
 import {
   channelPassword,
   forgetChannelPassword,
@@ -499,10 +499,6 @@ export function cycleChannelNotify(server: string, channel: NotifyChannel): void
   updateUiPrefs((p) => {
     p.channel_notify[`${key}/${channel.name}`] = level;
   });
-}
-
-function channelName(server: string, channelId: number): string | undefined {
-  return get(channels.peek(server)).find((c) => c.channel_id === channelId)?.name;
 }
 
 /** Whether an id names a text channel, per the list that server sent. */

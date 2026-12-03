@@ -27,7 +27,6 @@
     connectionState,
     serverAddress,
     userId,
-    username,
     latency,
     viaTcp,
     isMuted,
@@ -52,9 +51,11 @@
     voiceChannel,
     voiceServer,
     voiceUsers,
+    channelNameById,
+    inVoice,
   } from "./lib/stores/channels.js";
   import { patchUser, users, speakingUsers } from "./lib/stores/users.js";
-  import { account, accountHex, shareRight } from "./lib/stores/account.js";
+  import { account, accountHex, ownAccount } from "./lib/stores/account.js";
   import { blocked } from "./lib/stores/blocks.js";
   import { isBlocked, silenceChanges } from "./lib/block-rules.js";
   import { addNotification, removeNotification } from "./lib/stores/notifications.js";
@@ -98,7 +99,7 @@
   } from "./lib/stores/chat.js";
   import ChatHistorySetup from "./lib/components/ChatHistorySetup.svelte";
   import AudioSetup from "./lib/components/AudioSetup.svelte";
-  import type { ChannelInfo, ChatMessage, LobbyCursor, UserInfo } from "./lib/types.js";
+  import type { ChannelInfo, LobbyCursor, UserInfo } from "./lib/types.js";
   import { parseInviteFragment, parseJoinFragment } from "./lib/invite.js";
   import { roomAtDrop } from "./lib/rejoin-rules.js";
   import { shareEndedLine } from "./lib/share-ended.js";
@@ -164,11 +165,9 @@
     addToRoster,
     channelRosters,
     exchangedKey,
-    goneFrom,
     noteJoin,
     noteLeft,
     currentRosterOf,
-    onlineById,
     patchRosters,
     requestAllRosters,
     requestRoster,
@@ -178,17 +177,18 @@
     setRoster,
     textSeats,
     lazyHere,
+    ownDisplayName,
   } from "./lib/stores/rosters.js";
-  import { afterLookup, lobbyPage, lookedUp, resetLobby } from "./lib/stores/lobby.js";
+  import { lobbyPage, lookedUp, resetLobby } from "./lib/stores/lobby.js";
   import { adminLoad, type LoadReport } from "./lib/stores/load.js";
   import { gkListeners } from "./lib/stores/gk.js";
   import { emoteLimits, metered, setEmotes, type EmoteLimits, type EmoteSet } from "./lib/stores/emotes.js";
-  import { UNOPENED_LINE, answersHandOff, clampedLine, spendServe, type ServeBudget } from "./lib/history-rules.js";
+  import { UNOPENED_LINE, clampedLine } from "./lib/history-rules.js";
   import { olderRelay } from "./lib/stores/relay.js";
   import { community, livePath } from "./lib/relay-rules.js";
   import { askArchiveChannels } from "./lib/stores/imported.js";
-  import { joinedMade, noteMade, noteMemberGone, onSweepPage, startSweeps, sweepForAsker } from "./lib/stores/sweep.js";
-  import { afterJoin, joinedNow } from "./lib/stores/join-wait.js";
+  import { joinedMade, noteMade, noteMemberGone, onSweepPage, startSweeps } from "./lib/stores/sweep.js";
+  import { joinedNow } from "./lib/stores/join-wait.js";
   import { goesByList, marksChannel } from "./lib/follow-rules.js";
   import { takesSwitch } from "./lib/roster-rules.js";
   import { gateNoted, noteReaders, relayWentBack, type NamedReader } from "./lib/stores/noticing.js";
@@ -218,11 +218,11 @@
     type PostFlags,
     selectChannel,
   } from "./lib/stores/channel-ui.js";
-  import { arrival, pageInView } from "./lib/notify-rules.js";
+  import { arrival } from "./lib/notify-rules.js";
   import { cleanLayout, type ChannelLayout } from "./lib/channel-groups.js";
   import type { GroupStyle } from "./lib/member-sections.js";
   import type { WireProfile } from "./lib/profile-rules.js";
-  import { callsOn, hasPower, ownMentionNames, powerTokens, tokensForMe } from "./lib/mention-rules.js";
+  import { callsOn, powerTokens, tokensForMe } from "./lib/mention-rules.js";
   import { chatMods, mentionPower, myBadges, onChatMods, onMentionPower, onReportTakers, reportTakers } from "./lib/stores/powers.js";
   import { onRestrictions, restrictions, voiceRestriction } from "./lib/stores/restrictions.js";
   import { heldNotice, type RestrictionRow } from "./lib/restrict-rules.js";
@@ -232,7 +232,6 @@
   import {
     chatEvent,
     expiryFor,
-    handOffOf,
     MAX_CONVERSATIONS,
     messageRefs,
     notificationBody,
@@ -263,7 +262,6 @@
   } from "./lib/stores/room.js";
   import { eachOnce, upsertById } from "./lib/stores/upsert.js";
   import { shortName } from "./lib/username.js";
-  import { mentionsName, parse } from "./lib/markdown.js";
   import { findTarget, isOwn } from "./lib/thread-rules.js";
   import { cleanLane, micLane, silenceUser, silencedIds } from "./lib/stores/mixer.js";
   import {
@@ -296,33 +294,9 @@
   import { offerWebViewDecoding, startPull, stopPull } from "./lib/native-view.js";
   import type { ShareCodec } from "./lib/video-sink.js";
   import type { SharedFrame } from "./lib/view-tally.js";
-
-  // Look up channel name by numeric ID (stable key for chat history). Per
-  // server: an id is a slot in one server's list and means nothing on another.
-  function channelNameById(server: string, channelId: number): string {
-    return get(channels.peek(server)).find((c) => c.channel_id === channelId)?.name ?? "";
-  }
-
-  /**
-   * The name a channel knows us by. Our own messages are echoed locally under
-   * the name we connected with, which in an anonymous channel is not the one
-   * anyone else sees; the roster carries the right one.
-   *
-   * Per channel, because a pseudonym belongs to the channel that minted it,
-   * and a message names the channel it was sent in. Only a voice channel can
-   * be anonymous, so in practice this is the roster of the channel we stand
-   * in — but reading the name off the roster the message belongs to is what
-   * keeps it true if that ever changes.
-   */
-  function ownDisplayName(server: string, fallback: string, channelId?: number): string {
-    const own = get(users.peek(server));
-    const roster =
-      channelId === undefined || channelId === get(currentChannelId.peek(server))
-        ? own
-        : (get(channelRosters.peek(server)).get(channelId) ?? own);
-    const me = get(userId.peek(server));
-    return roster.find((u) => u.user_id === me)?.username ?? fallback;
-  }
+  import { type HandOffAskEvent, answerHandOff } from "./lib/stores/handoff-answer.js";
+  import { notifyUnfocused, setWindowFocused } from "./lib/desktop-notify.js";
+  import { arrivedWithPower, bareRow, blockedSender, mentionsUs, noteArrival, viewingChannel } from "./lib/stores/chat-arrival.js";
 
   let showSettings = $state(false);
   $effect(() => {
@@ -355,9 +329,6 @@
   /** Channels we have already explained the `routed` flag for this session,
    *  as `server/channel id`. */
   const routedNoticeShown = new Set<string>();
-  type HandOffAskEvent = { channel_id: number; from_user_id: number; sealed?: boolean };
-  /** What this device has left for answering hand-offs, per server. */
-  const serveBudgets = new Map<string, ServeBudget>();
   /** Channels already told nobody else is there, this run. */
   const nobodyHereSaid = new Set<string>();
 
@@ -560,161 +531,6 @@
   // `resetServer` in connect.ts: on a Disconnect, and when the connection is
   // lost. The call's state goes when voice leaves a server (voice.ts).
 
-  // OS notification when the window is not focused (DMs and pokes)
-  // At most one system notification every two seconds: a peer's DMs or
-  // pokes at the relay's full rate would otherwise stack dozens a second on
-  // the desktop. The unread counts still say what arrived.
-  let lastNotifyAt = -Infinity;
-  /** The app's own window has focus: on Android the shade pulled over the app takes it while
-   *  the page goes on saying it is shown and focused (rc.2 device run, pass 3). */
-  let windowFocused = true;
-
-  /** Our own account on `server` (hex), which names what we wrote across connects. */
-  function ownAccount(server: string): string | undefined {
-    const own = get(account.peek(server));
-    return own ? accountHex(own.info.id) : undefined;
-  }
-
-  /** Whether `content` names us with an `@`. Never in an anonymous channel, where names are pseudonyms;
-   *  by our short name only where nobody else in the channel goes by it (R2-11). */
-  function mentionsUs(server: string, channelId: number, content: string): boolean {
-    if (!content.includes("@")) return false;
-    const channel = get(channels.peek(server)).find((c) => c.channel_id === channelId);
-    if (channel?.anonymous) return false;
-    const own = get(username.peek(server));
-    if (!own) return false;
-    const names = ownMentionNames(
-      own,
-      currentRosterOf(server, channelId).map((u) => u.username),
-      !!channel?.text && livePath(get(olderRelay.peek(server))?.protocol ?? null),
-    );
-    const tree = parse(content, { names });
-    return names.some((n) => mentionsName(tree, n));
-  }
-
-  /** Whether someone here is blocked: by their account where a list we see has
-   *  it, else by the name. */
-  function blockedSender(server: string, uid: number, name: string, said?: number[] | null): boolean {
-    // `said`: the account the relay put on the frame (protocol 25), where no list may hold them
-    const known = said ?? get(users.peek(server)).find((u) => u.user_id === uid)?.account ?? rosterAccount(server, uid);
-    return isBlocked(get(blocked.peek(server)), { account: known, username: name }, false);
-  }
-
-  /** Whether this message came with its sender's power to call on everybody. A post on the
-   *  live path says itself whether its writer is an admin; no list may hold them. */
-  function arrivedWithPower(server: string, channelId: number, uid: number, content: string, post?: PostFlags): boolean {
-    if (!community(get(olderRelay.peek(server))?.protocol ?? null)) return false;
-    const channel = get(channels.peek(server)).find((c) => c.channel_id === channelId);
-    const row = post ?? currentRosterOf(server, channelId).find((u) => u.user_id === uid);
-    return hasPower(
-      content,
-      { holder: get(mentionPower.peek(server)).has(uid), isAdmin: !!row?.is_admin },
-      { anonymous: !!channel?.anonymous },
-      powerTokens(get(groupStyles.peek(server))),
-    );
-  }
-
-  /**
-   * Someone asks for a channel's recent chat. The request reaches us through the server, and the
-   * server is the adversary this whole layer is built against: it can invent one, for any
-   * channel and from any name, and forty-eight kilobytes of our plaintext would go straight back
-   * out. A sealed one the relay could not even look at. So one rule for both, here on the device.
-   *
-   * A relay can still put a stranger *in* a list, as it is the one who sends it. In a gated
-   * channel that is a name on screen, and answering names them to us too; in an open one it
-   * reads no more than anyone on the server may. Off the live path every channel goes by its
-   * list. `mayWait`: a stranger to the last list moves the next sweep up, and is looked at once
-   * more when it is in.
-   */
-  function answerHandOff(server: string, data: HandOffAskEvent, mayWait: boolean, looked = false): void {
-    // Someone standing in the lobby is on no list here since 25 until asked about
-    if (!looked) {
-      afterLookup(server, [data.from_user_id], () => answerHandOff(server, data, mayWait, true));
-      return;
-    }
-    const channelId = data.channel_id;
-    const chName = channelNameById(server, channelId);
-    if (!chName) return;
-    let msgs: ChatMessage[] = handOffOf($channelMessages.get(chatKey(server, chName)) ?? []);
-    if (msgs.length === 0) return;
-    const channel = get(channels.peek(server)).find((c) => c.channel_id === channelId);
-    const seat = get(textSeats.peek(server)).get(channelId);
-    const asker = currentRosterOf(server, channelId).find((u) => u.user_id === data.from_user_id);
-    const hold = get(restrictions.peek(server)).get(get(userId.peek(server)));
-    const live = livePath(get(olderRelay.peek(server))?.protocol ?? null);
-    const swept = !live || goesByList(channel, seat?.gated);
-    const right = $shareChannelHistory && get(shareRight.peek(server));
-    const gone = !!get(goneFrom.peek(server)).get(channelId)?.has(data.from_user_id);
-    if (mayWait && live && swept && right && !asker && !gone && seat) {
-      sweepForAsker(server, () => answerHandOff(server, data, false));
-      return;
-    }
-    const ours = channelId === get(currentChannelId.peek(server)) || get(joinedTextChannelIds.peek(server)).has(channelId);
-    // Before its join: on a one-page account the relay answers the page first, so a held ask
-    // always came early and was dropped with no word. It goes on at the join (device pass)
-    if (mayWait && right && !ours && channel?.text) {
-      afterJoin(server, channelId, () => answerHandOff(server, data, true));
-      return;
-    }
-    const answer = answersHandOff({
-      switchOn: $shareChannelHistory,
-      right: get(shareRight.peek(server)),
-      anonymous: !!channel?.anonymous,
-      listenOnly: get(listenOnly.peek(server)).has(channelId),
-      held: !!hold?.text || !!hold?.direct,
-      ours,
-      swept,
-      askerOnline: onlineById(server).has(data.from_user_id),
-      askerOnSweep: !!asker,
-      askerGone: gone,
-      askerGuest: !!seat?.gated && !asker?.account,
-      metered: metered(),
-      spend: () => {
-        let budget = serveBudgets.get(server);
-        if (!budget) serveBudgets.set(server, (budget = { spent: 0, at: Date.now() }));
-        return spendServe(budget, Date.now());
-      },
-    });
-    if (!answer) return;
-    // Stay well under the 64 KiB control-message cap (Signal envelope + framing)
-    const bytes = (list: ChatMessage[]) => new TextEncoder().encode(JSON.stringify(list)).length;
-    while (msgs.length > 0 && bytes(msgs) > 48 * 1024) msgs = msgs.slice(1);
-    if (msgs.length === 0) return;
-    // They can read this now: on the same line as a key, where who reads is what matters
-    if (live && asker) noteReaders(server, channelId, [{ account: asker.account, name: asker.username }]);
-    invoke("send_channel_history", {
-      server,
-      channelId,
-      targetUserId: data.from_user_id,
-      messages: msgs,
-      sealed: data.sealed ?? false,
-    }).catch((e: unknown) => console.warn("channel history hand-off failed:", e));
-  }
-
-  async function notifyUnfocused(title: string, body: string) {
-    if (pageInView(document, windowFocused)) return;
-    const now = performance.now();
-    if (now - lastNotifyAt < 2000) return;
-    lastNotifyAt = now;
-    try {
-      const notif = await import("@tauri-apps/plugin-notification");
-      let granted = await notif.isPermissionGranted();
-      // A browser grants it only from a click: Settings asks (H5-13)
-      if (!granted && !isWeb) {
-        granted = (await notif.requestPermission()) === "granted";
-      }
-      // Freedesktop daemons render the body as markup; peers must not be
-      // able to inject links or styling into a system notification. Nothing
-      // else does, and there "<3" would arrive as "&lt;3".
-      const markup = !isWeb && /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
-      const esc = (s: string) =>
-        markup ? s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") : s;
-      if (granted) notif.sendNotification({ title: esc(title), body: esc(body) });
-    } catch (e) {
-      console.error("Desktop notification failed:", e);
-    }
-  }
-
   // Trigger auto-connect only after chat history password has been entered
   // (or the vault was skipped, or left locked for this session: "Not now")
   $effect(() => {
@@ -825,46 +641,6 @@
     return () => { if (timer) clearTimeout(timer); };
   });
 
-  /** A live post is here. It moves where they read to it, ends a ring if they are looking,
-   *  and in a channel that goes by a list its writer is on the list from now on: this app has
-   *  a key from them. */
-  function noteArrival(server: string, channelId: number, uid: number, name: string, at: number, post: PostFlags | undefined, writer: number[] | null | undefined): void {
-    const channel = get(channels.peek(server)).find((c) => c.channel_id === channelId);
-    if (!channel?.text) return;
-    moveRead(server, channel, at);
-    if (uid === get(userId.peek(server))) return;
-    if (viewingChannel(server, channelId)) clearRing(server, channelId);
-    if (!post) return;
-    if (!goesByList(channel, get(textSeats.peek(server)).get(channelId)?.gated)) return;
-    exchangedKey(server, channelId, bareRow(channelId, uid, name, writer, post));
-  }
-
-  /** A person a frame named, as a row of a list. */
-  function bareRow(channelId: number, uid: number, name: string, account: number[] | null | undefined, post?: PostFlags): UserInfo {
-    return {
-      user_id: uid,
-      username: name,
-      channel_id: channelId,
-      is_muted: false,
-      is_deafened: false,
-      is_screen_sharing: false,
-      is_admin: !!post?.is_admin,
-      is_moderator: post?.is_moderator,
-      shares_history: false,
-      account,
-    };
-  }
-
-  /** That channel's chat is on screen: this server, no DM over the pane,
-   *  and this channel in it. */
-  function viewingChannel(server: string, channelId: number): boolean {
-    return (
-      server === get(serverAddress) &&
-      get(activeDmUserId.peek(server)) === null &&
-      channelId === (get(activeTextChannelId.peek(server)) ?? get(currentChannelId.peek(server)))
-    );
-  }
-
   // Svelte calls the cleanup only when onMount returns it synchronously
   onMount(() => {
     const cleanup = (async () => {
@@ -875,7 +651,7 @@
       void import("@tauri-apps/api/window")
         .then(({ getCurrentWindow }) =>
           getCurrentWindow().onFocusChanged(({ payload }) => {
-            windowFocused = payload;
+            setWindowFocused(payload);
           }),
         )
         .catch(() => {});
@@ -1010,7 +786,6 @@
     // for the call (sounds, the room, shares) is judged against the server
     // carrying voice. The rest — the game SDK, audio devices, the keys — is
     // the app's, and arrives bare.
-    const inVoice = (server: string) => get(voice)?.server === server;
 
     const unlisteners = [
       // Refused for another protocol: ConnectDialog shows which side updates
