@@ -50,34 +50,27 @@
 //!   time. One that matches nothing counts against the address (`GUESSES`);
 //!   one that was good a moment ago hears "gone" and counts for nothing.
 
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::{debug, info, warn};
-use voipc_protocol::conv::{hex, unhex};
-use voipc_protocol::messages::{
-    ServerMessage, FILE_BUDGET, FILE_BUSY, FILE_EXPIRED, FILE_FAILED, FILE_MISMATCH, FILE_NOT_HERE,
-    FILE_OFF, FILE_PLACES, FILE_RATE, FILE_STALLED, FILE_TOO_LARGE,
-};
-use voipc_protocol::types::{ChannelId, FileConv, FileLimits, SessionId, UserId};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tracing::debug;
+#[cfg(test)]
+use voipc_protocol::conv::hex;
+use voipc_protocol::conv::unhex;
+use voipc_protocol::messages::ServerMessage;
+use voipc_protocol::types::{ChannelId, FileConv, SessionId, UserId};
 
+#[cfg(test)]
 use crate::config::FilesConfig;
 use crate::state::{ServerState, UserSession};
 use voipc_relay_control::send_msg;
 use voipc_relay_control::ControlTx;
-use voipc_relay_rate::Bucket;
 
 mod serve;
 mod session;
-mod store;
 #[cfg(test)]
 pub(crate) use self::serve::http;
 pub(crate) use self::serve::{
@@ -85,25 +78,19 @@ pub(crate) use self::serve::{
 };
 #[cfg(test)]
 use self::serve::{read_body, BODY_IDLE, BODY_TIME};
-#[cfg(test)]
-pub(crate) use self::session::Party;
 pub(crate) use self::session::{
-    channel_gone, handle_cancel, handle_fetch, handle_upload, left_channel, session_ended, sweep,
-    Place,
+    channel_gone, deliver, handle_cancel, handle_fetch, handle_upload, left_channel, session_ended,
+    sweep,
 };
 #[cfg(test)]
-use self::session::{conv_for, direct, resolve, sessions_of};
-use self::session::{still_in, want};
-#[cfg(test)]
-pub(crate) use self::store::Out;
-#[cfg(test)]
-use self::store::{
-    byte_range, Blob, Entry, Ticket, Trash, FIRST_BYTE, GUESSES, MAX_ENTRIES, MAX_TICKETS, MIB,
-    QUEUED_IDLE, REGISTRATION_LIFETIME, SEEK_TIMEOUT, SESSION_OPS, SLIDE_CHUNK, TICKET_LIFETIME,
-    UPLOAD_IDLE,
+use self::session::{conv_for, resolve, sessions_of};
+pub(crate) use voipc_relay_files::Out;
+pub(crate) use voipc_relay_files::{
+    direct, wipe, Claim, FileStore, Get, Party, Place, Put, MAX_CHUNK, SWEEP_EVERY,
 };
-pub(crate) use self::store::{deliver, wipe, Claim, FileStore, Get, Put, MAX_CHUNK, SWEEP_EVERY};
-use self::store::{Why, NOT_HERE, NO_FILES};
+use voipc_relay_files::{Why, NOT_HERE, NO_FILES};
+#[cfg(test)]
+use voipc_relay_files::{GUESSES, MAX_TICKETS};
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -111,30 +98,7 @@ pub(crate) mod test_support {
     use crate::config::ServerConfig;
     use crate::settings::ServerSettings;
 
-    /// A directory removed with everything in it when dropped.
-    pub(crate) struct TempDir(pub PathBuf);
-
-    impl TempDir {
-        pub(crate) fn new() -> TempDir {
-            let dir = std::env::temp_dir()
-                .join(format!("voipc-files-{}", hex(&rand::random::<[u8; 8]>())));
-            std::fs::create_dir_all(&dir).unwrap();
-            TempDir(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    pub(crate) fn config_in(dir: &TempDir) -> FilesConfig {
-        FilesConfig {
-            dir: dir.0.to_string_lossy().into_owned(),
-            ..FilesConfig::default()
-        }
-    }
+    pub(crate) use voipc_relay_files::test_support::{config_in, TempDir};
 
     /// A server state with a file cache in a fresh directory.
     pub(crate) fn state_with_files(
@@ -153,14 +117,7 @@ pub(crate) mod test_support {
         (Arc::new(state), dir)
     }
 
-    /// Bytes that do not repeat, and their blob id.
-    pub(crate) fn blob(len: usize, seed: u8) -> (Vec<u8>, [u8; 32]) {
-        let bytes: Vec<u8> = (0..len)
-            .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3] ^ seed)
-            .collect();
-        let hash = Sha256::digest(&bytes).into();
-        (bytes, hash)
-    }
+    pub(crate) use voipc_relay_files::test_support::blob;
 
     pub(crate) fn path_of(hash: &[u8; 32]) -> String {
         format!("/f/v1/{}", hex(hash))

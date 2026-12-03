@@ -1,99 +1,200 @@
-//! The file store: chunks one member puts and the conversation's other party fetches,
-//! within per-session and per-address budgets. It knows no sockets and no sessions.
+//! The relay's file store: chunks one member puts and the conversation's other party
+//! fetches, within per-session and per-address budgets. It knows no sockets and no
+//! sessions: the relay hands it requests and sends what it returns (`Out`).
 
-use super::*;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-pub(super) const MIB: u64 = 1024 * 1024;
+use bytes::Bytes;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracing::{info, warn};
+use voipc_protocol::conv::{hex, unhex};
+use voipc_protocol::messages::{
+    ServerMessage, FILE_BUDGET, FILE_BUSY, FILE_EXPIRED, FILE_FAILED, FILE_MISMATCH, FILE_NOT_HERE,
+    FILE_OFF, FILE_PLACES, FILE_RATE, FILE_STALLED, FILE_TOO_LARGE,
+};
+use voipc_protocol::types::{
+    ChannelId, FileLimits, SessionId, UserId, ANIMATION_MB_DEFAULT, ANIMATION_SIDE_DEFAULT,
+};
+use voipc_relay_rate::Bucket;
+
+/// `[files]`: blobs of files posted in chat, which members' clients seal
+/// before they upload them, so the relay holds ciphertext it has no key for.
+/// A blob is kept while it is fetched, and never longer than `max_age_hours`
+/// after it arrived; a member who has the file uploads it again when someone
+/// asks after that. Everything here is wiped when the relay starts.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(any(test, feature = "test-support"), derive(serde::Serialize))]
+#[serde(default, deny_unknown_fields)]
+pub struct FilesConfig {
+    pub enabled: bool,
+    /// Largest blob (MiB). A blob is the file, deflated where that helps,
+    /// plus 32 bytes and 16 more per 64 KiB. Files go up to 64 MiB, so this
+    /// goes up to 65, which carries every one of them.
+    pub max_size_mb: u32,
+    /// A blob nobody fetched for this long is deleted.
+    pub cache_mins: u32,
+    /// A blob is deleted this long after it arrived, however often it is
+    /// fetched: otherwise anyone holding its id could keep it here for ever.
+    pub max_age_hours: u32,
+    /// All blobs together (MiB). When full, the least recently used goes.
+    pub max_total_mb: u32,
+    /// Per connection and per address (an IPv6 /64): a guest can reconnect
+    /// for a fresh connection budget, not a fresh address.
+    pub upload_mb_per_hour: u32,
+    pub download_mb_per_hour: u32,
+    /// Relative to the working directory (`/data` in the container). Only
+    /// blob files are wiped from it at start, never anything else there.
+    pub dir: String,
+    /// How members' apps keep a moving picture posted here: fitted into this
+    /// many pixels a side, and at most this many MiB of its frames (more:
+    /// choppier). Sent to the apps, which hold them to the same ranges.
+    pub animation_side: u32,
+    pub animation_mb: u32,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_size_mb: 10,
+            cache_mins: 30,
+            max_age_hours: 24,
+            max_total_mb: 1024,
+            upload_mb_per_hour: 200,
+            download_mb_per_hour: 2000,
+            dir: "files".into(),
+            animation_side: ANIMATION_SIDE_DEFAULT,
+            animation_mb: ANIMATION_MB_DEFAULT,
+        }
+    }
+}
+
+/// One side of a direct conversation: an account, else a guest's connection,
+/// by its user id (never handed out twice). Not the guest's name: a later
+/// guest who takes it would inherit the conversation's registrations and its
+/// `FileWanted` (R1-11, D-6). A guest's E2E identity is per connection anyway.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Party {
+    Account([u8; 16]),
+    Guest(UserId),
+}
+
+/// A conversation as a blob is filed under it: the same for both ends of a
+/// direct one, whichever of them names it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Place {
+    Channel(ChannelId),
+    /// The lower party first.
+    Direct(Party, Party),
+}
+
+pub fn direct(a: Party, b: Party) -> Place {
+    if a <= b {
+        Place::Direct(a, b)
+    } else {
+        Place::Direct(b, a)
+    }
+}
+
+pub const MIB: u64 = 1024 * 1024;
 
 /// Largest body of one request, either way.
 pub const MAX_CHUNK: usize = 1024 * 1024;
 
 /// How long a ticket lasts, if its session does not end first.
-pub(super) const TICKET_LIFETIME: Duration = Duration::from_secs(10 * 60);
+pub const TICKET_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 /// Most download bytes read and not yet sent, across every ticket: a reader
 /// that never takes them (an h2 window of zero) holds them until its
 /// connection ends.
-pub(super) const GET_BYTES_IN_FLIGHT: usize = 64 * 1024 * 1024;
+pub const GET_BYTES_IN_FLIGHT: usize = 64 * 1024 * 1024;
 
 /// The unit `GET_BYTES_IN_FLIGHT` is counted in.
-pub(super) const KIB: usize = 1024;
+pub const KIB: usize = 1024;
 
 /// How long a fetch of a blob that has gone waits for a member to upload it.
-pub(super) const SEEK_TIMEOUT: Duration = Duration::from_secs(60);
+pub const SEEK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a blob that was stored here stays registered, so a fetch after it
 /// has gone can still ask its conversations: the longest message *timer*. A
 /// message without one outlives it; a fetch then asks the asker's own
 /// conversation, as for a hash never registered (R1-02, R1-17).
-pub(super) const REGISTRATION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+pub const REGISTRATION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Blobs the index knows at once, stored or not.
-pub(super) const MAX_ENTRIES: usize = 50_000;
+pub const MAX_ENTRIES: usize = 50_000;
 
 /// Conversations one blob may be registered under (a forward adds one).
-pub(super) const MAX_PLACES: usize = 64;
+pub const MAX_PLACES: usize = 64;
 
 /// How often expiry, tickets and waiters are looked at.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(5);
 
 /// Address budgets kept at once before the full ones are dropped.
-pub(super) const MAX_ADDRESS_BUDGETS: usize = 4096;
+pub const MAX_ADDRESS_BUDGETS: usize = 4096;
 
 /// The least an upload is charged, so tiny blobs are not free to send in bulk.
-pub(super) const MIN_CHARGE: u64 = 64 * 1024;
+pub const MIN_CHARGE: u64 = 64 * 1024;
 
 /// An upload with no chunk started or finished for this long ends, and
 /// passes to the next member with the file: about 50 kbit/s for a 1 MiB
 /// chunk. A client on a slower link sends smaller ones.
-pub(super) const UPLOAD_IDLE: Duration = Duration::from_secs(3 * 60);
+pub const UPLOAD_IDLE: Duration = Duration::from_secs(3 * 60);
 
 /// An upload that has not sent its first byte this long after it began (or
 /// its last chunk started) ends: whoever claims a blob they do not hold need
 /// not even trickle to keep its holders out for minutes (R1-07).
-pub(super) const FIRST_BYTE: Duration = Duration::from_secs(30);
+pub const FIRST_BYTE: Duration = Duration::from_secs(30);
 
 /// And with a member queued behind it, who has the blob as much as it does,
 /// an upload quiet this long passes on.
-pub(super) const QUEUED_IDLE: Duration = Duration::from_secs(30);
+pub const QUEUED_IDLE: Duration = Duration::from_secs(30);
 
 /// A chunk at least this long (or the last) moves its upload's ticket to
 /// `TICKET_LIFETIME` from now: a slow link that keeps sending gets the time it
 /// needs, a trickle of tiny chunks does not.
-pub(super) const SLIDE_CHUNK: u64 = 64 * 1024;
+pub const SLIDE_CHUNK: u64 = 64 * 1024;
 
 /// However it slides, an upload ends this long after it began.
-pub(super) const UPLOAD_MAX_LIFE: Duration = Duration::from_secs(60 * 60);
+pub const UPLOAD_MAX_LIFE: Duration = Duration::from_secs(60 * 60);
 
 /// Tickets kept per blob, each way.
-pub(super) const MAX_TICKETS: usize = 256;
+pub const MAX_TICKETS: usize = 256;
 
 /// The answer to every fetch the asker may not make, and to a hash that is
 /// not here: the two must not be told apart.
 /// A refusal: its `FileRefused.code`, and the words for people.
-pub(super) type Why = (u16, &'static str);
+pub type Why = (u16, &'static str);
 
-pub(super) const NOT_HERE: Why = (FILE_NOT_HERE, "this file is not in a conversation of yours");
+pub const NOT_HERE: Why = (FILE_NOT_HERE, "this file is not in a conversation of yours");
 
-pub(super) const NO_FILES: Why = (FILE_OFF, "this relay keeps no files");
+pub const NO_FILES: Why = (FILE_OFF, "this relay keeps no files");
 
 /// What one connection, or one address, may still do.
-pub(super) struct Budget {
-    pub(super) up: Bucket,
-    pub(super) down: Bucket,
-    pub(super) ops: Bucket,
+pub struct Budget {
+    up: Bucket,
+    down: Bucket,
+    ops: Bucket,
     /// Tickets that matched nothing (an address's only).
-    pub(super) guesses: Bucket,
+    guesses: Bucket,
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Way {
+pub enum Way {
     Up,
     Down,
 }
 
 impl Budget {
-    pub(super) fn new(limits: &Limits, ops: (f64, f64), now: Instant) -> Budget {
+    pub fn new(limits: &Limits, ops: (f64, f64), now: Instant) -> Budget {
         Budget {
             up: Bucket::new(limits.up_per_hour, limits.up_per_hour / 3600.0, now),
             down: Bucket::new(limits.down_per_hour, limits.down_per_hour / 3600.0, now),
@@ -102,48 +203,48 @@ impl Budget {
         }
     }
 
-    pub(super) fn bytes(&mut self, way: Way) -> &mut Bucket {
+    pub fn bytes(&mut self, way: Way) -> &mut Bucket {
         match way {
             Way::Up => &mut self.up,
             Way::Down => &mut self.down,
         }
     }
 
-    pub(super) fn full(&mut self, now: Instant) -> bool {
+    pub fn full(&mut self, now: Instant) -> bool {
         self.up.full(now) && self.down.full(now) && self.ops.full(now) && self.guesses.full(now)
     }
 }
 
 /// File messages a connection may send: 30 at once, one a second after that.
-pub(super) const SESSION_OPS: (f64, f64) = (30.0, 1.0);
+pub const SESSION_OPS: (f64, f64) = (30.0, 1.0);
 
 /// And an address, however many connections it opens.
-pub(super) const ADDRESS_OPS: (f64, f64) = (60.0, 3.0);
+pub const ADDRESS_OPS: (f64, f64) = (60.0, 3.0);
 
 /// Tickets an address may present that match nothing: 30, then one every 10 s.
 /// Its own budget, not the admin token's (`token_guess_allowed`): a whole NAT
 /// shares an address, and a stale ticket is not a guess, but neither may
 /// lock the other out. A ticket that was good a moment ago is never counted.
-pub(super) const GUESSES: (f64, f64) = (30.0, 0.1);
+pub const GUESSES: (f64, f64) = (30.0, 0.1);
 
 #[derive(Clone)]
-pub(super) struct Ticket {
-    pub(super) secret: String,
-    pub(super) session: SessionId,
+pub struct Ticket {
+    secret: String,
+    session: SessionId,
     /// The conversation a download ticket was handed out for: it ends when
     /// its holder leaves that channel (S-021). An upload's names none.
-    pub(super) place: Option<Place>,
-    pub(super) expires: Instant,
+    place: Option<Place>,
+    expires: Instant,
     /// Download bytes the ticket may still read: the blob once, plus a
     /// retry's worth. Its budget was charged once, for one read.
-    pub(super) left: u64,
+    left: u64,
     /// One download request at a time per ticket: the next waits until the
     /// bytes of the one before have been sent or dropped.
-    pub(super) gate: Arc<Semaphore>,
+    gate: Arc<Semaphore>,
 }
 
 impl Ticket {
-    pub(super) fn new(session: SessionId, now: Instant) -> Ticket {
+    pub fn new(session: SessionId, now: Instant) -> Ticket {
         Ticket {
             secret: hex(&rand::random::<[u8; 16]>()),
             session,
@@ -154,7 +255,7 @@ impl Ticket {
         }
     }
 
-    pub(super) fn matches(&self, presented: &str, now: Instant) -> bool {
+    pub fn matches(&self, presented: &str, now: Instant) -> bool {
         let same: bool = presented.as_bytes().ct_eq(self.secret.as_bytes()).into();
         same && self.expires > now
     }
@@ -162,102 +263,102 @@ impl Ticket {
 
 /// Push `ticket`, keeping at most `MAX_TICKETS`: the oldest goes first, and
 /// is handed back.
-pub(super) fn keep(list: &mut Vec<Ticket>, ticket: Ticket) -> Option<Ticket> {
+pub fn keep(list: &mut Vec<Ticket>, ticket: Ticket) -> Option<Ticket> {
     let oldest = (list.len() >= MAX_TICKETS).then(|| list.remove(0));
     list.push(ticket);
     oldest
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Limits {
-    pub(super) max_bytes: u64,
-    pub(super) cache: Duration,
-    pub(super) max_age: Duration,
-    pub(super) max_total: u64,
-    pub(super) up_per_hour: f64,
-    pub(super) down_per_hour: f64,
-    pub(super) animation: (u32, u32),
+pub struct Limits {
+    max_bytes: u64,
+    cache: Duration,
+    max_age: Duration,
+    max_total: u64,
+    up_per_hour: f64,
+    down_per_hour: f64,
+    animation: (u32, u32),
 }
 
-pub(super) struct Blob {
-    pub(super) size: u64,
-    pub(super) stored: Instant,
-    pub(super) used: Instant,
+pub struct Blob {
+    size: u64,
+    stored: Instant,
+    used: Instant,
 }
 
 impl Blob {
-    pub(super) fn alive(&self, now: Instant, limits: &Limits) -> bool {
+    pub fn alive(&self, now: Instant, limits: &Limits) -> bool {
         now.saturating_duration_since(self.used) < limits.cache
             && now.saturating_duration_since(self.stored) < limits.max_age
     }
 }
 
-pub(super) struct Upload {
-    pub(super) id: u64,
-    pub(super) ticket: Ticket,
-    pub(super) size: u64,
+pub struct Upload {
+    id: u64,
+    ticket: Ticket,
+    size: u64,
     /// Bytes written so far, as the index counts them (`Inner::writing`).
-    pub(super) on_disk: u64,
+    on_disk: u64,
     /// When a chunk last started or ended: an upload quiet for `UPLOAD_IDLE`
     /// ends, so a reservation cannot be held without sending.
-    pub(super) progress: Instant,
-    pub(super) started: Instant,
+    progress: Instant,
+    started: Instant,
     /// A chunk is on its way: one at a time, so an upload never has more
     /// than one body held in memory.
-    pub(super) busy: bool,
-    pub(super) io: Arc<tokio::sync::Mutex<UploadIo>>,
+    busy: bool,
+    io: Arc<tokio::sync::Mutex<UploadIo>>,
 }
 
 /// An upload's file, and the hash of what it holds.
-pub(super) struct UploadIo {
-    pub(super) path: PathBuf,
-    pub(super) file: Option<tokio::fs::File>,
-    pub(super) hasher: Sha256,
+pub struct UploadIo {
+    path: PathBuf,
+    file: Option<tokio::fs::File>,
+    hasher: Sha256,
 }
 
 /// A member waiting behind the upload in progress, with the size they asked
 /// to upload: the hash decides which size is the truth.
-pub(super) struct Queued {
-    pub(super) session: SessionId,
-    pub(super) ip: IpAddr,
-    pub(super) size: u64,
+pub struct Queued {
+    session: SessionId,
+    ip: IpAddr,
+    size: u64,
 }
 
 /// A fetch waiting for an upload, and the conversation it asked in: when the
 /// blob lands, a ticket goes only to a waiter still in it.
-pub(super) struct Waiter {
-    pub(super) session: SessionId,
-    pub(super) ip: IpAddr,
-    pub(super) place: Place,
+pub struct Waiter {
+    session: SessionId,
+    ip: IpAddr,
+    place: Place,
     /// When it began to wait: each waiter gets its own `SEEK_TIMEOUT`, so one
     /// who asks late is not told "unavailable" with the first (R1-09).
-    pub(super) since: Instant,
+    since: Instant,
 }
 
 #[derive(Default)]
-pub(super) struct Entry {
+pub struct Entry {
     /// Where it was posted, and when it was last registered there.
-    pub(super) places: Vec<(Place, Instant)>,
-    pub(super) blob: Option<Blob>,
+    places: Vec<(Place, Instant)>,
+    blob: Option<Blob>,
     /// Whether a blob was ever stored: only then does the registration
     /// outlive the uploads, so uploads that never finish leave nothing behind.
-    pub(super) ever_stored: bool,
-    pub(super) upload: Option<Upload>,
-    pub(super) queued: Vec<Queued>,
+    ever_stored: bool,
+    upload: Option<Upload>,
+    queued: Vec<Queued>,
     /// Which conversation was last asked for it, and when: each at most once
     /// per `SEEK_TIMEOUT`, however often its members fetch or cancel.
-    pub(super) asked: Vec<(Place, Instant)>,
-    pub(super) waiters: Vec<Waiter>,
+    asked: Vec<(Place, Instant)>,
+    waiters: Vec<Waiter>,
     /// Download tickets. They outlive the blob, so a download cut short by
     /// an eviction hears "gone, fetch again" instead of "bad ticket".
-    pub(super) readers: Vec<Ticket>,
+    readers: Vec<Ticket>,
     /// Upload tickets of uploads that ended, for the same reason.
-    pub(super) spent: Vec<Ticket>,
+    spent: Vec<Ticket>,
 }
 
 impl Entry {
     /// Register `place`; false when the blob is in too many already.
-    pub(super) fn register(&mut self, place: Place, now: Instant) -> bool {
+    pub fn register(&mut self, place: Place, now: Instant) -> bool {
         if let Some(at) = self.places.iter_mut().find(|(p, _)| *p == place) {
             at.1 = now;
             return true;
@@ -269,14 +370,14 @@ impl Entry {
         true
     }
 
-    pub(super) fn idle(&self) -> bool {
+    pub fn idle(&self) -> bool {
         self.blob.is_none()
             && self.upload.is_none()
             && self.queued.is_empty()
             && self.waiters.is_empty()
     }
 
-    pub(super) fn involves(&self, session: SessionId) -> bool {
+    pub fn involves(&self, session: SessionId) -> bool {
         self.readers.iter().any(|t| t.session == session)
             || self.waiters.iter().any(|w| w.session == session)
             || self.queued.iter().any(|q| q.session == session)
@@ -288,24 +389,24 @@ impl Entry {
 }
 
 #[derive(Default)]
-pub(super) struct Inner {
-    pub(super) entries: HashMap<[u8; 32], Entry>,
+pub struct Inner {
+    entries: HashMap<[u8; 32], Entry>,
     /// Bytes of stored blobs.
-    pub(super) stored: u64,
+    stored: u64,
     /// Bytes on disk of the uploads in progress. `stored + writing` stays
     /// within `max_total`: blobs are evicted for bytes as they arrive.
-    pub(super) writing: u64,
+    writing: u64,
     /// The sizes the uploads in progress were started for. Within
     /// `max_total` too, but nothing is evicted for a reservation alone, so an
     /// upload that never sends a byte costs no one their cached file.
-    pub(super) reserved: u64,
-    pub(super) next_id: u64,
-    pub(super) sessions: HashMap<SessionId, Budget>,
-    pub(super) addresses: HashMap<IpAddr, Budget>,
+    reserved: u64,
+    next_id: u64,
+    sessions: HashMap<SessionId, Budget>,
+    addresses: HashMap<IpAddr, Budget>,
 }
 
 /// What a store operation has to say, delivered once its lock is released.
-pub(crate) enum Out {
+pub enum Out {
     To(SessionId, ServerMessage),
     /// A ticket for a fetch that waited: sent only if the session is still in
     /// `place`, else the ticket is withdrawn (`deliver`).
@@ -325,7 +426,7 @@ pub(crate) enum Out {
 
 /// Ask `places`' members online, except `except`, for the blob: each place
 /// at most once per `SEEK_TIMEOUT`, however often its members fetch or cancel.
-pub(super) fn ask(
+pub fn ask(
     entry: &mut Entry,
     places: Vec<Place>,
     hash: [u8; 32],
@@ -349,7 +450,7 @@ pub(super) fn ask(
     }
 }
 
-pub(super) fn refuse(out: &mut Vec<Out>, session: SessionId, hash: [u8; 32], (code, reason): Why) {
+pub fn refuse(out: &mut Vec<Out>, session: SessionId, hash: [u8; 32], (code, reason): Why) {
     out.push(Out::To(
         session,
         ServerMessage::FileRefused {
@@ -363,10 +464,10 @@ pub(super) fn refuse(out: &mut Vec<Out>, session: SessionId, hash: [u8; 32], (co
 /// Files to delete once the store's lock is released, so no unlink ever
 /// holds up another session's file request.
 #[derive(Default)]
-pub(super) struct Trash(Vec<PathBuf>);
+pub struct Trash(Vec<PathBuf>);
 
 impl Trash {
-    pub(super) fn empty(self) {
+    pub fn empty(self) {
         for path in self.0 {
             if let Err(e) = std::fs::remove_file(&path) {
                 if e.kind() != std::io::ErrorKind::NotFound {
@@ -379,17 +480,17 @@ impl Trash {
 
 /// The cache: an index in memory, the blobs in `dir`.
 pub struct FileStore {
-    pub(super) dir: PathBuf,
-    pub(super) limits: Limits,
-    pub(super) inner: Mutex<Inner>,
+    dir: PathBuf,
+    limits: Limits,
+    inner: Mutex<Inner>,
     /// `GET_BYTES_IN_FLIGHT`, in KiB.
-    pub(super) in_flight: Arc<Semaphore>,
+    in_flight: Arc<Semaphore>,
 }
 
 /// A blob's file name: its hash in hex. An upload in progress, or a blob on
 /// its way out, adds `.<id>.part`. Nothing else in the directory is ours to
 /// delete.
-pub(super) fn is_ours(name: &str) -> bool {
+pub fn is_ours(name: &str) -> bool {
     match name.split_once('.') {
         None => unhex::<32>(name).is_some(),
         Some((hash, rest)) => {
@@ -462,7 +563,7 @@ impl FileStore {
         Ok(FileStore::new(dir, config))
     }
 
-    pub(super) fn new(dir: PathBuf, config: &FilesConfig) -> FileStore {
+    pub fn new(dir: PathBuf, config: &FilesConfig) -> FileStore {
         FileStore {
             dir,
             limits: Limits {
@@ -488,24 +589,19 @@ impl FileStore {
         }
     }
 
-    pub(super) fn lock(&self) -> MutexGuard<'_, Inner> {
+    pub fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn blob_path(&self, hash: &[u8; 32]) -> PathBuf {
+    pub fn blob_path(&self, hash: &[u8; 32]) -> PathBuf {
         self.dir.join(hex(hash))
     }
 
-    pub(super) fn part_path(&self, hash: &[u8; 32], id: u64) -> PathBuf {
+    pub fn part_path(&self, hash: &[u8; 32], id: u64) -> PathBuf {
         self.dir.join(format!("{}.{id}.part", hex(hash)))
     }
 
-    pub(super) fn address<'a>(
-        &self,
-        inner: &'a mut Inner,
-        ip: IpAddr,
-        now: Instant,
-    ) -> &'a mut Budget {
+    pub fn address<'a>(&self, inner: &'a mut Inner, ip: IpAddr, now: Instant) -> &'a mut Budget {
         let limits = self.limits;
         inner
             .addresses
@@ -513,22 +609,22 @@ impl FileStore {
             .or_insert_with(|| Budget::new(&limits, ADDRESS_OPS, now))
     }
 
-    /// A ticket from `ip` that matched nothing: 401, and one of the address's
-    /// wrong tickets spent, or 429 once it has none left. Asked only after the
-    /// ticket, so a NAT's good tickets never wait on its wrong ones (S-022);
+    /// A ticket from `ip` that matched nothing: one of the address's wrong
+    /// tickets spent, and `true`; `false` once it has none left. Asked only after
+    /// the ticket, so a NAT's good tickets never wait on its wrong ones (S-022);
     /// at 128 bits, testing a ticket past the budget gains a guesser nothing.
-    pub(super) fn guess_failed(&self, ip: IpAddr, now: Instant) -> Reply {
+    pub fn guess_failed(&self, ip: IpAddr, now: Instant) -> bool {
         let mut inner = self.lock();
         let guesses = &mut self.address(&mut inner, ip, now).guesses;
         if !guesses.has(1.0, now) {
-            return text(429, "too many wrong tickets");
+            return false;
         }
         guesses.spend(1.0);
-        text(401, "bad ticket")
+        true
     }
 
     /// Whether the session and its address may send one more file message.
-    pub(super) fn op_allowed(
+    pub fn op_allowed(
         &self,
         inner: &mut Inner,
         session: SessionId,
@@ -557,7 +653,7 @@ impl FileStore {
 
     /// Take `bytes` from the session's budget and its address's, if both
     /// have them.
-    pub(super) fn charge(
+    pub fn charge(
         &self,
         inner: &mut Inner,
         session: SessionId,
@@ -585,7 +681,7 @@ impl FileStore {
     }
 
     /// Delete a blob that has outlived its time, before anything asks for it.
-    pub(super) fn expire_if_dead(
+    pub fn expire_if_dead(
         &self,
         inner: &mut Inner,
         hash: &[u8; 32],
@@ -606,7 +702,7 @@ impl FileStore {
     /// name of its own (`is_ours` wipes those too) and deleted from there
     /// after it: a later copy of the same blob, renamed into place meanwhile,
     /// is then never the one deleted (R1-04).
-    pub(super) fn drop_blob(&self, inner: &mut Inner, hash: &[u8; 32], trash: &mut Trash) {
+    pub fn drop_blob(&self, inner: &mut Inner, hash: &[u8; 32], trash: &mut Trash) {
         let Some(blob) = inner.entries.get_mut(hash).and_then(|e| e.blob.take()) else {
             return;
         };
@@ -630,7 +726,7 @@ impl FileStore {
     /// fault): the index lets go of it, so the next fetch seeks it instead of
     /// answering `FileReady` and then 404 until its age runs out (R1-04).
     /// Checked under the lock, where a new copy is renamed into place.
-    pub(super) fn forget_lost(&self, hash: &[u8; 32]) {
+    pub fn forget_lost(&self, hash: &[u8; 32]) {
         let mut inner = self.lock();
         let listed = inner.entries.get(hash).is_some_and(|e| e.blob.is_some());
         let lost = matches!(
@@ -647,7 +743,7 @@ impl FileStore {
     /// Room on disk for `n` more bytes of an upload: the least recently used
     /// blobs go, in one sorted pass. Always enough, since every upload's
     /// bytes are within the reservations, and those within `max_total`.
-    pub(super) fn make_room(&self, inner: &mut Inner, n: u64, trash: &mut Trash) {
+    pub fn make_room(&self, inner: &mut Inner, n: u64, trash: &mut Trash) {
         if inner.stored + inner.writing + n <= self.limits.max_total {
             return;
         }
@@ -670,12 +766,7 @@ impl FileStore {
     /// that nobody is uploading, waiting for or holding a ticket to. Small
     /// blobs fill the index long before they fill `max_total`, and would
     /// otherwise refuse every new one until they aged out (S-004).
-    pub(super) fn room_for_entry(
-        &self,
-        inner: &mut Inner,
-        now: Instant,
-        trash: &mut Trash,
-    ) -> bool {
+    pub fn room_for_entry(&self, inner: &mut Inner, now: Instant, trash: &mut Trash) -> bool {
         if inner.entries.len() < MAX_ENTRIES {
             return true;
         }
@@ -712,7 +803,7 @@ impl FileStore {
 
     /// Hand `session` the upload of `hash`, if its budget and the
     /// reservations allow.
-    pub(super) fn start_upload(
+    pub fn start_upload(
         &self,
         inner: &mut Inner,
         hash: [u8; 32],
@@ -787,7 +878,7 @@ impl FileStore {
 
     /// Take the upload of `hash` out of the accounts. Its ticket is kept as
     /// spent, so a chunk still on its way hears "gone".
-    pub(super) fn end_upload(&self, inner: &mut Inner, hash: &[u8; 32]) -> Option<Upload> {
+    pub fn end_upload(&self, inner: &mut Inner, hash: &[u8; 32]) -> Option<Upload> {
         let upload = inner.entries.get_mut(hash)?.upload.take()?;
         inner.reserved = inner.reserved.saturating_sub(upload.size);
         inner.writing = inner.writing.saturating_sub(upload.on_disk);
@@ -799,7 +890,7 @@ impl FileStore {
 
     /// End the upload of `hash` without a blob, and hand it to the next
     /// member waiting with the same file.
-    pub(super) fn abort_upload(
+    pub fn abort_upload(
         &self,
         inner: &mut Inner,
         hash: [u8; 32],
@@ -831,7 +922,7 @@ impl FileStore {
         }
     }
 
-    pub(super) fn next_uploader(
+    pub fn next_uploader(
         &self,
         inner: &mut Inner,
         hash: [u8; 32],
@@ -860,7 +951,7 @@ impl FileStore {
 
     /// A download ticket for `session`, asking in `place`, if its budget
     /// allows.
-    pub(super) fn ready(
+    pub fn ready(
         &self,
         inner: &mut Inner,
         hash: [u8; 32],
@@ -902,7 +993,7 @@ impl FileStore {
     }
 
     /// `FileUpload`.
-    pub(crate) fn upload(
+    pub fn upload(
         &self,
         hash: [u8; 32],
         place: Place,
@@ -930,7 +1021,7 @@ impl FileStore {
     }
 
     #[allow(clippy::too_many_arguments)] // one call site, the lock's
-    pub(super) fn upload_locked(
+    pub fn upload_locked(
         &self,
         inner: &mut Inner,
         hash: [u8; 32],
@@ -1005,7 +1096,7 @@ impl FileStore {
     }
 
     /// `FileFetch`.
-    pub(crate) fn fetch(
+    pub fn fetch(
         &self,
         hash: [u8; 32],
         place: Place,
@@ -1031,7 +1122,7 @@ impl FileStore {
     }
 
     #[allow(clippy::too_many_arguments)] // one call site, the lock's
-    pub(super) fn fetch_locked(
+    pub fn fetch_locked(
         &self,
         inner: &mut Inner,
         hash: [u8; 32],
@@ -1096,7 +1187,7 @@ impl FileStore {
     }
 
     /// `FileCancel`.
-    pub(crate) fn cancel(&self, hash: [u8; 32], session: SessionId, now: Instant) -> Vec<Out> {
+    pub fn cancel(&self, hash: [u8; 32], session: SessionId, now: Instant) -> Vec<Out> {
         let mut out = Vec::new();
         let mut trash = Trash::default();
         {
@@ -1107,7 +1198,7 @@ impl FileStore {
         out
     }
 
-    pub(super) fn cancel_locked(
+    pub fn cancel_locked(
         &self,
         inner: &mut Inner,
         hash: [u8; 32],
@@ -1142,7 +1233,7 @@ impl FileStore {
     /// A member has left a channel (moved on, was kicked, or unsubscribed):
     /// the download tickets it was handed there end, as spent, so a request
     /// on its way hears "gone" (S-021). Its other tickets stay.
-    pub(crate) fn left(&self, session: SessionId, place: &Place) {
+    pub fn left(&self, session: SessionId, place: &Place) {
         let mut inner = self.lock();
         for entry in inner.entries.values_mut() {
             if !entry.readers.iter().any(|t| t.session == session) {
@@ -1159,7 +1250,7 @@ impl FileStore {
     }
 
     /// `left`, for everyone in a place, in one pass.
-    pub(crate) fn place_gone(&self, place: &Place) {
+    pub fn place_gone(&self, place: &Place) {
         let mut inner = self.lock();
         for entry in inner.entries.values_mut() {
             let (gone, kept): (Vec<Ticket>, Vec<Ticket>) = std::mem::take(&mut entry.readers)
@@ -1173,14 +1264,14 @@ impl FileStore {
     }
 
     /// A ticket handed to a waiter who has left the conversation since.
-    pub(super) fn withdraw(&self, hash: [u8; 32], session: SessionId) {
+    pub fn withdraw(&self, hash: [u8; 32], session: SessionId) {
         if let Some(entry) = self.lock().entries.get_mut(&hash) {
             entry.readers.retain(|t| t.session != session);
         }
     }
 
     /// A session has ended: its tickets, uploads and waits end with it.
-    pub(crate) fn forget_session(&self, session: SessionId, now: Instant) -> Vec<Out> {
+    pub fn forget_session(&self, session: SessionId, now: Instant) -> Vec<Out> {
         let mut out = Vec::new();
         let mut trash = Trash::default();
         {
@@ -1201,7 +1292,7 @@ impl FileStore {
     }
 
     /// Expiry, tickets and waiters, every `SWEEP_EVERY`.
-    pub(crate) fn sweep(&self, now: Instant) -> Vec<Out> {
+    pub fn sweep(&self, now: Instant) -> Vec<Out> {
         let mut out = Vec::new();
         let mut trash = Trash::default();
         {
@@ -1218,7 +1309,7 @@ impl FileStore {
         out
     }
 
-    pub(super) fn sweep_one(
+    pub fn sweep_one(
         &self,
         inner: &mut Inner,
         hash: [u8; 32],
@@ -1277,7 +1368,7 @@ impl FileStore {
     /// The first half of a `PUT`, before its body is read: the ticket, the
     /// offset, and room for one more chunk on this upload. What comes back
     /// holds the upload's one slot for a chunk until it is dropped.
-    pub(super) fn claim(
+    pub fn claim(
         self: &Arc<Self>,
         hash: [u8; 32],
         presented: &str,
@@ -1314,7 +1405,7 @@ impl FileStore {
         })
     }
 
-    pub(super) fn upload_is(inner: &Inner, hash: &[u8; 32], id: u64) -> bool {
+    pub fn upload_is(inner: &Inner, hash: &[u8; 32], id: u64) -> bool {
         inner
             .entries
             .get(hash)
@@ -1324,7 +1415,7 @@ impl FileStore {
 
     /// The second half of a `PUT`: write the chunk, and on the last one,
     /// store the blob if it is the blob.
-    pub(crate) async fn put(&self, claim: Claim, body: &[u8], now: Instant) -> (Put, Vec<Out>) {
+    pub async fn put(&self, claim: Claim, body: &[u8], now: Instant) -> (Put, Vec<Out>) {
         let (hash, id, size) = (claim.hash, claim.id, claim.size);
         if body.is_empty() {
             return (Put::Empty, Vec::new());
@@ -1471,7 +1562,7 @@ impl FileStore {
     /// Hand the stored blob to its waiters whose conversation it is
     /// registered in. The others wait on for a member of theirs, and the
     /// seek's clock runs on for them.
-    pub(super) fn serve_waiters(
+    pub fn serve_waiters(
         &self,
         inner: &mut Inner,
         hash: [u8; 32],
@@ -1505,7 +1596,7 @@ impl FileStore {
     /// `GET_BYTES_IN_FLIGHT` until they have been sent or dropped, so a reader
     /// that never takes them holds one chunk per ticket, and a ticket reads
     /// its blob at most twice.
-    pub(crate) async fn get(
+    pub async fn get(
         &self,
         hash: [u8; 32],
         presented: &str,
@@ -1576,7 +1667,7 @@ impl FileStore {
     /// The blob's size and the ticket's turn, for a download ticket that
     /// matches; `None` when its blob has gone.
     #[allow(clippy::type_complexity)]
-    pub(super) fn reader(
+    pub fn reader(
         &self,
         hash: [u8; 32],
         presented: &str,
@@ -1594,10 +1685,10 @@ impl FileStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl FileStore {
     /// Claim and write one chunk, as a carrier does.
-    pub(crate) async fn put_chunk(
+    pub async fn put_chunk(
         self: &Arc<Self>,
         hash: [u8; 32],
         ticket: &str,
@@ -1614,15 +1705,15 @@ impl FileStore {
 
 /// An upload's one slot for a chunk, taken by `FileStore::claim` and given
 /// back when dropped.
-pub(crate) struct Claim {
-    pub(super) store: Arc<FileStore>,
-    pub(super) hash: [u8; 32],
-    pub(super) id: u64,
-    pub(super) size: u64,
+pub struct Claim {
+    store: Arc<FileStore>,
+    hash: [u8; 32],
+    id: u64,
+    size: u64,
     /// The most this chunk may carry: what is left of the upload, at most
     /// `MAX_CHUNK`. A carrier reads no more than this.
-    pub(crate) max_body: usize,
-    pub(super) io: Arc<tokio::sync::Mutex<UploadIo>>,
+    pub max_body: usize,
+    io: Arc<tokio::sync::Mutex<UploadIo>>,
 }
 
 impl Drop for Claim {
@@ -1639,7 +1730,7 @@ impl Drop for Claim {
     }
 }
 
-pub(crate) enum Put {
+pub enum Put {
     Accepted(u64),
     Stored,
     Conflict(u64),
@@ -1651,7 +1742,7 @@ pub(crate) enum Put {
     Failed,
 }
 
-pub(crate) enum Get {
+pub enum Get {
     Bytes {
         start: u64,
         end: u64,
@@ -1665,9 +1756,9 @@ pub(crate) enum Get {
 
 /// A download chunk, with the ticket's turn and its share of the bytes in
 /// flight: both are given back when the last copy of the chunk is dropped.
-pub(super) struct Held {
-    pub(super) data: Vec<u8>,
-    pub(super) _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+pub struct Held {
+    data: Vec<u8>,
+    _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 }
 
 impl AsRef<[u8]> for Held {
@@ -1679,7 +1770,7 @@ impl AsRef<[u8]> for Held {
 /// The bytes a `Range` header asks for (inclusive), at most `MAX_CHUNK` of
 /// them; none asks from the start. One range of `bytes=a-b` or `bytes=a-`
 /// only: nothing here needs more.
-pub(super) fn byte_range(header: Option<&str>, total: u64) -> Option<(u64, u64)> {
+pub fn byte_range(header: Option<&str>, total: u64) -> Option<(u64, u64)> {
     let last = total.checked_sub(1)?;
     let (start, end) = match header {
         None => (0, last),
@@ -1699,36 +1790,47 @@ pub(super) fn byte_range(header: Option<&str>, total: u64) -> Option<(u64, u64)>
     Some((start, end.min(start + MAX_CHUNK as u64 - 1)))
 }
 
-/// Send what a store operation had to say.
-pub(crate) async fn deliver(state: &ServerState, out: Vec<Out>) {
-    for item in out {
-        match item {
-            Out::To(session, msg) => {
-                let tx = state.sessions.get(&session).map(|s| s.control_tx.clone());
-                if let Some(tx) = tx {
-                    let _ = send_msg(&tx, &msg);
-                }
-            }
-            Out::Waited {
-                session,
-                place,
-                hash,
-                msg,
-            } => {
-                if still_in(state, session, &place).await {
-                    let tx = state.sessions.get(&session).map(|s| s.control_tx.clone());
-                    if let Some(tx) = tx {
-                        let _ = send_msg(&tx, &msg);
-                    }
-                } else if let Some(store) = &state.files {
-                    store.withdraw(hash, session);
-                }
-            }
-            Out::Want {
-                place,
-                hash,
-                except,
-            } => want(state, &place, hash, except).await,
+/// Helpers for the tests of this crate and of the relay's.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::*;
+
+    /// A directory removed with everything in it when dropped.
+    pub struct TempDir(pub PathBuf);
+
+    impl TempDir {
+        // Not `Default`: it makes a directory on disk
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> TempDir {
+            let dir = std::env::temp_dir()
+                .join(format!("voipc-files-{}", hex(&rand::random::<[u8; 8]>())));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
         }
     }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub fn config_in(dir: &TempDir) -> FilesConfig {
+        FilesConfig {
+            dir: dir.0.to_string_lossy().into_owned(),
+            ..FilesConfig::default()
+        }
+    }
+
+    /// Bytes that do not repeat, and their blob id.
+    pub fn blob(len: usize, seed: u8) -> (Vec<u8>, [u8; 32]) {
+        let bytes: Vec<u8> = (0..len)
+            .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3] ^ seed)
+            .collect();
+        let hash = Sha256::digest(&bytes).into();
+        (bytes, hash)
+    }
 }
+
+#[cfg(test)]
+mod tests;

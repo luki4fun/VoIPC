@@ -55,6 +55,7 @@ Update it in the same change that adds, splits or moves a module.
 | `l4f-media` (own repo) | Sanitizes pictures from other people into fresh PNGs, under fixed budgets. |
 | `crates/voipc-import` | Reads a Discord server for the importer. It has no Tauri, no HTTP client and no disk access. |
 | `crates/voipc-relay-control` | A connection's control messages on their way to its writer task (`ControlTx`, `send_msg`). The relay's engine crates send through it. |
+| `crates/voipc-relay-files` | The relay's file store engine: chunks one member puts and the other party fetches, within budgets. No sockets, no sessions; `voipc-server/src/files/` is its HTTP and session glue. |
 | `crates/voipc-relay-rate` | The relay's budgets: token buckets, and the address key a budget is kept under (an IPv6 /64 counts as one address). |
 | `crates/voipc-server` | The relay: sessions, state, accounts, group keys, files, edge pool. |
 | `voipc-server/src/session.rs` + `session/` | One connection's life (admit, loop, clean up). `session/dispatch.rs` routes each `ClientMessage` to its domain module (`membership`, `e2e`, `relay`, `share`, `admin`, …), whose `on_<message>` handler holds the rules. |

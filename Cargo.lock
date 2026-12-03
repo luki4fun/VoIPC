@@ -8033,6 +8033,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "voipc-relay-files"
+version = "1.15.0-rc.1"
+dependencies = [
+ "bytes",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "tokio",
+ "tracing",
+ "voipc-protocol",
+ "voipc-relay-rate",
+]
+
+[[package]]
 name = "voipc-relay-rate"
 version = "1.15.0-rc.1"
 
@@ -8075,6 +8091,7 @@ dependencies = [
  "voipc-import",
  "voipc-protocol",
  "voipc-relay-control",
+ "voipc-relay-files",
  "voipc-relay-rate",
  "webpki-roots",
  "wtransport",

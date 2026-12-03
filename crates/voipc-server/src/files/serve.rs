@@ -121,7 +121,7 @@ pub(crate) fn prepare(
     };
     match store.claim(hash, ticket, offset, now) {
         Ok(claim) => Prepared::Put(claim),
-        Err(Put::Unauthorized) => Prepared::Reply(store.guess_failed(ip, now)),
+        Err(Put::Unauthorized) => Prepared::Reply(wrong_ticket(store, ip, now)),
         Err(Put::Conflict(n)) => {
             Prepared::Reply(at_offset(text(409, "the upload is elsewhere"), n))
         }
@@ -191,7 +191,7 @@ pub(crate) async fn finish_get(
                 .push(("content-range", format!("bytes */{total}")));
             reply
         }
-        Get::Unauthorized => store.guess_failed(ip, now),
+        Get::Unauthorized => wrong_ticket(&store, ip, now),
         Get::Gone => text(404, "the file has gone: fetch it again"),
     }
 }
@@ -531,4 +531,14 @@ pub(super) async fn write_reply<S: AsyncWrite + Unpin>(
     }
     stream.write_all(&bytes).await?;
     stream.flush().await
+}
+
+/// A ticket that matched nothing: 401 while the address has wrong tickets to
+/// spend, 429 once it has none left (`FileStore::guess_failed`).
+fn wrong_ticket(store: &FileStore, ip: IpAddr, now: Instant) -> Reply {
+    if store.guess_failed(ip, now) {
+        text(401, "bad ticket")
+    } else {
+        text(429, "too many wrong tickets")
+    }
 }

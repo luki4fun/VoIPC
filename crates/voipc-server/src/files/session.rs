@@ -3,33 +3,6 @@
 
 use super::*;
 
-/// One side of a direct conversation: an account, else a guest's connection,
-/// by its user id (never handed out twice). Not the guest's name: a later
-/// guest who takes it would inherit the conversation's registrations and its
-/// `FileWanted` (R1-11, D-6). A guest's E2E identity is per connection anyway.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum Party {
-    Account([u8; 16]),
-    Guest(UserId),
-}
-
-/// A conversation as a blob is filed under it: the same for both ends of a
-/// direct one, whichever of them names it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Place {
-    Channel(ChannelId),
-    /// The lower party first.
-    Direct(Party, Party),
-}
-
-pub(super) fn direct(a: Party, b: Party) -> Place {
-    if a <= b {
-        Place::Direct(a, b)
-    } else {
-        Place::Direct(b, a)
-    }
-}
-
 pub(super) fn party_of(session: &UserSession) -> Party {
     match session.account_id() {
         Some(id) => Party::Account(id),
@@ -268,5 +241,39 @@ pub async fn sweep(state: &ServerState) {
     if let Some(store) = state.files.clone() {
         let out = store.sweep(Instant::now());
         deliver(state, out).await;
+    }
+}
+
+/// Send what a store operation had to say.
+pub(crate) async fn deliver(state: &ServerState, out: Vec<Out>) {
+    for item in out {
+        match item {
+            Out::To(session, msg) => {
+                let tx = state.sessions.get(&session).map(|s| s.control_tx.clone());
+                if let Some(tx) = tx {
+                    let _ = send_msg(&tx, &msg);
+                }
+            }
+            Out::Waited {
+                session,
+                place,
+                hash,
+                msg,
+            } => {
+                if still_in(state, session, &place).await {
+                    let tx = state.sessions.get(&session).map(|s| s.control_tx.clone());
+                    if let Some(tx) = tx {
+                        let _ = send_msg(&tx, &msg);
+                    }
+                } else if let Some(store) = &state.files {
+                    store.withdraw(hash, session);
+                }
+            }
+            Out::Want {
+                place,
+                hash,
+                except,
+            } => want(state, &place, hash, except).await,
+        }
     }
 }

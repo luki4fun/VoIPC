@@ -2,9 +2,8 @@ use std::net::{SocketAddr, ToSocketAddrs};
 
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
-use voipc_protocol::types::{
-    ANIMATION_MB, ANIMATION_MB_DEFAULT, ANIMATION_SIDE, ANIMATION_SIDE_DEFAULT,
-};
+use voipc_protocol::types::{ANIMATION_MB, ANIMATION_SIDE};
+pub use voipc_relay_files::FilesConfig;
 
 /// Server configuration, loaded from a TOML file. Unknown keys are refused, so
 /// a typo (`tcp_fallbak`) stops the start instead of quietly keeping a default,
@@ -314,58 +313,6 @@ impl Default for AccountsConfig {
             signups_per_hour: 60,
             unclaimed_days: 90,
             archive_days: 0,
-        }
-    }
-}
-
-/// `[files]`: blobs of files posted in chat, which members' clients seal
-/// before they upload them, so the relay holds ciphertext it has no key for.
-/// A blob is kept while it is fetched, and never longer than `max_age_hours`
-/// after it arrived; a member who has the file uploads it again when someone
-/// asks after that. Everything here is wiped when the relay starts.
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(test, derive(serde::Serialize))]
-#[serde(default, deny_unknown_fields)]
-pub struct FilesConfig {
-    pub enabled: bool,
-    /// Largest blob (MiB). A blob is the file, deflated where that helps,
-    /// plus 32 bytes and 16 more per 64 KiB. Files go up to 64 MiB, so this
-    /// goes up to 65, which carries every one of them.
-    pub max_size_mb: u32,
-    /// A blob nobody fetched for this long is deleted.
-    pub cache_mins: u32,
-    /// A blob is deleted this long after it arrived, however often it is
-    /// fetched: otherwise anyone holding its id could keep it here for ever.
-    pub max_age_hours: u32,
-    /// All blobs together (MiB). When full, the least recently used goes.
-    pub max_total_mb: u32,
-    /// Per connection and per address (an IPv6 /64): a guest can reconnect
-    /// for a fresh connection budget, not a fresh address.
-    pub upload_mb_per_hour: u32,
-    pub download_mb_per_hour: u32,
-    /// Relative to the working directory (`/data` in the container). Only
-    /// blob files are wiped from it at start, never anything else there.
-    pub dir: String,
-    /// How members' apps keep a moving picture posted here: fitted into this
-    /// many pixels a side, and at most this many MiB of its frames (more:
-    /// choppier). Sent to the apps, which hold them to the same ranges.
-    pub animation_side: u32,
-    pub animation_mb: u32,
-}
-
-impl Default for FilesConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            max_size_mb: 10,
-            cache_mins: 30,
-            max_age_hours: 24,
-            max_total_mb: 1024,
-            upload_mb_per_hour: 200,
-            download_mb_per_hour: 2000,
-            dir: "files".into(),
-            animation_side: ANIMATION_SIDE_DEFAULT,
-            animation_mb: ANIMATION_MB_DEFAULT,
         }
     }
 }

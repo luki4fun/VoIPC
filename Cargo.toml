@@ -6,6 +6,7 @@ members = [
     "crates/voipc-crypto",
     "crates/voipc-import",
     "crates/voipc-relay-control",
+    "crates/voipc-relay-files",
     "crates/voipc-relay-rate",
     "crates/voipc-server",
     "client/src-tauri",
@@ -31,6 +32,7 @@ voipc-protocol = { path = "crates/voipc-protocol" }
 voipc-game = { path = "crates/voipc-game" }
 voipc-crypto = { path = "crates/voipc-crypto" }
 voipc-relay-control = { path = "crates/voipc-relay-control" }
+voipc-relay-files = { path = "crates/voipc-relay-files" }
 voipc-relay-rate = { path = "crates/voipc-relay-rate" }
 # Our libraries in their own repositories; a bump is a new tag here (and in fuzz/,
 # crates/voipc-media-wasm), with the CHANGELOG naming it.
