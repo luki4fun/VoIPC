@@ -828,6 +828,7 @@ impl<E: FrameEncoder> CaptureChain<E> {
 
     /// Without the automatic gain (the bench's what-if; the app always runs
     /// it on desktop).
+    #[cfg_attr(target_os = "android", allow(unused_mut))] // Android has no automatic gain
     pub fn without_auto_gain(mut self) -> Self {
         #[cfg(not(target_os = "android"))]
         {

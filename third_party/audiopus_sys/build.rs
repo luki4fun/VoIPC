@@ -134,6 +134,19 @@ fn build(source: &Path, dir: &Path) -> PathBuf {
         cfg.define("CMAKE_C_FLAGS_RELEASE", "/O2 /Ob2 /DNDEBUG");
     }
 
+    // dnn/vec_avx.h emulates AVX with two SSE halves and calls the SSSE3
+    // _mm_maddubs_epi16 in files built for plain SSE2 (dnn/nnet.c,
+    // nnet_default.c); the call is never made there. clang-cl 18 (Ubuntu
+    // 24.04's, which CI and the release cross build use) declares an
+    // instruction family on MSVC targets only in files built for it, so those
+    // files stop on an undeclared function; newer clang and MSVC declare them
+    // all. Including the SSSE3 header first only declares: the objects are
+    // byte-identical (checked with clang 18 and 23), and a call from code built
+    // without SSSE3 would still fail to compile.
+    if target_env == "msvc" {
+        cfg.cflag("/FItmmintrin.h");
+    }
+
     let dst = cfg.build();
     let lib = dst.join("lib");
     let name = if target_env == "msvc" {
