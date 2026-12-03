@@ -774,7 +774,7 @@ fn copy_then_tell(state: Arc<ServerState>, db: PathBuf, run: i64, resumed: bool,
         };
         if let Some(tx) = tx {
             let answer = super::asked(ask, answer);
-            let _ = crate::session::send_msg(&tx, &ServerMessage::Account(answer));
+            let _ = voipc_relay_control::send_msg(&tx, &ServerMessage::Account(answer));
         }
     });
 }

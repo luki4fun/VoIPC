@@ -1,6 +1,6 @@
 // Positional ("proximity") audio, the browser half.
 //
-// A line-for-line port of crates/voipc-audio/src/spatial.rs — the two must
+// A line-for-line port of crates/l4f-audio/src/spatial.rs — the two must
 // agree, or the same room sounds different depending on which client you are
 // on. `SPATIAL_GOLDEN` below is the shared check: the same cases are asserted
 // in the Rust unit tests and, in the browser, by the end-to-end self-test.

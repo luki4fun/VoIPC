@@ -700,8 +700,8 @@ async fn e2e_r2_a_post_the_relays_rules_refuse_keeps_the_writers_chain_and_later
     let sid = w.members[a].conn.sid;
     let budget = |w: &World, on: bool| {
         w.state.sessions.get_mut(&sid).unwrap().gk_post_rate = match on {
-            true => crate::state::RateLimiter::new(32.0, 5.0),
-            false => crate::state::RateLimiter::new(0.0, 0.0),
+            true => voipc_relay_rate::RateLimiter::new(32.0, 5.0),
+            false => voipc_relay_rate::RateLimiter::new(0.0, 0.0),
         };
     };
     let mut read = 0;
@@ -812,7 +812,7 @@ async fn hiding_members_moves_a_text_channels_group_and_its_followers_with_it() 
     assert!(log.starts_with("c:"), "a stored log: {log:?}");
 
     let (uid, _) = crate::state::test_support::add_user(&state, "ann");
-    let tx = crate::control::ControlTx::placeholder();
+    let tx = voipc_relay_control::ControlTx::placeholder();
     state.follow_text_channels(uid, &[LOUNGE], &[], &tx).await;
     let stored = lounge_group(&state, &state.gk.run).await;
     assert_eq!(stored, log);

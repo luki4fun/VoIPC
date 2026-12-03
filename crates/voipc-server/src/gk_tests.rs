@@ -1502,7 +1502,7 @@ async fn gk_rows(db: &l4f_accounts::store::Store) -> i64 {
 }
 
 /// Frames a session's control queue holds now.
-async fn drain(rx: &mut crate::control::ControlRx) -> Vec<ServerMessage> {
+async fn drain(rx: &mut voipc_relay_control::ControlRx) -> Vec<ServerMessage> {
     let mut got = vec![];
     while let Ok(Some(b)) = tokio::time::timeout(std::time::Duration::ZERO, rx.recv()).await {
         got.push(voipc_protocol::codec::decode_server_msg(&b[4..]).unwrap());
@@ -1514,8 +1514,8 @@ async fn drain(rx: &mut crate::control::ControlRx) -> Vec<ServerMessage> {
 struct Net {
     groups: Groups,
     state: Arc<crate::state::ServerState>,
-    rxs: HashMap<UserId, crate::control::ControlRx>,
-    tx: crate::control::ControlTx,
+    rxs: HashMap<UserId, voipc_relay_control::ControlRx>,
+    tx: voipc_relay_control::ControlTx,
 }
 
 impl Net {
@@ -1524,7 +1524,7 @@ impl Net {
             groups: Groups::new(true),
             state: Arc::new(crate::state::test_support::make_state()),
             rxs: HashMap::new(),
-            tx: crate::control::ControlTx::placeholder(),
+            tx: voipc_relay_control::ControlTx::placeholder(),
         }
     }
 
@@ -1534,7 +1534,7 @@ impl Net {
         let p = Person::guest(sid);
         self.state.sessions.get_mut(&sid).unwrap().identity_key =
             Some([&[0x05u8][..], &raw(&p.ik)].concat());
-        let (tx, rx) = crate::control::control_queue(Arc::default());
+        let (tx, rx) = voipc_relay_control::control_queue(Arc::default());
         self.groups.on_connect(sid, tx);
         self.rxs.insert(sid, rx);
         self.groups
@@ -1848,7 +1848,7 @@ async fn the_account_hooks_seat_an_account_eagerly_and_exit_its_seat_at_a_rotati
     net.volunteer(&k).await;
     // A session of the account, following: it hears how a rotation's re-seat goes
     let (asid, _) = crate::state::test_support::add_user(&net.state, "ann");
-    let (tx, rx) = crate::control::control_queue(Arc::default());
+    let (tx, rx) = voipc_relay_control::control_queue(Arc::default());
     net.groups.on_connect(asid, tx);
     net.rxs.insert(asid, rx);
     net.groups
@@ -2237,7 +2237,7 @@ async fn a_full_inbox_refuses_fetches_rate_and_still_takes_commit_parts() {
 #[test]
 fn a_sequence_to_a_session_is_queued_whole_while_others_queue_theirs() {
     let groups = Arc::new(Groups::new(true));
-    let (tx, mut rx) = crate::control::control_queue(Arc::default());
+    let (tx, mut rx) = voipc_relay_control::control_queue(Arc::default());
     groups.on_connect(5, tx);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2502,7 +2502,7 @@ async fn every_session_of_a_memory_seat_a_join_seated_gets_its_welcome() {
     let groups = Groups::new(true);
     let mut rxs = vec![];
     for sid in [2, 3] {
-        let (tx, rx) = crate::control::control_queue(Arc::default());
+        let (tx, rx) = voipc_relay_control::control_queue(Arc::default());
         groups.on_connect(sid, tx);
         rxs.push((sid, rx));
     }
@@ -2665,7 +2665,7 @@ async fn an_exit_is_asked_in_the_bucket_its_seat_sits_in_at_the_ask() {
 }
 
 /// The frames `sid`'s queue holds without the test yielding (no actor ran meanwhile).
-fn queued(rx: &mut crate::control::ControlRx) -> Vec<ServerMessage> {
+fn queued(rx: &mut voipc_relay_control::ControlRx) -> Vec<ServerMessage> {
     use std::future::Future;
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let mut got = vec![];
@@ -2770,17 +2770,20 @@ async fn join_one(
 }
 
 /// Sessions on control queues of a `Groups`, for answers in rounds.
-fn queues(groups: &Groups, sids: &[UserId]) -> HashMap<UserId, crate::control::ControlRx> {
+fn queues(groups: &Groups, sids: &[UserId]) -> HashMap<UserId, voipc_relay_control::ControlRx> {
     let mut rxs = HashMap::new();
     for sid in sids {
-        let (tx, rx) = crate::control::control_queue(Arc::default());
+        let (tx, rx) = voipc_relay_control::control_queue(Arc::default());
         groups.on_connect(*sid, tx);
         rxs.insert(*sid, rx);
     }
     rxs
 }
 
-async fn answer_to(rxs: &mut HashMap<UserId, crate::control::ControlRx>, sid: UserId) -> InPiece {
+async fn answer_to(
+    rxs: &mut HashMap<UserId, voipc_relay_control::ControlRx>,
+    sid: UserId,
+) -> InPiece {
     let got = vec![Out(sid, drain(rxs.get_mut(&sid).unwrap()).await)];
     ins(&got, sid).pop().expect("an answer")
 }

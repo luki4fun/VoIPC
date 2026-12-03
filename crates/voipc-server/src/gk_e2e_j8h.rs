@@ -34,8 +34,8 @@ use voipc_protocol::messages::{ClientMessage, ServerMessage};
 use voipc_protocol::types::{ChannelId, GroupLoad, UserId};
 
 use super::gk_e2e_tests::{account_session, drop_db, scratch_db, show, tracing_on};
-use crate::control::{ControlRx, ControlTx};
 use crate::state::ServerState;
+use voipc_relay_control::{ControlRx, ControlTx};
 
 pub(super) const CHAN: ChannelId = 11;
 pub(super) const CONV: &str = "c:j8hall";
@@ -492,7 +492,7 @@ impl World {
             &self.state,
             &format!("u{}", rand::random::<u32>()),
         );
-        let (tx, rx) = crate::control::control_queue(Arc::default());
+        let (tx, rx) = voipc_relay_control::control_queue(Arc::default());
         {
             let mut s = self.state.sessions.get_mut(&sid).unwrap();
             s.identity_key = Some([&[0x05u8][..], &raw(&acc.ik)].concat());

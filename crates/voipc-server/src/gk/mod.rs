@@ -42,11 +42,11 @@ use voipc_protocol::gk::{
 use voipc_protocol::messages::ServerMessage;
 use voipc_protocol::types::{ChannelId, GroupLoad, UserId};
 
-use crate::control::ControlTx;
 use group::{Fetch, Fetched, GroupState, OpenCaps, Out};
 use holders::Volunteer;
 use snapshot::{header_in, HeadSnapshot, HeadView};
 use store::{DbStore, Fail, Store};
+use voipc_relay_control::ControlTx;
 
 /// A message's charge to the inbox when it carries nothing large.
 const SMALL: usize = 256;
@@ -606,7 +606,7 @@ impl Shared {
         let msg = ServerMessage::EpochReseated { n, left };
         for e in self.accounts.iter().filter(|e| e.value() == account) {
             if let Some(tx) = self.conns.get(e.key()) {
-                let _ = crate::session::send_msg(&tx, &msg);
+                let _ = voipc_relay_control::send_msg(&tx, &msg);
             }
         }
     }
@@ -861,7 +861,7 @@ impl Groups {
 
     fn send_now(&self, sid: UserId, msg: ServerMessage) {
         if let Some(tx) = self.shared.conns.get(&sid) {
-            let _ = crate::session::send_msg(&tx, &msg);
+            let _ = voipc_relay_control::send_msg(&tx, &msg);
         }
     }
 
@@ -1544,7 +1544,7 @@ fn queue_all(shared: &Shared, out: Vec<Out>) -> bool {
             continue;
         };
         for f in &frames {
-            if crate::session::send_msg(&tx, f).is_err() {
+            if voipc_relay_control::send_msg(&tx, f).is_err() {
                 whole = false;
                 break;
             }

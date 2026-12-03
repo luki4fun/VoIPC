@@ -174,7 +174,7 @@ function stageDlls() {
   rmSync(staging, { recursive: true, force: true });
   mkdirSync(staging, { recursive: true });
 
-  // The FFmpeg libraries the exe loads (voipc-video links codecs and scaling;
+  // The FFmpeg libraries the exe loads (l4f-video links codecs and scaling;
   // the Windows linker keeps libavformat's import, which Linux's --as-needed
   // drops), and x264/x265 and the Intel oneVPL dispatcher where a build
   // ships them as DLLs. auditImports() fails a build that imports one not here.

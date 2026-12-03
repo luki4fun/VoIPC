@@ -93,7 +93,7 @@ pub fn addr_key(state: &ServerState, ip: IpAddr) -> [u8; 32] {
         .as_ref()
         .map_or(&state.ban_salt[..], |r| r.ban_key());
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-    ring::hmac::sign(&key, crate::limit_key(ip).to_string().as_bytes())
+    ring::hmac::sign(&key, voipc_relay_rate::limit_key(ip).to_string().as_bytes())
         .as_ref()
         .try_into()
         .expect("32 bytes")
@@ -218,7 +218,7 @@ pub async fn add_as(
         let Target::Addr(ip) = target else {
             anyhow::bail!("this server has no accounts")
         };
-        ban.addr = Some(crate::limit_key(ip));
+        ban.addr = Some(voipc_relay_rate::limit_key(ip));
         let _held = state.bans_writer.lock().unwrap_or_else(|p| p.into_inner());
         let mut list = read_file(state)?;
         list.retain(|b| b.addr != ban.addr);

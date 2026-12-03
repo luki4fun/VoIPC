@@ -117,7 +117,7 @@ out of servers that have not upgraded yet.
 - tighter checks on which origins may connect, as a security fix.
 - A breaking change is `sdk: 2`. The app keeps answering `sdk: 1` mods for all of 1.x.
 
-**Break detection:** `crates/voipc-audio/src/game.rs` and its tests (the pure SDK parsing), the
+**Break detection:** `crates/voipc-game/src/lib.rs` and its tests (the pure SDK parsing), the
 `game` fuzz target, and `sdk/test-mod.mjs` against a running app.
 
 ## 3. Server configuration

@@ -44,12 +44,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{info, warn};
 
-use voipc_audio::game::{
+use l4f_audio::spatial::Listener;
+use voipc_game::{
     beacon_mode, facing, may_move, origin_allowed, owner_conflict, parse_frame, pick_server,
     releases_transmit, reverb_water_from, short_name, sources_from, transmit_step, Frame,
     GameMessage, Hello, Owner, TxStep, Update, MIN_UPDATE_GAP,
 };
-use voipc_audio::spatial::Listener;
 use voipc_protocol::types::ProximityMode;
 use voipc_protocol::ws;
 
@@ -116,7 +116,7 @@ fn capabilities() -> &'static Vec<&'static str> {
         CAPABILITY_BASE
             .iter()
             .copied()
-            .chain(voipc_audio::mixer::PRESETS.iter().map(|p| p.id))
+            .chain(l4f_audio::mixer::PRESETS.iter().map(|p| p.id))
             .collect()
     })
 }
@@ -129,7 +129,7 @@ fn modes() -> &'static Vec<&'static str> {
     MODES.get_or_init(|| {
         ["spatial", "direct", "off"]
             .into_iter()
-            .chain(voipc_audio::mixer::PRESETS.iter().map(|p| p.id))
+            .chain(l4f_audio::mixer::PRESETS.iter().map(|p| p.id))
             .collect()
     })
 }
@@ -1510,8 +1510,8 @@ mod tests {
         assert!(!nsfw_consented(&serde_json::Value::Null, "a.example:9987"));
     }
     use super::*;
-    use voipc_audio::game::*;
-    use voipc_audio::spatial::*;
+    use l4f_audio::spatial::*;
+    use voipc_game::*;
 
     #[test]
     fn only_a_plain_origin_may_be_added() {

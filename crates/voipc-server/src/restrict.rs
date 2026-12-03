@@ -20,9 +20,10 @@ use voipc_protocol::types::{Restriction, SessionId, UserId};
 
 use crate::accounts::{holds_power, modlog, without_share, Powers};
 use crate::bans::{addr_key, now_secs, Key};
-use crate::control::ControlTx;
-use crate::session::{admin_error, ban_reason, banned_by, handle_stop_screen_share, send_msg};
+use crate::session::{admin_error, ban_reason, banned_by, handle_stop_screen_share};
 use crate::state::{ServerState, UserSession};
+use voipc_relay_control::send_msg;
+use voipc_relay_control::ControlTx;
 
 /// How often the relay tells everyone what ran out.
 pub const TICK_SECS: u64 = 5;
@@ -184,7 +185,7 @@ fn wait_ends(state: &ServerState, s: &UserSession, now: i64) -> Option<i64> {
             .saturating_add(wait),
         None => state
             .guest_clocks
-            .get(&crate::limit_key(s.peer_ip))
+            .get(&voipc_relay_rate::limit_key(s.peer_ip))
             .map_or(s.silence.direct_until, |c| c.first.saturating_add(wait)),
     };
     (end > now).then_some(end)
@@ -346,7 +347,7 @@ pub fn admit(state: &ServerState, session_id: SessionId) {
 /// A guest from `ip` came: their clock starts, or its last-seen moves. False: there was
 /// no room for one. No clock's guard is held over the length, which walks them all.
 fn clock_seen(state: &ServerState, ip: IpAddr, now: i64) -> bool {
-    let key = crate::limit_key(ip);
+    let key = voipc_relay_rate::limit_key(ip);
     let known = state.guest_clocks.get_mut(&key).map(|mut c| c.last = now);
     if known.is_some() {
         return true;
@@ -462,7 +463,7 @@ pub fn prune_clocks(state: &ServerState, now: i64) {
         .sessions
         .iter()
         .filter(|e| e.value().account.is_none())
-        .map(|e| crate::limit_key(e.value().peer_ip))
+        .map(|e| voipc_relay_rate::limit_key(e.value().peer_ip))
         .collect();
     for ip in online {
         if let Some(mut clock) = state.guest_clocks.get_mut(&ip) {

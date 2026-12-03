@@ -57,7 +57,8 @@ use super::{
     next, refused, second_factor, step, unexpected, vault_item_ok, Relay, SignedIn, BUSY, GK_NS,
     PINS_NS, RESET_KEY_LEN, SLOT_RESET, STEP_WAIT, VAULT_MAX_ITEMS, VAULT_NS, VAULT_TOTAL_BYTES,
 };
-use crate::state::{RateLimiter, ServerState};
+use crate::state::ServerState;
+use voipc_relay_rate::RateLimiter;
 
 /// Where a provider sends the browser back (l4f's own path) and where the
 /// page's form goes.
@@ -268,7 +269,7 @@ impl Flows {
         self.prune_limiters();
         // Widest first, so a refused prefix grows the maps under it no further. Only
         // looks: someone over their own limit must not spend their neighbours' budget.
-        let mut block = crate::block_key(ip).map(|key| {
+        let mut block = voipc_relay_rate::block_key(ip).map(|key| {
             self.block_starts
                 .entry(key)
                 .or_insert_with(|| RateLimiter::new(BLOCK_BURST, BLOCK_REFILL))
@@ -276,7 +277,7 @@ impl Flows {
         if block.as_mut().is_some_and(|b| !b.has_token()) {
             return false;
         }
-        let mut site = crate::site_key(ip).map(|key| {
+        let mut site = voipc_relay_rate::site_key(ip).map(|key| {
             self.site_starts
                 .entry(key)
                 .or_insert_with(|| RateLimiter::new(SITE_BURST, SITE_REFILL))
@@ -286,7 +287,7 @@ impl Flows {
         }
         let allowed = self
             .starts
-            .entry(crate::limit_key(ip))
+            .entry(voipc_relay_rate::limit_key(ip))
             .or_insert_with(|| RateLimiter::new(10.0, 1.0 / 30.0))
             .try_consume();
         if allowed {
@@ -389,7 +390,8 @@ impl Relay {
                 purpose,
                 started: Instant::now(),
                 stage: Stage::Open,
-                who: crate::site_key(ip).unwrap_or_else(|| crate::limit_key(ip)),
+                who: voipc_relay_rate::site_key(ip)
+                    .unwrap_or_else(|| voipc_relay_rate::limit_key(ip)),
             },
         );
         Ok((url, code, ticket))
@@ -834,7 +836,7 @@ async fn finish_for_account(
             Err(e.message().to_string()),
         ),
     };
-    let _ = crate::session::send_msg(&tx, &ServerMessage::Account(answer));
+    let _ = voipc_relay_control::send_msg(&tx, &ServerMessage::Account(answer));
     out
 }
 
@@ -1352,7 +1354,7 @@ async fn pair<S: AsyncRead + AsyncWrite + Unpin>(
     let pair = u64::from(rand::random::<u32>());
     let (to_new, mut events) = mpsc::channel(4);
     let told = |reply: AccountReply| {
-        crate::session::send_msg(&tx, &ServerMessage::Account(reply)).map_err(|_| ())
+        voipc_relay_control::send_msg(&tx, &ServerMessage::Account(reply)).map_err(|_| ())
     };
     // One at a time on the other device, which declines what comes behind an open ask.
     // An ask still open here is from a device that died with no hang-up yet, or that

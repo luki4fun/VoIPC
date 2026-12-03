@@ -35,9 +35,9 @@ use voipc_protocol::messages::{ClientMessage, ServerMessage};
 use voipc_protocol::types::{ChannelId, UserId};
 use zeroize::Zeroizing;
 
-use crate::control::{ControlRx, ControlTx};
 use crate::gk::group::cause;
 use crate::gk::Groups;
+use voipc_relay_control::{ControlRx, ControlTx};
 
 pub(super) const CHANNEL: ChannelId = 7;
 
@@ -168,7 +168,7 @@ impl Relay {
         if let Some(a) = account {
             self.accounts.insert(sid, a);
         }
-        let (tx, rx) = crate::control::control_queue(Arc::default());
+        let (tx, rx) = voipc_relay_control::control_queue(Arc::default());
         self.groups.on_connect(sid, tx.clone());
         self.rxs.insert(sid, rx);
         self.txs.insert(sid, tx);
@@ -221,7 +221,7 @@ impl Relay {
 
     fn queue(&self, sid: UserId, msg: &ServerMessage) {
         if let Some(tx) = self.txs.get(&sid) {
-            let _ = crate::session::send_msg(tx, msg);
+            let _ = voipc_relay_control::send_msg(tx, msg);
         }
     }
 

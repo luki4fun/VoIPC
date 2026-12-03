@@ -234,7 +234,7 @@ unsafe fn window_icon(hwnd: HWND) -> Option<String> {
     if rgba.chunks_exact(4).all(|p| p[3] == 0) {
         return None;
     }
-    let png = voipc_media::png(rgba, ICON_SIDE as u32, ICON_SIDE as u32).ok()?;
+    let png = l4f_media::png(rgba, ICON_SIDE as u32, ICON_SIDE as u32).ok()?;
     use base64::Engine;
     Some(format!(
         "data:image/png;base64,{}",

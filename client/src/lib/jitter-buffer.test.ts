@@ -1,6 +1,6 @@
 // The browser listener's jitter buffer, which lives in the mixer worklet. It is
-// a port of crates/voipc-audio/src/jitter.rs and these are ports of its tests,
-// so `cargo test -p voipc-audio` and `npm test` hold the two to the same rules.
+// a port of crates/l4f-audio/src/jitter.rs and these are ports of its tests,
+// so `cargo test -p l4f-audio` and `npm test` hold the two to the same rules.
 //
 // `currentTime` stays 0 under Node, so every timed window reads as "just now";
 // a buffer whose lastChange is still null is what lets a decay through.

@@ -7,7 +7,7 @@ came from is written in that file). Run it locally under `flock target/heavy.loc
 the other seed sets, which the limits cover too. It reads no waveform: a removed fade passes it (score.py's
 clicks catch that).
 
-- **Native bench** (`crates/voipc-audio/examples/voice_bench/`): sender → seeded network → receiver → simulated
+- **Native bench** (`crates/l4f-audio/examples/voice_bench/`): sender → seeded network → receiver → simulated
   playback device, in virtual time (60 s of call in about 1 s, bit-for-bit repeatable per seed). It drives the
   product code the app runs: `voice_send::CaptureChain` / `FrameAssembler`, `capture::push_input`,
   `voice_mix::Lane` / `Playout` / `wake`, `playback::fill_output` / `playback_ring`, the jitter buffer on an

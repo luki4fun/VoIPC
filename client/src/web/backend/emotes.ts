@@ -64,7 +64,7 @@ const DB = "voipc-emotes";
 const PNGS = "png";
 let version: Promise<number> | null = null;
 
-/** crates/voipc-media `SANITIZER_VERSION`, from the module itself. */
+/** crates/l4f-media `SANITIZER_VERSION`, from the module itself. */
 function sanitizerVersion(): Promise<number> {
   version ??= mediaModule().then((m) => {
     const x = new WebAssembly.Instance(m, {}).exports as { media_version(): number };

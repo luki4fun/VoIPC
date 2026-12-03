@@ -10,10 +10,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use l4f_media::{Motion, Profile, SANITIZER_VERSION};
 use ring::digest::{digest, SHA256};
 use serde::Deserialize;
 use tauri::State;
-use voipc_media::{Motion, Profile, SANITIZER_VERSION};
 use voipc_protocol::conv::{hex, unhex};
 use voipc_protocol::messages::ClientMessage;
 use voipc_protocol::types::Emote;
@@ -251,9 +251,7 @@ pub(crate) async fn prepare(
     let full = crate::media::sanitize(src.clone(), p, p.max_output(), Motion::default()).await?;
     // The file as it is goes without its metadata: emotes are readable by
     // every member. Where that cannot be (a turned JPEG), it is made again
-    let bare = voipc_media::strip(&src)
-        .ok()
-        .filter(|b| b.len() <= max_bytes);
+    let bare = l4f_media::strip(&src).ok().filter(|b| b.len() <= max_bytes);
     // Too long to move (shown as its first frame, `Clean::stilled`): that
     // frame goes up, never the whole animation every member would stop too
     let (upload, how) = if full.stilled.is_some() {
@@ -404,7 +402,7 @@ pub async fn emote_seed(request: tauri::ipc::Request<'_>) -> Result<(), String> 
 }
 
 /// The files of a .zip or .wastickers an admin picked, read in memory
-/// (`voipc_media::read_pack`): a JSON head (the title, each file's name and
+/// (`l4f_media::read_pack`): a JSON head (the title, each file's name and
 /// length, its length in the first four bytes) and the files back to back.
 #[tauri::command]
 pub async fn read_emote_pack(
@@ -412,7 +410,7 @@ pub async fn read_emote_pack(
 ) -> Result<tauri::ipc::Response, String> {
     let bytes = body_bytes(&request, "read_emote_pack")?;
     let pack = tokio::task::spawn_blocking(move || {
-        std::panic::catch_unwind(|| voipc_media::read_pack(&bytes))
+        std::panic::catch_unwind(|| l4f_media::read_pack(&bytes))
     })
     .await
     .map_err(|e| e.to_string())?

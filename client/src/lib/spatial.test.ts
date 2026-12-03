@@ -1,8 +1,8 @@
 // Node's built-in runner, no framework: `npm test` in client/.
 //
-// The same table is asserted in crates/voipc-audio/src/spatial.rs, so the
+// The same table is asserted in crates/l4f-audio/src/spatial.rs, so the
 // desktop mixer and the browser worklet cannot drift apart unnoticed:
-// `cargo test -p voipc-audio` and `npm test` fail together.
+// `cargo test -p l4f-audio` and `npm test` fail together.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";

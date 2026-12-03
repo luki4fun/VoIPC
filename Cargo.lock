@@ -3427,6 +3427,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "l4f-audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "audiopus",
+ "cpal",
+ "libc",
+ "nnnoiseless",
+ "oboe",
+ "ringbuf",
+ "serde_json",
+ "sonora",
+ "speexdsp-resampler",
+ "tokio",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "l4f-media"
+version = "0.1.0"
+dependencies = [
+ "gif",
+ "image-webp",
+ "miniz_oxide 0.9.1",
+ "png",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "l4f-video"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ffmpeg-next",
+ "tracing",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7869,27 +7909,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "voipc-audio"
-version = "1.15.0-rc.1"
-dependencies = [
- "anyhow",
- "audiopus",
- "cpal",
- "libc",
- "nnnoiseless",
- "oboe",
- "ringbuf",
- "serde",
- "serde_json",
- "sonora",
- "speexdsp-resampler",
- "tokio",
- "tracing",
- "voipc-protocol",
- "windows",
-]
-
-[[package]]
 name = "voipc-client"
 version = "1.15.0-rc.1"
 dependencies = [
@@ -7900,6 +7919,9 @@ dependencies = [
  "cpal",
  "dirs",
  "evdev",
+ "l4f-audio",
+ "l4f-media",
+ "l4f-video",
  "libc",
  "libsignal-protocol",
  "pipewire",
@@ -7928,12 +7950,10 @@ dependencies = [
  "tracing-android",
  "tracing-subscriber",
  "turbojpeg",
- "voipc-audio",
  "voipc-crypto",
+ "voipc-game",
  "voipc-import",
- "voipc-media",
  "voipc-protocol",
- "voipc-video",
  "webpki-roots",
  "windows",
  "wtransport",
@@ -7964,6 +7984,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "voipc-game"
+version = "1.15.0-rc.1"
+dependencies = [
+ "anyhow",
+ "l4f-audio",
+ "serde",
+ "serde_json",
+ "tokio",
+ "voipc-protocol",
+]
+
+[[package]]
 name = "voipc-import"
 version = "1.15.0-rc.1"
 dependencies = [
@@ -7972,18 +8004,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "voipc-protocol",
-]
-
-[[package]]
-name = "voipc-media"
-version = "1.15.0-rc.1"
-dependencies = [
- "gif",
- "image-webp",
- "miniz_oxide 0.9.1",
- "png",
- "zune-core",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -7998,6 +8018,21 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
 ]
+
+[[package]]
+name = "voipc-relay-control"
+version = "1.15.0-rc.1"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "tokio",
+ "tracing",
+ "voipc-protocol",
+]
+
+[[package]]
+name = "voipc-relay-rate"
+version = "1.15.0-rc.1"
 
 [[package]]
 name = "voipc-server"
@@ -8037,19 +8072,11 @@ dependencies = [
  "voipc-crypto",
  "voipc-import",
  "voipc-protocol",
+ "voipc-relay-control",
+ "voipc-relay-rate",
  "webpki-roots",
  "wtransport",
  "zeroize",
-]
-
-[[package]]
-name = "voipc-video"
-version = "1.15.0-rc.1"
-dependencies = [
- "anyhow",
- "ffmpeg-next",
- "tracing",
- "voipc-protocol",
 ]
 
 [[package]]

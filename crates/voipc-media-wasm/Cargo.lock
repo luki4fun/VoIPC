@@ -75,6 +75,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "l4f-media"
+version = "0.1.0"
+dependencies = [
+ "gif",
+ "image-webp",
+ "miniz_oxide 0.9.1",
+ "png",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -120,22 +132,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
-name = "voipc-media"
-version = "1.15.0-rc.1"
-dependencies = [
- "gif",
- "image-webp",
- "miniz_oxide 0.9.1",
- "png",
- "zune-core",
- "zune-jpeg",
-]
-
-[[package]]
 name = "voipc-media-wasm"
 version = "0.1.0"
 dependencies = [
- "voipc-media",
+ "l4f-media",
 ]
 
 [[package]]

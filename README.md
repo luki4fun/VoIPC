@@ -334,14 +334,15 @@ VoIPC/
 ├── crates/
 │   ├── voipc-protocol/     # Message types, packet formats, codec
 │   ├── voipc-server/       # Server binary (QUIC/WebTransport endpoint, HTTPS page, TCP fallback)
-│   ├── voipc-audio/        # Capture, playback, Opus, RNNoise, VAD, jitter buffer
-│   ├── voipc-video/        # H.264/H.265 encoding, H.264/H.265/VP8/VP9 decoding, fragment assembly
+│   ├── l4f-audio/          # Capture, playback, Opus, RNNoise, VAD, jitter buffer
+│   ├── voipc-game/         # Game SDK contract: mod messages and MumbleLink into placements
+│   ├── l4f-video/          # H.264/H.265 encoding, H.264/H.265/VP8/VP9 decoding, fragment assembly
 │   ├── voipc-crypto/       # Signal Protocol, AES-256-GCM, key management
-│   ├── voipc-media/        # Sanitizes pictures from others (chat photos, emotes, stickers)
+│   ├── l4f-media/          # Sanitizes pictures from others (chat photos, emotes, stickers)
 │   ├── voipc-import/       # Reads a Discord server for the desktop importer; no HTTP client, no disk
 │   ├── voipc-web/          # wasm build of protocol + crypto for the browser client
 │   ├── voipc-opus-wasm/    # The browser's Opus decoder, run in the mixer's AudioWorklet
-│   └── voipc-media-wasm/   # voipc-media for the browser's file worker
+│   └── voipc-media-wasm/   # l4f-media for the browser's file worker
 ├── client/
 │   ├── src-tauri/src/      # Tauri Rust backend (network, crypto, state, commands)
 │   │   ├── screenshare/    # Platform-specific capture (linux.rs, windows.rs)

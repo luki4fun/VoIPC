@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      # The decoders' only unsafe code is zune-jpeg's SIMD; it must stay off
+      - run: |
+          if cargo tree -e features -i zune-jpeg | grep -E 'zune-jpeg feature "(x86|neon)"'; then
+            echo '::error::zune-jpeg is built with its SIMD (unsafe) features'; exit 1
+          fi
+      # Only a release build says anything about time
+      - run: cargo test --release every_hard_picture

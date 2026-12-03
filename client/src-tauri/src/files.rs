@@ -499,12 +499,12 @@ impl Files {
 
     /// How a moving picture posted here is kept: the relay's numbers, held to
     /// their ranges (`FileLimits::animation`).
-    pub(crate) fn motion(&self) -> voipc_media::Motion {
+    pub(crate) fn motion(&self) -> l4f_media::Motion {
         self.limits
             .as_ref()
-            .map_or_else(voipc_media::Motion::default, |l| {
+            .map_or_else(l4f_media::Motion::default, |l| {
                 let (side, mb) = l.animation();
-                voipc_media::Motion {
+                l4f_media::Motion {
                     side,
                     keep: (mb as usize) << 20,
                 }
@@ -1443,10 +1443,10 @@ pub async fn file_image(
     op: Option<String>,
     still: Option<bool>,
 ) -> Result<tauri::ipc::Response, String> {
-    let profile = voipc_media::Profile::from_u32(profile).ok_or("no such picture profile")?;
+    let profile = l4f_media::Profile::from_u32(profile).ok_or("no such picture profile")?;
     let motion = files_of(&state, &server)
         .await
-        .map_or_else(|_| voipc_media::Motion::default(), |f| f.motion());
+        .map_or_else(|_| l4f_media::Motion::default(), |f| f.motion());
     // The first frame alone where the person wants nothing to move
     let pick = |m: crate::media::Made| {
         let png = if still == Some(true) {
@@ -2083,7 +2083,7 @@ mod tests {
         );
         // A real moving picture; the relay handles one session's messages in
         // order, so the login is done before the add
-        let file: &[u8] = include_bytes!("../../../crates/voipc-media/tests/fixtures/anim3.webp");
+        let file: &[u8] = include_bytes!("../../../crates/l4f-media/tests/fixtures/anim3.webp");
         let hash = sha256(file);
         let name = format!("live_{n}");
         admin
@@ -2145,8 +2145,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((status, sha256(&body)), (200, hash));
-        let p = voipc_media::Profile::Emote;
-        let clean = crate::media::sanitize(body, p, p.max_output(), voipc_media::Motion::default())
+        let p = l4f_media::Profile::Emote;
+        let clean = crate::media::sanitize(body, p, p.max_output(), l4f_media::Motion::default())
             .await
             .unwrap();
         assert!(

@@ -392,12 +392,13 @@ fn run_pipewire_capture(
     // ── Create encoder + processor upfront (like Windows) ────────────────
     // At the ladder's start level, which the first watched frame starts from
     let (start_kbps, start_fps) = level_rate(bitrate, target_fps, START_LEVEL);
-    let encoder = voipc_video::encoder::Encoder::new(
-        codec,
+    let encoder = l4f_video::encoder::Encoder::new(
+        super::codec_of(codec),
         target_width,
         target_height,
         start_kbps,
         start_fps,
+        super::forced_encoder().as_deref(),
     )
     .map_err(|e| format!("Failed to create the {codec:?} encoder: {e}"))?;
 
@@ -632,7 +633,7 @@ fn run_pipewire_capture(
                     );
                 }
 
-                match voipc_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE) {
+                match l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE) {
                     Ok(enc) => {
                         user_data.borrow_mut().encoder = Some(enc);
                         info!(

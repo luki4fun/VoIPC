@@ -2912,7 +2912,7 @@ async function editsLane() {
 }
 
 // 22. Emotes (1.4, protocol 14). The rules — the token, names, the sanitizer,
-//     the relay's checks — are unit-tested (emote-rules, voipc-media,
+//     the relay's checks — are unit-tested (emote-rules, l4f-media,
 //     emotes.rs). What only a browser shows: an admin adds one through the
 //     importer, which shows only the sanitizer's PNG and turns away what is no
 //     picture; `:name:` goes out as its token; and the other member's page

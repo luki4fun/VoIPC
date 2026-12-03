@@ -1,0 +1,81 @@
+# VoIPC: how code is organised here
+
+These rules apply to every change. A human or an agent should be able to answer "where does this
+code go?" from this file alone.
+
+## Design rules
+
+1. **One responsibility per module.** A module has one reason to change. Its `//!` doc (or the
+   header comment of a TS/Svelte file) names that responsibility in one sentence. If the sentence
+   needs "and", the module wants splitting.
+2. **Check fit before you add.** Before adding code to a file, read its `//!` line. If the new code
+   does not fit that sentence, put it in the module that owns the job, or create that module. Being
+   the file that is already open is not a reason.
+3. **Thin dispatchers.** A `match` or `switch` over messages, commands or events only routes to
+   handlers. Logic lives in the handler, in the module that owns the domain. Arms that only pass
+   a message through belong in one table, not in one arm each.
+4. **Thin adapters.** Tauri commands, the web `commands.ts`, the SDK socket and Svelte components
+   translate and delegate. Business rules live in domain modules, and the same rule never exists
+   twice. A domain module may own its Tauri commands, as `account.rs`, `files.rs` and
+   `emotes.rs` do.
+5. **Dependencies point one way:** protocol <- engine crates <- domain modules <- adapters and UI.
+   Domain code never imports an adapter. Where a crate boundary exists, the compiler enforces this
+   direction. Do not work around it with a callback that smuggles the adapter back in.
+6. **One owner per piece of shared state.** Mutable state shared between tasks has one owner module
+   that exposes named methods. Other modules call those methods. They do not reach into the fields.
+7. **Context objects, not long parameter lists.** When a function needs many per-connection
+   handles, pass a context struct. See `GkLink::of` in `client/src-tauri/src/gk_net.rs`.
+8. **Same names on both clients.** The Tauri backend (`client/src-tauri/src`) and the web backend
+   (`client/src/web/backend`) use the same domain names, so a feature lives in the same place on
+   both sides.
+9. **Tests sit beside the unit they test.** Use a sibling `tests.rs` (or `*_tests.rs`) per module.
+   Do not add to a catch-all test file.
+10. **Size is a smell, not a rule.** There is no line limit. A long file or function means asking
+    "how many jobs does this do?" and splitting by responsibility, not cutting to a number.
+
+## Refactor rules
+
+- A move changes no behaviour. Move code with a script or a cut, not by retyping it. Then fix
+  imports and visibility.
+- Merge duplicates only when they are identical. When they differ, keep the difference explicit.
+- A bug found while moving code gets its own change. Never hide a fix inside a move.
+
+## Module map
+
+Every crate and module states its responsibility in its own `//!` doc. This table is the overview.
+Update it in the same change that adds, splits or moves a module.
+
+| Where | Responsibility |
+|---|---|
+| `crates/voipc-protocol` | Wire format: message types, codec, framing constants. Depends on nothing in this repo. |
+| `crates/voipc-crypto` | Cryptography: the Signal Protocol, media encryption, group keys, account crypto. |
+| `crates/l4f-audio` | Voice engine: capture, Opus encode and decode, jitter buffer, playout, mixing, spatial audio. |
+| `crates/voipc-game` | Game SDK contract: parses what a game mod or a MumbleLink block sends, and turns it into spatial placements. |
+| `crates/l4f-video` | Video encode and decode for screen share. |
+| `crates/l4f-media` | Sanitizes pictures from other people into fresh PNGs, under fixed budgets. |
+| `crates/voipc-import` | Reads a Discord server for the importer. It has no Tauri, no HTTP client and no disk access. |
+| `crates/voipc-relay-control` | A connection's control messages on their way to its writer task (`ControlTx`, `send_msg`). The relay's engine crates send through it. |
+| `crates/voipc-relay-rate` | The relay's budgets: token buckets, and the address key a budget is kept under (an IPv6 /64 counts as one address). |
+| `crates/voipc-server` | The relay: sessions, state, accounts, group keys, files, edge pool. |
+| `voipc-server/src/session.rs` + `session/` | One connection's life (admit, loop, clean up). `session/dispatch.rs` routes each `ClientMessage` to its domain module (`membership`, `e2e`, `relay`, `share`, `admin`, …), whose `on_<message>` handler holds the rules. |
+| `voipc-server/src/state.rs` + `state/` | `ServerState` core. Each child owns one area of it (`voice`, `text`, `channels`, `share`, `permissions`, …) through its own `impl ServerState` block. |
+| `voipc-server/src/accounts.rs` + `accounts/` | Accounts on l4f-accounts. `accounts.rs` holds only the reply helpers. Each child owns one area: `relay` (store, vault, slots), `bootstrap` (open and migrate), `sign_in`, `secrets`, `revalidate`, `moderators`, `log_membership`, `seats`, `scopes`, plus the older ones (`log`, `archive`, `provider`, `placeholder`, …). |
+| `voipc-server/src/accounts/requests.rs` + `requests/` | The account request budget and router. Handlers are grouped by area (`devices`, `credentials`, `kept_log`, …). |
+| `voipc-server/src/{cli,admission,tls}.rs` | Command line, pre-sign-in connection limits, TLS material. `main.rs` starts the relay. |
+| `crates/voipc-web` | wasm build of the protocol codec and crypto for the browser client. |
+| `crates/voipc-opus-wasm`, `crates/voipc-media-wasm` | wasm builds of the Opus decoder and the picture sanitizer. |
+| `client/src-tauri/src` | Native app backend: connection, E2E messaging, voice and share glue, Tauri commands. |
+| `client/src/web/backend` | Browser backend, which mirrors `client/src-tauri/src` by domain. |
+| `client/src/lib` | Svelte UI: components, stores, and pure rules (`*-rules.ts`). |
+
+**The `l4f-*` crates are standalone libraries** that are moving to their own repositories (like
+`l4f-accounts`). Each one owns its manifest (no workspace inheritance), README, CI and fuzz
+regressions, and builds outside this repo. An `l4f-*` crate never depends on a `voipc-*` crate. When
+it needs to agree with VoIPC on something (the Opus format, a codec, a loss threshold), it keeps its
+own copy, and the app maps between the two or asserts at compile time that they match (see
+`client/src-tauri/src/lib.rs`). The wasm wrappers (`voipc-*-wasm`) stay here, because their JS
+contract belongs to the app.
+
+The refactor under way on branch `refactor/clean-code` splits the large files along these rules.
+Until a file is split, new code still follows rules 2-4: put new logic in a named function in its
+domain, and have the dispatcher call that function.

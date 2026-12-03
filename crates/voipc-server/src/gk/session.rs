@@ -19,8 +19,8 @@ use voipc_protocol::types::UserId;
 use super::group::Fetch;
 use super::holders::Volunteer;
 use super::{answer_seated, lane_refused, push, used, Groups, Msg, SMALL};
-use crate::control::ControlTx;
 use crate::state::ServerState;
+use voipc_relay_control::ControlTx;
 
 /// A session's identity key, raw (the 0x05 type byte dropped).
 fn ik_of(key: Option<&[u8]>) -> Option<[u8; 32]> {

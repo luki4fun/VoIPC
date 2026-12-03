@@ -2009,11 +2009,11 @@ mod real {
     use voipc_protocol::types::UserId;
 
     use crate::accounts::gk as db;
-    use crate::control::{ControlRx, ControlTx};
     use crate::gk::group::cause;
     use crate::gk_e2e_j8h::{handle, relay, Account, World, CHAN, CONV};
     use crate::gk_e2e_tests::{account_session, show, tracing_on};
     use crate::state::ServerState;
+    use voipc_relay_control::{ControlRx, ControlTx};
 
     fn wall_ms() -> u64 {
         SystemTime::now()
@@ -2116,7 +2116,7 @@ mod real {
         ) -> Dex {
             let (_, sid) =
                 crate::state::test_support::add_user(state, &format!("u{}", rand::random::<u32>()));
-            let (tx, rx) = crate::control::control_queue(Arc::default());
+            let (tx, rx) = voipc_relay_control::control_queue(Arc::default());
             {
                 let mut s = state.sessions.get_mut(&sid).unwrap();
                 let ik: [u8; 32] = acc.ik.public_key().public_key_bytes().try_into().unwrap();

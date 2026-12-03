@@ -5,7 +5,7 @@ use std::sync::PoisonError;
 use serde::Serialize;
 use tauri::{Emitter, State};
 
-use voipc_audio::spatial::Listener;
+use l4f_audio::spatial::Listener;
 use voipc_protocol::messages::ClientMessage;
 use voipc_protocol::types::{ProximityMode, LIVE_PATH_SINCE};
 
@@ -1351,7 +1351,7 @@ pub(crate) async fn do_start_transmit(
 fn forget_failed_press(
     ptt_user: &std::sync::atomic::AtomicBool,
     ptt_sdk: &std::sync::atomic::AtomicBool,
-    keys: &voipc_audio::voice_send::KeyLog,
+    keys: &l4f_audio::voice_send::KeyLog,
 ) {
     ptt_user.store(false, Ordering::Relaxed);
     if !ptt_sdk.load(Ordering::Relaxed) {
@@ -1934,7 +1934,7 @@ pub async fn ping(state: State<'_, AppState>, server: String) -> Result<(), Stri
 /// Get available audio input devices.
 #[tauri::command]
 pub fn get_input_devices() -> Result<Vec<AudioDeviceInfo>, String> {
-    let devices = voipc_audio::device::list_input_devices().map_err(|e| e.to_string())?;
+    let devices = l4f_audio::device::list_input_devices().map_err(|e| e.to_string())?;
     Ok(devices
         .into_iter()
         .map(|d| AudioDeviceInfo {
@@ -1947,7 +1947,7 @@ pub fn get_input_devices() -> Result<Vec<AudioDeviceInfo>, String> {
 /// Get available audio output devices.
 #[tauri::command]
 pub fn get_output_devices() -> Result<Vec<AudioDeviceInfo>, String> {
-    let devices = voipc_audio::device::list_output_devices().map_err(|e| e.to_string())?;
+    let devices = l4f_audio::device::list_output_devices().map_err(|e| e.to_string())?;
     Ok(devices
         .into_iter()
         .map(|d| AudioDeviceInfo {
@@ -2561,7 +2561,7 @@ fn spawn_share_capture(
         .as_ref()
         .ok_or("No capture session — call start_screen_share first")?;
 
-    let res = voipc_video::Resolution::from_height(resolution)
+    let res = l4f_video::Resolution::from_height(resolution)
         .ok_or_else(|| format!("Unsupported resolution: {}", resolution))?;
     // Guard against fps=0 (division by zero in pacing/keyframe interval).
     let fps = fps.clamp(1, 60);
@@ -2795,7 +2795,7 @@ struct TestMic<'a> {
 }
 
 #[cfg(not(target_os = "android"))]
-impl voipc_audio::voice_send::MicControls for TestMic<'_> {
+impl l4f_audio::voice_send::MicControls for TestMic<'_> {
     fn noise_suppression(&self) -> bool {
         self.noise_suppression.load(Ordering::Relaxed)
     }
@@ -2865,7 +2865,7 @@ pub async fn start_mic_test(
             // At unity: the input gain is the chain's, as in a call (T2.6)
             let unity = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits()));
             let (_stream, mut consumer) =
-                match voipc_audio::capture::start_capture(device.as_deref(), error_flag, unity) {
+                match l4f_audio::capture::start_capture(device.as_deref(), error_flag, unity) {
                     Ok(r) => r,
                     Err(e) => {
                         active.store(false, Ordering::Relaxed);
@@ -2885,7 +2885,7 @@ pub async fn start_mic_test(
             let mut monitoring = None;
             if monitor {
                 let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                match voipc_audio::playback::start_playback(output_device.as_deref(), flag, None) {
+                match l4f_audio::playback::start_playback(output_device.as_deref(), flag, None) {
                     Ok((stream, producer)) if stream.sample_rate() == 48_000 => {
                         monitoring = Some((stream, producer));
                     }
@@ -2911,8 +2911,8 @@ pub async fn start_mic_test(
             // the gate is open, not the raw microphone, which read 20+ dB
             // off in a noisy room (FA-2 F15). No echo canceller: the test
             // plays nothing but the monitor. Nothing is encoded or sent.
-            let mut chain = voipc_audio::voice_send::CaptureChain::new(
-                voipc_audio::voice_send::NoEncoder,
+            let mut chain = l4f_audio::voice_send::CaptureChain::new(
+                l4f_audio::voice_send::NoEncoder,
                 vad_threshold_db.load(Ordering::Relaxed) as f32,
             );
             let mut controls = TestMic {
@@ -2923,9 +2923,9 @@ pub async fn start_mic_test(
                 level: -100.0,
             };
             let mut pending: Vec<f32> = Vec::new();
-            let mut frame = vec![0.0f32; voipc_protocol::voice::OPUS_FRAME_SIZE];
+            let mut frame = vec![0.0f32; l4f_audio::format::OPUS_FRAME_SIZE];
             let mut scratch: Vec<f32> = Vec::new();
-            let mut fx = voipc_audio::spatial::Effect::None;
+            let mut fx = l4f_audio::spatial::Effect::None;
 
             // The whole capture ring, so each pass drains everything captured
             // since the last one: a fixed 50 ms read per 50-ms-and-a-bit pass
@@ -2951,7 +2951,7 @@ pub async fn start_mic_test(
                         if let Some((_, producer)) = monitoring.as_mut() {
                             scratch.clear();
                             scratch.extend(frame.iter().flat_map(|&s| [s, s]));
-                            voipc_audio::mixer::clamp(&mut scratch);
+                            l4f_audio::mixer::clamp(&mut scratch);
                             producer.push_slice(&scratch);
                         }
                     }
@@ -3025,7 +3025,7 @@ pub async fn start_output_test(
             // a resampler for a two-second audition is not worth lifting out
             // of the mixer.
             let (stream, mut producer) =
-                match voipc_audio::playback::start_playback(device.as_deref(), flag, None) {
+                match l4f_audio::playback::start_playback(device.as_deref(), flag, None) {
                     Ok((s, p)) if s.sample_rate() == 48_000 => (s, p),
                     Ok(_) => {
                         active.store(false, Ordering::Relaxed);
@@ -3046,7 +3046,7 @@ pub async fn start_output_test(
                 };
             let _stream = stream;
 
-            let frame = voipc_protocol::voice::OPUS_FRAME_SIZE;
+            let frame = l4f_audio::format::OPUS_FRAME_SIZE;
             let mut mono = vec![0.0f32; frame];
             let mut stereo = vec![0.0f32; frame * 2];
             let mut sample: u64 = 0;
@@ -3067,7 +3067,7 @@ pub async fn start_output_test(
                             serde_json::json!({"side": if left { "left" } else { "right" }}),
                         );
                     }
-                    voipc_audio::spatial::test_voice_frame(sample, &mut mono);
+                    l4f_audio::spatial::test_voice_frame(sample, &mut mono);
                     sample += frame as u64;
                     for (i, &s) in mono.iter().enumerate() {
                         stereo[2 * i] = if left { s } else { 0.0 };
@@ -3214,15 +3214,15 @@ fn parse_lane(
     reverb: u8,
     water: u8,
 ) -> Result<crate::app_state::LaneFx, String> {
-    let fx = voipc_audio::spatial::effect_from_str(effect);
-    if fx == voipc_audio::spatial::Effect::None && effect != "none" {
+    let fx = l4f_audio::spatial::effect_from_str(effect);
+    if fx == l4f_audio::spatial::Effect::None && effect != "none" {
         return Err(format!("Unknown effect: {effect}"));
     }
     Ok(crate::app_state::LaneFx {
         effect: fx,
-        muffle: muffle.min(voipc_audio::spatial::MAX_MUFFLE),
-        reverb: reverb.min(voipc_audio::spatial::MAX_REVERB),
-        water: water.min(voipc_audio::spatial::MAX_UNDERWATER),
+        muffle: muffle.min(l4f_audio::spatial::MAX_MUFFLE),
+        reverb: reverb.min(l4f_audio::spatial::MAX_REVERB),
+        water: water.min(l4f_audio::spatial::MAX_UNDERWATER),
     })
 }
 
@@ -3580,10 +3580,7 @@ pub async fn set_sdk_config(
         if list.len() > 16 {
             return Err("at most 16 extra origins".into());
         }
-        if let Some(bad) = list
-            .iter()
-            .find(|o| !voipc_audio::game::origin_well_formed(o))
-        {
+        if let Some(bad) = list.iter().find(|o| !voipc_game::origin_well_formed(o)) {
             return Err(format!(
                 "not an origin (scheme://host[:port]): {}",
                 bad.chars()
@@ -4936,7 +4933,7 @@ mod tests {
     #[test]
     fn a_press_that_failed_to_open_holds_nothing() {
         use std::sync::atomic::AtomicBool;
-        let keys = voipc_audio::voice_send::KeyLog::new();
+        let keys = l4f_audio::voice_send::KeyLog::new();
         let (user, game) = (AtomicBool::new(true), AtomicBool::new(false));
         keys.set(true);
         forget_failed_press(&user, &game, &keys);

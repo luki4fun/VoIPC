@@ -17,6 +17,8 @@ test = true
 
 [dependencies]
 voipc-protocol = { workspace = true }
+voipc-relay-control = { workspace = true }
+voipc-relay-rate = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
@@ -79,6 +81,7 @@ voipc-crypto = { workspace = true }
 unicode-security = "0.1.2"
 
 [dev-dependencies]
+voipc-relay-control = { workspace = true, features = ["test-support"] }
 # The importer's own driver and its stand-in Discord, against the real relay: no socket to
 # Discord, and nothing of it in the relay's binary.
 voipc-import = { path = "../voipc-import", features = ["mock"] }

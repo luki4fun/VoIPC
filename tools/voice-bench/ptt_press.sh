@@ -31,7 +31,7 @@ while :; do
     sleep 30
 done
 if [ "${NO_BUILD:-0}" != 1 ]; then
-    (cd "$ROOT" && cargo build --release --example voice_bench -p voipc-audio)
+    (cd "$ROOT" && cargo build --release --example voice_bench -p l4f-audio)
 fi
 
 seed=$((1 + OFF))

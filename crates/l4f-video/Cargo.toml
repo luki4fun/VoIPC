@@ -1,0 +1,19 @@
+[package]
+name = "l4f-video"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.99"
+description = "Screen-share video: H.264/H.265 encode and H.264/H.265/VP8/VP9 decode through FFmpeg, AMediaCodec on Android"
+repository = "https://github.com/luki4fun/l4f-video"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+tracing = "0.1"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# Codecs and scaling: no filters or device inputs are linked or loaded, so the
+# packages leave out libavfilter and libavdevice. ffmpeg-next's codec module
+# does not compile without its `format` feature, so libavformat stays linked.
+ffmpeg-next = { version = "9.1", default-features = false, features = ["format", "codec", "software-scaling"] }

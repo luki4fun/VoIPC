@@ -112,9 +112,9 @@ jobs:
       - run: bash tools/ci-run.sh "cargo test" cargo test --workspace --locked
 
       # The picture sanitizer against the hardest pictures there are, timed:
-      # only a release build says anything about time (voipc-media tests.rs)
+      # only a release build says anything about time (l4f-media tests.rs)
       - name: Pictures are sanitized in time
-        run: bash tools/ci-run.sh "picture timing" cargo test --locked --release -p voipc-media every_hard_picture
+        run: bash tools/ci-run.sh "picture timing" cargo test --locked --release -p l4f-media every_hard_picture
 
       # The browser half of the spatial maths and the room presets, under
       # Node's own test runner. Needs Node 22 for --experimental-strip-types;
@@ -224,12 +224,12 @@ jobs:
               cargo clippy --locked --target wasm32-unknown-unknown --all-targets -- -D warnings)
           done
 
-      # The relay decodes no picture (voipc-media is the clients'), and
+      # The relay decodes no picture (l4f-media is the clients'), and
       # zune-jpeg's SIMD paths, its only unsafe code, stay off everywhere
       - name: Picture decoders
         run: |
-          if cargo tree --locked -p voipc-server -e normal --prefix none | grep -q '^voipc-media '; then
-            echo "::error::voipc-server depends on voipc-media: the relay must not decode pictures"; exit 1
+          if cargo tree --locked -p voipc-server -e normal --prefix none | grep -q '^l4f-media '; then
+            echo "::error::voipc-server depends on l4f-media: the relay must not decode pictures"; exit 1
           fi
           if cargo tree --locked --workspace -e features -i zune-jpeg | grep -E 'zune-jpeg feature "(x86|neon)"'; then
             echo "::error::zune-jpeg is built with its SIMD (unsafe) features"; exit 1

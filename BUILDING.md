@@ -339,7 +339,7 @@ llvm-readobj --coff-imports target/x86_64-pc-windows-msvc/release/voipc-client.e
 # Run the Windows unit tests under Wine
 WINEDEBUG=-all WINEPATH="$HOME/.local/share/voipc/ffmpeg-win64/bin" \
     cargo xwin test --release --target x86_64-pc-windows-msvc \
-    -p voipc-protocol -p voipc-crypto -p voipc-audio
+    -p voipc-protocol -p voipc-crypto -p l4f-audio
 ```
 
 ## Releases (GitHub Actions)

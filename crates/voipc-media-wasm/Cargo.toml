@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.99"
-description = "The browser's picture sanitizer (voipc-media), run in the file worker"
+description = "The browser's picture sanitizer (l4f-media), run in the file worker"
 publish = false
 
 # Standalone workspace, like voipc-opus-wasm: built for wasm32 by
@@ -15,7 +15,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-voipc-media = { path = "../voipc-media" }
+l4f-media = { path = "../l4f-media" }
 
 [profile.release]
 opt-level = "s"

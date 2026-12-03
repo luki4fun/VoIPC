@@ -25,9 +25,9 @@ use crate::accounts::layout::KeptRows;
 use crate::accounts::placeholder::id_ok;
 use crate::accounts::{Powers, Relay};
 use crate::channels::{validate_entries, ChannelEntry, MAX_SLOW_MODE_SECS};
-use crate::control::ControlTx;
-use crate::session::send_msg;
 use crate::state::{Channel, ServerState};
+use voipc_relay_control::send_msg;
+use voipc_relay_control::ControlTx;
 
 const GONE: &str = "Something went wrong. Please try again.";
 const NOT_THE_APPS: &str = "This channel comes from channels.json: change it there.";

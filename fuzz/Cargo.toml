@@ -19,9 +19,10 @@ libfuzzer-sys = "0.4"
 voipc-opus-wasm = { path = "../crates/voipc-opus-wasm" }
 voipc-protocol = { path = "../crates/voipc-protocol" }
 voipc-crypto = { path = "../crates/voipc-crypto" }
-voipc-audio = { path = "../crates/voipc-audio" }
+l4f-audio = { path = "../crates/l4f-audio" }
+voipc-game = { path = "../crates/voipc-game" }
 voipc-web = { path = "../crates/voipc-web" }
-voipc-media = { path = "../crates/voipc-media" }
+l4f-media = { path = "../crates/l4f-media" }
 voipc-import = { path = "../crates/voipc-import" }
 
 [[bin]]

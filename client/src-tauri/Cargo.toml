@@ -15,11 +15,12 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 voipc-protocol = { path = "../../crates/voipc-protocol" }
-voipc-audio = { path = "../../crates/voipc-audio" }
-voipc-video = { path = "../../crates/voipc-video" }
+l4f-audio = { path = "../../crates/l4f-audio" }
+voipc-game = { path = "../../crates/voipc-game" }
+l4f-video = { path = "../../crates/l4f-video" }
 voipc-crypto = { path = "../../crates/voipc-crypto" }
 # Pictures other people made, decoded here and shown only as PNG it wrote
-voipc-media = { path = "../../crates/voipc-media" }
+l4f-media = { path = "../../crates/l4f-media" }
 tauri = { version = "2", features = [] }
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"

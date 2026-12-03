@@ -1,6 +1,6 @@
 // Mixer worklet: the playback half of the voice pipeline, a port of the native
 // voice mixer (client/src-tauri/src/network.rs voice_mixer_task) and the
-// per-source jitter buffer (crates/voipc-audio/src/jitter.rs).
+// per-source jitter buffer (crates/l4f-audio/src/jitter.rs).
 //
 // The main thread posts each Opus packet with its sequence number; this
 // worklet keeps one JitterBuffer per source and decodes each packet the moment
@@ -35,7 +35,7 @@ const OPUS_PACKET = 0;
 const OPUS_FEC = 1;
 const OPUS_CONCEAL = 2;
 
-// ── The effect chain, mirrored from crates/voipc-audio/src/mixer.rs ──────
+// ── The effect chain, mirrored from crates/l4f-audio/src/mixer.rs ──────
 //
 // Same constants, same order, same state names. The Rust suite and the Node
 // suite assert the same golden vector, so the two cannot drift apart unnoticed.
@@ -67,7 +67,7 @@ const PLAIN = {
 /**
  * Every chain, indexed by effect id minus one — the same thirteen rows, in the
  * same order, with the same numbers as `PRESETS` in
- * crates/voipc-audio/src/mixer.rs. The Rust suite and the Node suite assert the
+ * crates/l4f-audio/src/mixer.rs. The Rust suite and the Node suite assert the
  * same golden vector for all of them, which is what stops the two drifting.
  */
 export const PRESETS = [
@@ -120,7 +120,7 @@ export function onePoleA(fc) {
 
 const UW_FC_MIN = 230;
 /** Solved backwards from the two-pole response for an even step at 1 kHz --
- *  see the note on UW_FC in crates/voipc-audio/src/mixer.rs. */
+ *  see the note on UW_FC in crates/l4f-audio/src/mixer.rs. */
 const UW_FC = [0, 1688, 1103, 828, 657, 537, 446, 374, 317, 269, UW_FC_MIN];
 const UW_CUT_DB = 6;
 const UW_CUT_CURVE = 2.0;
@@ -130,7 +130,7 @@ const REVERB_DAMP_FC = 4000;
 const REVERB_FB_MIN = 0.7;
 const REVERB_FB_SPAN = 0.22;
 /** Normalised by the comb bank's own broadband power gain — see the note in
- *  crates/voipc-audio/src/mixer.rs on why a flat 0.015 was 35 dB too quiet. */
+ *  crates/l4f-audio/src/mixer.rs on why a flat 0.015 was 35 dB too quiet. */
 const REVERB_NORM = 0.7;
 const reverbIn = (fb) => REVERB_NORM * Math.sqrt((1 - fb * fb) / 4);
 const REVERB_WET_MAX = 0.47;
@@ -138,7 +138,7 @@ const REVERB_WET_CURVE = 1.35;
 /** How much the dry path is trimmed, so a room full of talkers keeps headroom.
  *  Exported because it is the only handle a cross-language test has on it: the
  *  trim scales the wet send and the dry path alike, so it cancels out of every
- *  wet-to-dry ratio. Mirrors `dry_trim` in crates/voipc-audio/src/mixer.rs. */
+ *  wet-to-dry ratio. Mirrors `dry_trim` in crates/l4f-audio/src/mixer.rs. */
 export const dryTrim = (reverb) => {
   const r = Math.min(Math.max(reverb, 0), MAX_ROOM) / MAX_ROOM;
   const wet = REVERB_WET_MAX * r ** REVERB_WET_CURVE;
@@ -321,7 +321,7 @@ export class ReverbWater {
   /**
    * Over a mono buffer: a lane before it is panned, or our own microphone on
    * its way out. Mirrors `apply_reverb_water_mono` in
-   * crates/voipc-audio/src/mixer.rs, and the Rust suite asserts the two paths
+   * crates/l4f-audio/src/mixer.rs, and the Rust suite asserts the two paths
    * agree sample for sample.
    */
   applyMono(buf, underwater, reverb, hadInput) {
@@ -359,7 +359,7 @@ export class ReverbWater {
     const wasWet = this.wet;
     // With no wet path and nothing still ringing, the bank's output is
     // multiplied by zero: skip it rather than feed it. Mirrors `run_reverb` in
-    // crates/voipc-audio/src/mixer.rs.
+    // crates/l4f-audio/src/mixer.rs.
     const runReverb = wetT > 0 || wasWet > 0 || this.tail > 0;
     if (!runReverb && this.bankLive) this.clearBank();
 
@@ -769,7 +769,7 @@ export class JitterBuffer {
     // This is the end of a phrase just like an end-of-transmission, and
     // streams that never send one (screen audio, always-on voice) only ever
     // end here, so the delay decays here too (see maybeDecay).
-    // Mirrors crates/voipc-audio/src/jitter.rs.
+    // Mirrors crates/l4f-audio/src/jitter.rs.
     this.plcRun = 0;
     this.buffering = true;
     this.maybeDecay();
@@ -1259,7 +1259,7 @@ class MixerProcessor extends AudioWorkletProcessor {
         // the settings. A lane sitting at reverb 6 with nobody talking has an
         // empty bank, and asking the settings ran four combs and a 27 kB wipe
         // per lane per frame for as long as the source lived. Same rule as
-        // `SourceChain::stop` in crates/voipc-audio/src/mixer.rs.
+        // `SourceChain::stop` in crates/l4f-audio/src/mixer.rs.
         if (owed > 0 || src.room.tail > 0) {
           const tail = this.laneScratch;
           tail.fill(0);

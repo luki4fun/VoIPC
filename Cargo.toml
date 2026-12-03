@@ -2,11 +2,14 @@
 resolver = "2"
 members = [
     "crates/voipc-protocol",
-    "crates/voipc-audio",
-    "crates/voipc-video",
+    "crates/l4f-audio",
+    "crates/voipc-game",
+    "crates/l4f-video",
     "crates/voipc-crypto",
-    "crates/voipc-media",
+    "crates/l4f-media",
     "crates/voipc-import",
+    "crates/voipc-relay-control",
+    "crates/voipc-relay-rate",
     "crates/voipc-server",
     "client/src-tauri",
 ]
@@ -30,9 +33,12 @@ rust-version = "1.99"
 
 [workspace.dependencies]
 voipc-protocol = { path = "crates/voipc-protocol" }
-voipc-audio = { path = "crates/voipc-audio" }
-voipc-video = { path = "crates/voipc-video" }
+l4f-audio = { path = "crates/l4f-audio" }
+voipc-game = { path = "crates/voipc-game" }
+l4f-video = { path = "crates/l4f-video" }
 voipc-crypto = { path = "crates/voipc-crypto" }
+voipc-relay-control = { path = "crates/voipc-relay-control" }
+voipc-relay-rate = { path = "crates/voipc-relay-rate" }
 
 serde = { version = "1.0", features = ["derive"] }
 postcard = { version = "1.1", features = ["alloc"] }

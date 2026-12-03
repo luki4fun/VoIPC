@@ -19,7 +19,7 @@ BENCH=${BENCH:-${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/voice_bench}
 JOBS=${JOBS:-4}
 
 if [ "${NO_BUILD:-0}" != 1 ]; then
-    (cd "$ROOT" && cargo build --release --locked --example voice_bench -p voipc-audio)
+    (cd "$ROOT" && cargo build --release --locked --example voice_bench -p l4f-audio)
 fi
 [ -x "$BENCH" ] || { echo "no bench binary at $BENCH" >&2; exit 1; }
 

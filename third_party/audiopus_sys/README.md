@@ -21,7 +21,7 @@ its build script declares no `rerun-if-env-changed`.
 ## Build options
 - `OPUS_DRED=ON`: Deep REDundancy (track T3.3 sends it). It also builds deep PLC in.
 - Deep PLC runs only when a decoder asks for complexity 5 or more (`src/opus_decoder.c`: `enable_deep_plc =
-  complexity >= 5`). `crates/voipc-audio/src/decoder.rs` sets it (`DECODER_COMPLEXITY`).
+  complexity >= 5`). `crates/l4f-audio/src/decoder.rs` sets it (`DECODER_COMPLEXITY`).
 - `OPUS_OSCE=OFF`: LACE, NoLACE and the bandwidth extension. They add about 16 MB of weights, and they only act from
   decoder complexity 6. FA-3 measured them taking 0.03 PESQ off clean speech.
 - Everything else is libopus' default: float, intrinsics with runtime CPU detection, hardening, fortify-source and
@@ -36,7 +36,7 @@ its build script declares no `rerun-if-env-changed`.
 - Windows cross build: `xwin-msvc-toolchain.cmake` (named in `.cargo/config.toml`) chains to cargo-xwin's toolchain.
 
 ## Checks
-- `crates/voipc-audio/src/libopus.rs` has the tests: the linked library reports `libopus 1.6.1`, DRED answers its
+- `crates/l4f-audio/src/libopus.rs` has the tests: the linked library reports `libopus 1.6.1`, DRED answers its
   request, and deep PLC conceals differently from the classic PLC. They run with `cargo test --workspace`.
 - The app logs `Opus codec: libopus 1.6.1` at start, or an error naming both versions when they differ.
 - ABI: every function and constant in `src/bindings.rs` is unchanged in 1.6.1's headers. 1.4-1.6 only added to
@@ -49,5 +49,5 @@ its build script declares no `rerun-if-env-changed`.
 3. Replace the tarball in `opus/` and `opus/COPYING` (from the tarball). Update `src/pin.rs`, the version's build
    metadata in `Cargo.toml`, and the `audiopus_sys` entries of `Cargo.lock` and `fuzz/Cargo.lock`.
 4. Diff the headers in `include/` against the previous release for anything the bindings use.
-5. Run the voipc-audio tests, and the voice bench paired against the previous release
+5. Run the l4f-audio tests, and the voice bench paired against the previous release
    (`~/.claude/plans/voice-q/bench-B3.md`, "How later steps should use this").

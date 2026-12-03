@@ -1151,6 +1151,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "l4f-audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "audiopus",
+ "cpal",
+ "libc",
+ "nnnoiseless",
+ "oboe",
+ "ringbuf",
+ "sonora",
+ "speexdsp-resampler",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "l4f-media"
+version = "0.1.0"
+dependencies = [
+ "gif",
+ "image-webp",
+ "miniz_oxide 0.9.1",
+ "png",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2708,27 +2737,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "voipc-audio"
-version = "1.15.0-rc.1"
-dependencies = [
- "anyhow",
- "audiopus",
- "cpal",
- "libc",
- "nnnoiseless",
- "oboe",
- "ringbuf",
- "serde",
- "serde_json",
- "sonora",
- "speexdsp-resampler",
- "tokio",
- "tracing",
- "voipc-protocol",
- "windows",
-]
-
-[[package]]
 name = "voipc-crypto"
 version = "1.15.0-rc.1"
 dependencies = [
@@ -2756,14 +2764,27 @@ dependencies = [
 name = "voipc-fuzz"
 version = "0.0.0"
 dependencies = [
+ "l4f-audio",
+ "l4f-media",
  "libfuzzer-sys",
- "voipc-audio",
  "voipc-crypto",
+ "voipc-game",
  "voipc-import",
- "voipc-media",
  "voipc-opus-wasm",
  "voipc-protocol",
  "voipc-web",
+]
+
+[[package]]
+name = "voipc-game"
+version = "1.15.0-rc.1"
+dependencies = [
+ "anyhow",
+ "l4f-audio",
+ "serde",
+ "serde_json",
+ "tokio",
+ "voipc-protocol",
 ]
 
 [[package]]
@@ -2775,18 +2796,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "voipc-protocol",
-]
-
-[[package]]
-name = "voipc-media"
-version = "1.15.0-rc.1"
-dependencies = [
- "gif",
- "image-webp",
- "miniz_oxide 0.9.1",
- "png",
- "zune-core",
- "zune-jpeg",
 ]
 
 [[package]]

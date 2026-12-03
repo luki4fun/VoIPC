@@ -368,7 +368,7 @@ pub async fn connect_to_server(
     let voice_frames_lost = Arc::new(AtomicU32::new(0));
     let voice_quality = Arc::new(VoiceQuality::default());
 
-    // Voice mixer (1.15: its own thread, voipc_audio::mix_thread) — whenever
+    // Voice mixer (1.15: its own thread, l4f_audio::mix_thread) — whenever
     // the playback ring has room, pops one 20ms frame per talker, mixes, and
     // feeds it. Owns the playback stream, which it holds only while this
     // connection has voice (rebuilds it on error); the device is opened on
@@ -376,13 +376,13 @@ pub async fn connect_to_server(
     // through a queue (never a lock the mixer holds across a decode), and
     // hears back which ends of transmission a lane took. Started before any
     // task, so a failure leaves nothing behind.
-    let (mix_in, mix_inbox) = voipc_audio::mix_thread::handover();
+    let (mix_in, mix_inbox) = l4f_audio::mix_thread::handover();
     let (eot_taken_tx, eot_taken) = mpsc::unbounded_channel();
-    let mixer_thread = voipc_audio::mix_thread::MixThread::spawn(
+    let mixer_thread = l4f_audio::mix_thread::MixThread::spawn(
         "voipc-mixer",
         VoiceMixer {
             inbox: mix_inbox,
-            clock: voipc_audio::mix_thread::ArrivalClock::new(),
+            clock: l4f_audio::mix_thread::ArrivalClock::new(),
             sources: HashMap::new(),
             eot_taken: eot_taken_tx,
             is_deafened: state.is_deafened.clone(),
@@ -406,9 +406,9 @@ pub async fn connect_to_server(
         {
             let device = output_device_live.clone();
             let restart = playback_restart.clone();
-            move |wake: &Arc<voipc_audio::mix_thread::MixWake>| {
+            move |wake: &Arc<l4f_audio::mix_thread::MixWake>| {
                 let name = device.lock().map(|d| d.clone()).unwrap_or_default();
-                let (stream, producer) = voipc_audio::playback::start_playback(
+                let (stream, producer) = l4f_audio::playback::start_playback(
                     name.as_deref(),
                     restart.clone(),
                     Some(wake.clone()),
@@ -3488,7 +3488,7 @@ async fn handle_server_message(
         } => {
             // Our voice's last second as the relay saw it: burst protection on while a
             // path is lossy, and the uplink figure (protocol 27)
-            let report = voipc_audio::encoder::LossReport {
+            let report = l4f_audio::encoder::LossReport {
                 uplink_permille: uplink_permille.min(1000),
                 listeners,
                 lossy_listeners: lossy_listeners.min(listeners),
@@ -4990,23 +4990,23 @@ fn handle_encrypted_channel_message(
 /// screen-share audio stream (keyed with [`SCREEN_AUDIO_FLAG`] set).
 struct MixSource {
     /// The stream itself — jitter buffer, decoder, the drain after an end of
-    /// transmission, surplus shedding, this lane's chain — in voipc-audio, so
+    /// transmission, surplus shedding, this lane's chain — in l4f-audio, so
     /// the voice bench runs the same code. On the mixer thread's arrival
     /// clock (packets reach it through a hand-over queue).
-    lane: voipc_audio::voice_mix::Lane<voipc_audio::mix_thread::ArrivalClock>,
+    lane: l4f_audio::voice_mix::Lane<l4f_audio::mix_thread::ArrivalClock>,
     /// Extra renders of this same voice, in the order the game listed them.
     /// Grown on demand: a chain carries about 22 kB of delay line, so nobody
     /// who is heard once pays for the three they are not.
     layers: Vec<LayerMix>,
     /// This frame's decode, made before the spatial state is locked for the
     /// render (see [`VoiceMixer`]'s `mix`).
-    frame: Option<voipc_audio::voice_mix::LaneFrame>,
+    frame: Option<l4f_audio::voice_mix::LaneFrame>,
 }
 
 impl MixSource {
-    fn new(clock: &voipc_audio::mix_thread::ArrivalClock) -> anyhow::Result<Self> {
+    fn new(clock: &l4f_audio::mix_thread::ArrivalClock) -> anyhow::Result<Self> {
         Ok(Self {
-            lane: voipc_audio::voice_mix::Lane::with_clock(clock.clone())?,
+            lane: l4f_audio::voice_mix::Lane::with_clock(clock.clone())?,
             layers: Vec::new(),
             frame: None,
         })
@@ -5024,7 +5024,7 @@ struct PlayedLost<'a> {
     voice: bool,
 }
 
-impl voipc_audio::voice_mix::LaneEvents for PlayedLost<'_> {
+impl l4f_audio::voice_mix::LaneEvents for PlayedLost<'_> {
     fn ready(&mut self) {
         self.played.fetch_add(1, Ordering::Relaxed);
         if self.voice {
@@ -5032,7 +5032,7 @@ impl voipc_audio::voice_mix::LaneEvents for PlayedLost<'_> {
         }
     }
 
-    fn lost(&mut self, kind: voipc_audio::jitter::PopKind, fec: bool) {
+    fn lost(&mut self, kind: l4f_audio::jitter::PopKind, fec: bool) {
         self.lost.fetch_add(1, Ordering::Relaxed);
         if self.voice {
             self.quality.count_lost(kind, fec);
@@ -5090,8 +5090,8 @@ pub struct VoiceQuality {
     /// task's encoder follows, and the policy that picks it from the relay's
     /// `VoiceLossSummary` (protocol 27). An older relay sends none, and our
     /// voice keeps the default step there.
-    pub protection: voipc_audio::encoder::ProtectionHandle,
-    policy: std::sync::Mutex<voipc_audio::encoder::ProtectionPolicy>,
+    pub protection: l4f_audio::encoder::ProtectionHandle,
+    policy: std::sync::Mutex<l4f_audio::encoder::ProtectionPolicy>,
     /// The relay's last count of our voice lost on the way to it, per
     /// thousand, and when it came (`screenshare::epoch_ms`; 0: never).
     uplink_permille: AtomicU32,
@@ -5116,7 +5116,7 @@ impl VoiceQuality {
     /// page, whose decoder finds no in-band FEC in a DRED-step packet and
     /// would conceal every single loss it now rebuilds. A 27 relay serves the
     /// page that reads it.
-    fn on_summary(&self, report: voipc_audio::encoder::LossReport, now_ms: u64) {
+    fn on_summary(&self, report: l4f_audio::encoder::LossReport, now_ms: u64) {
         self.uplink_permille
             .store(report.uplink_permille as u32, Ordering::Relaxed);
         self.listeners.store(report.listeners, Ordering::Relaxed);
@@ -5152,8 +5152,8 @@ impl VoiceQuality {
         })
     }
 
-    fn count_lost(&self, kind: voipc_audio::jitter::PopKind, fec: bool) {
-        use voipc_audio::jitter::PopKind;
+    fn count_lost(&self, kind: l4f_audio::jitter::PopKind, fec: bool) {
+        use l4f_audio::jitter::PopKind;
         self.frames.fetch_add(1, Ordering::Relaxed);
         if fec {
             self.rebuilt.fetch_add(1, Ordering::Relaxed);
@@ -5173,7 +5173,7 @@ impl VoiceQuality {
 /// its own chain, with its own placement, ear and delay.
 #[derive(Default)]
 struct LayerMix {
-    chain: voipc_audio::mixer::SourceChain,
+    chain: l4f_audio::mixer::SourceChain,
     /// Frames held back by `delay_frames`; empty while the layer is not
     /// delayed, which is the common case and costs nothing.
     ring: VecDeque<Vec<f32>>,
@@ -5219,7 +5219,7 @@ impl LayerMix {
 #[allow(clippy::too_many_arguments)]
 fn mix_layers(
     layers: &mut Vec<LayerMix>,
-    specs: &[voipc_audio::spatial::Source],
+    specs: &[l4f_audio::spatial::Source],
     sp: &crate::app_state::SpatialState,
     stereo: &mut [f32],
     pcm: Option<&[f32]>,
@@ -5278,7 +5278,7 @@ const SCREEN_AUDIO_FLAG: u32 = 0x8000_0000;
 type MixSources = HashMap<u32, MixSource>;
 
 /// Most sources the mixer holds at once — talkers and shares heard in the
-/// last [`voipc_audio::voice_mix::SOURCE_IDLE_PRUNE`]. The session id a source is keyed by is not
+/// last [`l4f_audio::voice_mix::SOURCE_IDLE_PRUNE`]. The session id a source is keyed by is not
 /// covered by the media encryption, so a relay rewriting it could otherwise
 /// make one valid packet into a decoder each, without end.
 const MAX_MIX_SOURCES: usize = 256;
@@ -5306,7 +5306,7 @@ fn full_sources(map: &HashMap<u32, MixSource>, log: &mut Option<std::time::Insta
     full
 }
 
-/// The voice mixer of one connection, run by `voipc_audio::mix_thread` on a
+/// The voice mixer of one connection, run by `l4f_audio::mix_thread` on a
 /// thread of its own (1.15; a task on the shared runtime until then). The
 /// thread owns the loop: device-clocked, it asks for a frame whenever the
 /// playback ring has room, and opens, closes and rebuilds the playback
@@ -5329,9 +5329,9 @@ fn full_sources(map: &HashMap<u32, MixSource>, log: &mut Option<std::time::Insta
 /// hole is zero-filled into the device buffer, which is the crack people hear.
 struct VoiceMixer {
     /// What the receive task handed over, in arrival order.
-    inbox: voipc_audio::mix_thread::HandoverRx,
+    inbox: l4f_audio::mix_thread::HandoverRx,
     /// The lanes' clock: a packet's arrival time while it is pushed.
-    clock: voipc_audio::mix_thread::ArrivalClock,
+    clock: l4f_audio::mix_thread::ArrivalClock,
     /// Per-user jitter buffers + decoders, and screen-share audio.
     sources: MixSources,
     /// Ends of transmission a lane took: the receive task turns that
@@ -5349,7 +5349,7 @@ struct VoiceMixer {
     app_handle: tauri::AppHandle,
     is_voice: Arc<AtomicBool>,
     #[cfg(not(target_os = "android"))]
-    echo_reference: Arc<voipc_audio::echo::EchoReference>,
+    echo_reference: Arc<l4f_audio::echo::EchoReference>,
     error_emitted: bool,
     decode_log: Option<std::time::Instant>,
     source_log: Option<std::time::Instant>,
@@ -5362,7 +5362,7 @@ impl VoiceMixer {
     /// order and at its arrival time (the jitter buffer's timing rules read
     /// it), before the frame that plays it.
     fn take_handover(&mut self) {
-        use voipc_audio::mix_thread::Inbound;
+        use l4f_audio::mix_thread::Inbound;
         let Self {
             inbox,
             clock,
@@ -5415,7 +5415,7 @@ impl VoiceMixer {
 fn mix_source<'a>(
     map: &'a mut MixSources,
     key: u32,
-    clock: &voipc_audio::mix_thread::ArrivalClock,
+    clock: &l4f_audio::mix_thread::ArrivalClock,
     log: &mut Option<std::time::Instant>,
 ) -> Option<&'a mut MixSource> {
     if !map.contains_key(&key) && full_sources(map, log) {
@@ -5433,7 +5433,7 @@ fn mix_source<'a>(
     }
 }
 
-impl voipc_audio::mix_thread::MixHost for VoiceMixer {
+impl l4f_audio::mix_thread::MixHost for VoiceMixer {
     fn wanted(&mut self) -> bool {
         let testing = match self.spatial.lock() {
             Ok(s) => s.test.is_some(),
@@ -5443,7 +5443,7 @@ impl voipc_audio::mix_thread::MixHost for VoiceMixer {
     }
 
     fn mix(&mut self, stereo: &mut [f32], wanted: bool) {
-        use voipc_audio::voice_mix::LaneFrame;
+        use l4f_audio::voice_mix::LaneFrame;
         self.take_handover();
 
         // Pull, decode and mix one frame per source. Each source's gain ramp
@@ -5467,7 +5467,7 @@ impl voipc_audio::mix_thread::MixHost for VoiceMixer {
 
         // Every lane's next frame first, before the spatial state is locked:
         // the drain after an end of transmission, the pop, FEC/PLC, and
-        // surplus shedding (voipc-audio's Lane, shared with the voice bench).
+        // surplus shedding (l4f-audio's Lane, shared with the voice bench).
         // The receive task locks the spatial state for every position beacon,
         // and must not wait behind the decodes (1.15, review F3).
         self.sources.retain(|_, s| s.lane.is_active());
@@ -5520,7 +5520,7 @@ impl voipc_audio::mix_thread::MixHost for VoiceMixer {
                     listener_fx.get(&user_id).copied()
                 };
                 let fx = if is_screen_audio {
-                    voipc_audio::spatial::Effect::None
+                    l4f_audio::spatial::Effect::None
                 } else {
                     local.map_or_else(|| sp.effect_for(user_id), |l| l.effect)
                 };
@@ -5581,7 +5581,7 @@ impl voipc_audio::mix_thread::MixHost for VoiceMixer {
                 // cut: the volume slider sits right beside it in the panel.
                 let lp_a = match local {
                     Some(l) if l.muffle > 0 => {
-                        g.lp_a.min(voipc_audio::spatial::muffle_lp_a(l.muffle))
+                        g.lp_a.min(l4f_audio::spatial::muffle_lp_a(l.muffle))
                     }
                     _ => g.lp_a,
                 };
@@ -5634,15 +5634,15 @@ impl voipc_audio::mix_thread::MixHost for VoiceMixer {
                 test_finished = test.stopping;
             } else {
                 self.test_frame
-                    .resize(voipc_protocol::voice::OPUS_FRAME_SIZE, 0.0);
-                voipc_audio::spatial::test_voice_frame(test.sample, &mut self.test_frame);
+                    .resize(l4f_audio::format::OPUS_FRAME_SIZE, 0.0);
+                l4f_audio::spatial::test_voice_frame(test.sample, &mut self.test_frame);
                 test.sample += self.test_frame.len() as u64;
                 let (target, lp_a) = test.frame_target(
                     spatial_enabled,
                     master,
                     test.started.elapsed().as_secs_f32(),
                 );
-                voipc_audio::mixer::mix_source_stereo(
+                l4f_audio::mixer::mix_source_stereo(
                     stereo,
                     &self.test_frame,
                     &mut test.mix,
@@ -6074,7 +6074,7 @@ async fn datagram_receiver_task(
     mut edge: edge_view::EdgeIn<bytes::Bytes>,
     tunnel: bool,
     app_handle: tauri::AppHandle,
-    mix_in: voipc_audio::mix_thread::HandoverTx,
+    mix_in: l4f_audio::mix_thread::HandoverTx,
     mut eot_taken: mpsc::UnboundedReceiver<u32>,
     screen_audio_recv_count: Arc<AtomicU32>,
     media_key: Arc<std::sync::Mutex<MediaKeyRing>>,
@@ -6083,7 +6083,7 @@ async fn datagram_receiver_task(
     server: Arc<str>,
     is_voice: Arc<AtomicBool>,
 ) {
-    use voipc_audio::mix_thread::Inbound;
+    use l4f_audio::mix_thread::Inbound;
     // A game hears who talks only in the call it is placing people in
     let in_voice = || is_voice.load(Ordering::Relaxed);
     let mut recv_count: u64 = 0;
@@ -6269,7 +6269,7 @@ async fn datagram_receiver_task(
                                 let src = sp
                                     .sources
                                     .entry(session_id)
-                                    .or_insert_with(voipc_audio::spatial::Source::default);
+                                    .or_insert_with(l4f_audio::spatial::Source::default);
                                 src.pos = [payload.x, payload.y, payload.z];
                                 true
                             } else {
@@ -6697,7 +6697,7 @@ fn video_decode_render_task(
     needs_keyframe: Arc<AtomicBool>,
     server: Arc<str>,
 ) {
-    let mut decoder: Option<voipc_video::decoder::Decoder> = None;
+    let mut decoder: Option<l4f_video::decoder::Decoder> = None;
     let mut buffers = match screenshare::FrameDecodeBuffers::new() {
         Ok(b) => b,
         Err(e) => {
@@ -6726,33 +6726,35 @@ fn video_decode_render_task(
 
         let dec = match decoder.as_mut() {
             Some(d) => d,
-            None => match voipc_video::decoder::Decoder::new(want_codec) {
-                Ok(d) => {
-                    decoder_for = Some((want_sharer, want_codec));
-                    reported_missing_decoder = None;
-                    decoder.insert(d)
-                }
-                Err(e) => {
-                    warn!("{want_codec:?} decoder creation failed: {e} — skipping frame");
-                    suppress_render = true;
-                    needs_keyframe.store(true, Ordering::Release);
-                    // Tell the user once per codec instead of logging per frame
-                    if reported_missing_decoder != Some(want_codec) {
-                        reported_missing_decoder = Some(want_codec);
-                        emit_server(
-                            &app_handle,
-                            &server,
-                            "screenshare-error",
-                            serde_json::json!({
-                                "reason": format!(
-                                    "This device cannot decode the {want_codec:?} video this share uses"
-                                )
-                            }),
-                        );
+            None => {
+                match l4f_video::decoder::Decoder::new(crate::screenshare::codec_of(want_codec)) {
+                    Ok(d) => {
+                        decoder_for = Some((want_sharer, want_codec));
+                        reported_missing_decoder = None;
+                        decoder.insert(d)
                     }
-                    continue;
+                    Err(e) => {
+                        warn!("{want_codec:?} decoder creation failed: {e} — skipping frame");
+                        suppress_render = true;
+                        needs_keyframe.store(true, Ordering::Release);
+                        // Tell the user once per codec instead of logging per frame
+                        if reported_missing_decoder != Some(want_codec) {
+                            reported_missing_decoder = Some(want_codec);
+                            emit_server(
+                                &app_handle,
+                                &server,
+                                "screenshare-error",
+                                serde_json::json!({
+                                    "reason": format!(
+                                        "This device cannot decode the {want_codec:?} video this share uses"
+                                    )
+                                }),
+                            );
+                        }
+                        continue;
+                    }
                 }
-            },
+            }
         };
 
         // ALWAYS decode — maintains codec reference state even when render is suppressed.
@@ -6874,7 +6876,7 @@ struct MicSettings<'a> {
     input_gain: &'a AtomicU32,
 }
 
-impl voipc_audio::voice_send::MicControls for MicSettings<'_> {
+impl l4f_audio::voice_send::MicControls for MicSettings<'_> {
     fn noise_suppression(&self) -> bool {
         self.noise_suppression.load(Ordering::Relaxed)
     }
@@ -6940,14 +6942,13 @@ pub(crate) fn end_of_transmission(
     packet
 }
 
-use voipc_audio::voice_send::SendMode;
+use l4f_audio::voice_send::SendMode;
 
 /// The push-to-talk key, as every capture task reads it (one microphone at a
 /// time, on the voice connection). The user's key and a game's hold both
 /// count: commands.rs sets it once either holds and clears it once neither
 /// does.
-pub(crate) static PTT_KEYS: voipc_audio::voice_send::KeyLog =
-    voipc_audio::voice_send::KeyLog::new();
+pub(crate) static PTT_KEYS: l4f_audio::voice_send::KeyLog = l4f_audio::voice_send::KeyLog::new();
 
 /// Bumped when the user picks another microphone: a running capture task
 /// moves to it (desktop; the call goes on, only the stream is rebuilt).
@@ -6983,9 +6984,9 @@ fn gate_starts_held(opener: MicOpener, key_down: bool) -> bool {
 /// A capture stream as the task holds it: the device, its ring and, on
 /// desktop, when each of its samples was captured.
 type MicStream = (
-    voipc_audio::capture::CaptureStream,
+    l4f_audio::capture::CaptureStream,
     ringbuf::HeapCons<f32>,
-    Option<voipc_audio::voice_send::StampReader>,
+    Option<l4f_audio::voice_send::StampReader>,
 );
 
 fn open_mic(
@@ -6996,13 +6997,13 @@ fn open_mic(
     #[cfg(not(target_os = "android"))]
     {
         let (stream, ring, stamps) =
-            voipc_audio::capture::start_capture_timed(device_name, error.clone(), gain.clone())?;
+            l4f_audio::capture::start_capture_timed(device_name, error.clone(), gain.clone())?;
         Ok((stream, ring, Some(stamps)))
     }
     #[cfg(target_os = "android")]
     {
         let (stream, ring) =
-            voipc_audio::capture::start_capture(device_name, error.clone(), gain.clone())?;
+            l4f_audio::capture::start_capture(device_name, error.clone(), gain.clone())?;
         Ok((stream, ring, None))
     }
 }
@@ -7023,7 +7024,7 @@ fn rebuild_due(last: Option<std::time::Instant>, now: std::time::Instant) -> boo
 ///
 /// Push-to-talk on desktop: the task lives for the call (commands.rs opens
 /// it when voice is joined and closes it on mute, deafen and leave), and its
-/// [`voipc_audio::voice_send::PttGate`] lets out only what was captured
+/// [`l4f_audio::voice_send::PttGate`] lets out only what was captured
 /// while the key was down; after a release it sends the audio captured
 /// before it, then the end of the transmission, by itself.
 #[allow(unused_assignments)] // capture_stream is a hold-to-keep-alive handle
@@ -7061,7 +7062,7 @@ pub fn spawn_capture_encode_task(
         // The key log's ticket: a newer capture task ends this one at its next
         // frame (it outlived its stop), so the two never split the key's edges
         let (held, key_ticket) = PTT_KEYS.begin_reader();
-        let mut gate = voipc_audio::voice_send::PttGate::new(gate_starts_held(opener, held));
+        let mut gate = l4f_audio::voice_send::PttGate::new(gate_starts_held(opener, held));
         let mut edges = Vec::new();
         // The capture callback runs at unity: the input gain is the chain's,
         // behind the echo canceller (1.15 T2.6)
@@ -7072,7 +7073,7 @@ pub fn spawn_capture_encode_task(
                 mic_error_text(&e.to_string())
             })
             .and_then(|capture| {
-                let encoder = voipc_audio::encoder::Encoder::new().map_err(|e| {
+                let encoder = l4f_audio::encoder::Encoder::new().map_err(|e| {
                     error!("Failed to create Opus encoder: {}", e);
                     format!("could not start the voice encoder: {e}")
                 })?;
@@ -7108,8 +7109,8 @@ pub fn spawn_capture_encode_task(
             None => encoder,
         };
         // Whole 20 ms frames out of the capture ring (960 samples)
-        let mut frame = voipc_audio::voice_send::FrameAssembler::new(encoder.frame_size());
-        let mut pre_roll = voipc_audio::voice_send::PreRoll::new(encoder.frame_size());
+        let mut frame = l4f_audio::voice_send::FrameAssembler::new(encoder.frame_size());
+        let mut pre_roll = l4f_audio::voice_send::PreRoll::new(encoder.frame_size());
         // The echo canceller's reference: what the mixer plays from now on
         #[cfg(not(target_os = "android"))]
         let echo_reference = {
@@ -7128,10 +7129,10 @@ pub fn spawn_capture_encode_task(
         let mut key_missing_since: Option<std::time::Instant> = None;
         let mut key_missing_emitted = false;
 
-        // The per-frame chain (voipc-audio, shared with the voice bench): the
+        // The per-frame chain (l4f-audio, shared with the voice bench): the
         // echo canceller (desktop), RNNoise, the voice detector, our own
         // lane, the limiter and the encoder. The send gate stays here.
-        let chain = voipc_audio::voice_send::CaptureChain::new(
+        let chain = l4f_audio::voice_send::CaptureChain::new(
             encoder,
             vad_threshold_db.load(Ordering::Relaxed) as f32,
         );
@@ -7231,7 +7232,7 @@ pub fn spawn_capture_encode_task(
             // Read into the remaining portion of the frame
             if !frame.fill(&mut consumer) {
                 // Not enough samples yet — wait ~5ms for more audio data
-                std::thread::sleep(voipc_audio::voice_send::CAPTURE_POLL);
+                std::thread::sleep(l4f_audio::voice_send::CAPTURE_POLL);
                 continue;
             }
             let pcm_buf = frame.frame_mut();
@@ -7273,7 +7274,7 @@ pub fn spawn_capture_encode_task(
                     if let Some(stamps) = other {
                         stamps.update();
                     }
-                    gate = voipc_audio::voice_send::PttGate::new(false);
+                    gate = l4f_audio::voice_send::PttGate::new(false);
                     let mut mic = chain.process(pcm_buf, &mut controls);
                     // Without capture times (Android) this task runs only
                     // while the key is down: its existence is the gate
@@ -7287,7 +7288,7 @@ pub fn spawn_capture_encode_task(
             // "speaking": `transmitting` is always true in VAD and always-on
             // mode, so only this gate knows. Published on the edges.
             let muted = is_muted.load(Ordering::Relaxed);
-            let on_air = voipc_audio::voice_send::on_air(mode, &mic, muted);
+            let on_air = l4f_audio::voice_send::on_air(mode, &mic, muted);
             // The voice gate's pre-roll (voice-activated mode only; a muted
             // frame, any other mode or a squelch effect forgets it): the
             // frames from just before the gate opened go out first, in order
@@ -7437,7 +7438,7 @@ pub(crate) mod tests {
     /// release it); a press's own start sends from its first sample.
     #[test]
     fn a_microphone_opened_for_the_call_waits_for_a_press() {
-        use voipc_audio::voice_send::{KeyLog, PttGate};
+        use l4f_audio::voice_send::{KeyLog, PttGate};
         assert!(gate_starts_held(MicOpener::Press, true));
         assert!(!gate_starts_held(MicOpener::Press, false));
         assert!(!gate_starts_held(MicOpener::Call, true));
@@ -7489,8 +7490,8 @@ pub(crate) mod tests {
     /// The first two counters keep counting every lane, as before.
     #[test]
     fn the_bars_count_voice_lanes_by_what_is_heard() {
-        use voipc_audio::jitter::PopKind;
-        use voipc_audio::voice_mix::LaneEvents;
+        use l4f_audio::jitter::PopKind;
+        use l4f_audio::voice_mix::LaneEvents;
         let (played, lost, q) = (
             AtomicU32::new(0),
             AtomicU32::new(0),
@@ -8227,8 +8228,8 @@ pub(crate) mod tests {
         crate::app_state::SpatialState::default()
     }
 
-    fn layer(volume: f32, pan: f32, delay_frames: u8) -> voipc_audio::spatial::Source {
-        voipc_audio::spatial::Source {
+    fn layer(volume: f32, pan: f32, delay_frames: u8) -> l4f_audio::spatial::Source {
+        l4f_audio::spatial::Source {
             volume,
             pan,
             delay_frames,
@@ -8427,7 +8428,7 @@ pub(crate) mod tests {
     /// once no summary came for 3 s (we stopped talking).
     #[test]
     fn a_voice_loss_summary_protects_our_voice_and_shows_the_uplink() {
-        use voipc_audio::encoder::{LossReport, Protection};
+        use l4f_audio::encoder::{LossReport, Protection};
         let q = VoiceQuality::default();
         assert_eq!(q.uplink_percent(1_000), None);
         q.on_summary(
@@ -8471,9 +8472,9 @@ pub(crate) mod tests {
     /// wire (it is read from counts this device already keeps).
     #[test]
     fn the_call_stats_split_every_lost_frame_once() {
-        use voipc_audio::encoder::LossReport;
-        use voipc_audio::jitter::PopKind;
-        use voipc_audio::voice_mix::LaneEvents as _;
+        use l4f_audio::encoder::LossReport;
+        use l4f_audio::jitter::PopKind;
+        use l4f_audio::voice_mix::LaneEvents as _;
         let (played, lost) = (AtomicU32::new(0), AtomicU32::new(0));
         let q = VoiceQuality::default();
         let mut ev = PlayedLost {

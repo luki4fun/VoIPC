@@ -142,7 +142,7 @@ function stageWindowsDlls(ffmpegBin) {
       'Set FFMPEG_DIR to a prebuilt FFmpeg 8.x or 9.x tree, or unset it to use the pinned download.');
   }
 
-  // The FFmpeg libraries the exe loads (voipc-video links codecs and scaling;
+  // The FFmpeg libraries the exe loads (l4f-video links codecs and scaling;
   // the Windows linker keeps libavformat's import, which Linux's --as-needed
   // drops), and x264/x265 and the Intel oneVPL dispatcher where a build
   // ships them as DLLs. NVENC and AMF need none; they load from the GPU driver.

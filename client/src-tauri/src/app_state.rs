@@ -6,7 +6,7 @@ use std::sync::{Arc, PoisonError};
 use ring::aead::LessSafeKey;
 use tokio::sync::{mpsc, RwLock};
 
-use voipc_audio::spatial::{Effect, Gains, Listener, Source};
+use l4f_audio::spatial::{Effect, Gains, Listener, Source};
 use voipc_crypto::media_keys::MediaKeyRing;
 use voipc_crypto::stores::SignalStores;
 use voipc_crypto::ChannelKeying;
@@ -58,7 +58,7 @@ pub struct AppState {
     pub share_gate: tokio::sync::Mutex<()>,
     /// What the voice mixer plays, for the microphone's echo canceller.
     #[cfg(not(target_os = "android"))]
-    pub echo_reference: Arc<voipc_audio::echo::EchoReference>,
+    pub echo_reference: Arc<l4f_audio::echo::EchoReference>,
     /// The server whose voice channel we are in, if any.
     ///
     /// Stored, not derived from which connection has a channel other than 0:
@@ -764,7 +764,16 @@ impl ActiveConnection {
     }
 }
 
-pub use voipc_audio::game::{Motion, MAX_GLIDE, MIN_GLIDE};
+pub use voipc_game::{Motion, MAX_GLIDE, MIN_GLIDE};
+
+/// The audio engine's copy of a channel's proximity mode.
+fn audio_mode(mode: ProximityMode) -> l4f_audio::spatial::Mode {
+    match mode {
+        ProximityMode::Off => l4f_audio::spatial::Mode::Off,
+        ProximityMode::TwoD => l4f_audio::spatial::Mode::TwoD,
+        ProximityMode::ThreeD => l4f_audio::spatial::Mode::ThreeD,
+    }
+}
 
 /// Everything the mixer needs to render voices positionally.
 ///
@@ -845,11 +854,11 @@ impl SpatialTest {
         master: f32,
         elapsed_secs: f32,
     ) -> ((f32, f32), f32) {
-        let source = voipc_audio::spatial::test_source(self.mode, elapsed_secs);
+        let source = l4f_audio::spatial::test_source(audio_mode(self.mode), elapsed_secs);
         let g = if spatial_enabled {
-            voipc_audio::spatial::gains(self.mode, &Listener::default(), Some(&source))
+            l4f_audio::spatial::gains(audio_mode(self.mode), &Listener::default(), Some(&source))
         } else {
-            voipc_audio::spatial::FLAT
+            l4f_audio::spatial::FLAT
         };
         // Stopping: one frame ramped to silence, then the test is dropped
         let target = if self.stopping {
@@ -870,7 +879,7 @@ pub struct SpatialTest {
     /// Stopping: the mixer ramps this source to silence over one frame, then
     /// drops it. A hard cut would click.
     pub stopping: bool,
-    pub mix: voipc_audio::mixer::SourceMixState,
+    pub mix: l4f_audio::mixer::SourceMixState,
 }
 
 impl Default for SpatialState {
@@ -913,7 +922,7 @@ impl SpatialState {
         // A viewer who wants a share centred gets it centred, whatever else is
         // going on. This one really is a placement preference and nothing else.
         if screen_audio && !self.screen_audio_spatial {
-            return voipc_audio::spatial::FLAT;
+            return l4f_audio::spatial::FLAT;
         }
         match self.sources.get(&key) {
             Some(src) => {
@@ -933,8 +942,8 @@ impl SpatialState {
             }
             // A game lists everyone who should be audible; anyone else is out
             // of range. Without a game, an unplaced user just sounds flat.
-            None if self.sdk_active => voipc_audio::spatial::SILENT,
-            None => voipc_audio::spatial::FLAT,
+            None if self.sdk_active => l4f_audio::spatial::SILENT,
+            None => l4f_audio::spatial::FLAT,
         }
     }
 
@@ -955,7 +964,7 @@ impl SpatialState {
                 },
                 None => self.listener,
             };
-            voipc_audio::spatial::gains(self.mode, &listener, Some(src))
+            l4f_audio::spatial::gains(audio_mode(self.mode), &listener, Some(src))
         } else if src.direct {
             // Exactly what `gains` does for a direct source, minus nothing:
             // a radio is not coming from a place, so a wall is not in its way.
@@ -973,14 +982,14 @@ impl SpatialState {
             // out (handled by the caller). Returning FLAT for everyone made
             // unticking a checkbox in Settings a way to hear the whole map
             // through every wall, while `effect_for` went on playing radios.
-            let level = src.volume * voipc_audio::spatial::muffle_cut(src.muffle);
+            let level = src.volume * l4f_audio::spatial::muffle_cut(src.muffle);
             Gains {
                 l: level,
                 r: level,
-                lp_a: voipc_audio::spatial::muffle_lp_a(src.muffle),
+                lp_a: l4f_audio::spatial::muffle_lp_a(src.muffle),
             }
         };
-        voipc_audio::spatial::pan_gains(g, src.pan)
+        l4f_audio::spatial::pan_gains(g, src.pan)
     }
 
     /// What a game is told in the `proximity` field: the channel's mode, or
@@ -1122,13 +1131,13 @@ pub fn merge_source(
             .unwrap_or(if prev.is_some() {
                 old.range
             } else {
-                voipc_audio::spatial::DEFAULT_RANGE
+                l4f_audio::spatial::DEFAULT_RANGE
             })
             .max(0.01),
         volume: volume.unwrap_or(old.volume).clamp(0.0, 2.0),
         muffle: muffle
             .unwrap_or(old.muffle)
-            .min(voipc_audio::spatial::MAX_MUFFLE),
+            .min(l4f_audio::spatial::MAX_MUFFLE),
         direct: direct.unwrap_or(old.direct),
         // The room view and the panel place people, never radios: an effect
         // the listener chose lives in `user_fx`, where the SDK cannot wipe it.
@@ -1204,8 +1213,8 @@ mod tests {
         assert_eq!(whole[..2], [0, 1]);
     }
 
-    use voipc_audio::game::TELEPORT_M;
-    use voipc_audio::spatial::{Source, FLAT, MAX_MUFFLE};
+    use l4f_audio::spatial::{Source, FLAT, MAX_MUFFLE};
+    use voipc_game::TELEPORT_M;
 
     fn test_state(mode: ProximityMode, stopping: bool) -> SpatialTest {
         SpatialTest {
@@ -1369,7 +1378,7 @@ mod tests {
         let heard = state.gains_for(7, false, Instant::now());
         assert_eq!(heard.l, heard.r, "there is no direction without placement");
         // volume 0.5 and a full muffle's level cut, and the filter with it
-        let want = 0.5 * voipc_audio::spatial::muffle_cut(10);
+        let want = 0.5 * l4f_audio::spatial::muffle_cut(10);
         assert!((heard.l - want).abs() < 1e-6, "{heard:?} is not {want}");
         assert!(
             heard.lp_a < 0.1,
@@ -1379,7 +1388,7 @@ mod tests {
         // Someone the game did not list is out of earshot, here as anywhere
         assert_eq!(
             state.gains_for(9, false, Instant::now()),
-            voipc_audio::spatial::SILENT
+            l4f_audio::spatial::SILENT
         );
         // …but with no game driving, an unplaced user is just a user
         state.sdk_active = false;
@@ -1609,13 +1618,13 @@ mod tests {
 
         // A first placement takes the documented defaults, and clamps
         let fresh = merge_source(None, [0.0; 3], None, None, None, None);
-        assert_eq!(fresh.range, voipc_audio::spatial::DEFAULT_RANGE);
+        assert_eq!(fresh.range, l4f_audio::spatial::DEFAULT_RANGE);
         assert_eq!((fresh.volume, fresh.muffle, fresh.direct), (1.0, 0, false));
         let wild = merge_source(None, [0.0; 3], Some(0.0), Some(9.0), Some(250), None);
         assert_eq!(wild.range, 0.01);
         assert_eq!(
             (wild.volume, wild.muffle),
-            (2.0, voipc_audio::spatial::MAX_MUFFLE)
+            (2.0, l4f_audio::spatial::MAX_MUFFLE)
         );
     }
 

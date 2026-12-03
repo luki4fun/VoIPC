@@ -23,7 +23,7 @@ mkdir -p "$TMPDIR" "$OUT"
 exec 9>"$MAIN/target/heavy.lock"
 echo "waiting for the heavy lock…" >&2
 flock 9
-(cd "$ROOT" && CARGO_TARGET_DIR=$VB/build cargo build --release --example dred_dump -p voipc-audio)
+(cd "$ROOT" && CARGO_TARGET_DIR=$VB/build cargo build --release --example dred_dump -p l4f-audio)
 # The vendored libopus, as the 1.14 releases built it (no pkg-config, static)
 (cd "$ROOT/tools/voice-bench/dred_compat" && OPUS_STATIC=1 OPUS_NO_PKG=1 \
     CMAKE_POLICY_VERSION_MINIMUM=3.5 CARGO_TARGET_DIR=$VB/build-compat cargo build --release)

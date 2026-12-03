@@ -22,8 +22,8 @@ use voipc_protocol::types::{ChannelId, ModRow, PostsMark, UserId};
 use super::archive::{self, counted};
 use super::{holds_power, is_star, refused, Relay};
 use crate::bans::Ban;
-use crate::control::ControlTx;
 use crate::state::{is_pseudonym, pick_name, ServerState};
+use voipc_relay_control::ControlTx;
 
 /// Rows a page holds at most.
 const PAGE_ROWS: usize = 200;

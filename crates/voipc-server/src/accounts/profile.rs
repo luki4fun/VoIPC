@@ -24,10 +24,11 @@ use voipc_protocol::types::{
 };
 
 use super::{refused, Relay};
-use crate::control::ControlTx;
-use crate::session::{ascii_look_alike, bad_name_char, send_msg};
+use crate::session::{ascii_look_alike, bad_name_char};
 use crate::state::ServerState;
 use voipc_protocol::names::draws_nothing;
+use voipc_relay_control::send_msg;
+use voipc_relay_control::ControlTx;
 
 type Row = (Vec<u8>, Option<String>, Option<Vec<u8>>);
 

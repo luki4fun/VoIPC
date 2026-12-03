@@ -3,7 +3,7 @@
 // frame with its RMS level in dBFS and the graph time of its first sample
 // (`t`, the AudioContext's clock: push-to-talk gates by it) to the main
 // thread, which runs the VAD and the Opus encoder. Input gain is applied by a GainNode upstream; samples are
-// clamped here like the native capture path (crates/voipc-audio/src/capture.rs).
+// clamped here like the native capture path (crates/l4f-audio/src/capture.rs).
 
 const FRAME = 960;
 

@@ -41,9 +41,9 @@ const ENCODER_CANDIDATES: { codec: VideoCodec; webCodec: string }[] = [
   { codec: "Vp8", webCodec: "vp8" },
 ];
 
-/** Bitrate per resolution, kbps — voipc_video::Resolution::bitrate_kbps_at. */
+/** Bitrate per resolution, kbps — l4f_video::Resolution::bitrate_kbps_at. */
 const BITRATE_KBPS: Record<number, number> = { 480: 1500, 720: 3000, 1080: 5000 };
-/** voipc_video::Resolution: the width that goes with each share height. */
+/** l4f_video::Resolution: the width that goes with each share height. */
 const WIDTH_FOR_HEIGHT: Record<number, number> = { 480: 854, 720: 1280, 1080: 1920 };
 /**
  * Largest frame the wire format carries: 255 fragments of

@@ -16,8 +16,8 @@ use tracing::warn;
 use voipc_protocol::messages::ServerMessage;
 use voipc_protocol::types::{ChannelGate, ChannelId, SessionId, UserId};
 
-use crate::session::send_msg;
 use crate::state::{ServerState, UserSession};
+use voipc_relay_control::send_msg;
 
 /// Groups one gate list names at most.
 pub const MAX_GROUPS: usize = 16;

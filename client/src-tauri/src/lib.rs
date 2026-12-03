@@ -3,6 +3,17 @@
 // report any code that is dead everywhere.
 #![cfg_attr(target_os = "android", allow(dead_code))]
 
+// The audio engine and the wire describe one voice format in two crates.
+const _: () = {
+    use l4f_audio::format as audio;
+    use voipc_protocol::voice as wire;
+    assert!(audio::OPUS_SAMPLE_RATE == wire::OPUS_SAMPLE_RATE);
+    assert!(audio::OPUS_FRAME_SIZE == wire::OPUS_FRAME_SIZE);
+    assert!(audio::OPUS_BITRATE == wire::OPUS_BITRATE);
+    assert!(audio::OPUS_CBR_PACKET_BYTES == wire::OPUS_CBR_PACKET_BYTES);
+    assert!(l4f_audio::encoder::LOSSY_PERMILLE == wire::VOICE_LOSSY_PERMILLE);
+};
+
 mod account;
 mod app_state;
 mod commands;
@@ -78,10 +89,10 @@ pub fn run() {
                 tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                     "warn,\
                  voipc_client_lib=info,\
-                 voipc_audio=info,\
+                 l4f_audio=info,\
                  voipc_crypto=info,\
                  voipc_protocol=info,\
-                 voipc_video=info"
+                 l4f_video=info"
                         .into()
                 });
             let _ = tracing_subscriber::registry()
@@ -103,13 +114,13 @@ pub fn run() {
     // The codec every call runs through: one pinned libopus, linked
     // statically (1.15.0). Before, a stale target directory or a build host
     // with its own libopus could put another one in without a word.
-    if voipc_audio::libopus::is_pinned() {
-        tracing::info!("Opus codec: {}", voipc_audio::libopus::version());
+    if l4f_audio::libopus::is_pinned() {
+        tracing::info!("Opus codec: {}", l4f_audio::libopus::version());
     } else {
         tracing::error!(
             "Opus codec: {}, but this build pins {}: calls will not sound like a release build",
-            voipc_audio::libopus::version(),
-            voipc_audio::libopus::pinned()
+            l4f_audio::libopus::version(),
+            l4f_audio::libopus::pinned()
         );
     }
 
@@ -207,7 +218,7 @@ pub fn run() {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 state.sender_lane.store(
-                    voipc_audio::spatial::effect_from_str(&cfg.mic_effect) as u32
+                    l4f_audio::spatial::effect_from_str(&cfg.mic_effect) as u32
                         | (cfg.mic_muffle as u32) << 8
                         | (cfg.mic_reverb as u32) << 16
                         | (cfg.mic_water as u32) << 24,
