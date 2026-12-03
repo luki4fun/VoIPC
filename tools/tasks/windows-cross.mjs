@@ -192,8 +192,9 @@ function stageDlls() {
   return staging;
 }
 
-// DLLs that are part of Windows itself and are never bundled.
-const SYSTEM_DLLS = /^(api-ms-win-|kernel32|ntdll|user32|gdi32|ole32|oleaut32|shell32|shlwapi|psapi|ws2_32|bcrypt|bcryptprimitives|comctl32|d3d11|dwmapi|advapi32|dbghelp|version|crypt32|secur32|dxgi|winmm|userenv|ucrtbase|msvcrt|combase|propsys|imm32|mmdevapi)/i;
+// DLLs that are part of Windows itself and are never bundled. avrt: the
+// multimedia scheduler (MMCSS, "Pro Audio") the voice mixer thread joins.
+const SYSTEM_DLLS = /^(api-ms-win-|kernel32|ntdll|user32|gdi32|ole32|oleaut32|shell32|shlwapi|psapi|ws2_32|bcrypt|bcryptprimitives|comctl32|d3d11|dwmapi|advapi32|dbghelp|version|crypt32|secur32|dxgi|winmm|userenv|ucrtbase|msvcrt|combase|propsys|imm32|mmdevapi|avrt)/i;
 
 function auditImports(exe, staging) {
   if (!which('llvm-readobj')) return;
