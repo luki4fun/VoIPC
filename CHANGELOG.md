@@ -4,11 +4,11 @@ All notable changes to VoIPC are documented here.
 
 ## [1.15.0] - release candidate
 
-Voice quality: calls should sound good, never crack, filter noise well and keep voices clear, all inside the end-to-end
-encryption (audio is still plaintext only on the talking and the listening device).
-
 Protocol 27: a 1.15 relay admits only 1.15 apps, so update the apps first. A 1.15 app still talks to older relays, down
 to 1.0.
+
+Voice quality: calls should sound good, never crack, filter noise well and keep voices clear, all inside the end-to-end
+encryption (audio is still plaintext only on the talking and the listening device).
 
 ### Added
 - **Voice rides out bursts of packet loss.** When the server reports that your voice, or a listener's connection, is
