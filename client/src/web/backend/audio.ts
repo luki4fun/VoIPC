@@ -11,7 +11,10 @@
 
 import { emit } from "./events";
 import { wasm } from "./wasm";
-import type { AudioApi, SessionContext } from "./types";
+import type { AudioApi, CallStats, SessionContext } from "./types";
+import { uplinkPercent } from "./uplink";
+import { callStatsOf, playbackUnderruns, type VoiceCounts } from "./call-stats";
+import { ContextWatch, inputComesBack, outputChange } from "./audio-lifecycle";
 import {
   DEFAULT_RANGE,
   FLAT,
@@ -45,6 +48,9 @@ const clamp10 = (v: number, max: number) => Math.min(Math.max(Math.round(v), 0),
 
 const SAMPLE_RATE = 48_000;
 const FRAME_US = 20_000;
+/** The loss the voice encoder's in-band FEC is tuned for, percent (native: encoder.rs
+ *  FEC_EXPECTED_LOSS_PERC, chosen on libopus 1.6.1 by the voice bench). */
+const FEC_EXPECTED_LOSS_PERC = 5;
 
 /**
  * The worklet's Opus decoder (crates/voipc-opus-wasm), fetched once here: a
@@ -69,6 +75,16 @@ const SCREEN_AUDIO_FLAG = 0x8000_0000;
 const SOURCE_IDLE_PRUNE_MS = 60_000;
 const SPEAKING_TIMEOUT_MS = 500;
 const SPEAKING_SWEEP_MS = 300;
+/**
+ * Copies of every end of transmission and the gap between them: one copy is a single point of loss,
+ * and back-to-back copies are lost together (network.rs `EOT_COPIES`).
+ */
+const EOT_COPIES = 3;
+const EOT_REPEAT_MS = 20;
+/** How far back a voice sequence still counts as before another (voice_mix.rs `SEQ_WINDOW`). */
+const SEQ_WINDOW = 1000;
+/** `a` is `b` or after it, by less than SEQ_WINDOW (wrap-safe). */
+const atOrAfter = (a: number, b: number) => ((a - b) >>> 0) < SEQ_WINDOW;
 /** "Waiting for media key" warning after this long without a key. */
 const KEY_MISSING_WARN_MS = 2_000;
 /** vad.rs: 300 ms hold / 20 ms frames. */
@@ -113,7 +129,27 @@ interface CaptureFrame {
   /** Transferred from the worklet, so always backed by a plain ArrayBuffer. */
   pcm: Float32Array<ArrayBuffer>;
   levelDb: number;
+  /** The graph time (AudioContext clock, s) of the frame's first sample. */
+  t?: number;
 }
+
+// Push-to-talk keeps the microphone open between presses (1.15, as the
+// desktop's network.rs) and sends by when each sample reached the graph:
+// - a release counts from the graph's clock when it comes in: every sample
+//   before it was already in the graph, so captured before the release;
+// - a press counts from the clock plus the input's latency (the samples
+//   still on their way from the device were captured before the press) and a
+//   margin. The reported latency is taken only above a cautious floor: what
+//   a browser reports can leave out the source node's FIFO and the graph's
+//   buffering (Chromium's getSettings().latency is the capture buffer's 10 ms),
+//   and samples from before the press must never go out (1.15.0 review F3).
+//   A warm press then loses at most about 60 ms of onset.
+const PTT_PRESS_MARGIN_S = 0.01;
+const PTT_DEFAULT_LATENCY_S = 0.05;
+/** What Chromium's own processing (its echo canceller, its noise suppressor)
+ *  still spreads from before the press, then a fade in; and a fade out. */
+const PTT_SETTLE_S = 0.005;
+const PTT_RAMP_S = 0.005;
 
 /** One remote audio stream: its decoder and the sequences awaiting output. */
 interface Source {
@@ -122,6 +158,8 @@ interface Source {
   pending: number[];
   /** An EOT that arrived while frames were still decoding: posted after them. */
   eotAfter: boolean;
+  /** Where that EOT said the next phrase starts (0: not said). */
+  eotSequence: number;
   lastActivity: number;
 }
 
@@ -141,6 +179,18 @@ function describeError(e: unknown): string {
 }
 
 /** The microphone chosen by name is not listed (dive 6 F8). */
+/**
+ * Move a gain to `value` over about 10 ms instead of stepping it (1.15 T2.6,
+ * op F8): setting `.value` is an instant step since Chrome dropped
+ * AudioParam dezippering, and a slider moved during speech clicked (a drag
+ * buzzed). The time constant reaches 99 % in about 46 ms.
+ */
+export function rampGain(param: AudioParam, value: number, now: number): void {
+  param.cancelScheduledValues(now);
+  param.setValueAtTime(param.value, now);
+  param.setTargetAtTime(value, now, 0.01);
+}
+
 class DeviceGone extends Error {}
 
 function fallbackDeviceName(kind: MediaDeviceKind, index: number): string {
@@ -195,6 +245,15 @@ class Capture {
     return cap;
   }
 
+  /** The input's latency in seconds, as the browser reports it (null: it does not). */
+  latencyS(): number | null {
+    const track = this.stream.getAudioTracks()[0] as any;
+    const stats = track?.stats?.latency; // ms, Chromium 120+
+    if (typeof stats === "number" && stats >= 0 && stats < 1000) return stats / 1000;
+    const set = track?.getSettings?.().latency; // s
+    return typeof set === "number" && set >= 0 && set < 1 ? set : null;
+  }
+
   /**
    * Same 20 ms frames, but from a stream we already have: the desktop audio
    * getDisplayMedia handed us while sharing. The stream belongs to the caller,
@@ -223,7 +282,7 @@ class Capture {
   }
 
   setGain(gain: number): void {
-    this.gainNode.gain.value = gain;
+    rampGain(this.gainNode.gain, gain, this.gainNode.context.currentTime);
   }
 
   setNoiseSuppression(on: boolean): void {
@@ -265,9 +324,21 @@ export class AudioEngine implements AudioApi {
   private mixer: AudioWorkletNode | null = null;
   private masterGain: GainNode | null = null;
   private gestureArmed = false;
+  /** Resumes a stopped context, or asks for a click (1.15 T5.2; audio-lifecycle.ts). */
+  private ctxWatch: ContextWatch | null = null;
+  /** The chosen output last said to be missing (one note per loss). */
+  private saidMissingOutput: string | null = null;
+  private devicesWatched = false;
 
   // Transmit
+  /** The microphone is open for voice (push-to-talk: from the first press until mute,
+   *  deafen, a mode's own stop or leave; it stays open between presses). */
   private transmitting = false;
+  /** Push-to-talk: the key is down. */
+  private pttHeld = false;
+  /** Push-to-talk: graph times the current press sends from and to (null: none / not yet). */
+  private pttOpenAt: number | null = null;
+  private pttCloseAt: number | null = null;
   /**
    * Bumped by every start, stop and device switch of the voice capture (and
    * `micTestGen` of the mic test). Opening a device takes a while, and a stop
@@ -295,6 +366,8 @@ export class AudioEngine implements AudioApi {
   }
   private captureRestartTimer: ReturnType<typeof setTimeout> | null = null;
   private encoder: AudioEncoder | null = null;
+  /** Ask the voice encoder for a constant bitrate; off only once a browser refused it. */
+  private voiceCbr = true;
   private encodeTimestampUs = 0;
   private vadSilentCount = VAD_HOLD_FRAMES + 1;
   private vadActive = false;
@@ -355,6 +428,17 @@ export class AudioEngine implements AudioApi {
   private sidetoneRoom = new ReverbWater();
   private framesPlayed = 0;
   private framesLost = 0;
+  /** The voice lanes' [frames, concealed, network-lost] for the connection bars, then
+   *  [FEC-rebuilt, stall] for the stats panel. */
+  private voiceCounts: VoiceCounts = [0, 0, 0, 0, 0];
+  /** The deepest voice lane's jitter target, in frames (the stats panel). */
+  private voiceJitter = 0;
+  /** The relay's last [listeners, lossy listeners] of our voice (the stats panel). */
+  private voiceListeners: [number, number] | null = null;
+  /** The relay's last count of our voice lost on its way there (VoiceLossSummary,
+   *  protocol 27), per thousand, and when it came (performance.now(); null: never). */
+  private uplinkPermille = 0;
+  private uplinkAt: number | null = null;
   /** The mixer worklet decodes Opus itself: packets go to it undecoded. */
   private opusInWorklet = false;
   private screenAudioRecv = 0;
@@ -369,6 +453,13 @@ export class AudioEngine implements AudioApi {
   private screenEncodeTimestampUs = 0;
   /** session_id -> last voice packet time (edge-triggered speaking indicator). */
   private speaking = new Map<number, number>();
+  /**
+   * session_id -> the newest voice sequence heard and the last end of transmission taken: a repeated
+   * or stale copy of an end is not news (the worklet's lane keeps the same rule for the audio).
+   */
+  private eotOrder = new Map<number, { newest: number | null; end: number | null }>();
+  /** Voice frames numbered so far: an end's repeats stop once this moves (a new phrase began). */
+  private voiceNumbered = 0;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   // Proximity chat. Mirrors SpatialState in client/src-tauri/src/app_state.rs:
@@ -403,6 +494,10 @@ export class AudioEngine implements AudioApi {
     this.saidMissing = null;
     this.framesPlayed = 0;
     this.framesLost = 0;
+    this.voiceCounts = [0, 0, 0, 0, 0];
+    this.voiceJitter = 0;
+    this.voiceListeners = null;
+    this.uplinkAt = null;
     this.screenAudioRecv = 0;
     this.screenAudioSent = 0;
     this.keyMissingSince = null;
@@ -430,13 +525,19 @@ export class AudioEngine implements AudioApi {
 
   detach(): void {
     this.ctx = null;
+    // Out of the call: no banner
+    this.ctxWatch?.check();
     this.leaving = false;
     this.transmitting = false;
+    this.pttHeld = false;
+    this.pttOpenAt = null;
+    this.pttCloseAt = null;
     this.stopCapture();
     this.stopScreenAudio();
     this.dropSources();
     this.mixer?.port.postMessage({ type: "clear" });
     this.speaking.clear();
+    this.eotOrder.clear();
     this.clearPositions();
     this.positionSync = false;
     this.proximity = "off";
@@ -494,6 +595,12 @@ export class AudioEngine implements AudioApi {
       return;
     }
     this.feedSource(info.session_id, info.sequence, info.opus);
+    const order = this.eotOrder.get(info.session_id);
+    const seq = info.sequence >>> 0;
+    if (!order) this.eotOrder.set(info.session_id, { newest: seq, end: null });
+    else if (order.newest === null || atOrAfter(seq, order.newest) || !atOrAfter(order.newest, seq)) {
+      order.newest = seq;
+    }
     // Edge-triggered: only the first packet of a burst emits speaking:true;
     // the sweep and the EOT branch emit speaking:false and clear the entry.
     if (!this.speaking.has(info.session_id)) {
@@ -509,12 +616,24 @@ export class AudioEngine implements AudioApi {
     } catch {
       return;
     }
+    // Senders repeat it and say where the next phrase starts: a copy of the
+    // end already taken, or one older than voice already heard, is not news
+    // (a late copy would blink a talker who already went on).
+    const sequence = info.sequence >>> 0;
+    if (sequence !== 0) {
+      const order = this.eotOrder.get(info.session_id) ?? { newest: null, end: null };
+      if (order.end === sequence || (order.newest !== null && atOrAfter(order.newest, sequence))) return;
+      order.end = sequence;
+      this.eotOrder.set(info.session_id, order);
+    }
     // The mixer resets the jitter buffer once the buffered tail drained. Frames
     // still in the decoder come out after this packet, and the worklet reads
     // any frame as "talking again": post it behind them, or it is cancelled.
     const src = this.sources.get(info.session_id);
-    if (src && src.pending.length > 0) src.eotAfter = true;
-    else this.mixer?.port.postMessage({ type: "eot", source: info.session_id });
+    if (src && src.pending.length > 0) {
+      src.eotAfter = true;
+      src.eotSequence = sequence;
+    } else this.mixer?.port.postMessage({ type: "eot", source: info.session_id, sequence });
     this.speaking.delete(info.session_id);
     this.ctx?.emit("user-speaking", { user_id: info.session_id, speaking: false });
   }
@@ -576,6 +695,7 @@ export class AudioEngine implements AudioApi {
       decoder: null as unknown as AudioDecoder,
       pending: [],
       eotAfter: false,
+      eotSequence: 0,
       lastActivity: 0,
     };
     src.decoder = new AudioDecoder({
@@ -596,7 +716,7 @@ export class AudioEngine implements AudioApi {
         this.mixer.port.postMessage({ type: "frame", source: key, sequence, pcm }, [pcm.buffer]);
         if (src.eotAfter && src.pending.length === 0) {
           src.eotAfter = false;
-          this.mixer.port.postMessage({ type: "eot", source: key });
+          this.mixer.port.postMessage({ type: "eot", source: key, sequence: src.eotSequence });
         }
       },
       error: (e) => {
@@ -646,7 +766,18 @@ export class AudioEngine implements AudioApi {
   /** Creates the AudioContext, loads the worklets and builds the mixer once. */
   private async ensureGraph(): Promise<AudioContext> {
     if (!this.audioContext) {
-      this.audioContext = new AudioContext({ sampleRate: SAMPLE_RATE });
+      const fresh = new AudioContext({ sampleRate: SAMPLE_RATE });
+      this.audioContext = fresh;
+      // A call's sound that stops (another app, a Bluetooth reconnect, a phone
+      // browser in the background) is started again, or the page asks for the
+      // click the browser waits for
+      this.ctxWatch = new ContextWatch(
+        fresh,
+        () => this.ctx !== null,
+        (blocked) => emit("audio-context-blocked", { blocked }),
+        () => this.armResumeOnGesture(fresh),
+      );
+      this.watchDevices();
     }
     const ac = this.audioContext;
     if (!this.graphReady) {
@@ -664,11 +795,30 @@ export class AudioEngine implements AudioApi {
           outputChannelCount: [2],
         });
         mixer.port.onmessage = (
-          e: MessageEvent<{ type: string; played: number; lost: number; levels: [number, number][] }>,
+          e: MessageEvent<{
+            type: string;
+            played: number;
+            lost: number;
+            voiceFrames: number;
+            voiceConcealed: number;
+            voiceNetLost: number;
+            voiceFec?: number;
+            voiceStall?: number;
+            jitter?: number;
+            levels: [number, number][];
+          }>,
         ) => {
           if (e.data?.type === "stats") {
             this.framesPlayed = e.data.played;
             this.framesLost = e.data.lost;
+            this.voiceCounts = [
+              e.data.voiceFrames,
+              e.data.voiceConcealed,
+              e.data.voiceNetLost,
+              e.data.voiceFec ?? 0,
+              e.data.voiceStall ?? 0,
+            ];
+            this.voiceJitter = e.data.jitter ?? 0;
           } else if (e.data?.type === "levels") {
             this.sourceLevels = e.data.levels;
           } else if (e.data?.type === "opus-ready") {
@@ -708,6 +858,8 @@ export class AudioEngine implements AudioApi {
     if (ac.state !== "running") {
       ac.resume().catch(() => {});
       this.armResumeOnGesture(ac);
+      // In a call: the banner, if the browser still waits for a click
+      this.ctxWatch?.check();
     }
     return ac;
   }
@@ -721,6 +873,9 @@ export class AudioEngine implements AudioApi {
       window.removeEventListener("keydown", handler, true);
       this.gestureArmed = false;
       ac.resume().catch(() => {});
+      // Still stopped after this one (an interruption that is not about
+      // gestures): the watch arms the next
+      if (this.audioContext === ac) this.ctxWatch?.check();
     };
     window.addEventListener("pointerdown", handler, true);
     window.addEventListener("keydown", handler, true);
@@ -731,6 +886,44 @@ export class AudioEngine implements AudioApi {
     const list = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === kind);
     const idx = list.findIndex((d, i) => (d.label || fallbackDeviceName(kind, i)) === name);
     return idx >= 0 ? list[idx].deviceId : undefined;
+  }
+
+  /** navigator.mediaDevices' devicechange, once per page (1.15 T5.2, op F13/P8). */
+  private watchDevices(): void {
+    const media = navigator.mediaDevices;
+    if (this.devicesWatched || typeof media?.addEventListener !== "function") return;
+    this.devicesWatched = true;
+    media.addEventListener("devicechange", () => {
+      this.onDeviceChange().catch((e) => console.warn("device change:", e));
+    });
+  }
+
+  /**
+   * A device came or went. The chosen output that is gone gives way to the
+   * default, said once; back, it is the sink again. A voice capture that
+   * opened on the default because the chosen microphone was missing moves to
+   * it when it is back. A capture on the chosen microphone that goes is the
+   * track's `ended` (onCaptureEnded), which never falls back to the default.
+   */
+  private async onDeviceChange(): Promise<void> {
+    const media = navigator.mediaDevices;
+    if (!this.audioContext || typeof media?.enumerateDevices !== "function") return;
+    const list = await media.enumerateDevices();
+    const out = this.outputDevice;
+    const change = outputChange(list, out, this.saidMissingOutput);
+    if (change === "gone" && out) {
+      this.saidMissingOutput = out;
+      emit("audio-device-error", { error: `${out} is not connected: using the default speaker`, retrying: false });
+    } else if (change === "back") {
+      this.saidMissingOutput = null;
+      emit("audio-device-restored");
+    }
+    // Re-resolved every time: the default itself may have changed
+    if (this.mixer) await this.applyOutputDevice();
+    if (inputComesBack(list, this.inputDevice, this.transmitting && this.capture !== null, this.captureChosen)) {
+      // The same reopen as choosing it in Settings: only while transmitting
+      await this.setInputDevice(this.inputDevice as string);
+    }
   }
 
   private async applyOutputDevice(): Promise<void> {
@@ -800,10 +993,23 @@ export class AudioEngine implements AudioApi {
     const c = this.ctx;
     if (!c) throw new Error("Not in a voice channel");
     if (this.leaving) throw new Error("Leaving the voice channel");
-    if (this.transmitting) return;
+    if (this.transmitting) {
+      // Push-to-talk between presses: the open microphone sends from here on
+      if (this.voiceMode === "ptt" && !this.pttHeld && this.capture) {
+        const latency = Math.max(this.capture.latencyS() ?? 0, PTT_DEFAULT_LATENCY_S);
+        this.pttOpenAt = this.graphNow() + latency + PTT_PRESS_MARGIN_S;
+        this.pttCloseAt = null;
+        this.pttHeld = true;
+      }
+      return;
+    }
     if (c.channelId === 0) throw new Error("Join a voice channel first");
     if (this._muted) return;
     this.transmitting = true;
+    // A microphone opened for this press: all it captures is after the press
+    this.pttHeld = true;
+    this.pttOpenAt = -Infinity;
+    this.pttCloseAt = null;
     const gen = ++this.captureGen;
     try {
       const ac = await this.ensureGraph();
@@ -841,11 +1047,86 @@ export class AudioEngine implements AudioApi {
   async stopTransmit(): Promise<void> {
     const c = this.ctx;
     if (!c || !this.transmitting) return;
+    if (this.keepMicOpen() && this.capture) {
+      // Push-to-talk keeps the microphone (and its encoder) for the next press:
+      // what reached the graph before now still goes out, then the end
+      // (onCaptureFrame); nothing after it
+      if (this.pttHeld) this.pttCloseAt = this.graphNow();
+      this.pttHeld = false;
+      return;
+    }
+    this.closeMic(c);
+  }
+
+  /** Push-to-talk keeps the microphone open between presses, unless muted, deafened, leaving
+   *  or lent to the mic test (owner decision for 1.15: "muted" means "microphone off"). */
+  private keepMicOpen(): boolean {
+    return this.voiceMode === "ptt" && !this._muted && !this._deafened && !this.leaving && !this.micTestActive;
+  }
+
+  /** The graph's clock now: every sample before it has reached the capture worklet. */
+  private graphNow(): number {
+    return this.audioContext?.currentTime ?? 0;
+  }
+
+  /** Close the voice microphone and its encoder, and end the phrase. */
+  private closeMic(c: SessionContext): void {
     this.transmitting = false;
+    this.pttHeld = false;
+    this.pttOpenAt = null;
+    this.pttCloseAt = null;
     this.captureGen++;
     this.stopCapture();
     // Tell the others we stopped talking (clears their speaking indicator)
-    c.sendDatagram(wasm().buildEotPacket(c.sessionId, c.nextVoiceSequence()));
+    this.sendEot(c);
+  }
+
+  /**
+   * Push-to-talk's gate on one frame, in place: a sample goes out only if it reached the graph
+   * after the press (its latency and margin, then the settle and a fade in) and before the
+   * release (with a fade out). Returns whether any did.
+   */
+  private pttGate(pcm: Float32Array, t: number): boolean {
+    const open = this.pttOpenAt;
+    const close = this.pttCloseAt;
+    if (open === null) {
+      pcm.fill(0);
+      return false;
+    }
+    let any = false;
+    for (let i = 0; i < pcm.length; i++) {
+      const at = t + i / SAMPLE_RATE;
+      let g = Math.min(1, (at - open - PTT_SETTLE_S) / PTT_RAMP_S);
+      if (close !== null) g = Math.min(g, (close - at) / PTT_RAMP_S);
+      if (g > 0) {
+        pcm[i] *= g;
+        any = true;
+      } else {
+        pcm[i] = 0;
+      }
+    }
+    // The release's last sample is out: this press is done
+    if (close !== null && t + pcm.length / SAMPLE_RATE >= close) {
+      this.pttOpenAt = null;
+      this.pttCloseAt = null;
+    }
+    return any;
+  }
+
+  /**
+   * The end of a phrase, carrying the sequence the next one starts at, sent EOT_COPIES times
+   * EOT_REPEAT_MS apart. A repeat is dropped once a new phrase has been numbered: an old end must
+   * never follow new voice. Mirrors network.rs `end_of_transmission`.
+   */
+  private sendEot(c: SessionContext): void {
+    const packet = wasm().buildEotPacket(c.sessionId, c.nextVoiceSequence());
+    c.sendDatagram(packet);
+    const numbered = this.voiceNumbered;
+    for (let k = 1; k < EOT_COPIES; k++) {
+      setTimeout(() => {
+        if (this.ctx === c && this.voiceNumbered === numbered) c.sendDatagram(packet.slice());
+      }, k * EOT_REPEAT_MS);
+    }
   }
 
   private stopCapture(): void {
@@ -917,12 +1198,16 @@ export class AudioEngine implements AudioApi {
 
   private ensureEncoder(): AudioEncoder {
     if (this.encoder && this.encoder.state === "configured") return this.encoder;
+    const cbr = this.voiceCbr;
     const enc = new AudioEncoder({
       output: (chunk) => this.onEncodedChunk(chunk),
       error: (e) => {
         // The encoder is closed now; the next frame configures a new one
         console.warn("Opus encode error:", e.message);
         if (this.encoder === enc) this.encoder = null;
+        // A browser that knows the option but cannot keep a constant bitrate:
+        // its voice goes out in variable sizes rather than not at all
+        if (cbr && e.name === "NotSupportedError") this.voiceCbr = false;
       },
     });
     enc.configure({
@@ -930,11 +1215,16 @@ export class AudioEngine implements AudioApi {
       sampleRate: SAMPLE_RATE,
       numberOfChannels: 1,
       bitrate: 48_000,
+      // Every packet the same length, speech or pause, as the desktop's
+      // (encoder.rs): a packet's size must not tell the relay, or anyone on
+      // the path, what is said. Chromium and Firefox keep it (120-byte
+      // packets); a browser without the option ignores it.
+      ...(cbr ? { bitrateMode: "constant" as const } : {}),
       opus: {
         application: "voip",
         frameDuration: FRAME_US,
         useinbandfec: true,
-        packetlossperc: 15,
+        packetlossperc: FEC_EXPECTED_LOSS_PERC,
         // Chrome never emits the 1-byte DTX packets, so with DTX the stream
         // had real-time holes and no gap in its sequence numbers, which a
         // listener's stall bridge counts as lateness. Native senders do send
@@ -948,7 +1238,7 @@ export class AudioEngine implements AudioApi {
   }
 
   /** One 20 ms frame from the capture worklet (VAD, gating, encode). */
-  private onCaptureFrame({ pcm, levelDb }: CaptureFrame): void {
+  private onCaptureFrame({ pcm, levelDb, t }: CaptureFrame): void {
     this.levelDb = levelDb;
     // vad.rs: RMS gate with a 300 ms hold
     if (levelDb >= this.vadThresholdDb) {
@@ -957,13 +1247,17 @@ export class AudioEngine implements AudioApi {
     } else if (++this.vadSilentCount > VAD_HOLD_FRAMES) {
       this.vadActive = false;
     }
+    // Push-to-talk by capture time, before the own-voice effect below, so its
+    // reverb never holds what was said before a press. A worklet without
+    // frame times (none ships) keeps 1.14's rule: the key's state now.
+    const pressed = this.voiceMode === "ptt" && typeof t === "number" ? this.pttGate(pcm, t) : this.pttHeld;
     // Own-voice effect, on every frame whether or not we are transmitting:
     // the filters have to keep advancing through a pause, or the first frame
     // after the gate re-opens steps their state and clicks. It runs after the
     // VAD above on purpose — a radio's hiss would hold that gate open.
     const onAir =
       this.transmitting &&
-      (this.voiceMode === "vad" ? this.vadActive : true) &&
+      (this.voiceMode === "vad" ? this.vadActive : this.voiceMode === "ptt" ? pressed : true) &&
       !this._muted;
     // Unconditional: the filters and the reverb tail have to keep advancing
     // through silence, or the first frame after a pause steps them and clicks.
@@ -990,9 +1284,7 @@ export class AudioEngine implements AudioApi {
       const c = this.ctx;
       const enc = this.encoder;
       const send = () => {
-        if (this.ctx === c && c && !this.wasOnAir) {
-          c.sendDatagram(wasm().buildEotPacket(c.sessionId, c.nextVoiceSequence()));
-        }
+        if (this.ctx === c && c && !this.wasOnAir) this.sendEot(c);
       };
       if (enc && enc.state === "configured") enc.flush().then(send, () => {});
       else send();
@@ -1025,6 +1317,7 @@ export class AudioEngine implements AudioApi {
     // The sequence lives on the connection and never restarts within a
     // session: a restart would reuse AES-GCM nonces under the channel key.
     const sequence = c.nextVoiceSequence();
+    this.voiceNumbered++;
     if (!c.mediaKeys.hasChannel(c.channelId)) {
       // Never fall back to plaintext: drop the frame while the channel's
       // media key is on its way, and warn the UI once if it drags on.
@@ -1054,12 +1347,19 @@ export class AudioEngine implements AudioApi {
   // One flag across every server, voice or not: commands.ts tells each of them.
   async toggleMute(): Promise<boolean> {
     this._muted = !this._muted;
+    // Push-to-talk: muted is the microphone off, its tracks stopped, even under a held key
+    if (this._muted && this.voiceMode === "ptt" && this.ctx && this.transmitting) this.closeMic(this.ctx);
     return this._muted;
   }
 
   async toggleDeafen(): Promise<boolean> {
     this._deafened = !this._deafened;
     this.mixer?.port.postMessage({ type: "deafen", value: this._deafened });
+    // Push-to-talk: deafened closes the microphone between presses (a held press keeps it
+    // until its release, which then closes it)
+    if (this._deafened && this.voiceMode === "ptt" && this.ctx && this.transmitting && !this.pttHeld) {
+      this.closeMic(this.ctx);
+    }
     return this._deafened;
   }
 
@@ -1078,7 +1378,7 @@ export class AudioEngine implements AudioApi {
 
   setVolume(volume: number): void {
     this.volume = Math.min(Math.max(volume, 0), 1);
-    if (this.masterGain) this.masterGain.gain.value = this.volume;
+    if (this.masterGain) rampGain(this.masterGain.gain, this.volume, this.masterGain.context.currentTime);
   }
 
   setUserVolume(userId: number, volume: number): void {
@@ -1378,6 +1678,10 @@ export class AudioEngine implements AudioApi {
     this._muted = s.muted;
     this._deafened = s.deafened;
     this.mixer?.port.postMessage({ type: "deafen", value: this._deafened });
+    // Push-to-talk: a mute or deafen from settings closes an idle open microphone too
+    if (this.ctx && this.transmitting && this.voiceMode === "ptt" && (this._muted || (this._deafened && !this.pttHeld))) {
+      this.closeMic(this.ctx);
+    }
     this.setVolume(s.volume);
     this.setInputGain(s.input_gain);
     this.noiseSuppression = s.noise_suppression;
@@ -1456,6 +1760,8 @@ export class AudioEngine implements AudioApi {
   // ── Mic test ─────────────────────────────────────────────────────────
 
   async startMicTest(monitor = false): Promise<void> {
+    // A push-to-talk microphone open between presses lends the device to the test
+    if (this.transmitting && this.ctx && this.voiceMode === "ptt" && !this.pttHeld) this.closeMic(this.ctx);
     if (this.transmitting) throw new Error("Cannot test microphone while transmitting");
     if (this.micTestActive) return;
     this.micTestActive = true;
@@ -1746,8 +2052,32 @@ export class AudioEngine implements AudioApi {
     return this.opusInWorklet ? "worklet" : "webcodecs";
   }
 
-  getVoiceStats(): [number, number] {
-    return [this.framesPlayed, this.framesLost];
+  /** The relay's summary of our voice's last second (protocol 27). A browser cannot send
+   *  DRED, so only the uplink figure comes of it here. */
+  onVoiceLossSummary(uplinkPermille: number, listeners?: number, lossyListeners?: number): void {
+    this.uplinkPermille = Math.min(Math.max(uplinkPermille, 0), 1000);
+    this.uplinkAt = performance.now();
+    this.voiceListeners =
+      typeof listeners === "number" && typeof lossyListeners === "number"
+        ? [listeners, Math.min(lossyListeners, listeners)]
+        : null;
+  }
+
+  getVoiceStats(): [number, number, number, number, number, number | null] {
+    const uplink = uplinkPercent(this.uplinkPermille, this.uplinkAt, performance.now());
+    const [frames, concealed, networkLost] = this.voiceCounts;
+    return [this.framesPlayed, this.framesLost, frames, concealed, networkLost, uplink];
+  }
+
+  getCallStats(): CallStats {
+    const uplink = uplinkPercent(this.uplinkPermille, this.uplinkAt, performance.now());
+    return callStatsOf(
+      this.voiceCounts,
+      this.voiceJitter,
+      uplink,
+      this.voiceListeners,
+      playbackUnderruns(this.audioContext),
+    );
   }
 
   getScreenAudioStatus(): [number, number] {

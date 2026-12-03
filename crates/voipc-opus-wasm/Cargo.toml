@@ -17,7 +17,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # Pinned: new decoder code on the browser's trust boundary, fuzzed as it is
 # (fuzz/fuzz_targets/opus_decode.rs)
-rusty-opus = "=1.0.2"
+rusty-opus = "=1.2.1"
 
 [profile.release]
 opt-level = "s"

@@ -10,7 +10,7 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 
-use voipc_protocol::types::{ProximityMode, SessionId};
+use voipc_protocol::types::{ChannelId, ProximityMode, SessionId, UserId};
 use voipc_protocol::video::VideoPacketType;
 use voipc_protocol::voice::{VoicePacketType, POSITION_PACKET_SIZE, VOICE_HEADER_SIZE};
 
@@ -69,17 +69,24 @@ async fn handle_voice_packet(session_id: SessionId, data: Bytes, state: &ServerS
         return;
     }
 
-    let allowed = state
+    let is_voice = data[0] == VoicePacketType::EncryptedOpusVoice as u8;
+    let (allowed, on_air) = state
         .sessions
         .get_mut(&session_id)
         .map(|mut s| {
             if is_position {
-                s.position_rate.try_consume()
+                (s.position_rate.try_consume(), false)
             } else {
-                s.voice_rate.try_consume()
+                // The talker's uplink, counted from the cleartext sequence (protocol 27)
+                let sequence = u32::from_be_bytes([data[5], data[6], data[7], data[8]]);
+                let on_air = is_voice && s.voice_link.arrived(sequence);
+                (s.voice_rate.try_consume(), on_air)
             }
         })
-        .unwrap_or(false);
+        .unwrap_or((false, false));
+    if on_air {
+        state.voice_on_air.add(session_id);
+    }
     if !allowed {
         trace!(session_id, "voice rate limit exceeded, dropping packet");
         return;
@@ -125,7 +132,7 @@ async fn handle_voice_packet(session_id: SessionId, data: Bytes, state: &ServerS
     // Collect recipients under the channels read lock, send after releasing
     // it — the lock is write-preferring, so a join/leave must never wait
     // behind voice fan-out.
-    let member_txs: Vec<mpsc::Sender<Bytes>> = {
+    let member_txs: Vec<(UserId, mpsc::Sender<Bytes>)> = {
         let channels = state.channels.read().await;
         let Some(channel) = channels.get(&channel_id) else {
             warn!(session_id, channel_id, "voice forward: channel not found");
@@ -136,36 +143,55 @@ async fn handle_voice_packet(session_id: SessionId, data: Bytes, state: &ServerS
         if is_position && channel.info.proximity == ProximityMode::Off {
             return;
         }
-        // A routed channel forwards to the people who should hear this
-        // speaker; every other channel forwards to all of them, which is
-        // exactly what it did before routing existed. One `now` for the whole
-        // fan-out, so a table cannot expire halfway through one packet.
-        let routed = channel.info.routed;
+        // One `now` for the whole fan-out, so a routing table cannot expire
+        // halfway through one packet.
         let now = tokio::time::Instant::now();
         channel
             .members
             .iter()
-            .filter_map(|&member_uid| {
-                // A user's session id is their user id
-                if member_uid == session_id {
-                    return None;
-                }
-                if routed
-                    && !state
-                        .routing
-                        .may_hear(channel_id, member_uid, member_uid, speaker_uid, now)
-                {
-                    return None;
-                }
-                Some(state.sessions.get(&member_uid)?.media_tx.clone())
-            })
+            .filter(|&&m| hears(state, channel, channel_id, m, session_id, speaker_uid, now))
+            .filter_map(|&m| Some((m, state.sessions.get(&m)?.media_tx.clone())))
             .collect()
     };
 
-    for tx in member_txs {
+    let mut full = Vec::new();
+    for (member, tx) in member_txs {
         // A full queue drops the packet, as UDP would.
-        let _ = tx.try_send(data.clone());
+        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(data.clone()) {
+            if is_voice {
+                full.push(member);
+            }
+        }
     }
+    // Voice lost on its way out, for the talker's summary (protocol 27)
+    if !full.is_empty() {
+        if let Some(mut s) = state.sessions.get_mut(&session_id) {
+            s.voice_link.dropped_for(&full);
+        }
+    }
+}
+
+/// Whether `member` of `channel` is sent the voice of `speaker` (session
+/// `speaker_session`): everybody else in the channel, and in a routed channel
+/// only those the routing table says should hear this speaker, which is
+/// exactly what it did before routing existed for every other channel. The
+/// fan-out picks by this; the relay's loss summary (`voice_loss`) does not, so a talker
+/// never learns who is within its range.
+pub(crate) fn hears(
+    state: &ServerState,
+    channel: &crate::state::Channel,
+    channel_id: ChannelId,
+    member: UserId,
+    speaker_session: SessionId,
+    speaker: UserId,
+    now: tokio::time::Instant,
+) -> bool {
+    // A user's session id is their user id
+    member != speaker_session
+        && (!channel.info.routed
+            || state
+                .routing
+                .may_hear(channel_id, member, member, speaker, now))
 }
 
 /// Video / screen audio: forward ONLY to viewers of this sharer.

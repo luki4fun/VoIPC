@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use ffmpeg::codec::{self, encoder};
-use ffmpeg::format::Pixel;
+use ffmpeg::util::format::Pixel;
 use ffmpeg::util::frame::video::Video;
 use ffmpeg::{Dictionary, Rational};
 use ffmpeg_next as ffmpeg;

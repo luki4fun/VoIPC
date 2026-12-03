@@ -540,8 +540,8 @@ fn run_rdev_loop(
 // ===========================================================================
 
 #[cfg(target_os = "linux")]
-fn js_code_to_evdev_key(code: &str) -> Option<evdev::Key> {
-    use evdev::Key;
+fn js_code_to_evdev_key(code: &str) -> Option<evdev::KeyCode> {
+    use evdev::KeyCode as Key;
     match code {
         "Space" => Some(Key::KEY_SPACE),
         "KeyA" => Some(Key::KEY_A),
@@ -617,8 +617,8 @@ fn js_code_to_evdev_key(code: &str) -> Option<evdev::Key> {
 }
 
 #[cfg(target_os = "linux")]
-fn evdev_binding_matches(held: &HashSet<evdev::Key>, binding: &PttBinding) -> bool {
-    use evdev::Key;
+fn evdev_binding_matches(held: &HashSet<evdev::KeyCode>, binding: &PttBinding) -> bool {
+    use evdev::KeyCode as Key;
     if binding.ctrl && !held.contains(&Key::KEY_LEFTCTRL) && !held.contains(&Key::KEY_RIGHTCTRL) {
         return false;
     }
@@ -637,8 +637,8 @@ fn evdev_binding_matches(held: &HashSet<evdev::Key>, binding: &PttBinding) -> bo
 }
 
 #[cfg(target_os = "linux")]
-fn evdev_binding_held(held: &HashSet<evdev::Key>, binding: &PttBinding) -> bool {
-    use evdev::Key;
+fn evdev_binding_held(held: &HashSet<evdev::KeyCode>, binding: &PttBinding) -> bool {
+    use evdev::KeyCode as Key;
     if !binding.ctrl && !binding.alt && !binding.shift {
         return evdev_binding_matches(held, binding);
     }
@@ -659,7 +659,7 @@ fn evdev_binding_held(held: &HashSet<evdev::Key>, binding: &PttBinding) -> bool 
 
 #[cfg(target_os = "linux")]
 fn find_evdev_keyboards() -> Vec<evdev::Device> {
-    use evdev::Key;
+    use evdev::KeyCode as Key;
     evdev::enumerate()
         .filter_map(|(path, dev)| {
             if dev
@@ -684,7 +684,7 @@ fn run_evdev_loop(
     mute_binding: &Arc<std::sync::RwLock<Option<PttBinding>>>,
     deafen_binding: &Arc<std::sync::RwLock<Option<PttBinding>>>,
 ) {
-    use evdev::{InputEventKind, Key};
+    use evdev::{EventSummary, KeyCode as Key};
     use std::os::unix::io::AsRawFd;
 
     let mut mute_active = false;
@@ -746,8 +746,8 @@ fn run_evdev_loop(
             match dev.fetch_events() {
                 Ok(events) => {
                     for event in events {
-                        if let InputEventKind::Key(key) = event.kind() {
-                            match event.value() {
+                        if let EventSummary::Key(_, key, value) = event.destructure() {
+                            match value {
                                 1 => {
                                     // Key press
                                     held_keys.insert(key);
@@ -1160,7 +1160,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn evdev_hold_mode_keeps_ptt_while_the_modifier_is_held() {
-        use evdev::Key;
+        use evdev::KeyCode as Key;
         let b = binding("Space", true, false, false);
 
         let held: HashSet<Key> = [Key::KEY_LEFTCTRL].into();

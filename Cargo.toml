@@ -12,10 +12,17 @@ members = [
 ]
 # The wasm crates are their own workspaces: they enable wasm-only features that
 # must never leak into the native build. fuzz/ runs on nightly.
-exclude = ["crates/voipc-web", "crates/voipc-opus-wasm", "crates/voipc-media-wasm", "fuzz"]
+exclude = [
+    "crates/voipc-web",
+    "crates/voipc-opus-wasm",
+    "crates/voipc-media-wasm",
+    "fuzz",
+    # Third-party code with its own lints and layout, patched in below
+    "third_party/audiopus_sys",
+]
 
 [workspace.package]
-version = "1.14.0"
+version = "1.15.0-rc.1"
 edition = "2021"
 license = "MIT"
 # The toolchain CI tests with (rust-toolchain.toml)
@@ -34,7 +41,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 
-cpal = "0.15"
+cpal = "0.18"
 audiopus = "0.3.0-rc.0"
 
 tracing = "0.1"
@@ -61,3 +68,8 @@ debug = false
 # quietly ignores it.
 [patch.crates-io]
 wtransport = { git = "https://github.com/luki4fun/wtransport.git", tag = "0.7.2-voipc.1" }
+# The one libopus every build links (1.15.0): audiopus_sys 0.2.2's bindings over
+# xiph's libopus 1.6.1, built from the release tarball pinned by SHA-256 and
+# linked statically, never the system's. third_party/audiopus_sys/README.md.
+# fuzz/Cargo.toml carries the same line.
+audiopus_sys = { path = "third_party/audiopus_sys" }

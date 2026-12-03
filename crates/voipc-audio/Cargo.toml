@@ -14,16 +14,24 @@ serde = { workspace = true }
 speexdsp-resampler = "0.1"
 tracing = { workspace = true }
 tokio = { workspace = true }
-ringbuf = "0.5"
+ringbuf = "0.6"
 nnnoiseless = { version = "0.5", default-features = false }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 cpal = { workspace = true }
 # Echo cancellation (AEC3 + AGC2); Android uses the platform's
-sonora = "=0.2.0"
+sonora = "=0.3.0"
 
 [target.'cfg(target_os = "android")'.dependencies]
 oboe = { version = "0.6", features = ["java-interface"] }
+
+# The voice mixer thread's priority (mix_thread.rs): plain OS calls, through
+# crates the workspace already builds
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 # src/fuzz.rs parses an SDK message the way the app does
 [dev-dependencies]

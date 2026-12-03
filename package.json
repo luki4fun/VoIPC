@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "node tools/voipc.mjs dev",
     "build": "node tools/voipc.mjs build",
+    "ffmpeg": "node tools/voipc.mjs ffmpeg",
     "setup:windows": "node tools/voipc.mjs setup:windows",
     "build:windows": "node tools/voipc.mjs build:windows",
     "check:windows": "node tools/voipc.mjs check:windows",

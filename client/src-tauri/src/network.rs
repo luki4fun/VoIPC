@@ -5,7 +5,6 @@ use std::sync::atomic::{
 use std::sync::{Arc, PoisonError};
 
 use bytes::BytesMut;
-use ringbuf::traits::Producer;
 use tauri::Emitter;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -268,9 +267,6 @@ pub async fn connect_to_server(
     // voice, and nothing here is audible before that.
     let output_device = state.config().output_device.clone();
     let playback_restart = Arc::new(AtomicBool::new(false));
-    // The device tells the mixer it took a frame, so the mixer refills on the
-    // device's clock instead of on a timer that drifts against it.
-    let playback_wake = Arc::new(tokio::sync::Notify::new());
     let output_device_live = Arc::new(std::sync::Mutex::new(output_device));
     let server: Arc<str> = Arc::from(address.as_str());
     let is_voice = Arc::new(AtomicBool::new(false));
@@ -367,8 +363,71 @@ pub async fn connect_to_server(
     let channels_snapshot: Arc<std::sync::Mutex<Vec<voipc_protocol::types::ChannelInfo>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
-    // Per-user jitter buffers + decoders — UDP receiver pushes, mixer pops
-    let mix_sources: MixSources = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    // Voice quality stats (read by the get_voice_stats command)
+    let voice_frames_played = Arc::new(AtomicU32::new(0));
+    let voice_frames_lost = Arc::new(AtomicU32::new(0));
+    let voice_quality = Arc::new(VoiceQuality::default());
+
+    // Voice mixer (1.15: its own thread, voipc_audio::mix_thread) — whenever
+    // the playback ring has room, pops one 20ms frame per talker, mixes, and
+    // feeds it. Owns the playback stream, which it holds only while this
+    // connection has voice (rebuilds it on error); the device is opened on
+    // the mixer's own device thread. The receive task hands it packets
+    // through a queue (never a lock the mixer holds across a decode), and
+    // hears back which ends of transmission a lane took. Started before any
+    // task, so a failure leaves nothing behind.
+    let (mix_in, mix_inbox) = voipc_audio::mix_thread::handover();
+    let (eot_taken_tx, eot_taken) = mpsc::unbounded_channel();
+    let mixer_thread = voipc_audio::mix_thread::MixThread::spawn(
+        "voipc-mixer",
+        VoiceMixer {
+            inbox: mix_inbox,
+            clock: voipc_audio::mix_thread::ArrivalClock::new(),
+            sources: HashMap::new(),
+            eot_taken: eot_taken_tx,
+            is_deafened: state.is_deafened.clone(),
+            user_volumes: user_volumes.clone(),
+            user_fx: user_fx.clone(),
+            source_levels: source_levels.clone(),
+            spatial: spatial.clone(),
+            master_volume: state.master_volume.clone(),
+            voice_frames_played: voice_frames_played.clone(),
+            voice_frames_lost: voice_frames_lost.clone(),
+            voice_quality: voice_quality.clone(),
+            app_handle: app_handle.clone(),
+            is_voice: is_voice.clone(),
+            #[cfg(not(target_os = "android"))]
+            echo_reference: state.echo_reference.clone(),
+            error_emitted: false,
+            decode_log: None,
+            source_log: None,
+            test_frame: Vec::new(),
+        },
+        {
+            let device = output_device_live.clone();
+            let restart = playback_restart.clone();
+            move |wake: &Arc<voipc_audio::mix_thread::MixWake>| {
+                let name = device.lock().map(|d| d.clone()).unwrap_or_default();
+                let (stream, producer) = voipc_audio::playback::start_playback(
+                    name.as_deref(),
+                    restart.clone(),
+                    Some(wake.clone()),
+                )?;
+                let rate = stream.sample_rate();
+                Ok((stream, producer, rate))
+            }
+        },
+        playback_restart.clone(),
+        Default::default(),
+    )
+    .map_err(|e| format!("could not start the voice mixer: {e}"))?;
+    // The connection's task list ends it like the others: aborting this task
+    // drops the thread's handle, which asks the thread to stop (it closes
+    // its stream on the way out).
+    let mixer_handle = tokio::spawn(async move {
+        let _mixer = mixer_thread;
+        std::future::pending::<()>().await
+    });
 
     // Spawn background tasks. Sending and receiving media is all that
     // depends on the transport.
@@ -468,6 +527,9 @@ pub async fn connect_to_server(
         is_voice: is_voice.clone(),
     };
     let gk_handle = tokio::spawn(crate::gk_net::gk_task(gk.clone()));
+    // What the connection bars show, and our voice's burst protection (the reader takes
+    // the relay's VoiceLossSummary into it)
+    let voice_quality = Arc::new(VoiceQuality::default());
     let reader_handle = tokio::spawn(control_reader_task(
         control_recv,
         buf,
@@ -493,6 +555,7 @@ pub async fn connect_to_server(
         files.clone(),
         edge_cmd,
         gk.clone(),
+        voice_quality.clone(),
     ));
     let live_handle = (proto >= LIVE_PATH_SINCE).then(|| {
         tokio::spawn(live_task(
@@ -528,16 +591,13 @@ pub async fn connect_to_server(
         }
     });
 
-    // Voice quality stats (read by the get_voice_stats command)
-    let voice_frames_played = Arc::new(AtomicU32::new(0));
-    let voice_frames_lost = Arc::new(AtomicU32::new(0));
-
     let udp_recv_handle = tokio::spawn(datagram_receiver_task(
         datagram_in,
         edge_datagrams_in,
         tunnel,
         app_handle.clone(),
-        mix_sources.clone(),
+        mix_in,
+        eot_taken,
         screen_audio_recv_count.clone(),
         current_media_key.clone(),
         current_channel_id.clone(),
@@ -558,26 +618,6 @@ pub async fn connect_to_server(
         tcp_tx.clone(),
         watching_user_id_shared.clone(),
         needs_keyframe,
-    ));
-
-    // Voice mixer — pops one 20ms frame per user whenever the playback ring
-    // has room, mixes, and feeds it. Owns the playback stream, which it holds
-    // only while this connection has voice (rebuilds it on error).
-    let mixer_handle = tokio::spawn(voice_mixer_task(
-        mix_sources,
-        playback_restart.clone(),
-        playback_wake,
-        output_device_live.clone(),
-        state.is_deafened.clone(),
-        user_volumes.clone(),
-        user_fx.clone(),
-        source_levels.clone(),
-        spatial.clone(),
-        state.master_volume.clone(),
-        voice_frames_played.clone(),
-        voice_frames_lost.clone(),
-        app_handle.clone(),
-        is_voice.clone(),
     ));
 
     // A ping every 10 s on the media path, either transport: its pong is
@@ -659,6 +699,7 @@ pub async fn connect_to_server(
         voice_sequence: Arc::new(AtomicU32::new(0)),
         voice_frames_played,
         voice_frames_lost,
+        voice_quality,
         output_device_live,
         playback_restart,
         is_screen_sharing: false,
@@ -1019,6 +1060,7 @@ pub(crate) fn release_holds(app: &tauri::AppHandle) {
     if state.ptt_sdk.swap(false, Ordering::Relaxed) {
         let _ = app.emit("sdk-transmit", serde_json::json!({ "held": false }));
     }
+    PTT_KEYS.set(false);
 }
 
 /// Our side of a screen share on a connection that is leaving voice. The
@@ -1076,8 +1118,8 @@ async fn claim_voice(app: &tauri::AppHandle, server: &str, is_voice: &Arc<Atomic
         other.is_voice.store(false, Ordering::Relaxed);
         if other.transmitting.swap(false, Ordering::Relaxed) {
             // So the room we leave hears the phrase end rather than a stall
-            let eot = VoicePacket::end_of_transmission(other.session_id, 0);
-            let _ = other.voice_tx.try_send(eot.to_bytes());
+            let eot = end_of_transmission(other.session_id, &other.voice_sequence, &other.voice_tx);
+            let _ = other.voice_tx.try_send(eot);
         }
         if end_screen_share(other) {
             let _ = send_tcp_message(&other.tcp_tx, &ClientMessage::StopScreenShare).await;
@@ -1114,6 +1156,13 @@ async fn claim_voice(app: &tauri::AppHandle, server: &str, is_voice: &Arc<Atomic
     if moved.is_some() {
         release_holds(app);
     }
+    // Push-to-talk keeps the microphone open in the call (desktop), so the
+    // first press does not wait for the device either (FA-2 F10: 0.42 s here)
+    let app = app.clone();
+    tokio::spawn(async move {
+        let state = app.state::<AppState>();
+        crate::commands::settle_ptt_mic(&state, app.clone()).await;
+    });
 }
 
 /// This connection is in no voice channel any more — its server confirmed
@@ -1169,7 +1218,7 @@ pub(crate) async fn leave_voice_now(state: &AppState, app: &tauri::AppHandle, se
         let was = c.transmitting.swap(false, Ordering::Relaxed);
         (
             c.capture_task.take(),
-            was.then(|| (c.session_id, c.voice_tx.clone())),
+            was.then(|| (c.session_id, c.voice_tx.clone(), c.voice_sequence.clone())),
         )
     };
     if clear_voice(state, server) {
@@ -1180,9 +1229,9 @@ pub(crate) async fn leave_voice_now(state: &AppState, app: &tauri::AppHandle, se
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
     }
     // Behind the last voice frame, so the room hears the phrase end
-    if let Some((session_id, voice_tx)) = eot {
-        let eot = VoicePacket::end_of_transmission(session_id, 0);
-        let _ = voice_tx.send(eot.to_bytes()).await;
+    if let Some((session_id, voice_tx, voice_sequence)) = eot {
+        let eot = end_of_transmission(session_id, &voice_sequence, &voice_tx);
+        let _ = voice_tx.send(eot).await;
     }
     info!(
         server,
@@ -1589,6 +1638,7 @@ async fn control_reader_task<R: AsyncRead + Unpin>(
     files: Arc<crate::files::Files>,
     edge_cmd: mpsc::Sender<EdgeCmd>,
     gk: crate::gk_net::GkLink,
+    voice_quality: Arc<VoiceQuality>,
 ) {
     let mut inbound = Inbound::new(std::time::Instant::now());
     // What waits for the pages of pins (`voipc_crypto::waits_for_pins`), in order
@@ -1663,6 +1713,7 @@ async fn control_reader_task<R: AsyncRead + Unpin>(
                                 account.as_deref(),
                                 &edge_cmd,
                                 &gk,
+                                &voice_quality,
                             )
                             .await;
                             crate::account::check_seen(
@@ -1961,6 +2012,7 @@ async fn handle_server_message(
     account: Option<&crate::account::AccountLink>,
     edge_cmd: &mpsc::Sender<EdgeCmd>,
     gk: &crate::gk_net::GkLink,
+    voice_quality: &VoiceQuality,
 ) {
     // Everything a game hears about comes from the voice connection only: a
     // user id here means nothing on the server the game is playing on.
@@ -3427,6 +3479,22 @@ async fn handle_server_message(
             if loss_summary_steps_down(reporters, viewers, share_loss_ms, screenshare::epoch_ms()) {
                 info!(reporters, viewers, "most viewers report frame loss");
             }
+        }
+        ServerMessage::VoiceLossSummary {
+            uplink_permille,
+            listeners,
+            lossy_listeners,
+            worst_downlink_permille,
+        } => {
+            // Our voice's last second as the relay saw it: burst protection on while a
+            // path is lossy, and the uplink figure (protocol 27)
+            let report = voipc_audio::encoder::LossReport {
+                uplink_permille: uplink_permille.min(1000),
+                listeners,
+                lossy_listeners: lossy_listeners.min(listeners),
+                worst_downlink_permille: worst_downlink_permille.min(1000),
+            };
+            voice_quality.on_summary(report, screenshare::epoch_ms());
         }
     }
 }
@@ -4921,35 +4989,183 @@ fn handle_encrypted_channel_message(
 /// One remote audio stream feeding the mixer: voice per session, or a
 /// screen-share audio stream (keyed with [`SCREEN_AUDIO_FLAG`] set).
 struct MixSource {
-    jitter: voipc_audio::jitter::JitterBuffer,
-    decoder: voipc_audio::decoder::Decoder,
-    /// EndOfTransmission seen — the mixer resets the jitter buffer once the
-    /// buffered tail has fully drained (an immediate reset would clip it).
-    eot_received: bool,
-    last_activity: std::time::Instant,
-    /// This lane's whole chain — effect, room, gains — so the next frame
-    /// carries on from where the last one left off instead of stepping.
-    chain: voipc_audio::mixer::SourceChain,
+    /// The stream itself — jitter buffer, decoder, the drain after an end of
+    /// transmission, surplus shedding, this lane's chain — in voipc-audio, so
+    /// the voice bench runs the same code. On the mixer thread's arrival
+    /// clock (packets reach it through a hand-over queue).
+    lane: voipc_audio::voice_mix::Lane<voipc_audio::mix_thread::ArrivalClock>,
     /// Extra renders of this same voice, in the order the game listed them.
     /// Grown on demand: a chain carries about 22 kB of delay line, so nobody
     /// who is heard once pays for the three they are not.
     layers: Vec<LayerMix>,
-    /// The frame a surplus shed dropped after the one it kept, to be faded
-    /// into the frame that follows (H3-10).
-    shed: Option<Vec<f32>>,
+    /// This frame's decode, made before the spatial state is locked for the
+    /// render (see [`VoiceMixer`]'s `mix`).
+    frame: Option<voipc_audio::voice_mix::LaneFrame>,
 }
 
 impl MixSource {
-    fn new() -> anyhow::Result<Self> {
+    fn new(clock: &voipc_audio::mix_thread::ArrivalClock) -> anyhow::Result<Self> {
         Ok(Self {
-            jitter: voipc_audio::jitter::JitterBuffer::new(2),
-            decoder: voipc_audio::decoder::Decoder::new()?,
-            eot_received: false,
-            last_activity: std::time::Instant::now(),
-            chain: voipc_audio::mixer::SourceChain::default(),
+            lane: voipc_audio::voice_mix::Lane::with_clock(clock.clone())?,
             layers: Vec::new(),
-            shed: None,
+            frame: None,
         })
+    }
+}
+
+/// The mixer's per-frame statistics: frames played and concealed, counted
+/// as each lane decodes.
+struct PlayedLost<'a> {
+    played: &'a AtomicU32,
+    lost: &'a AtomicU32,
+    /// The connection bars' counts, of voice lanes only.
+    quality: &'a VoiceQuality,
+    /// The lane being decoded is a voice (not a screen-share audio) lane.
+    voice: bool,
+}
+
+impl voipc_audio::voice_mix::LaneEvents for PlayedLost<'_> {
+    fn ready(&mut self) {
+        self.played.fetch_add(1, Ordering::Relaxed);
+        if self.voice {
+            self.quality.frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn lost(&mut self, kind: voipc_audio::jitter::PopKind, fec: bool) {
+        self.lost.fetch_add(1, Ordering::Relaxed);
+        if self.voice {
+            self.quality.count_lost(kind, fec);
+        }
+    }
+
+    fn dred(&mut self) {
+        if self.voice {
+            self.quality.dred.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn rebuffer(&mut self) {
+        if self.voice {
+            self.quality.rebuffers.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What the connection bars show (1.15.0), counted per frame of every voice
+/// lane; screen-share audio is not the call. The bars colour by what is
+/// heard, `concealed`, and show the network's loss beside it as a number, so
+/// a frame the next packet's FEC rebuilt in full no longer reads as a hole
+/// (it used to turn the bars yellow at 1 % of scattered loss with nothing
+/// audible missing). Read by `get_voice_stats`.
+#[derive(Default)]
+pub struct VoiceQuality {
+    /// Frames a voice lane played: decoded, rebuilt from FEC, or concealed.
+    pub frames: AtomicU32,
+    /// Of those, concealed (Opus PLC): a lost packet with no FEC to rebuild
+    /// it from, and the frames that bridge a packet not here yet.
+    pub concealed: AtomicU32,
+    /// Of those, frames whose own packet the network lost (a later packet
+    /// was already here), whether FEC rebuilt them or not.
+    pub network_lost: AtomicU32,
+    /// Of the lost frames, rebuilt from a later packet's DRED (1.15.0).
+    pub dred: AtomicU32,
+    /// Of the lost frames, rebuilt from a later packet: the next one's
+    /// in-band FEC, or DRED (the call's stats panel, 1.15 T5.1).
+    pub rebuilt: AtomicU32,
+    /// Of the concealed frames, the ones that bridged a packet not here yet
+    /// (nothing buffered): a stall, not a loss.
+    pub stalls: AtomicU32,
+    /// Stalls that ran past the bridge: the lane went quiet and buffered
+    /// again.
+    pub rebuffers: AtomicU32,
+    /// Holes the playback device found in the ring (each once, empty reads
+    /// after sound included): the crack people hear. Only the stream the
+    /// call plays on counts them.
+    pub underruns: AtomicU32,
+    /// The deepest jitter buffer target of the voice lanes playing now, in
+    /// frames (20 ms each); 0 while nobody is heard.
+    pub jitter_frames: AtomicU32,
+    /// Our own voice's burst protection (1.15.0, T3.3): the step the capture
+    /// task's encoder follows, and the policy that picks it from the relay's
+    /// `VoiceLossSummary` (protocol 27). An older relay sends none, and our
+    /// voice keeps the default step there.
+    pub protection: voipc_audio::encoder::ProtectionHandle,
+    policy: std::sync::Mutex<voipc_audio::encoder::ProtectionPolicy>,
+    /// The relay's last count of our voice lost on the way to it, per
+    /// thousand, and when it came (`screenshare::epoch_ms`; 0: never).
+    uplink_permille: AtomicU32,
+    uplink_at_ms: AtomicU64,
+    /// The same summary's listeners of our voice, and of those the ones
+    /// with a lossy path from the relay (shown beside the uplink figure).
+    listeners: AtomicU32,
+    lossy_listeners: AtomicU32,
+}
+
+/// The uplink figure stands this long after the relay's last summary (sent
+/// once a second while we talk): then nothing is shown, rather than an old
+/// number.
+const UPLINK_FIGURE_MS: u64 = 3_000;
+
+impl VoiceQuality {
+    /// The relay's summary of our voice's last second (protocol 27): the
+    /// uplink figure, and the step the encoder follows from now.
+    ///
+    /// Only this switches the step, so on a relay before 27 our voice never
+    /// leaves the default one (review F4): that relay serves the 1.14 browser
+    /// page, whose decoder finds no in-band FEC in a DRED-step packet and
+    /// would conceal every single loss it now rebuilds. A 27 relay serves the
+    /// page that reads it.
+    fn on_summary(&self, report: voipc_audio::encoder::LossReport, now_ms: u64) {
+        self.uplink_permille
+            .store(report.uplink_permille as u32, Ordering::Relaxed);
+        self.listeners.store(report.listeners, Ordering::Relaxed);
+        self.lossy_listeners
+            .store(report.lossy_listeners, Ordering::Relaxed);
+        self.uplink_at_ms.store(now_ms, Ordering::Relaxed);
+        let mut policy = self.policy.lock().unwrap_or_else(PoisonError::into_inner);
+        let was = policy.step();
+        let step = policy.report(&report, std::time::Instant::now());
+        self.protection.set(step);
+        if step != was {
+            info!(?step, ?report, "voice burst protection");
+        }
+    }
+
+    /// Our voice lost on the way to the relay, whole percent, as the relay
+    /// last counted it; `None` while no recent count came (an older relay, or
+    /// we are not talking).
+    pub fn uplink_percent(&self, now_ms: u64) -> Option<u32> {
+        let at = self.uplink_at_ms.load(Ordering::Relaxed);
+        (at != 0 && now_ms.saturating_sub(at) < UPLINK_FIGURE_MS)
+            .then(|| (self.uplink_permille.load(Ordering::Relaxed) + 5) / 10)
+    }
+
+    /// The relay's last count of our voice's listeners: (listeners, of
+    /// those with a lossy path), while the uplink figure stands.
+    pub fn listeners(&self, now_ms: u64) -> Option<(u32, u32)> {
+        self.uplink_percent(now_ms).map(|_| {
+            (
+                self.listeners.load(Ordering::Relaxed),
+                self.lossy_listeners.load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    fn count_lost(&self, kind: voipc_audio::jitter::PopKind, fec: bool) {
+        use voipc_audio::jitter::PopKind;
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        if fec {
+            self.rebuilt.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.concealed.fetch_add(1, Ordering::Relaxed);
+            if kind == PopKind::StallPlc {
+                self.stalls.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if matches!(kind, PopKind::LostGap | PopKind::LostResync) {
+            self.network_lost.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -5058,13 +5274,11 @@ fn mix_layers(
 
 /// Set on the key of screen-share audio sources (session_ids are small counters).
 const SCREEN_AUDIO_FLAG: u32 = 0x8000_0000;
-/// Sources with no packets for this long are dropped (also covers user leave).
-const SOURCE_IDLE_PRUNE: std::time::Duration = std::time::Duration::from_secs(60);
 
-type MixSources = Arc<std::sync::Mutex<HashMap<u32, MixSource>>>;
+type MixSources = HashMap<u32, MixSource>;
 
 /// Most sources the mixer holds at once — talkers and shares heard in the
-/// last [`SOURCE_IDLE_PRUNE`]. The session id a source is keyed by is not
+/// last [`voipc_audio::voice_mix::SOURCE_IDLE_PRUNE`]. The session id a source is keyed by is not
 /// covered by the media encryption, so a relay rewriting it could otherwise
 /// make one valid packet into a decoder each, without end.
 const MAX_MIX_SOURCES: usize = 256;
@@ -5092,11 +5306,14 @@ fn full_sources(map: &HashMap<u32, MixSource>, log: &mut Option<std::time::Insta
     full
 }
 
-/// Device-clocked voice mixer: whenever the playback ring has room, pop one
-/// 20ms frame per active source, decode (FEC/PLC on loss), sum with per-user
-/// and master gain, and push the mixed frame. Owns the playback stream and
-/// rebuilds it when `playback_restart` is set (device error or output device
-/// change).
+/// The voice mixer of one connection, run by `voipc_audio::mix_thread` on a
+/// thread of its own (1.15; a task on the shared runtime until then). The
+/// thread owns the loop: device-clocked, it asks for a frame whenever the
+/// playback ring has room, and opens, closes and rebuilds the playback
+/// stream (on its device thread) when `playback_restart` is set (device
+/// error or output device change). This is the frame: take what the receive
+/// task handed over, pull, decode and mix one 20ms frame per source
+/// (FEC/PLC on loss), with per-user and master gain, placement and effects.
 ///
 /// Holds a stream only while this connection has voice, or runs the settings
 /// panel's spatial test. One stream per open server was that many low-latency
@@ -5110,13 +5327,16 @@ fn full_sources(map: &HashMap<u32, MixSource>, log: &mut Option<std::time::Insta
 /// every free frame per wake (25ms periods, more when the thread woke late),
 /// so a timer-fed ring sits one late tick away from a hole at all times. That
 /// hole is zero-filled into the device buffer, which is the crack people hear.
-#[allow(clippy::too_many_arguments)]
-#[allow(unused_assignments)] // _playback_stream is a hold-to-keep-alive handle
-async fn voice_mixer_task(
+struct VoiceMixer {
+    /// What the receive task handed over, in arrival order.
+    inbox: voipc_audio::mix_thread::HandoverRx,
+    /// The lanes' clock: a packet's arrival time while it is pushed.
+    clock: voipc_audio::mix_thread::ArrivalClock,
+    /// Per-user jitter buffers + decoders, and screen-share audio.
     sources: MixSources,
-    playback_restart: Arc<AtomicBool>,
-    wake: Arc<tokio::sync::Notify>,
-    output_device_live: Arc<std::sync::Mutex<Option<String>>>,
+    /// Ends of transmission a lane took: the receive task turns that
+    /// talker's speaking indicator off.
+    eot_taken: mpsc::UnboundedSender<u32>,
     is_deafened: Arc<AtomicBool>,
     user_volumes: Arc<std::sync::Mutex<HashMap<u32, f32>>>,
     user_fx: Arc<std::sync::Mutex<HashMap<u32, crate::app_state::LaneFx>>>,
@@ -5125,237 +5345,171 @@ async fn voice_mixer_task(
     master_volume: Arc<AtomicU32>,
     voice_frames_played: Arc<AtomicU32>,
     voice_frames_lost: Arc<AtomicU32>,
+    voice_quality: Arc<VoiceQuality>,
     app_handle: tauri::AppHandle,
     is_voice: Arc<AtomicBool>,
-) {
-    use ringbuf::traits::Observer;
-    use voipc_audio::decoder::Decoder;
-    use voipc_audio::jitter::{JitterBuffer, JitterFrame};
-
-    /// Least cushion kept in the playback ring, in 20ms frames. Also what is
-    /// used until the device has said how much it takes at once. 60ms matches
-    /// what the old timer-driven mixer held while audio was flowing, so this
-    /// is not a latency change — it is the same depth, never allowed to drain.
-    const MIN_FILL_FRAMES: usize = 3;
-    /// Runaway guard, and it must stay below the ring's 10-frame capacity: a
-    /// cushion that could not fit another whole frame would have `push_slice`
-    /// write half of one, and half a stereo frame swaps the channels for the
-    /// rest of the session.
-    const MAX_FILL_FRAMES: usize = 8;
-    /// How long to wait for the device before looking around anyway: a dead
-    /// device stops calling back, and `playback_restart` still has to be seen.
-    const WAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
-    /// How often the device's appetite is re-read.
-    const STATS_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
-
-    // Opened through the restart path below, once this connection is audible
-    let mut _playback_stream: Option<voipc_audio::playback::PlaybackStream> = None;
-    let mut producer: Option<ringbuf::HeapProd<f32>> = None;
-    // Resamplers for output devices that can't run 48kHz — one per channel,
-    // each carrying its own interpolation state
-    let mut out_rate = 48_000;
-    let mut resampler: Option<(
-        voipc_audio::resample::Resampler,
-        voipc_audio::resample::Resampler,
-    )> = None;
-    let mut last_restart_attempt: Option<std::time::Instant> = None;
-    let mut limiter = voipc_audio::mixer::Limiter::default();
     #[cfg(not(target_os = "android"))]
-    let echo_reference = app_handle.state::<AppState>().echo_reference.clone();
-    // Frames pushed since this connection stopped being audible
-    let mut idle_frames = 0usize;
-    let mut error_emitted = false;
-    let mut decode_log = None;
-    // Interleaved stereo mix for one 20 ms frame
-    let mut stereo: Vec<f32> = Vec::new();
-    // One frame of the settings panel's spatial test, when it runs
-    let mut test_frame: Vec<f32> = Vec::new();
-    let mut chan_l: Vec<f32> = Vec::new();
-    let mut chan_r: Vec<f32> = Vec::new();
-    let mut out_l: Vec<f32> = Vec::new();
-    let mut out_r: Vec<f32> = Vec::new();
-    let mut resampled: Vec<f32> = Vec::new();
-    // The device's appetite over the last two windows. Two rather than one so
-    // the reading survives a roll, and rolling rather than an all-time maximum
-    // so the outsized first callback of a stream is forgotten again.
-    let mut last_stats_roll = std::time::Instant::now();
-    let mut request_max = (0u32, 0u32);
+    echo_reference: Arc<voipc_audio::echo::EchoReference>,
+    error_emitted: bool,
+    decode_log: Option<std::time::Instant>,
+    source_log: Option<std::time::Instant>,
+    /// One frame of the settings panel's spatial test, when it runs
+    test_frame: Vec<f32>,
+}
 
-    loop {
-        let testing = match spatial.lock() {
+impl VoiceMixer {
+    /// Push what the receive task handed over into the lanes, in arrival
+    /// order and at its arrival time (the jitter buffer's timing rules read
+    /// it), before the frame that plays it.
+    fn take_handover(&mut self) {
+        use voipc_audio::mix_thread::Inbound;
+        let Self {
+            inbox,
+            clock,
+            sources,
+            eot_taken,
+            source_log,
+            ..
+        } = self;
+        while let Some(arrival) = inbox.try_recv() {
+            clock.at(arrival.at, || match arrival.item {
+                Inbound::Voice {
+                    key,
+                    sequence,
+                    opus,
+                } => {
+                    if let Some(src) = mix_source(sources, key, clock, source_log) {
+                        src.lane.push_voice(sequence, opus);
+                    }
+                }
+                Inbound::Screen {
+                    key,
+                    sequence,
+                    opus,
+                } => {
+                    if let Some(src) = mix_source(sources, key, clock, source_log) {
+                        src.lane.push_screen(sequence, opus);
+                    }
+                }
+                // Mark EOT — the lane resets the jitter buffer after draining
+                // the buffered tail (an immediate reset would clip the end of
+                // the last word). The decoder stays alive for continuity
+                // across bursts. A repeated or stale copy is not news: the
+                // lane ignores it, and so does the speaking indicator (a late
+                // copy would blink a talker who already went on).
+                Inbound::Eot { key, next } => {
+                    let taken = sources
+                        .get_mut(&key)
+                        .is_none_or(|src| src.lane.end_of_transmission_at(next));
+                    if taken {
+                        let _ = eot_taken.send(key);
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// The source `key` (a session, or a screen share's flagged key), made on its
+/// first packet, unless the mixer is full.
+fn mix_source<'a>(
+    map: &'a mut MixSources,
+    key: u32,
+    clock: &voipc_audio::mix_thread::ArrivalClock,
+    log: &mut Option<std::time::Instant>,
+) -> Option<&'a mut MixSource> {
+    if !map.contains_key(&key) && full_sources(map, log) {
+        return None;
+    }
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+        std::collections::hash_map::Entry::Vacant(v) => match MixSource::new(clock) {
+            Ok(s) => Some(v.insert(s)),
+            Err(e) => {
+                warn!("Failed to create Opus decoder for source {key:#x}: {e}");
+                None
+            }
+        },
+    }
+}
+
+impl voipc_audio::mix_thread::MixHost for VoiceMixer {
+    fn wanted(&mut self) -> bool {
+        let testing = match self.spatial.lock() {
             Ok(s) => s.test.is_some(),
             Err(poisoned) => poisoned.into_inner().test.is_some(),
         };
-        let wanted = is_voice.load(Ordering::Relaxed) || testing;
-        if wanted {
-            idle_frames = 0;
-            if producer.is_none() {
-                playback_restart.store(true, Ordering::Relaxed);
-            }
-        } else if producer.is_some() {
-            // Played out rather than cut: what is still in the ring is the
-            // tail of the call, or the test's own fade, and dropping the
-            // stream under it clicks. A full cushion later the ring holds
-            // only what was mixed after.
-            idle_frames += 1;
-            if idle_frames > MAX_FILL_FRAMES {
-                _playback_stream = None;
-                producer = None;
-                // Rejoining a moment from now must not wait out the throttle
-                last_restart_attempt = None;
-                info!("playback stream closed: no voice on this connection");
-            }
-        }
+        self.is_voice.load(Ordering::Relaxed) || testing
+    }
 
-        // ×2: the ring carries interleaved stereo
-        let frame_out = (out_rate as usize * 20) / 1000 * 2;
-        // Only the stream the voice plays on reads the device's statistics:
-        // they are process-wide, and a read resets them.
-        if wanted && producer.is_some() && last_stats_roll.elapsed() >= STATS_WINDOW {
-            last_stats_roll = std::time::Instant::now();
-            request_max = (voipc_audio::take_request_max(), request_max.0);
-            let gaps = voipc_audio::take_underruns();
-            if gaps > 0 {
-                // Never expected: the cushion is sized off this same device's
-                // own callbacks. If this fires, it is the crack people hear.
-                warn!("playback underruns in the last second: {}", gaps);
-            }
-        }
-        // Enough for the biggest callback this device has taken lately, and a
-        // frame in hand. cpal's ALSA backend swallows 40ms+ at a time, WASAPI
-        // about 10ms, so this is not a number worth guessing.
-        let cushion = (request_max.0.max(request_max.1) as usize + frame_out)
-            .clamp(MIN_FILL_FRAMES * frame_out, MAX_FILL_FRAMES * frame_out);
-        // Wait until the device has taken enough for another frame to fit
-        // under the cushion. With no device at all, fall back to the clock so
-        // the jitter buffers still drain and the restart below still runs.
-        loop {
-            // Read the fill and drop the borrow before any await: the ring's
-            // producer half is not Send, and this task is spawned.
-            let room = producer.as_ref().map(|p| p.occupied_len() < cushion);
-            match room {
-                None => {
-                    tokio::time::sleep(WAKE_TIMEOUT).await;
-                    break;
-                }
-                Some(true) => break,
-                Some(false) => {
-                    let _ = tokio::time::timeout(WAKE_TIMEOUT, wake.notified()).await;
-                }
-            }
-            if playback_restart.load(Ordering::Relaxed) {
-                break; // the device is gone; stop waiting on its callbacks
-            }
-        }
+    fn mix(&mut self, stereo: &mut [f32], wanted: bool) {
+        use voipc_audio::voice_mix::LaneFrame;
+        self.take_handover();
 
-        // Rebuild the playback stream if the device died or was switched, or
-        // open it for voice. Never for a connection nobody is listening to.
-        if wanted && playback_restart.swap(false, Ordering::Relaxed) {
-            if last_restart_attempt.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1))
-            {
-                playback_restart.store(true, Ordering::Relaxed); // retry later
-            } else {
-                last_restart_attempt = Some(std::time::Instant::now());
-                let device_name = output_device_live
-                    .lock()
-                    .map(|d| d.clone())
-                    .unwrap_or_default();
-                // Drop the old stream before opening the device again
-                _playback_stream = None;
-                producer = None;
-                match voipc_audio::playback::start_playback(
-                    device_name.as_deref(),
-                    playback_restart.clone(),
-                    Some(wake.clone()),
-                ) {
-                    Ok((stream, prod)) => {
-                        out_rate = stream.sample_rate();
-                        resampler = (out_rate != 48_000).then(|| {
-                            (
-                                voipc_audio::resample::Resampler::new(48_000, out_rate),
-                                voipc_audio::resample::Resampler::new(48_000, out_rate),
-                            )
-                        });
-                        _playback_stream = Some(stream);
-                        producer = Some(prod);
-                        // The old device's appetite says nothing about the new one
-                        request_max = (0, 0);
-                        last_stats_roll = std::time::Instant::now();
-                        info!("playback stream (re)started at {}Hz", out_rate);
-                        if error_emitted {
-                            error_emitted = false;
-                            let _ = app_handle.emit("audio-device-restored", ());
-                        }
-                    }
-                    Err(e) => {
-                        warn!("playback restart failed (retrying): {}", e);
-                        if !error_emitted {
-                            error_emitted = true;
-                            let _ = app_handle.emit(
-                                "audio-device-error",
-                                serde_json::json!({"error": e.to_string(), "retrying": true}),
-                            );
-                        }
-                        playback_restart.store(true, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
-
-        // Pull, decode and mix one frame per source. Mixing runs under the
-        // same lock as the decode so each source's gain ramp state stays with
-        // it — a per-frame gain step would click.
+        // Pull, decode and mix one frame per source. Each source's gain ramp
+        // state stays with its own chain — a per-frame gain step would click.
         // Silent while nobody listens here. Every lane's gain ramps to it over
         // one frame, so the old room fades out instead of being played on top
         // of the new one, and the stream closes on silence rather than being
         // cut from under live speech — that cut would click.
         let master = if wanted {
-            f32::from_bits(master_volume.load(Ordering::Relaxed))
+            f32::from_bits(self.master_volume.load(Ordering::Relaxed))
         } else {
             0.0
         };
-        let deafened = is_deafened.load(Ordering::Relaxed);
-        let volumes = user_volumes.lock().map(|v| v.clone()).unwrap_or_default();
-        let listener_fx = user_fx.lock().map(|v| v.clone()).unwrap_or_default();
-        // bernd: the spatial state is locked for the whole 20 ms mix; the
-        // writers (room drags, SDK updates) hold it for microseconds
-        let mut sp = match spatial.lock() {
+        let deafened = self.is_deafened.load(Ordering::Relaxed);
+        let volumes = self
+            .user_volumes
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default();
+        let listener_fx = self.user_fx.lock().map(|v| v.clone()).unwrap_or_default();
+
+        // Every lane's next frame first, before the spatial state is locked:
+        // the drain after an end of transmission, the pop, FEC/PLC, and
+        // surplus shedding (voipc-audio's Lane, shared with the voice bench).
+        // The receive task locks the spatial state for every position beacon,
+        // and must not wait behind the decodes (1.15, review F3).
+        self.sources.retain(|_, s| s.lane.is_active());
+        {
+            // Played and concealed frames, counted as each lane decodes
+            let mut played_lost = PlayedLost {
+                played: &self.voice_frames_played,
+                lost: &self.voice_frames_lost,
+                quality: &self.voice_quality,
+                voice: true,
+            };
+            // The deepest voice lane's target, for the call's stats panel
+            let mut jitter_frames = 0;
+            for (&key, src) in self.sources.iter_mut() {
+                played_lost.voice = key & SCREEN_AUDIO_FLAG == 0;
+                src.frame = Some(src.lane.next_frame(&mut played_lost));
+                if played_lost.voice {
+                    jitter_frames = jitter_frames.max(src.lane.jitter().target());
+                }
+            }
+            self.voice_quality
+                .jitter_frames
+                .store(jitter_frames as u32, Ordering::Relaxed);
+        }
+
+        // Then the render, under the spatial state: placements, effects and
+        // layers. Its writers (room drags, SDK updates, beacons) hold it for
+        // microseconds; the render holds it for the gains and the chains,
+        // never across a decode.
+        let mut sp = match self.spatial.lock() {
             Ok(s) => s,
             Err(poisoned) => poisoned.into_inner(),
         };
         let sdk_room = sp.sdk_room();
 
-        stereo.clear();
-        stereo.resize(voipc_protocol::voice::OPUS_FRAME_SIZE * 2, 0.0);
         // Rebuilt from scratch each frame: an entry left behind by a pruned
         // source would light a meter for somebody who is no longer here.
         let mut levels: Vec<(u32, f32)> = Vec::new();
         // One clock for the whole frame: every glide is read against it
         let now = std::time::Instant::now();
         {
-            let mut map = match sources.lock() {
-                Ok(m) => m,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            map.retain(|_, s| s.last_activity.elapsed() < SOURCE_IDLE_PRUNE);
-            // One frame out of a lane's jitter buffer, concealed if it was lost
-            let decode = |jitter: &JitterBuffer, decoder: &mut Decoder, frame: JitterFrame| {
-                match frame {
-                    JitterFrame::Ready(data) => {
-                        voice_frames_played.fetch_add(1, Ordering::Relaxed);
-                        decoder.decode(&data)
-                    }
-                    JitterFrame::Lost => {
-                        voice_frames_lost.fetch_add(1, Ordering::Relaxed);
-                        match jitter.peek_next() {
-                            // The next packet carries in-band FEC for the lost frame
-                            Some(next) => decoder.decode_fec(next),
-                            None => decoder.decode_lost(),
-                        }
-                    }
-                }
-            };
-            for (&key, src) in map.iter_mut() {
+            for (&key, src) in self.sources.iter_mut() {
                 let is_screen_audio = key & SCREEN_AUDIO_FLAG != 0;
                 let user_id = key & !SCREEN_AUDIO_FLAG;
                 // This lane's own controls, or the game's while it drives the
@@ -5377,24 +5531,18 @@ async fn voice_mixer_task(
                     _ => local.map_or((0, 0), |l| (l.water, l.reverb)),
                 };
 
-                // End of transmission: the buffered tail has drained
-                let drained = src.eot_received && src.jitter.is_empty();
-                if drained {
-                    src.jitter.reset();
-                    src.eot_received = false;
-                }
-                let MixSource {
-                    jitter, decoder, ..
-                } = src;
-                let popped = if drained { None } else { jitter.pop() };
-                let pcm = match popped {
+                // The lane's next frame, decoded above
+                let pcm = match src
+                    .frame
+                    .take()
+                    .unwrap_or(LaneFrame::Silent { drained: false })
+                {
                     // Nothing to play: a radio closes its squelch, at once on
                     // an end-of-transmission and after a pause otherwise
-                    None => {
-                        src.shed = None; // nothing follows it now
+                    LaneFrame::Silent { drained } => {
                         let mut nothing: [f32; 0] = [];
-                        let out: &mut [f32] = if deafened { &mut nothing } else { &mut stereo };
-                        src.chain.stop(out, fx, drained, water, reverb);
+                        let out: &mut [f32] = if deafened { &mut nothing } else { stereo };
+                        src.lane.chain.stop(out, fx, drained, water, reverb);
                         // A delayed layer still owes what is in its line: the
                         // radio double outlives the voice that caused it.
                         let vol = volumes.get(&user_id).copied().unwrap_or(1.0) * master;
@@ -5402,7 +5550,7 @@ async fn voice_mixer_task(
                             &mut src.layers,
                             sp.layers_for(user_id),
                             &sp,
-                            &mut stereo,
+                            stereo,
                             None,
                             vol,
                             drained,
@@ -5413,37 +5561,16 @@ async fn voice_mixer_task(
                         );
                         continue;
                     }
-                    Some(frame) => decode(jitter, decoder, frame),
-                };
-                let mut pcm = match pcm {
-                    Ok(pcm) => pcm,
-                    Err(e) => {
-                        if log_due(&mut decode_log) {
+                    LaneFrame::Error(e) => {
+                        if log_due(&mut self.decode_log) {
                             warn!("Opus decode error from source {:#x}: {}", key, e);
                         }
                         continue;
                     }
+                    LaneFrame::Pcm(pcm) => pcm,
                 };
-                if let Some(dropped) = src.shed.take() {
-                    voipc_audio::mixer::crossfade_into(&dropped, &mut pcm);
-                }
-                // A stream that never pauses has no reset to lose latency at,
-                // so a standing surplus is shed here instead. Both frames are
-                // decoded so Opus runs on, and the cut lands on the quieter
-                // one — faded from the frame that would have played, so the
-                // joint does not click: at once when the second frame is
-                // kept, at the start of the next one when the first is.
-                if jitter.take_surplus() {
-                    if let Some(Ok(mut next)) = jitter.pop().map(|f| decode(jitter, decoder, f)) {
-                        let energy = |pcm: &[f32]| pcm.iter().map(|s| s * s).sum::<f32>();
-                        if energy(&next) > energy(&pcm) {
-                            voipc_audio::mixer::crossfade_into(&pcm, &mut next);
-                            pcm = next;
-                        } else {
-                            src.shed = Some(next);
-                        }
-                    }
-                }
+                // A frame to play means no end of transmission drained here
+                let drained = false;
                 if deafened {
                     continue; // decoded to keep the Opus state, then dropped
                 }
@@ -5458,8 +5585,8 @@ async fn voice_mixer_task(
                     }
                     _ => g.lp_a,
                 };
-                src.chain.render(
-                    &mut stereo,
+                src.lane.chain.render(
+                    stereo,
                     &pcm,
                     (g.l * vol, g.r * vol),
                     lp_a,
@@ -5473,7 +5600,7 @@ async fn voice_mixer_task(
                     &mut src.layers,
                     sp.layers_for(user_id),
                     &sp,
-                    &mut stereo,
+                    stereo,
                     Some(&pcm),
                     vol,
                     drained,
@@ -5483,12 +5610,12 @@ async fn voice_mixer_task(
                     now,
                 );
                 if !is_screen_audio {
-                    levels.push((user_id, src.chain.mix.level));
+                    levels.push((user_id, src.lane.chain.mix.level));
                 }
             }
         }
 
-        if let Ok(mut map) = source_levels.lock() {
+        if let Ok(mut map) = self.source_levels.lock() {
             map.clear();
             map.extend(levels.iter().copied());
         }
@@ -5506,17 +5633,18 @@ async fn voice_mixer_task(
                 // Phase frozen: undeafening resumes without a click
                 test_finished = test.stopping;
             } else {
-                test_frame.resize(voipc_protocol::voice::OPUS_FRAME_SIZE, 0.0);
-                voipc_audio::spatial::test_voice_frame(test.sample, &mut test_frame);
-                test.sample += test_frame.len() as u64;
+                self.test_frame
+                    .resize(voipc_protocol::voice::OPUS_FRAME_SIZE, 0.0);
+                voipc_audio::spatial::test_voice_frame(test.sample, &mut self.test_frame);
+                test.sample += self.test_frame.len() as u64;
                 let (target, lp_a) = test.frame_target(
                     spatial_enabled,
                     master,
                     test.started.elapsed().as_secs_f32(),
                 );
                 voipc_audio::mixer::mix_source_stereo(
-                    &mut stereo,
-                    &test_frame,
+                    stereo,
+                    &self.test_frame,
                     &mut test.mix,
                     target,
                     lp_a,
@@ -5528,46 +5656,42 @@ async fn voice_mixer_task(
             sp.test = None;
         }
         drop(sp);
+    }
 
-        // A quiet frame is still pushed. The ring is what the device eats
-        // from, so letting it run dry between talk bursts throws the cushion
-        // away and re-rolls the underrun phase at every burst start — and in
-        // this pull model an unfed ring never reports room, so the loop would
-        // spin. The limiter runs on quiet frames too, so its release carries
-        // on between bursts.
-        limiter.process(&mut stereo, 2);
-        // …and exactly this is what the microphone's echo canceller takes out,
-        // from the mixer that is feeding a device: every connection runs one
+    /// The echo canceller gets exactly what plays — from the mixer that is
+    /// feeding a device: every connection runs one.
+    fn played(&mut self, _played: &[f32], _queued: usize) {
         #[cfg(not(target_os = "android"))]
-        if producer.is_some() {
-            echo_reference.push_stereo(&stereo);
-        }
+        self.echo_reference.push_stereo_queued(_played, _queued);
+    }
 
-        if let Some(p) = producer.as_mut() {
-            match resampler.as_mut() {
-                Some((rl, rr)) => {
-                    // Resample each channel on its own state, then re-interleave
-                    chan_l.clear();
-                    chan_r.clear();
-                    for pair in stereo.as_chunks::<2>().0 {
-                        chan_l.push(pair[0]);
-                        chan_r.push(pair[1]);
-                    }
-                    out_l.clear();
-                    out_r.clear();
-                    rl.process(&chan_l, &mut out_l);
-                    rr.process(&chan_r, &mut out_r);
-                    resampled.clear();
-                    for (l, r) in out_l.iter().zip(out_r.iter()) {
-                        resampled.push(*l);
-                        resampled.push(*r);
-                    }
-                    let _ = p.push_slice(&resampled);
-                }
-                None => {
-                    let _ = p.push_slice(&stereo);
-                }
-            }
+    fn opened(&mut self, rate: u32) {
+        // New speakers have their own latency (and the old ring's unplayed
+        // cushion sits in the reference): the echo canceller measures and
+        // learns afresh (op F11; FA-2 F4)
+        #[cfg(not(target_os = "android"))]
+        self.echo_reference.clear();
+        info!("playback stream (re)started at {}Hz", rate);
+        if self.error_emitted {
+            self.error_emitted = false;
+            let _ = self.app_handle.emit("audio-device-restored", ());
+        }
+    }
+
+    fn underruns(&mut self, gaps: u32) {
+        self.voice_quality
+            .underruns
+            .fetch_add(gaps, Ordering::Relaxed);
+    }
+
+    fn open_failed(&mut self, error: &anyhow::Error) {
+        warn!("playback restart failed (retrying): {}", error);
+        if !self.error_emitted {
+            self.error_emitted = true;
+            let _ = self.app_handle.emit(
+                "audio-device-error",
+                serde_json::json!({"error": error.to_string(), "retrying": true}),
+            );
         }
     }
 }
@@ -5774,8 +5898,11 @@ async fn finish_frame(stream: Option<SendStream>) {
 
 /// Voice / screen-audio packets → the TCP fallback's datagram lane, which
 /// goes out ahead of everything else. A full lane drops the packet, like
-/// the UDP these replace.
-async fn tunnel_datagram_task(lane: mpsc::Sender<Vec<u8>>, mut rx: mpsc::Receiver<Vec<u8>>) {
+/// the UDP these replace, and its writer drops what waited too long.
+async fn tunnel_datagram_task(
+    lane: crate::transport::DatagramLane,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) {
     while let Some(data) = rx.recv().await {
         if let Err(mpsc::error::TrySendError::Closed(_)) = lane.try_send(data) {
             return;
@@ -5947,7 +6074,8 @@ async fn datagram_receiver_task(
     mut edge: edge_view::EdgeIn<bytes::Bytes>,
     tunnel: bool,
     app_handle: tauri::AppHandle,
-    sources: MixSources,
+    mix_in: voipc_audio::mix_thread::HandoverTx,
+    mut eot_taken: mpsc::UnboundedReceiver<u32>,
     screen_audio_recv_count: Arc<AtomicU32>,
     media_key: Arc<std::sync::Mutex<MediaKeyRing>>,
     channel_id: Arc<AtomicU32>,
@@ -5955,6 +6083,7 @@ async fn datagram_receiver_task(
     server: Arc<str>,
     is_voice: Arc<AtomicBool>,
 ) {
+    use voipc_audio::mix_thread::Inbound;
     // A game hears who talks only in the call it is placing people in
     let in_voice = || is_voice.load(Ordering::Relaxed);
     let mut recv_count: u64 = 0;
@@ -6035,36 +6164,32 @@ async fn datagram_receiver_task(
                             }
                         };
 
-                        // Enqueue into the per-user jitter buffer; the mixer
-                        // task pops, decodes, and mixes on its 20ms clock
-                        {
-                            let mut map = match sources.lock() {
-                                Ok(m) => m,
-                                Err(poisoned) => poisoned.into_inner(),
-                            };
-                            if !map.contains_key(&session_id) && full_sources(&map, &mut source_log) {
-                                continue;
+                        // Hand it to the mixer's thread, which pushes it into
+                        // the per-user jitter buffer (in arrival order, at
+                        // its arrival time) before its next 20ms frame: no
+                        // wait on the mixer, whatever it is decoding
+                        if !mix_in.send(Inbound::Voice {
+                            key: session_id,
+                            sequence,
+                            opus: opus_data,
+                        }) {
+                            if log_due(&mut source_log) {
+                                warn!("the voice mixer is not taking packets, dropping audio");
                             }
-                            let src = match map.entry(session_id) {
-                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                                std::collections::hash_map::Entry::Vacant(v) => {
-                                    match MixSource::new() {
-                                        Ok(s) => v.insert(s),
-                                        Err(e) => {
-                                            warn!("Failed to create Opus decoder for session {session_id}: {e}");
-                                            continue;
-                                        }
-                                    }
-                                }
-                            };
-                            src.jitter.push(sequence, opus_data);
-                            src.eot_received = false;
-                            src.last_activity = std::time::Instant::now();
+                            continue;
+                        }
+                        // As many talkers as the mixer holds sources: a relay
+                        // rewriting session ids lights no more than that
+                        if !last_voice_time.contains_key(&session_id)
+                            && last_voice_time.len() >= MAX_MIX_SOURCES
+                        {
+                            continue;
                         }
 
                         // Edge-triggered speaking indicator: emit only on the
-                        // first packet of a burst (the 300ms sweep and the EOT
-                        // branch emit speaking:false and clear the entry)
+                        // first packet of a burst (the 300ms sweep and an end
+                        // of transmission the lane took emit speaking:false
+                        // and clear the entry)
                         if last_voice_time
                             .insert(session_id, std::time::Instant::now())
                             .is_none()
@@ -6172,27 +6297,24 @@ async fn datagram_receiver_task(
                         }
                         let session_id =
                             u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
-                        // Mark EOT — the mixer resets the jitter buffer after
-                        // draining the buffered tail (an immediate reset here
-                        // would clip the end of the last word).
-                        // The decoder stays alive for continuity across bursts.
-                        if let Ok(mut map) = sources.lock() {
-                            if let Some(src) = map.get_mut(&session_id) {
-                                src.eot_received = true;
-                            }
-                        }
-                        last_voice_time.remove(&session_id);
-                        emit_server(
-                            &app_handle,
-                            &server,
-                            "user-speaking",
-                            serde_json::json!({"user_id": session_id, "speaking": false}),
-                        );
-                        if in_voice() {
-                            app_handle.state::<AppState>().sdk_event(SdkEvent::Talk {
-                                user_id: session_id,
-                                speaking: false,
-                            });
+                        // Where the talker's next phrase starts (0 from a 1.14
+                        // desktop sender: not said)
+                        let next_sequence =
+                            u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]);
+                        // To the mixer, in order with the voice. The lane
+                        // resets the jitter buffer after draining the buffered
+                        // tail (an immediate reset would clip the end of the
+                        // last word); the decoder stays alive for continuity
+                        // across bursts. A repeated or stale copy is not news:
+                        // the lane ignores it, and so does the speaking
+                        // indicator, which only one the lane took turns off
+                        // (`eot_taken`, below)
+                        if !mix_in.send(Inbound::Eot {
+                            key: session_id,
+                            next: next_sequence,
+                        }) && log_due(&mut source_log)
+                        {
+                            warn!("the voice mixer is not taking packets, dropping an end of transmission");
                         }
                     }
                     // Screen share audio (encrypted only)
@@ -6238,29 +6360,15 @@ async fn datagram_receiver_task(
                         // Feed the mixer like a voice stream (flagged key) —
                         // screen audio gains jitter/reorder protection and is
                         // mixed correctly with simultaneous voice.
-                        {
-                            let mut map = match sources.lock() {
-                                Ok(m) => m,
-                                Err(poisoned) => poisoned.into_inner(),
-                            };
-                            let key = packet.session_id | SCREEN_AUDIO_FLAG;
-                            if !map.contains_key(&key) && full_sources(&map, &mut source_log) {
-                                continue;
+                        if !mix_in.send(Inbound::Screen {
+                            key: packet.session_id | SCREEN_AUDIO_FLAG,
+                            sequence: packet.sequence,
+                            opus: opus_data,
+                        }) {
+                            if log_due(&mut source_log) {
+                                warn!("the voice mixer is not taking packets, dropping screen audio");
                             }
-                            let src = match map.entry(key) {
-                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                                std::collections::hash_map::Entry::Vacant(v) => {
-                                    match MixSource::new() {
-                                        Ok(s) => v.insert(s),
-                                        Err(e) => {
-                                            warn!("Failed to create screen audio decoder: {e}");
-                                            continue;
-                                        }
-                                    }
-                                }
-                            };
-                            src.jitter.push(packet.sequence, opus_data);
-                            src.last_activity = std::time::Instant::now();
+                            continue;
                         }
                         screen_audio_recv_count.fetch_add(1, Ordering::Relaxed);
                     }
@@ -6280,6 +6388,23 @@ async fn datagram_receiver_task(
                         }
                     }
                     _ => {}
+                }
+            }
+            // An end of transmission the talker's lane took (handed to the
+            // mixer above, decided there in order with the voice)
+            Some(session_id) = eot_taken.recv() => {
+                last_voice_time.remove(&session_id);
+                emit_server(
+                    &app_handle,
+                    &server,
+                    "user-speaking",
+                    serde_json::json!({"user_id": session_id, "speaking": false}),
+                );
+                if in_voice() {
+                    app_handle.state::<AppState>().sdk_event(SdkEvent::Talk {
+                        user_id: session_id,
+                        speaking: false,
+                    });
                 }
             }
             // Periodically check for users who stopped sending voice (VAD mode timeout)
@@ -6739,11 +6864,168 @@ fn key_news(
     true
 }
 
+/// What the capture chain reads from the app per frame, each at the point the
+/// loop always read it (the user may change them live).
+struct MicSettings<'a> {
+    noise_suppression: &'a AtomicBool,
+    vad_threshold_db: &'a AtomicI32,
+    sender_lane: &'a AtomicU32,
+    current_audio_level: &'a AtomicI32,
+    input_gain: &'a AtomicU32,
+}
+
+impl voipc_audio::voice_send::MicControls for MicSettings<'_> {
+    fn noise_suppression(&self) -> bool {
+        self.noise_suppression.load(Ordering::Relaxed)
+    }
+
+    fn vad_threshold_db(&self) -> f32 {
+        self.vad_threshold_db.load(Ordering::Relaxed) as f32
+    }
+
+    fn sender_lane(&self) -> u32 {
+        self.sender_lane.load(Ordering::Relaxed)
+    }
+
+    /// The input gain is the chain's, behind the echo canceller and ramped
+    /// (1.15 T2.6); the capture callback runs at unity
+    fn input_gain(&self) -> f32 {
+        f32::from_bits(self.input_gain.load(Ordering::Relaxed))
+    }
+
+    /// The meter, for the UI (×100 for fixed-point precision)
+    fn level(&mut self, db: f32) {
+        self.current_audio_level
+            .store((db * 100.0) as i32, Ordering::Relaxed);
+    }
+}
+
+/// Copies of every end of transmission, and the gap between them. One copy
+/// is a single point of loss (B3-F4): a lost end costs every listener 60 ms
+/// of concealment and a re-buffer. Spaced, because a loss burst or a shared
+/// UDP datagram would take back-to-back copies together.
+const EOT_COPIES: u32 = 3;
+const EOT_REPEAT_GAP: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The end of a phrase as every receiver reads it: an EndOfTransmission that
+/// carries the sequence the next phrase starts at (`voice_sequence` now), so
+/// a receiver can tell a late copy from a current one (1.14 receivers read
+/// no sequence; a copy only sets the flag the first one set).
+///
+/// Returns the first copy for the caller to send its own way, behind the
+/// last voice frame. The other copies follow `EOT_REPEAT_GAP` apart from a
+/// runtime task, each skipped once the counter moved: a new phrase started
+/// and its voice must not be followed by an old end. Nothing in it comes
+/// from the audio: the sequence is the counter every voice header carries,
+/// and the size is the fixed 9-byte header.
+pub(crate) fn end_of_transmission(
+    session_id: u32,
+    voice_sequence: &Arc<AtomicU32>,
+    voice_tx: &mpsc::Sender<Vec<u8>>,
+) -> Vec<u8> {
+    let next = voice_sequence.load(Ordering::Relaxed);
+    let packet = VoicePacket::end_of_transmission(session_id, next).to_bytes();
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let (sequence, tx, copy) = (voice_sequence.clone(), voice_tx.clone(), packet.clone());
+        runtime.spawn(async move {
+            for _ in 1..EOT_COPIES {
+                tokio::time::sleep(EOT_REPEAT_GAP).await;
+                if sequence.load(Ordering::Relaxed) != next || tx.send(copy.clone()).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+    packet
+}
+
+use voipc_audio::voice_send::SendMode;
+
+/// The push-to-talk key, as every capture task reads it (one microphone at a
+/// time, on the voice connection). The user's key and a game's hold both
+/// count: commands.rs sets it once either holds and clears it once neither
+/// does.
+pub(crate) static PTT_KEYS: voipc_audio::voice_send::KeyLog =
+    voipc_audio::voice_send::KeyLog::new();
+
+/// Bumped when the user picks another microphone: a running capture task
+/// moves to it (desktop; the call goes on, only the stream is rebuilt).
+pub(crate) static INPUT_DEVICE_CHANGES: AtomicU32 = AtomicU32::new(0);
+
+/// Push-to-talk keeps the microphone open between presses and sends by
+/// capture time (desktop, which has the device's capture timestamps).
+/// Android keeps 1.14's rule: the capture runs only while the key is down.
+pub(crate) const WARM_PTT: bool = cfg!(not(target_os = "android"));
+
+/// What opened a capture task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MicOpener {
+    /// A press: the user's key, a game's hold, voice activation's hold.
+    Press,
+    /// Push-to-talk's microphone for the call (commands.rs
+    /// `settle_ptt_mic`): the seat, unmute, undeafen, the mode, the mic
+    /// test's end. No key went down for it.
+    Call,
+}
+
+/// Whether a capture task's push-to-talk gate starts pressed, so that it
+/// sends from the stream's first sample: only when a press opened it and the
+/// key is still down. A microphone opened for the call may find the key
+/// "down" for a press nothing will release (one whose own start failed: the
+/// UI showed no "Talking" for it, so it sends no release), and would then go
+/// on air with no key down (w3-warm review F1); there a key already down
+/// needs a new press.
+fn gate_starts_held(opener: MicOpener, key_down: bool) -> bool {
+    opener == MicOpener::Press && key_down
+}
+
+/// A capture stream as the task holds it: the device, its ring and, on
+/// desktop, when each of its samples was captured.
+type MicStream = (
+    voipc_audio::capture::CaptureStream,
+    ringbuf::HeapCons<f32>,
+    Option<voipc_audio::voice_send::StampReader>,
+);
+
+fn open_mic(
+    device_name: Option<&str>,
+    error: &Arc<AtomicBool>,
+    gain: &Arc<AtomicU32>,
+) -> anyhow::Result<MicStream> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let (stream, ring, stamps) =
+            voipc_audio::capture::start_capture_timed(device_name, error.clone(), gain.clone())?;
+        Ok((stream, ring, Some(stamps)))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let (stream, ring) =
+            voipc_audio::capture::start_capture(device_name, error.clone(), gain.clone())?;
+        Ok((stream, ring, None))
+    }
+}
+
+/// A dead capture stream is rebuilt at once the first time, and then no more
+/// than once a second (op F4: a stream Android disconnected right after it
+/// started, which every call-mode change does, waited out the rest of that
+/// second before).
+fn rebuild_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(1))
+}
+
 /// Capture+encode task: reads from mic, encodes to Opus, encrypts with
 /// AES-256-GCM if a media key is available, then sends as datagrams.
 /// Runs on a blocking thread since it polls the ring buffer. `opened` hears
 /// whether the microphone opened: a start that failed is the caller's error,
 /// so nothing claims "Talking" over a closed microphone (D1-05).
+///
+/// Push-to-talk on desktop: the task lives for the call (commands.rs opens
+/// it when voice is joined and closes it on mute, deafen and leave), and its
+/// [`voipc_audio::voice_send::PttGate`] lets out only what was captured
+/// while the key was down; after a release it sends the audio captured
+/// before it, then the end of the transmission, by itself.
 #[allow(unused_assignments)] // capture_stream is a hold-to-keep-alive handle
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_capture_encode_task(
@@ -6763,29 +7045,40 @@ pub fn spawn_capture_encode_task(
     input_gain: Arc<AtomicU32>,
     app_handle: tauri::AppHandle,
     server: Arc<str>,
+    opener: MicOpener,
     opened: tokio::sync::oneshot::Sender<Result<(), String>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
+        let mut device_name = device_name;
         // Whether voice was going out on the previous frame (talk edges)
         let mut was_on_air = false;
         let capture_error = Arc::new(AtomicBool::new(false));
-        let started = voipc_audio::capture::start_capture(
-            device_name.as_deref(),
-            capture_error.clone(),
-            input_gain.clone(),
-        )
-        .map_err(|e| {
-            error!("Failed to start audio capture: {}", e);
-            mic_error_text(&e.to_string())
-        })
-        .and_then(|capture| {
-            let encoder = voipc_audio::encoder::Encoder::new().map_err(|e| {
-                error!("Failed to create Opus encoder: {}", e);
-                format!("could not start the voice encoder: {e}")
-            })?;
-            Ok((capture, encoder))
-        });
-        let ((mut _capture_stream, mut consumer), mut encoder) = match started {
+        // The microphone this task opened (a change moves it, below)
+        let mut device_change = INPUT_DEVICE_CHANGES.load(Ordering::Relaxed);
+        // Whether the key is down as the stream opens: what it captures is
+        // then all after the press. Only a press's own start trusts that
+        // (`gate_starts_held`)
+        // The key log's ticket: a newer capture task ends this one at its next
+        // frame (it outlived its stop), so the two never split the key's edges
+        let (held, key_ticket) = PTT_KEYS.begin_reader();
+        let mut gate = voipc_audio::voice_send::PttGate::new(gate_starts_held(opener, held));
+        let mut edges = Vec::new();
+        // The capture callback runs at unity: the input gain is the chain's,
+        // behind the echo canceller (1.15 T2.6)
+        let unity_gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let started = open_mic(device_name.as_deref(), &capture_error, &unity_gain)
+            .map_err(|e| {
+                error!("Failed to start audio capture: {}", e);
+                mic_error_text(&e.to_string())
+            })
+            .and_then(|capture| {
+                let encoder = voipc_audio::encoder::Encoder::new().map_err(|e| {
+                    error!("Failed to create Opus encoder: {}", e);
+                    format!("could not start the voice encoder: {e}")
+                })?;
+                Ok((capture, encoder))
+            });
+        let ((mut _capture_stream, mut consumer, mut stamps), encoder) = match started {
             Ok(started) => {
                 let _ = opened.send(Ok(()));
                 started
@@ -6803,42 +7096,75 @@ pub fn spawn_capture_encode_task(
             }
         };
 
-        let frame_size = encoder.frame_size(); // 960 samples
-        let mut pcm_buf = vec![0.0f32; frame_size];
-        let mut mic_limiter = voipc_audio::mixer::Limiter::default();
-        // The echo canceller, fed with what the mixer plays from now on
+        // The burst-protection step this connection's policy picks (1.15.0): read
+        // by the encoder each frame
+        let encoder = match app_handle
+            .state::<AppState>()
+            .connections
+            .blocking_read()
+            .get(&*server)
+        {
+            Some(c) => encoder.following(c.voice_quality.protection.clone()),
+            None => encoder,
+        };
+        // Whole 20 ms frames out of the capture ring (960 samples)
+        let mut frame = voipc_audio::voice_send::FrameAssembler::new(encoder.frame_size());
+        let mut pre_roll = voipc_audio::voice_send::PreRoll::new(encoder.frame_size());
+        // The echo canceller's reference: what the mixer plays from now on
         #[cfg(not(target_os = "android"))]
-        let (mut echo, echo_reference) = {
+        let echo_reference = {
             let reference = app_handle.state::<AppState>().echo_reference.clone();
             reference.clear();
-            (voipc_audio::echo::EchoCanceller::new(), reference)
+            reference
         };
-        let mut accumulated: usize = 0;
         let mut stream_dead = false;
-        let mut last_rebuild = std::time::Instant::now();
+        // The last rebuild attempt: none yet, so the first is at once
+        let mut last_rebuild: Option<std::time::Instant> = None;
+        // The next frame's first sample, counted from the stream's start
+        let mut frame_index: u64 = 0;
         // Whether the UI was told the microphone is gone
         let mut capture_error_said = false;
         // "Waiting for media key" UI warning, emitted once per gap
         let mut key_missing_since: Option<std::time::Instant> = None;
         let mut key_missing_emitted = false;
 
-        // Voice activity detector for VAD mode
-        let mut vad = voipc_audio::vad::VoiceActivityDetector::new(
+        // The per-frame chain (voipc-audio, shared with the voice bench): the
+        // echo canceller (desktop), RNNoise, the voice detector, our own
+        // lane, the limiter and the encoder. The send gate stays here.
+        let chain = voipc_audio::voice_send::CaptureChain::new(
+            encoder,
             vad_threshold_db.load(Ordering::Relaxed) as f32,
-            300, // 300ms hold time
-            20,  // 20ms frame duration
         );
-
-        // RNNoise-based noise suppression
-        let mut denoiser = voipc_audio::denoise::Denoiser::new();
-
-        // Our own microphone's lane: the same chain, in the same order, that
-        // renders somebody else's voice on the way in.
-        let mut mic_chain = voipc_audio::mixer::SourceChain::default();
+        #[cfg(not(target_os = "android"))]
+        let chain = chain.with_echo(echo_reference);
+        let mut chain = chain;
+        // What the chain reads from the app per frame
+        let mut controls = MicSettings {
+            noise_suppression: &noise_suppression,
+            vad_threshold_db: &vad_threshold_db,
+            sender_lane: &sender_lane,
+            current_audio_level: &current_audio_level,
+            input_gain: &input_gain,
+        };
 
         info!("capture+encode task started");
 
-        while transmitting.load(Ordering::Relaxed) {
+        'capture: while transmitting.load(Ordering::Relaxed) {
+            // The user picked another microphone: the call stays, the stream
+            // moves to it (op F10; it used to wait for the next rejoin)
+            let changes = INPUT_DEVICE_CHANGES.load(Ordering::Relaxed);
+            if changes != device_change {
+                device_change = changes;
+                let chosen = app_handle.state::<AppState>().config().input_device.clone();
+                if chosen != device_name {
+                    info!("microphone changed — moving the capture to it");
+                    device_name = chosen;
+                    if !stream_dead {
+                        capture_error.store(true, Ordering::Relaxed);
+                    }
+                    last_rebuild = None;
+                }
+            }
             // Rebuild the capture stream if the device died (unplug etc.)
             // Said only when the reopen fails, as for playback: Android
             // disconnects the stream on every route change, the call's own
@@ -6850,8 +7176,8 @@ pub fn spawn_capture_encode_task(
                 // it is plugged back in (dive 6 F8): the phrase ends now, for
                 // the room and for a mod, as a release ends it
                 if std::mem::take(&mut was_on_air) {
-                    let eot = VoicePacket::end_of_transmission(session_id, 0);
-                    let _ = voice_tx.blocking_send(eot.to_bytes());
+                    let eot = end_of_transmission(session_id, &voice_sequence, &voice_tx);
+                    let _ = voice_tx.blocking_send(eot);
                     app_handle.state::<AppState>().sdk_event(SdkEvent::Talk {
                         user_id: session_id,
                         speaking: false,
@@ -6859,18 +7185,24 @@ pub fn spawn_capture_encode_task(
                 }
             }
             if stream_dead {
-                if last_rebuild.elapsed() >= std::time::Duration::from_secs(1) {
-                    last_rebuild = std::time::Instant::now();
-                    match voipc_audio::capture::start_capture(
-                        device_name.as_deref(),
-                        capture_error.clone(),
-                        input_gain.clone(),
-                    ) {
-                        Ok((stream, cons)) => {
+                let now = std::time::Instant::now();
+                if rebuild_due(last_rebuild, now) {
+                    last_rebuild = Some(now);
+                    match open_mic(device_name.as_deref(), &capture_error, &unity_gain) {
+                        Ok((stream, cons, times)) => {
                             _capture_stream = stream;
                             consumer = cons;
+                            stamps = times;
                             stream_dead = false;
-                            accumulated = 0;
+                            frame.clear();
+                            // Its samples count from 0; a key held across the
+                            // rebuild opens at its first one
+                            frame_index = 0;
+                            gate.restart();
+                            // The reference kept coming while the microphone
+                            // was gone: up to half a second the canceller
+                            // would read after its echo (FA-2 F4)
+                            chain.restart_echo();
                             info!("capture stream restored");
                             if std::mem::take(&mut capture_error_said) {
                                 let _ = app_handle.emit("audio-device-restored", ());
@@ -6896,75 +7228,71 @@ pub fn spawn_capture_encode_task(
                 }
             }
 
-            // Read into the remaining portion of pcm_buf
-            let read =
-                ringbuf::traits::Consumer::pop_slice(&mut consumer, &mut pcm_buf[accumulated..]);
-            accumulated += read;
-
-            if accumulated < frame_size {
+            // Read into the remaining portion of the frame
+            if !frame.fill(&mut consumer) {
                 // Not enough samples yet — wait ~5ms for more audio data
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(voipc_audio::voice_send::CAPTURE_POLL);
                 continue;
             }
+            let pcm_buf = frame.frame_mut();
+            let frame_start = frame_index;
+            frame_index += pcm_buf.len() as u64;
 
-            // The speakers' echo out first: RNNoise is non-linear, and after it
-            // the echo is no longer the reference passed through a room
-            #[cfg(not(target_os = "android"))]
-            echo.process(&echo_reference, &mut pcm_buf);
+            // The key's edges, read after the frame's samples: an edge not
+            // here yet came in after all of them were captured
+            edges.clear();
+            if !PTT_KEYS.take_for(key_ticket, &mut edges) {
+                // A newer capture task started while this one was still alive
+                // (stuck opening the device or sending past its stop's 2 s
+                // wait): that one has the key now, and this one sends nothing
+                // more (1.15.0 warm push-to-talk review F2)
+                warn!("an older capture task outlived its stop — ending it");
+                break;
+            }
+            for &e in &edges {
+                gate.edge(e);
+            }
+            let mode =
+                match crate::app_state::VoiceMode::from_u8(voice_mode.load(Ordering::Relaxed)) {
+                    crate::app_state::VoiceMode::Ptt => SendMode::PushToTalk,
+                    crate::app_state::VoiceMode::Vad => SendMode::VoiceActivation,
+                    crate::app_state::VoiceMode::AlwaysOn => SendMode::AlwaysOn,
+                };
 
-            // Apply noise suppression before VAD and encoding
-            denoiser.set_enabled(noise_suppression.load(Ordering::Relaxed));
-            let voice = denoiser.process(&mut pcm_buf);
-
-            // Update VAD threshold from shared state (user may adjust in real-time)
-            let threshold = vad_threshold_db.load(Ordering::Relaxed) as f32;
-            vad.set_threshold_db(threshold);
-
-            // Run VAD to compute audio level (always, for the UI meter)
-            let voice_detected = vad.process(&pcm_buf, voice);
-
-            // Store current level for UI (×100 for fixed-point precision)
-            let level_fixed = (vad.current_level_db() * 100.0) as i32;
-            current_audio_level.store(level_fixed, Ordering::Relaxed);
-
-            // Our own lane, applied here and nowhere else.
-            //
-            // Below the VAD and the meter: a radio's hiss and its squelch
-            // burst sit at or above the default threshold of −40 dB, so a
-            // gate that heard them would latch open and transmit forever.
-            //
-            // Above the on-air gate, and unconditional: the filters and the
-            // reverb tail have to keep advancing through silence, exactly as
-            // the denoiser does, or the first frame after a pause steps them
-            // and clicks. With nothing switched on the chain is bit-exact, so
-            // this costs nothing.
-            let packed = sender_lane.load(Ordering::Relaxed);
-            let fx = voipc_audio::spatial::Effect::from_u8((packed & 0xff) as u8);
-            let muffle = ((packed >> 8) & 0xff) as u8;
-            mic_chain.render_mono(
-                &mut pcm_buf,
-                fx,
-                if muffle > 0 {
-                    voipc_audio::spatial::muffle_lp_a(muffle)
-                } else {
-                    1.0
-                },
-                ((packed >> 24) & 0xff) as u8,
-                ((packed >> 16) & 0xff) as u8,
-            );
-
-            // Check voice mode to decide whether to send
-            let mode = crate::app_state::VoiceMode::from_u8(voice_mode.load(Ordering::Relaxed));
-            let should_send = match mode {
-                crate::app_state::VoiceMode::Ptt => true, // PTT: always send while transmitting
-                crate::app_state::VoiceMode::Vad => voice_detected,
-                crate::app_state::VoiceMode::AlwaysOn => true,
+            // The echo out, noise suppression, the voice detector and the
+            // meter, then our own lane (on every frame, on air or not).
+            // Push-to-talk on desktop gates it by capture time on the way
+            let timed = stamps.is_some();
+            let mic = match stamps.as_mut() {
+                Some(stamps) if mode == SendMode::PushToTalk => {
+                    chain.process_gated(pcm_buf, &mut controls, &mut gate, stamps, frame_start)
+                }
+                other => {
+                    // Kept current for a switch to push-to-talk: the stamps
+                    // drained, the gate holding no press from another mode
+                    if let Some(stamps) = other {
+                        stamps.update();
+                    }
+                    gate = voipc_audio::voice_send::PttGate::new(false);
+                    let mut mic = chain.process(pcm_buf, &mut controls);
+                    // Without capture times (Android) this task runs only
+                    // while the key is down: its existence is the gate
+                    mic.pressed = !timed;
+                    mic
+                }
             };
+            let fx = mic.fx;
 
             // Voice actually on the wire, which is what a mod means by
             // "speaking": `transmitting` is always true in VAD and always-on
             // mode, so only this gate knows. Published on the edges.
-            let on_air = should_send && !is_muted.load(Ordering::Relaxed);
+            let muted = is_muted.load(Ordering::Relaxed);
+            let on_air = voipc_audio::voice_send::on_air(mode, &mic, muted);
+            // The voice gate's pre-roll (voice-activated mode only; a muted
+            // frame, any other mode or a squelch effect forgets it): the
+            // frames from just before the gate opened go out first, in order
+            // (1.15 T2.3)
+            let kept = pre_roll.step(mode, muted, on_air, fx, pcm_buf).len();
             if on_air != was_on_air {
                 was_on_air = on_air;
                 if !on_air {
@@ -6974,8 +7302,8 @@ pub fn spawn_capture_encode_task(
                     // every receiver conceals its way into the silence before
                     // its jitter buffer re-arms, and a radio's squelch waits
                     // out the full idle timeout instead of closing on the end.
-                    let eot = VoicePacket::end_of_transmission(session_id, 0);
-                    let _ = voice_tx.blocking_send(eot.to_bytes());
+                    let eot = end_of_transmission(session_id, &voice_sequence, &voice_tx);
+                    let _ = voice_tx.blocking_send(eot);
                 }
                 // Not gated on voice like the receive side: a capture only
                 // ever starts on the voice connection, and its closing edge
@@ -6988,85 +7316,90 @@ pub fn spawn_capture_encode_task(
 
             if !on_air {
                 // Close the transmission so the next one opens its squelch
-                // again. The empty buffer takes the mixer's documented
-                // "drop the burst rather than owe it" path: `talking` clears,
-                // nothing is written, and the filters keep their state.
-                mic_chain.stop(&mut [], fx, true, 0, 0);
-                accumulated = 0;
+                // again (nothing is encoded, nothing is sent)
+                chain.hold(fx);
+                frame.clear();
                 continue;
             }
 
-            // We have a full frame — encode and send.
-            // The sequence counter lives on the connection so it never
-            // restarts within a session: a restart would reuse AES-GCM
-            // nonces under the channel key and desync receivers' jitter
-            // buffers when the EndOfTransmission packet is lost.
-            // The input gain is not clamped any more (it would square the
-            // peaks before RNNoise, H3-09): the limit is here, last
-            mic_limiter.process(&mut pcm_buf, 1);
-            let sequence = voice_sequence.fetch_add(1, Ordering::Relaxed);
-            match encoder.encode(&pcm_buf) {
-                Ok(opus_data) => {
-                    let packet = {
-                        let key_guard = media_key.lock().unwrap_or_else(PoisonError::into_inner);
-                        let stream_id = key_guard.stream_id();
-                        let news = key_news(
-                            key_guard.current().is_some(),
-                            &mut key_missing_since,
-                            &mut key_missing_emitted,
-                            &KEY_WAIT_SAID,
-                            std::time::Instant::now(),
-                        );
-                        if let Some(key) = key_guard.current() {
-                            let ch_id = channel_id.load(Ordering::Relaxed);
-                            if news {
-                                emit_server(
-                                    &app_handle,
-                                    &server,
-                                    "media-key-installed",
-                                    serde_json::json!({"channel_id": ch_id, "key_id": key.key_id}),
-                                );
-                            }
-                            let aad = voipc_crypto::build_aad(ch_id, 0x05, session_id);
-                            match voipc_crypto::media_encrypt(
-                                key, stream_id, sequence, 0, &aad, &opus_data,
-                            ) {
-                                Ok(encrypted) => VoicePacket::encrypted_voice(
-                                    session_id, sequence, key.key_id, stream_id, encrypted,
-                                ),
-                                Err(e) => {
-                                    warn!("Voice encryption failed (seq {}): {}", sequence, e);
-                                    // Do NOT fall back to plaintext — skip this
-                                    // frame (the sequence was already consumed,
-                                    // receivers treat the gap as loss).
-                                    accumulated = 0;
-                                    continue;
+            // The pre-roll's frames first (none but at a voice gate's
+            // opening), then this one
+            for k in 0..=kept {
+                let pcm: &mut [f32] = if k < kept {
+                    &mut pre_roll.burst(kept)[k]
+                } else {
+                    &mut *pcm_buf
+                };
+                // We have a full frame — encode and send.
+                // The sequence counter lives on the connection so it never
+                // restarts within a session: a restart would reuse AES-GCM
+                // nonces under the channel key and desync receivers' jitter
+                // buffers when the EndOfTransmission packet is lost.
+                // The input gain is not clamped any more (it would square the
+                // peaks before RNNoise, H3-09): the limit is here, last
+                chain.limit(pcm);
+                let sequence = voice_sequence.fetch_add(1, Ordering::Relaxed);
+                match chain.encode(pcm) {
+                    Ok(opus_data) => {
+                        let packet = {
+                            let key_guard =
+                                media_key.lock().unwrap_or_else(PoisonError::into_inner);
+                            let stream_id = key_guard.stream_id();
+                            let news = key_news(
+                                key_guard.current().is_some(),
+                                &mut key_missing_since,
+                                &mut key_missing_emitted,
+                                &KEY_WAIT_SAID,
+                                std::time::Instant::now(),
+                            );
+                            if let Some(key) = key_guard.current() {
+                                let ch_id = channel_id.load(Ordering::Relaxed);
+                                if news {
+                                    emit_server(
+                                        &app_handle,
+                                        &server,
+                                        "media-key-installed",
+                                        serde_json::json!({"channel_id": ch_id, "key_id": key.key_id}),
+                                    );
                                 }
+                                let aad = voipc_crypto::build_aad(ch_id, 0x05, session_id);
+                                match voipc_crypto::media_encrypt(
+                                    key, stream_id, sequence, 0, &aad, &opus_data,
+                                ) {
+                                    Ok(encrypted) => VoicePacket::encrypted_voice(
+                                        session_id, sequence, key.key_id, stream_id, encrypted,
+                                    ),
+                                    Err(e) => {
+                                        warn!("Voice encryption failed (seq {}): {}", sequence, e);
+                                        // Do NOT fall back to plaintext — skip this
+                                        // frame (the sequence was already consumed,
+                                        // receivers treat the gap as loss).
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                // Never fall back to plaintext. We are waiting for
+                                // the channel's media key (channel switch, or the
+                                // member holding it is still establishing our
+                                // Signal session); warn the UI once if it drags on.
+                                if news {
+                                    warn!("no media key for 2s — voice frames are being dropped");
+                                    emit_server(&app_handle, &server, "media-key-missing", ());
+                                }
+                                continue;
                             }
-                        } else {
-                            // Never fall back to plaintext. We are waiting for
-                            // the channel's media key (channel switch, or the
-                            // member holding it is still establishing our
-                            // Signal session); warn the UI once if it drags on.
-                            if news {
-                                warn!("no media key for 2s — voice frames are being dropped");
-                                emit_server(&app_handle, &server, "media-key-missing", ());
-                            }
-                            accumulated = 0;
-                            continue;
-                        }
-                    };
+                        };
 
-                    if voice_tx.blocking_send(packet.to_bytes()).is_err() {
-                        break;
+                        if voice_tx.blocking_send(packet.to_bytes()).is_err() {
+                            break 'capture;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Opus encode error: {}", e);
                     }
                 }
-                Err(e) => {
-                    warn!("Opus encode error: {}", e);
-                }
             }
-
-            accumulated = 0;
+            frame.clear();
         }
 
         // PTT released (or the stream died) mid-word: a mod must not be left
@@ -7084,6 +7417,107 @@ pub fn spawn_capture_encode_task(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// T4.3 (op F4/P2): a capture stream that dies is rebuilt at once the
+    /// first time, even right after it started; only repeats wait a second
+    /// after the previous attempt.
+    #[test]
+    fn a_dead_stream_is_rebuilt_at_once_the_first_time() {
+        let t = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        assert!(rebuild_due(None, t));
+        assert!(!rebuild_due(Some(t), t + ms(50)));
+        assert!(!rebuild_due(Some(t), t + ms(999)));
+        assert!(rebuild_due(Some(t), t + ms(1000)));
+    }
+
+    /// Mic privacy (w3-warm review F1): a microphone opened for the call
+    /// sends nothing until a press it sees, even when the key log says
+    /// "down" (a press whose own start failed left it so, and nothing will
+    /// release it); a press's own start sends from its first sample.
+    #[test]
+    fn a_microphone_opened_for_the_call_waits_for_a_press() {
+        use voipc_audio::voice_send::{KeyLog, PttGate};
+        assert!(gate_starts_held(MicOpener::Press, true));
+        assert!(!gate_starts_held(MicOpener::Press, false));
+        assert!(!gate_starts_held(MicOpener::Call, true));
+        assert!(!gate_starts_held(MicOpener::Call, false));
+
+        // The failed press: its task began (taking the edge), then the open
+        // failed; the key stays "down"
+        let keys = KeyLog::new();
+        keys.set(true);
+        assert!(keys.begin());
+        // The seat, an unmute, the mic test's end: the call's microphone
+        let gate = PttGate::new(gate_starts_held(MicOpener::Call, keys.begin()));
+        assert!(
+            !gate.held() && gate.idle(),
+            "nothing pressed, nothing to send"
+        );
+        // A press's own start
+        let gate = PttGate::new(gate_starts_held(MicOpener::Press, keys.begin()));
+        assert!(gate.held());
+    }
+
+    /// An end of transmission says where the next phrase starts, and its two
+    /// repeats follow 20 ms apart; once a new phrase is numbered, no repeat
+    /// follows its voice.
+    #[tokio::test(start_paused = true)]
+    async fn an_eot_carries_the_next_sequence_and_repeats_until_voice_moves_on() {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
+        let sequence = Arc::new(AtomicU32::new(41));
+        let first = end_of_transmission(7, &sequence, &tx);
+        let eot = VoicePacket::from_bytes(&first).unwrap();
+        assert_eq!(eot.packet_type, VoicePacketType::EndOfTransmission);
+        assert_eq!((eot.session_id, eot.sequence), (7, 41));
+        assert_eq!(first.len(), voipc_protocol::voice::VOICE_HEADER_SIZE);
+        tokio::time::sleep(EOT_REPEAT_GAP * 3).await;
+        assert_eq!(rx.recv().await.unwrap(), first);
+        assert_eq!(rx.recv().await.unwrap(), first);
+        assert!(rx.try_recv().is_err(), "three copies in all");
+
+        // Talking again before the first repeat: no repeat at all
+        let _ = end_of_transmission(7, &sequence, &tx);
+        sequence.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(EOT_REPEAT_GAP * 3).await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The connection bars count what is heard (1.15.0): a frame FEC rebuilt
+    /// is network loss but not concealed, a frame bridging a late packet is
+    /// concealed but not network loss, and a screen-share lane is not the call.
+    /// The first two counters keep counting every lane, as before.
+    #[test]
+    fn the_bars_count_voice_lanes_by_what_is_heard() {
+        use voipc_audio::jitter::PopKind;
+        use voipc_audio::voice_mix::LaneEvents;
+        let (played, lost, q) = (
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            VoiceQuality::default(),
+        );
+        let mut events = PlayedLost {
+            played: &played,
+            lost: &lost,
+            quality: &q,
+            voice: true,
+        };
+        events.ready();
+        events.ready();
+        events.lost(PopKind::LostGap, true); // rebuilt from the next packet's FEC
+        events.lost(PopKind::LostGap, false); // lost, concealed
+        events.lost(PopKind::StallPlc, false); // not here yet, bridged
+        events.lost(PopKind::LostResync, false); // a gap too long, one frame concealed
+        events.voice = false; // a screen-share lane
+        events.ready();
+        events.lost(PopKind::LostGap, false);
+        let get = |a: &AtomicU32| a.load(Ordering::Relaxed);
+        assert_eq!((get(&played), get(&lost)), (3, 5));
+        assert_eq!(
+            (get(&q.frames), get(&q.concealed), get(&q.network_lost)),
+            (6, 3, 3)
+        );
+    }
 
     /// L-5: a quit tells every server it is going, all of them at once, and a relay that
     /// never answers holds the quit up for `QUIT_GOODBYE` and no longer.
@@ -7986,6 +8420,124 @@ pub(crate) mod tests {
         assert_eq!(loss.load(Ordering::Relaxed), 2_000);
         assert!(!loss_summary_steps_down(0, 1_000, &loss, 3_000));
         assert_eq!(loss.load(Ordering::Relaxed), 2_000);
+    }
+
+    /// The relay's voice-loss summary (protocol 27): a lossy path turns our voice's burst
+    /// protection on for the encoder to follow, and gives the uplink figure, which goes
+    /// once no summary came for 3 s (we stopped talking).
+    #[test]
+    fn a_voice_loss_summary_protects_our_voice_and_shows_the_uplink() {
+        use voipc_audio::encoder::{LossReport, Protection};
+        let q = VoiceQuality::default();
+        assert_eq!(q.uplink_percent(1_000), None);
+        q.on_summary(
+            LossReport {
+                listeners: 3,
+                ..Default::default()
+            },
+            1_000,
+        );
+        assert_eq!(q.protection.get(), Protection::Fec);
+        assert_eq!(q.uplink_percent(1_500), Some(0));
+        q.on_summary(
+            LossReport {
+                uplink_permille: 64,
+                listeners: 3,
+                ..Default::default()
+            },
+            2_000,
+        );
+        assert_eq!(q.protection.get(), Protection::Dred);
+        assert_eq!(q.uplink_percent(2_500), Some(6));
+        assert_eq!(q.uplink_percent(2_000 + UPLINK_FIGURE_MS), None);
+        // A listener's lossy downlink protects too, and shows no uplink loss
+        let q = VoiceQuality::default();
+        q.on_summary(
+            LossReport {
+                listeners: 2,
+                lossy_listeners: 1,
+                worst_downlink_permille: 120,
+                ..Default::default()
+            },
+            1_000,
+        );
+        assert_eq!(q.protection.get(), Protection::Dred);
+        assert_eq!(q.uplink_percent(1_000), Some(0));
+    }
+
+    /// The call's stats panel (1.15 T5.1): every lost voice frame lands in exactly one of
+    /// FEC, DRED, PLC and stall; screen-share audio is not the call; the playback holes and
+    /// the relay's listener counts come through; and nothing of it is a new number on the
+    /// wire (it is read from counts this device already keeps).
+    #[test]
+    fn the_call_stats_split_every_lost_frame_once() {
+        use voipc_audio::encoder::LossReport;
+        use voipc_audio::jitter::PopKind;
+        use voipc_audio::voice_mix::LaneEvents as _;
+        let (played, lost) = (AtomicU32::new(0), AtomicU32::new(0));
+        let q = VoiceQuality::default();
+        let mut ev = PlayedLost {
+            played: &played,
+            lost: &lost,
+            quality: &q,
+            voice: true,
+        };
+        for _ in 0..10 {
+            ev.ready();
+        }
+        ev.lost(PopKind::LostGap, true); // the next packet's FEC
+        ev.lost(PopKind::LostGap, true); // a later packet's DRED
+        ev.dred();
+        ev.lost(PopKind::LostGap, false); // PLC
+        ev.lost(PopKind::LostResync, false); // PLC
+        ev.lost(PopKind::StallPlc, false); // a stall
+        ev.rebuffer();
+        // Screen-share audio counts in the old pair only
+        ev.voice = false;
+        ev.lost(PopKind::StallPlc, false);
+        ev.dred();
+        ev.rebuffer();
+        q.jitter_frames.store(3, Ordering::Relaxed);
+        let stats = crate::commands::CallStats::of(&q, 1_000);
+        assert_eq!(
+            stats,
+            crate::commands::CallStats {
+                frames: 15,
+                network_lost: 4,
+                fec: 1,
+                dred: 1,
+                plc: 2,
+                stall: 1,
+                rebuffers: 1,
+                underruns: 0,
+                jitter_ms: 60,
+                uplink_percent: None,
+                listeners: None,
+                lossy_listeners: None,
+            }
+        );
+        assert_eq!(
+            stats.fec + stats.dred + stats.plc + stats.stall,
+            lost.load(Ordering::Relaxed) - 1,
+            "the voice lanes' lost frames, split once"
+        );
+        q.on_summary(
+            LossReport {
+                uplink_permille: 20,
+                listeners: 4,
+                lossy_listeners: 1,
+                ..Default::default()
+            },
+            2_000,
+        );
+        let stats = crate::commands::CallStats::of(&q, 2_500);
+        assert_eq!(
+            (stats.uplink_percent, stats.listeners, stats.lossy_listeners),
+            (Some(2), Some(4), Some(1))
+        );
+        // The listener counts go with the uplink figure, after 3 s of no summary
+        let stats = crate::commands::CallStats::of(&q, 2_000 + UPLINK_FIGURE_MS);
+        assert_eq!((stats.uplink_percent, stats.listeners), (None, None));
     }
 
     async fn until(what: &str, done: impl Fn() -> bool) {

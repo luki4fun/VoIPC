@@ -236,6 +236,9 @@ pub struct UserSession {
     /// This connection is the TCP tunnel (`tunnel.rs`): it reaches no edge, since what keeps
     /// it off UDP to the relay keeps it off UDP to an edge too, so it watches from here.
     pub tunnel: bool,
+    /// What the relay counts of this session's voice, as a talker and as a listener, for
+    /// the talker's `VoiceLossSummary` (protocol 27, `voice_loss`).
+    pub voice_link: crate::voice_loss::VoiceLink,
     /// `ClientMessage::EdgeFailed`: one in 2 s. The app sends one per 10 s of silence.
     pub edge_failed_rate: RateLimiter,
     /// The edges that failed this viewer lately, with when: none of them is picked for it
@@ -467,6 +470,7 @@ impl UserSession {
             silence: Default::default(),
             watching_screenshare: None,
             tunnel: false,
+            voice_link: Default::default(),
             edge_failed_rate: RateLimiter::new(1.0, 0.5),
             edge_avoid: Vec::new(),
             gk_fetch_rate: RateLimiter::new(50.0, 10.0),
@@ -1440,6 +1444,9 @@ pub struct ServerState {
     /// Where each screen share's packets go, by sharer (`Fan`). The video path reads this
     /// and never `channels`.
     pub share_fans: DashMap<UserId, Fan>,
+    /// The talkers who sent voice this second: each hears its `VoiceLossSummary` at the
+    /// next tick (`voice_loss`).
+    pub voice_on_air: crate::voice_loss::OnAir,
     /// When this state was made: the clock of `uptime_ms`.
     pub started: Instant,
     /// The media edges of `[pool]`; `None` without any.
@@ -1639,6 +1646,7 @@ impl ServerState {
             files: None,
             emotes: None,
             share_fans: DashMap::new(),
+            voice_on_air: Default::default(),
             started: Instant::now(),
             pool: crate::pool::Pool::new(&config.pool).map(Arc::new),
             gk: Arc::new(crate::gk::Groups::new(config.group_key)),
@@ -2036,6 +2044,7 @@ impl ServerState {
         let mut account = None;
         if let Some(mut session) = self.sessions.get_mut(&session_id) {
             session.channel_id = channel_id;
+            session.voice_link.new_channel();
             let listen = !crate::gates::passes(&session, &speakers);
             crate::gates::mark(&mut session.listen_only, channel_id, listen);
             account = session.account_id();
@@ -3167,6 +3176,7 @@ impl ServerState {
                     let here = s.channel_id == channel_id;
                     if here {
                         s.channel_id = 0;
+                        s.voice_link.new_channel();
                     }
                     here
                 });

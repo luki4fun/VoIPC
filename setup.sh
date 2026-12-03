@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # VoIPC Linux development environment setup (Ubuntu/Debian via apt, Arch via pacman)
 # Installs system packages, Rust, Node.js, and runs npm ci.
+# FFmpeg is not a system package here: the first build downloads the pinned
+# one (tools/tasks/ffmpeg.mjs), so a distribution's FFmpeg update cannot break it.
 set -euo pipefail
 
 GREEN='\033[0;32m'
@@ -20,13 +22,6 @@ info "Installing system dependencies (may prompt for sudo password)..."
 if command -v apt-get &>/dev/null; then
 sudo apt-get update -qq
 sudo apt-get install -y \
-  libavcodec-dev \
-  libavformat-dev \
-  libavfilter-dev \
-  libavdevice-dev \
-  libavutil-dev \
-  libswscale-dev \
-  libx265-dev \
   libclang-dev \
   libturbojpeg0-dev \
   cmake \
@@ -45,8 +40,6 @@ sudo apt-get install -y \
   build-essential
 elif command -v pacman &>/dev/null; then
 sudo pacman -S --needed --noconfirm \
-  ffmpeg \
-  x265 \
   clang \
   libjpeg-turbo \
   cmake \

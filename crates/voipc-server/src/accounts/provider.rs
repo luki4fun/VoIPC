@@ -42,7 +42,7 @@ use l4f_accounts::oauth::{Kind, Provider};
 use l4f_accounts::service::{Host, Intent, LoginStep, NewSession, OAuth, SocialOutcome};
 use l4f_accounts::store::Store;
 use l4f_accounts::{pow, util};
-use rand::Rng;
+use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -320,7 +320,7 @@ impl Flows {
 }
 
 fn six_digits() -> String {
-    format!("{:06}", rand::thread_rng().gen_range(0..1_000_000))
+    format!("{:06}", rand::rng().random_range(0..1_000_000))
 }
 
 /// Wrong codes the page takes before it stops the sign-in. Typed, a slip is likelier than a

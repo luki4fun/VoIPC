@@ -99,13 +99,20 @@ fn burst_stall_recovers_with_rebuffer() {
         mixer_pop(&mut jitter, &mut decoder);
     }
     assert!(jitter.is_empty());
-    // The delayed burst arrives at once; playback resumes in order
+    // The delayed burst arrives at once: the buffer keeps its newest target + 1
+    // frames (since 1.15; it used to keep 4 x target and play them late), and
+    // playback resumes from there, in order, with no concealed frame between
     for seq in 50..60u32 {
         jitter.push(seq, encoder.encode(&tone_frame(&mut phase)).unwrap());
     }
+    assert_eq!(jitter.len(), 3);
     let mut resumed = 0;
-    while mixer_pop(&mut jitter, &mut decoder).is_some() {
+    while let Some(JitterFrame::Ready(data)) = jitter.pop() {
+        decoder.decode(&data).unwrap();
         resumed += 1;
     }
-    assert!(resumed >= 8, "only {resumed} frames after stall");
+    assert_eq!(
+        resumed, 3,
+        "the newest target + 1 frames play after the stall"
+    );
 }

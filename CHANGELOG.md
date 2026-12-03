@@ -2,6 +2,162 @@
 
 All notable changes to VoIPC are documented here.
 
+## [1.15.0] - release candidate
+
+Protocol 27: a 1.15 relay admits only 1.15 apps, so update the apps first. A 1.15 app still talks to older relays, down
+to 1.0.
+
+Voice quality: calls should sound good, never crack, filter noise well and keep voices clear, all inside the end-to-end
+encryption (audio is still plaintext only on the talking and the listening device).
+
+### Added
+- **Voice rides out bursts of packet loss.** When the server reports that your voice, or a listener's connection, is
+  losing packets, the desktop and Android apps add deep redundancy (DRED) to your voice, and a listener on the desktop
+  or Android app rebuilds up to a fifth of a second of lost speech from the next packet instead of guessing it. On the
+  voice bench's bursty network that is +0.21 PESQ and a third fewer dropouts. It costs 32 kbps more while it is on and
+  switches off 10 s after the last report of loss; voice packets keep one of two fixed sizes. Browser listeners keep
+  their single-loss repair on such voice. Servers before 1.15 send no such reports, and voice there stays as before.
+- **The voice panel shows how much of your own voice is lost on the way to the server** (↑ x %), as the server counts
+  it. Servers before 1.15 do not count it, and nothing is shown there.
+- **The server tells each talker once a second how much of its voice it lost**, how many other members its channel has
+  and how many of them lose voice (counts only, never who; in a channel a game routes, never who is within range).
+- **Android calls go to your headset**: wired, USB, Bluetooth earbuds (classic or LE Audio) or a hearing aid take the
+  call when connected, and plugging in or unplugging moves it live. Without a headset the call stays on the loudspeaker,
+  and your speaker/earpiece choice is now remembered. Other apps' music gets quieter during a call instead of playing at
+  full volume; an answered phone call mutes VoIPC, which stays muted until you unmute. Long screen-off calls keep their
+  wake lock past 30 minutes. Android 12 and newer ask once for the "Nearby devices" permission when Bluetooth earbuds are
+  connected.
+
+- **Call statistics**: click the ping in the voice panel to see this call's jitter-buffer depth, how much lost voice
+  was rebuilt (FEC, DRED) or concealed, playback gaps and, from a 1.15 server, your own voice's uplink loss and how many
+  listeners have a lossy line. Everything is counted on your device; nothing new is sent.
+### Changed
+- **Every desktop and Android build carries the same Opus library: libopus 1.6.1, pinned and built in.** Before, the
+  releases compiled a 2019-2020 copy bundled with the Rust bindings, and a Linux developer build used whatever the
+  system had. The source is xiph's release tarball, checked against its SHA-256 before anything in it is built
+  ([third_party/audiopus_sys](third_party/audiopus_sys)), the same on Linux, Windows, Android and in CI, with no
+  download at build time. It is built with deep PLC and DRED, which later voice work uses; both are off for now.
+  On the voice bench, the shipped apps gain 0.04-0.12 PESQ-WB on clean and lossy links, and the codec alone goes
+  from 4.27 to 4.47. Windows builds now get libopus' SSE4.1 and AVX2 paths too. The apps grow by about 2 MB.
+- **Voice goes out at a constant 48 kbps, with no silence suppression**, from the desktop and Android apps and the
+  browser. Every voice packet has the same size, so the relay, or anyone who sees the traffic, can no longer tell
+  speech from pause or recognise a replayed sentence by packet sizes, and quiet word endings are no longer replaced
+  by comfort noise. Error correction is tuned for 5 % loss, which the voice bench picked over 15 %. Push-to-talk and
+  open-microphone speech gains 0.06-0.13 PESQ-WB on the bench. An open microphone that stays silent now uses about
+  83 instead of 36 kbps per listener.
+- **Echo cancellation holds for the whole call when the microphone and the speakers are separate devices** (a USB or
+  webcam microphone with onboard speakers or a monitor). Their clocks run slightly apart; the canceller now measures
+  that and follows it. Before, it let the echo through within the first minute and lost it for good after a quarter
+  of an hour. A laptop's own microphone and speakers keep working exactly as before. The canceller also starts afresh
+  when the microphone recovers from a device error or the output device changes. Once it has settled it models twice
+  as much of the room, so your voice is cut less while both sides talk at once. It keeps the full band up to 20 kHz
+  and needs a fifth less CPU.
+- **Clearer speech on lossy links**: while packets are being lost, listeners keep one more frame (20 ms) of
+  look-ahead so error correction arrives in time, and only then. After a stall the stream resumes on live speech
+  instead of up to 160 ms behind it. In the browser, the jitter cushion deepens by one frame when frames arrive too
+  late on a running stream, and any extra latency a stall left behind shrinks again once the link has been calm for
+  ten seconds.
+- **The connection bars show what you hear**: they turn yellow or red when voice had to be patched over, not when a
+  lost packet was rebuilt from the next one, so 3 % of scattered loss no longer reads red. The loss figure beside them
+  is the network's, and screen-share audio no longer counts.
+- **Push-to-talk keeps the microphone ready while you are in a voice channel** (desktop; in the browser from your
+  first press): the first syllable of every press goes out, noise suppression and echo cancellation are already settled
+  when you press, and a quick release no longer cuts the end of your last word. Only what was captured while the key was
+  down is sent, decided by when the microphone captured it. Muting turns the microphone off completely (the system's
+  microphone indicator goes off), and so does deafening between presses. Changing the microphone during a call switches
+  to it at once, and on Android a microphone that drops right after it starts comes back at once instead of after a
+  second.
+- **Voice playback no longer waits on the rest of the app**: the mixer that feeds your speakers runs on its own
+  high-priority thread, keeps the call going while a new output device opens, and never makes incoming voice wait behind
+  it. Output devices with very large buffers no longer crack for the first second after you join or switch devices. A
+  microphone on the second input of an audio interface, or an array microphone whose first element is dead, is now heard
+  at its full level; a louder instrument, line or loopback on a later input never takes the call from your microphone.
+
+- **Voice activation no longer clips the start of words**: the two frames from just before the gate opens are sent
+  with it, and the gate opens on softer speech (on the desktop the default threshold is -50 dB with noise suppression
+  on and 1.14's -40 dB with it off; a threshold you set is kept). On the voice bench, voice-activated speech gains
+  0.27 PESQ-WB and its dropouts go from 4 to 0; it reaches listeners 20 ms later. With the radio effect the squelch
+  still plays once per transmission.
+- **A quiet microphone is raised to a normal level automatically** (desktop): on the bench, a quiet microphone in
+  voice-activated mode goes from 14 dropouts to 1 and gains about 0.5 PESQ-WB; in a noisy room it also lifts a little
+  of the noise left between words. The input-gain slider now acts after echo cancellation with a limiter behind it, so a
+  high setting no longer clips (+0.54 PESQ-WB at four times the gain), and moving it while talking no longer clicks; the
+  browser's input gain and volume move without clicks too. Pauses between phrases are turned down gently after noise
+  suppression. The microphone test shows the level the voice gate judges and whether you would be sending.
+### Fixed
+- **Voices no longer click where they stop or start** (desktop and Android, as the browser already did): a voice cut
+  mid-word fades out over 2 ms and fades back in; the speaker output fades into and out of a playback hole, fades its
+  first sound in when it opens, and fades out on an output-device switch. A hole on a 10 ms device is now reported in
+  the "playback underruns" log line.
+- **The end of a phrase survives loss**: it now says where the next phrase starts and is sent three times; listeners
+  ignore late or repeated copies, play a phrase's last frames even when the end overtook them, and never replay an old
+  phrase's tail in front of the next one. 1.14 apps and relays read it as before.
+- **No more old speech after a stalled connection** (a Wi-Fi roam, a mobile handover): the desktop and Android apps
+  keep at most a few hundred milliseconds of unsent voice, and the TCP fallback drops voice that waited more than
+  200 ms, so listeners no longer hear a second of old speech followed by a jump.
+- **Noise suppression no longer slows down tenfold on a muted or silent microphone.**
+- **Browser calls get their sound back** when the browser stops it (another app takes the audio, a Bluetooth headset
+  reconnects, a phone browser goes to the background, or a reload rejoins the call before any click). If the browser
+  waits for a click, a bar at the top says so and one click turns the sound back on. A chosen speaker that is unplugged
+  gives way to the default with a note and is used again when plugged back in; a microphone that was missing when you
+  started talking is used as soon as it is back.
+- **Android**: a microphone that opens at another sample rate (a Bluetooth headset) is converted instead of playing at
+  the wrong pitch, and muting for a phone call can no longer be undone by a tap at the same moment.
+
+### Testing
+- CI runs the voice bench's synthetic rows (virtual time, no downloads) and fails on any new underrun, concealment,
+  jitter-depth or packet-size regression the bench counts. It does not count clicks or clipped word starts yet.
+
+### From 1.14.1, never released on its own
+
+Written for 1.14.1 (protocol 26), which never had a final release: these changes come with 1.15.0.
+
+#### Changed
+- **One FFmpeg for every desktop build: BtbN's `gpl-shared` FFmpeg 9.1**, from the 2026-11-30 month-end autobuild,
+  checked against its SHA-256 ([tools/tasks/ffmpeg.mjs](tools/tasks/ffmpeg.mjs)), the same here, in CI and in the
+  releases. The Windows installer moves from FFmpeg 8.1 to 9.1. The AppImage carried Ubuntu 24.04's FFmpeg 6.1 and
+  now carries this build; the `.deb` carries it in `/usr/lib/voipc` instead of depending on `libavcodec60` and its
+  siblings. A Linux build no longer compiles against the system's FFmpeg, so a distribution update cannot break
+  `npm run build` while CI stays green, as Arch's FFmpeg 9.1 did on 2026-11-30. `npm run ffmpeg` fetches the pin;
+  `FFMPEG_DIR` still builds against another tree. Only the FFmpeg libraries the app loads ship: libavcodec, libavutil,
+  libswscale and libswresample, and on Windows libavformat, whose import the linker keeps. No filters or device inputs
+  are linked; on Linux no demuxer is loaded either.
+- **Dependencies on their newest versions that are at least a week old**: every crate and npm package within the
+  range it is declared with, among them Tauri 2.12.7 (from 2.12.3). A release younger than a week waits for the next
+  update (`registry.global-min-publish-age`, `npm --before`); one that came with 1.14.0 stays. New majors: rand 0.10
+  in the app and the relay (the same thread generator, ChaCha12 seeded from the system), base64 0.23 (without its new
+  `unsafe` SIMD engines), ashpd 0.14 (the Wayland screen-share portal), evdev 0.13 (Linux push-to-talk), rfd 0.18
+  (file dialogs), dirs 7, qrcode 0.15, serde-reflection 0.7, webpki-roots 1 in the app and windows 0.62. rand 0.8,
+  zbus 4 and windows 0.58 left the build. The browser's Opus decoder, rusty-opus, is 1.2.1 (from 1.0.2), fuzzed as
+  it ships (`opus_decode`: 5.9 million inputs in 30 minutes, no crash).
+- **The desktop audio libraries on new majors**: cpal 0.18 (from 0.15), ringbuf 0.6, rodio 0.23 (notification sounds)
+  and the echo canceller sonora 0.3, which brings WebRTC's current fixes (among them AEC3's render buffer on an
+  underrun) and no longer allocates while it runs. A device keeps the name it had, so a saved microphone or speaker is
+  still found: the ALSA PCM name on Linux, the endpoint's name on Windows. A device whose default is a 24- or 32-bit
+  integer format now opens in 16-bit or float where it offers one; cpal 0.18 ranks the widest integer first, which
+  VoIPC does not read. On Linux the device lists also show ALSA's raw devices (`hw:`, `plughw:`), since cpal no
+  longer opens every device to list it; ALSA's `null`, `oss` and `usbstream` entries stay out. Android's audio
+  (Oboe) is unchanged.
+- **The front end builds with Vite 8** (Rolldown, from Vite 6), vite-plugin-svelte 7, TypeScript 6 and svelte-check
+  4.7.8, still at 0 errors and 0 warnings. TypeScript 7 waits for svelte-check, which takes 5 and 6 only. Bundles are
+  minified by Vite's own minifier (Oxc); a browser build without `VOIPC_SELFTEST=1` still carries none of the
+  self-test.
+
+#### Fixed
+- **The AppImage shares with VAAPI on Arch, Fedora and other distributions besides Ubuntu.** It carried Ubuntu
+  24.04's libva 2.20, which finds drivers only in Ubuntu's path and loads none newer than it, so it shared with x264
+  there (1.14.0's Known list). The new FFmpeg opens the host's libva at runtime, and the AppImage no longer carries
+  one, so VAAPI uses the distribution's own driver.
+- **A device whose clock is more than 10 minutes slow is told so in a voice room.** Under the group key it refuses
+  every key header dated ahead of its clock (rule 7), so it hears nobody and nobody hears it; a text channel told it
+  once a post came late, but a voice room has no post, and the app sat in "Voice connected" saying nothing. The room
+  now shows "This device's clock is N min behind the server's", once a connection. Seen on a Windows machine whose
+  clock was half an hour behind; in 1.14.0 too.
+- **In the browser, a setting chosen in one tab is no longer undone by another tab of the same site.** All tabs share
+  one stored copy, and each wrote its whole view of it on every save. A background tab saves read marks every 15 s,
+  so its old view of the rest went over a theme, layout or volume just chosen in another tab. A save now writes only
+  what its own tab changed onto the stored copy. In 1.14.0 too.
+
 ## [1.14.0] - 2026-12-01
 
 Protocol 26: a 1.14 relay admits only 1.14 apps, so update the apps first. A 1.14 app still talks to older relays,

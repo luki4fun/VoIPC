@@ -4,14 +4,13 @@
 # CRT/SDK include paths) and points the `cmake` crate at it through the
 # environment variable CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc. The crate
 # looks up the *dashed* spelling of that name first, and .cargo/config.toml
-# sets that one to this file — so this runs instead, chains to cargo-xwin's,
-# and then applies the fix below.
+# sets that one to this file — so this runs instead and chains to
+# cargo-xwin's. Since 1.15 it adds nothing of its own (see the end).
 #
 # Reading cargo-xwin's path out of its own variable rather than rebuilding it
 # from XWIN_CACHE_DIR means this file is correct wherever cargo-xwin puts it,
 # and that it can tell whether a cargo-xwin build is happening at all: on a
-# native Windows build nothing sets that variable, so this file does nothing
-# and MSVC keeps Opus' SIMD paths.
+# native Windows build nothing sets that variable, so this file does nothing.
 
 set(_xwin_toolchain "$ENV{CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc}")
 if(NOT _xwin_toolchain AND DEFINED ENV{XWIN_CACHE_DIR})
@@ -24,17 +23,10 @@ endif()
 if(_xwin_toolchain AND EXISTS "${_xwin_toolchain}")
     include("${_xwin_toolchain}")
 
-    # Opus (audiopus_sys) applies the per-file -msse4.1 / -mavx that its SIMD
-    # sources need only `if(NOT MSVC)`, because real MSVC accepts those
-    # intrinsics without a target-feature flag. clang-cl makes CMake set MSVC,
-    # but is strict like GCC/Clang, so those files fail with "always_inline
-    # function '_mm_cvtepi8_epi32' requires target feature 'sse4.1'".
-    #
-    # Turning the flag on globally would let the compiler emit SSE4.1/AVX in the
-    # baseline code too, silently raising the CPU requirement of the whole app,
-    # so instead drop just these dispatch paths. Opus still detects CPU features
-    # at runtime and uses its C/SSE2 paths, which costs a fraction of a percent
-    # of one core for 48 kHz voice. The native Windows build (MSVC) keeps them.
-    set(OPUS_X86_MAY_HAVE_SSE4_1 OFF CACHE BOOL "disabled under clang-cl" FORCE)
-    set(OPUS_X86_MAY_HAVE_AVX OFF CACHE BOOL "disabled under clang-cl" FORCE)
+    # Until 1.15 this also switched off Opus' SSE4.1/AVX dispatch paths: the
+    # old vendored libopus gave their sources the -msse4.1 / -mavx they need
+    # only `if(NOT MSVC)`, and clang-cl makes CMake set MSVC. libopus 1.6.1
+    # (third_party/audiopus_sys) knows clang-cl (MSVC_CLANG_CL): it passes
+    # -msse4.1 and /arch:AVX2 to those files itself, and picks the path at
+    # runtime from the CPU, so the cross build keeps them like every other.
 endif()

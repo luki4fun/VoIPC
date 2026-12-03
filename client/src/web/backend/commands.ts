@@ -871,6 +871,10 @@ const handlers: Record<string, Handler> = {
     voice();
     return audio.getVoiceStats();
   },
+  get_call_stats: () => {
+    voice();
+    return audio.getCallStats();
+  },
   // Web only (the self-test asks it): native voice is decoded in Rust
   get_voice_decoder: () => audio.voiceDecoder(),
   get_screen_audio_status: () => {

@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { connect, openEdgeView, type EdgeViewCodec, type Transport } from "./transport.ts";
+import { connect, MEDIA_MAX_AGE_MS, openEdgeView, type EdgeViewCodec, type Transport } from "./transport.ts";
 import { CUT_FACTOR, PACE_GATE_MS, PROBE_LOST_MS } from "../../lib/video-pacer.ts";
 
 const USUAL = 150_000;
@@ -19,11 +19,15 @@ class FakeSocket {
   onopen: (() => void) | null = null;
   onclose: ((ev: { code: number }) => void) | null = null;
   onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+  /** What was written, in order. */
+  sent: Uint8Array[] = [];
   constructor() {
     FakeSocket.last = this;
     queueMicrotask(() => this.onopen?.());
   }
-  send() {}
+  send(data: Uint8Array) {
+    this.sent.push(data);
+  }
   close() {}
 }
 
@@ -71,6 +75,52 @@ test("the TCP fallback: a control frame's backlog is what voice would not go beh
   assert.equal(link.controlBacklog(), 0, "video and voice share this queue, and it may never be empty");
   FakeSocket.last.bufferedAmount = 64 * 1024 + 1;
   assert.equal(link.controlBacklog(), 1);
+});
+
+test("WebTransport: the datagram age limit stays the browser's own, which is tighter than MEDIA_MAX_AGE_MS", async () => {
+  // Chromium's datagram stream has outgoingMaxAge; null means its default, max(1.25 x min RTT,
+  // 4 ms). Setting MEDIA_MAX_AGE_MS there would hold voice longer on any link under 160 ms RTT.
+  class AgingTransport extends FakeWebTransport {
+    override datagrams = {
+      readable: new ReadableStream(),
+      writable: new WritableStream(),
+      outgoingMaxAge: null as number | null,
+    };
+  }
+  const { link } = await open({ WebTransport: AgingTransport, search: "", tcp: false });
+  link.sendDatagram(new Uint8Array([0x05, 1]));
+  assert.equal((FakeWebTransport.last as AgingTransport).datagrams.outgoingMaxAge, null);
+});
+
+test("the TCP fallback: voice is not queued behind a socket that took nothing for MEDIA_MAX_AGE_MS; a ping is", async () => {
+  const perf = performance as unknown as { now: () => number };
+  const realNow = perf.now;
+  let now = 1_000_000;
+  perf.now = () => now;
+  try {
+    const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true });
+    const socket = FakeSocket.last;
+    const voice = (n: number) => new Uint8Array([0x05, n]);
+    const sent = () => socket.sent.map((b) => b[1]);
+    link.sendDatagram(voice(1));
+    // The link stalls with that packet still in the socket
+    socket.bufferedAmount = 151;
+    now += 100;
+    link.sendDatagram(voice(2));
+    socket.bufferedAmount = 302;
+    assert.deepEqual(sent(), [1, 2], "a socket stalled this briefly still takes voice");
+    now += MEDIA_MAX_AGE_MS;
+    link.sendDatagram(voice(3));
+    link.sendDatagram(new Uint8Array([0x03, 4]));
+    assert.deepEqual(sent(), [1, 2, 4], "voice behind a stalled socket is dropped, a ping is not");
+    // It moves again: voice goes
+    socket.bufferedAmount = 151;
+    now += 20;
+    link.sendDatagram(voice(5));
+    assert.deepEqual(sent(), [1, 2, 4, 5]);
+  } finally {
+    perf.now = realNow;
+  }
 });
 
 /** A frame body of `n` records of 1200 bytes, each filled with `fill`. */

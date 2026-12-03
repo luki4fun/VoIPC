@@ -1075,7 +1075,12 @@ fn server_config(
         .datagram_receive_buffer_size(Some(256 * 1024))
         // Voice that cannot go out within about a second is stale: quinn
         // drops the oldest instead of bursting seconds of it after a stall
-        // (its default holds 1 MiB)
+        // (its default holds 1 MiB). Not smaller, as the talker's is
+        // (client transport.rs): this endpoint also feeds media edges, and a
+        // core's link to an edge carries the audio of up to 64 shares (at
+        // 64 KiB, about 80 ms of it), which must not drop on an ordinary
+        // congested moment. A listener's stalled downlink is bounded at the
+        // listener: its jitter buffer plays only the newest frames of a burst.
         .datagram_send_buffer_size(64 * 1024)
         .send_window(512 * 1024)
         .send_fairness(false);
@@ -1309,6 +1314,11 @@ async fn pump_media_in(
     let Ok(session_id) = sid_rx.await else {
         return; // authentication failed; the handler is ending the session
     };
+    // Its path loss, for the summaries of the talkers it hears (protocol 27)
+    if let Some(mut s) = state.sessions.get_mut(&session_id) {
+        let probe = crate::voice_loss::PathProbe::new(connection.quic_connection().clone());
+        s.voice_link.watch_path(probe);
+    }
     tokio::select! {
         _ = pump_datagrams_in(&connection, session_id, &state) => {}
         _ = pump_video_in(&connection, session_id, &state) => {}
@@ -1374,7 +1384,7 @@ pub(crate) enum DatagramSink {
     Quic(Connection),
     /// The TCP tunnel's datagram lane (`tunnel.rs`), which its writer sends
     /// ahead of control and video. A full lane drops the packet, as UDP would.
-    Tunnel(mpsc::Sender<Bytes>),
+    Tunnel(crate::tunnel::DatagramLane),
 }
 
 /// Who `pump_media_out` asks for the keyframe that ends a drop.
@@ -2389,7 +2399,7 @@ mod tests {
     ) -> (Vec<u32>, Vec<Bytes>, Vec<SessionId>) {
         let (media_tx, media_rx) = mpsc::channel(packets.len());
         let (video_tx, mut video_rx) = mpsc::channel(room);
-        let (lane_tx, mut lane_rx) = mpsc::channel(16);
+        let (lane_tx, mut lane_rx) = crate::tunnel::DatagramLane::channel(16);
         let asked = Arc::new(Mutex::new(Vec::new()));
         let hook = {
             let asked = asked.clone();
@@ -2412,7 +2422,7 @@ mod tests {
             frames.push(u32::from_be_bytes(packet[5..9].try_into().unwrap()));
         }
         let mut datagrams = Vec::new();
-        while let Ok(packet) = lane_rx.try_recv() {
+        while let Ok((_, packet)) = lane_rx.try_recv() {
             datagrams.push(packet);
         }
         let asked = asked.lock().unwrap().clone();

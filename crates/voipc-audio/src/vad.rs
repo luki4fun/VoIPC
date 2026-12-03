@@ -3,7 +3,13 @@
 /// Designed for real-time use in the audio capture loop (20ms frames at 48kHz).
 /// Supports configurable threshold in dB with hold time to avoid choppy cutoffs.
 /// RNNoise's speech probability above which a loud frame counts as voice.
-const VOICE_PROBABILITY: f32 = 0.5;
+/// 0.3 (was 0.5): with noise suppression on, this bar is the one that
+/// decides, and 0.5 shut out the soft start of words. Measured with the
+/// 1.15 chain (pre-roll, automatic gain, seed set 0): clean PESQ +0.03,
+/// noisy onset loss 15 -> 8 ms; echo-only frames that open the gate 6.5 ->
+/// 9.9 % (1.14: 9.1 %); 0.15 let more noise and echo through for little
+/// more (FA-2 P12, T2.3).
+pub const VOICE_PROBABILITY: f32 = 0.3;
 
 pub struct VoiceActivityDetector {
     /// Threshold in dB (e.g. -40.0). Samples above this are considered voice.
