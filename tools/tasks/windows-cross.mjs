@@ -138,7 +138,7 @@ function requireOrHint(tools) {
 /**
  * .cargo/config.toml links ucrtd.lib for this target unconditionally — a
  * workaround for the old audiopus_sys' CMake picking the debug CRT in *debug*
- * builds (third_party/audiopus_sys builds Opus as Release in every profile).
+ * builds (l4f-audiopus-sys builds Opus as Release in every profile).
  * Here CMake builds Opus with -MD, so no debug-CRT symbol is ever referenced,
  * but the flag still has to resolve, and cargo merges the config rustflags with
  * cargo-xwin's, so it cannot be dropped from the environment.
@@ -230,7 +230,7 @@ function crossEnv() {
     CXXFLAGS: undefined,
 
     FFMPEG_DIR: ffmpegDir(),
-    // Opus needs nothing here: third_party/audiopus_sys always builds the
+    // Opus needs nothing here: l4f-audiopus-sys always builds the
     // pinned libopus statically and never asks pkg-config.
     // The CMake crates (Opus, libjpeg-turbo) go through cargo-xwin's generated
     // toolchain file, which needs Ninja.

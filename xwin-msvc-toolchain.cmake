@@ -26,7 +26,7 @@ if(_xwin_toolchain AND EXISTS "${_xwin_toolchain}")
     # Until 1.15 this also switched off Opus' SSE4.1/AVX dispatch paths: the
     # old vendored libopus gave their sources the -msse4.1 / -mavx they need
     # only `if(NOT MSVC)`, and clang-cl makes CMake set MSVC. libopus 1.6.1
-    # (third_party/audiopus_sys) knows clang-cl (MSVC_CLANG_CL): it passes
+    # (l4f-audiopus-sys) knows clang-cl (MSVC_CLANG_CL): it passes
     # -msse4.1 and /arch:AVX2 to those files itself, and picks the path at
     # runtime from the CPU, so the cross build keeps them like every other.
 endif()

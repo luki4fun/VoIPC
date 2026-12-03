@@ -168,7 +168,7 @@ export default function desktop(task, args) {
   // CMake-built C libraries of crates may (the old vendored libopus did) —
   // treat them as 3.5 instead of hard-erroring. Every task that can reach a
   // CMake-based crate sets it: the cross build and the Android build too. The
-  // pinned libopus (third_party/audiopus_sys) declares 3.16 and needs nothing.
+  // pinned libopus (l4f-audiopus-sys) declares 3.16 and needs nothing.
   const env = { CMAKE_POLICY_VERSION_MINIMUM: '3.5' };
   let config;
   // tauri.conf.json leaves bundle.active unset, which means "off" — so without

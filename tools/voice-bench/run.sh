@@ -26,6 +26,10 @@ set -euo pipefail
 MODE=${1:-quick}
 NAME=${2:-$(date +%Y%m%d-%H%M)}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# l4f-audio's own repository, where the bench's examples live: a clone, by default beside
+# this one at ../l4f-fix/l4f-audio. It builds with its own .cargo/config.toml (pinned libopus).
+L4F_AUDIO=${L4F_AUDIO:-$ROOT/../l4f-fix/l4f-audio}
+[ -f "$L4F_AUDIO/Cargo.toml" ] || { echo "no l4f-audio clone at $L4F_AUDIO (set L4F_AUDIO)" >&2; exit 1; }
 # The main checkout (a worktree shares its heavy lock)
 MAIN=$(cd "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo "$ROOT/.git")/.." && pwd)
 VB=${VOICE_BENCH_DIR:-$ROOT/target/voice-bench}
@@ -38,11 +42,11 @@ export VB_ORT_THREADS=${VB_ORT_THREADS:-4}
 export VOICE_BENCH_DIR=$VB
 
 # ── libopus: the library the bench links. THE ONE PLACE TO SWITCH IT. ──────
-# Since 1.15.0 every build links one pinned libopus (third_party/audiopus_sys,
+# Since 1.15.0 every build links one pinned libopus (l4f-audiopus-sys,
 # a [patch.crates-io] in the workspace): the app on every host and this bench
 # alike. The patched crate reads no OPUS_* variable and never asks pkg-config,
 # so nothing is set here. The bench keeps its own target dir.
-OPUS_LINK="pinned (third_party/audiopus_sys)"
+OPUS_LINK="pinned (l4f-audiopus-sys)"
 export CARGO_TARGET_DIR=$VB/build
 # ─────────────────────────────────────────────────────────────────────────────
 export VB_OPUS_LINK=$OPUS_LINK
@@ -63,7 +67,7 @@ done
 
 # NO_BUILD=1 runs the binary already built (paired runs on one build)
 if [ "${NO_BUILD:-0}" != 1 ]; then
-    (cd "$ROOT" && cargo build --release --example voice_bench -p l4f-audio)
+    (cd "$L4F_AUDIO" && cargo build --release --example voice_bench)
 fi
 [ -x "$BENCH" ] || { echo "no bench binary at $BENCH" >&2; exit 1; }
 

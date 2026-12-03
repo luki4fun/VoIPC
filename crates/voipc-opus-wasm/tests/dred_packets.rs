@@ -3,7 +3,7 @@
 //! of DRED and must play those packets as plain voice. `dred_packets.bin` holds 4 s of
 //! them (200 packets of 200 bytes): the bench's synthetic talker through the app's encoder
 //! in the burst-protection step, packets 50 to 249 of what
-//! `crates/l4f-audio/examples/dred_dump.rs --step dred --seconds 20` writes
+//! `l4f-audio/examples/dred_dump.rs --step dred --seconds 20` writes
 //! ([sequence u32 LE][length u16 LE][bytes]...), with the pinned libopus 1.6.1.
 
 use rusty_opus::OpusDecoder;

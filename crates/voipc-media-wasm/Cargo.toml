@@ -15,7 +15,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-l4f-media = { path = "../l4f-media" }
+l4f-media = { git = "https://github.com/luki4fun/l4f-media.git", tag = "v0.1.0" }
 
 [profile.release]
 opt-level = "s"

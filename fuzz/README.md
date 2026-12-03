@@ -9,8 +9,8 @@ the code it tests, in that crate's `src/fuzz.rs` (or `src/lib.rs` for
 voipc-opus-wasm), behind `cfg(any(test, fuzzing))`. That crate's own tests
 replay `regressions/<name>/*` on stable, so `cargo test` keeps every input
 that once crashed. The l4f libraries keep their regressions themselves, in
-`crates/l4f-audio/fuzz/regressions/{jitter,opus}` and
-`crates/l4f-media/fuzz/regressions/media`, so they replay without this repo.
+`l4f-audio/fuzz/regressions/{jitter,opus}` and
+`l4f-media/fuzz/regressions/media`, so they replay without this repo.
 
 | Target | Crate | Input |
 |---|---|---|

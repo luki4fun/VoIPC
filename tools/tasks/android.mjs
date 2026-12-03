@@ -172,7 +172,7 @@ function build(args) {
     // CMake-built C libraries of crates may (the old vendored libopus did).
     CMAKE_POLICY_VERSION_MINIMUM: '3.5',
     // Forces the correct ABI for CMake cross-compilation. The pinned libopus
-    // (third_party/audiopus_sys) takes the NDK's toolchain for the other ABIs.
+    // (l4f-audiopus-sys) takes the NDK's toolchain for the other ABIs.
     CMAKE_TOOLCHAIN_FILE_aarch64_linux_android: join(ROOT, 'ndk-arm64-toolchain.cmake'),
   };
 

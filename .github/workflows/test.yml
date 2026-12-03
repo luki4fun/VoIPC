@@ -111,10 +111,8 @@ jobs:
       # not, so this is the only part of a red run anyone can actually see.
       - run: bash tools/ci-run.sh "cargo test" cargo test --workspace --locked
 
-      # The picture sanitizer against the hardest pictures there are, timed:
-      # only a release build says anything about time (l4f-media tests.rs)
-      - name: Pictures are sanitized in time
-        run: bash tools/ci-run.sh "picture timing" cargo test --locked --release -p l4f-media every_hard_picture
+      # The picture timing test and the voice bench gate run in the CI of the libraries
+      # they measure (l4f-media, l4f-audio), on every push there.
 
       # The browser half of the spatial maths and the room presets, under
       # Node's own test runner. Needs Node 22 for --experimental-strip-types;
@@ -133,15 +131,6 @@ jobs:
         working-directory: client
       - name: Client unit tests
         run: bash tools/ci-run.sh "client unit tests" npm --prefix client test
-
-      # The voice bench's synthetic rows (no downloaded assets, no Python scorer), in
-      # virtual time: a release build of the bench, ten runs of 60-120 s of call in a few
-      # seconds, and its own deterministic counters checked against
-      # tools/voice-bench/gate-limits.json (glitches, holes, concealment, jitter depth,
-      # the one packet size). A crack the bench can see fails here, not on a phone.
-      - name: Voice bench gate
-        timeout-minutes: 10
-        run: bash tools/ci-run.sh "voice bench gate" bash tools/voice-bench/ci-gate.sh target/voice-bench/gate
 
       # Separate workspace (wasm-only dependencies), so it needs its own run.
       - name: Test the wasm crate on the host

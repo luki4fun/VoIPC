@@ -81,7 +81,7 @@ the same name later is not in it, and is not asked for its files.
 What changed for 1.4: pictures, and emotes. **No picture somebody else made reaches
 the app's or the browser's own image decoder** (a crafted one there, as libwebp's
 CVE-2023-4863 was, would run code in the app). Every chat picture, emote and sticker
-is decoded by memory-safe Rust (`crates/l4f-media`: pure-Rust decoders that forbid
+is decoded by memory-safe Rust (`l4f-media`: pure-Rust decoders that forbid
 `unsafe`, under fixed budgets), and only a PNG it wrote is shown; a picture it will not
 read is offered to save, never shown (`what_is_too_big_is_refused_before_anything_is_allocated_for_it`,
 `a_damaged_picture_is_refused_at_every_length_and_never_panics`, the `media` fuzz target,

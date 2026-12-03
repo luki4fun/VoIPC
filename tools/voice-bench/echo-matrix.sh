@@ -15,6 +15,10 @@ set -euo pipefail
 MODE=${1:?grid|long}
 NAME=${2:?NAME}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# l4f-audio's own repository, where the bench's examples live: a clone, by default beside
+# this one at ../l4f-fix/l4f-audio. It builds with its own .cargo/config.toml (pinned libopus).
+L4F_AUDIO=${L4F_AUDIO:-$ROOT/../l4f-fix/l4f-audio}
+[ -f "$L4F_AUDIO/Cargo.toml" ] || { echo "no l4f-audio clone at $L4F_AUDIO (set L4F_AUDIO)" >&2; exit 1; }
 MAIN=$(cd "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo "$ROOT/.git")/.." && pwd)
 VB=${VOICE_BENCH_DIR:-$ROOT/target/voice-bench}
 PY="$VB/venv/bin/python -I"
@@ -26,7 +30,7 @@ export TMPDIR=$VB/tmp
 export VB_ORT_THREADS=${VB_ORT_THREADS:-4}
 export VOICE_BENCH_DIR=$VB
 export CARGO_TARGET_DIR=$VB/build
-export VB_OPUS_LINK="pinned (third_party/audiopus_sys)"
+export VB_OPUS_LINK="pinned (l4f-audiopus-sys)"
 mkdir -p "$TMPDIR" "$OUT"
 
 exec 9>"$LOCK"
@@ -42,7 +46,7 @@ done
 if [ -z "${BENCH:-}" ]; then
     BENCH=$CARGO_TARGET_DIR/release/examples/voice_bench
     if [ "${NO_BUILD:-0}" != 1 ]; then
-        (cd "$ROOT" && cargo build --release --example voice_bench -p l4f-audio)
+        (cd "$L4F_AUDIO" && cargo build --release --example voice_bench)
     fi
 fi
 [ -x "$BENCH" ] || { echo "no bench binary at $BENCH" >&2; exit 1; }

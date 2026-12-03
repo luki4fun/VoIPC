@@ -9,7 +9,7 @@
 //! **The relay never decodes them.** A file is checked against its hash, its
 //! size and its first bytes (a PNG, GIF, WebP or JPEG), and that is all;
 //! members' clients show only what their own sanitizer writes from it
-//! (crates/l4f-media), whatever this relay or an admin sent.
+//! (l4f-media), whatever this relay or an admin sent.
 //!
 //! The list never says who added what, and every member fetches every file,
 //! so what is fetched says nothing about who uses which.

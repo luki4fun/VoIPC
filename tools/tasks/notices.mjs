@@ -291,7 +291,7 @@ function crates() {
     for (const id of seen) {
       const p = byId.get(id);
       // A path dependency is VoIPC's own, unless it says it is third-party
-      // code kept in the repository (third_party/audiopus_sys: libopus)
+      // code kept in the repository (l4f-audiopus-sys: libopus)
       if (!p.source && !p.metadata?.voipc?.['third-party']) continue;
       const key = `${p.name} ${p.version}`;
       if (out.has(key)) continue;

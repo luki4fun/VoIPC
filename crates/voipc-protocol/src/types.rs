@@ -248,7 +248,7 @@ impl FileLimits {
 /// member gets the list and fetches each file by its hash. They are the
 /// server's own, like its channel names: the relay holds the files as they
 /// came, readable, and never decodes them. Members' clients show only what
-/// their own sanitizer writes from one (crates/l4f-media).
+/// their own sanitizer writes from one (l4f-media).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Emote {
     /// `:name:` in a message: `^[a-z0-9_]{2,30}$`, one per server.

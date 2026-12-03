@@ -49,10 +49,10 @@ Update it in the same change that adds, splits or moves a module.
 |---|---|
 | `crates/voipc-protocol` | Wire format: message types, codec, framing constants. Depends on nothing in this repo. |
 | `crates/voipc-crypto` | Cryptography: the Signal Protocol, media encryption, group keys, account crypto. |
-| `crates/l4f-audio` | Voice engine: capture, Opus encode and decode, jitter buffer, playout, mixing, spatial audio. |
+| `l4f-audio` (own repo) | Voice engine: capture, Opus encode and decode, jitter buffer, playout, mixing, spatial audio. |
 | `crates/voipc-game` | Game SDK contract: parses what a game mod or a MumbleLink block sends, and turns it into spatial placements. |
-| `crates/l4f-video` | Video encode and decode for screen share. |
-| `crates/l4f-media` | Sanitizes pictures from other people into fresh PNGs, under fixed budgets. |
+| `l4f-video` (own repo) | Video encode and decode for screen share. |
+| `l4f-media` (own repo) | Sanitizes pictures from other people into fresh PNGs, under fixed budgets. |
 | `crates/voipc-import` | Reads a Discord server for the importer. It has no Tauri, no HTTP client and no disk access. |
 | `crates/voipc-relay-control` | A connection's control messages on their way to its writer task (`ControlTx`, `send_msg`). The relay's engine crates send through it. |
 | `crates/voipc-relay-rate` | The relay's budgets: token buckets, and the address key a budget is kept under (an IPv6 /64 counts as one address). |
@@ -68,9 +68,10 @@ Update it in the same change that adds, splits or moves a module.
 | `client/src/web/backend` | Browser backend, which mirrors `client/src-tauri/src` by domain. |
 | `client/src/lib` | Svelte UI: components, stores, and pure rules (`*-rules.ts`). |
 
-**The `l4f-*` crates are standalone libraries** that are moving to their own repositories (like
-`l4f-accounts`). Each one owns its manifest (no workspace inheritance), README, CI and fuzz
-regressions, and builds outside this repo. An `l4f-*` crate never depends on a `voipc-*` crate. When
+**The `l4f-*` libraries live in their own repositories** (github.com/luki4fun/l4f-*), pinned by
+tag in `Cargo.toml` (and `fuzz/Cargo.toml`, `crates/voipc-media-wasm/Cargo.toml`), like
+`l4f-accounts`. A change to one is made and tested there, tagged, then the tag here bumped. Each owns
+its README, CI and fuzz regressions; l4f-audio's CI runs the voice bench gate. An `l4f-*` crate never depends on a `voipc-*` crate. When
 it needs to agree with VoIPC on something (the Opus format, a codec, a loss threshold), it keeps its
 own copy, and the app maps between the two or asserts at compile time that they match (see
 `client/src-tauri/src/lib.rs`). The wasm wrappers (`voipc-*-wasm`) stay here, because their JS

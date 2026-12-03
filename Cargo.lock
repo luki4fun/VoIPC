@@ -458,6 +458,7 @@ dependencies = [
 [[package]]
 name = "audiopus_sys"
 version = "0.2.2+opus.1.6.1"
+source = "git+https://github.com/luki4fun/l4f-audiopus-sys.git?tag=v0.1.0#0bf992ff208cb95ce06e27bcb6c6896bf100e405"
 dependencies = [
  "cmake",
  "flate2",
@@ -3429,6 +3430,7 @@ dependencies = [
 [[package]]
 name = "l4f-audio"
 version = "0.1.0"
+source = "git+https://github.com/luki4fun/l4f-audio.git?tag=v0.1.0#507271cd07fcad233cfb42ffecb1f3f4893e4eb0"
 dependencies = [
  "anyhow",
  "audiopus",
@@ -3437,10 +3439,8 @@ dependencies = [
  "nnnoiseless",
  "oboe",
  "ringbuf",
- "serde_json",
  "sonora",
  "speexdsp-resampler",
- "tokio",
  "tracing",
  "windows",
 ]
@@ -3448,6 +3448,7 @@ dependencies = [
 [[package]]
 name = "l4f-media"
 version = "0.1.0"
+source = "git+https://github.com/luki4fun/l4f-media.git?tag=v0.1.0#1a187690fa585e83f0cf9d259a22676aa6558abf"
 dependencies = [
  "gif",
  "image-webp",
@@ -3460,6 +3461,7 @@ dependencies = [
 [[package]]
 name = "l4f-video"
 version = "0.1.0"
+source = "git+https://github.com/luki4fun/l4f-video.git?tag=v0.1.0#e337c4c6afe8daadf310094f028d28570e0bf291"
 dependencies = [
  "anyhow",
  "ffmpeg-next",

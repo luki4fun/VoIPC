@@ -14,6 +14,10 @@
 # the summary unless KEEP=1).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# l4f-audio's own repository, where the bench's examples live: a clone, by default beside
+# this one at ../l4f-fix/l4f-audio. It builds with its own .cargo/config.toml (pinned libopus).
+L4F_AUDIO=${L4F_AUDIO:-$ROOT/../l4f-fix/l4f-audio}
+[ -f "$L4F_AUDIO/Cargo.toml" ] || { echo "no l4f-audio clone at $L4F_AUDIO (set L4F_AUDIO)" >&2; exit 1; }
 MAIN=$(cd "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
 VB=${VOICE_BENCH_DIR:-$ROOT/target/voice-bench}
 OUT=$VB/out/dred-compat
@@ -23,7 +27,7 @@ mkdir -p "$TMPDIR" "$OUT"
 exec 9>"$MAIN/target/heavy.lock"
 echo "waiting for the heavy lock…" >&2
 flock 9
-(cd "$ROOT" && CARGO_TARGET_DIR=$VB/build cargo build --release --example dred_dump -p l4f-audio)
+(cd "$L4F_AUDIO" && CARGO_TARGET_DIR=$VB/build cargo build --release --example dred_dump)
 # The vendored libopus, as the 1.14 releases built it (no pkg-config, static)
 (cd "$ROOT/tools/voice-bench/dred_compat" && OPUS_STATIC=1 OPUS_NO_PKG=1 \
     CMAKE_POLICY_VERSION_MINIMUM=3.5 CARGO_TARGET_DIR=$VB/build-compat cargo build --release)

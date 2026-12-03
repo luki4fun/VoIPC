@@ -2,11 +2,8 @@
 resolver = "2"
 members = [
     "crates/voipc-protocol",
-    "crates/l4f-audio",
     "crates/voipc-game",
-    "crates/l4f-video",
     "crates/voipc-crypto",
-    "crates/l4f-media",
     "crates/voipc-import",
     "crates/voipc-relay-control",
     "crates/voipc-relay-rate",
@@ -20,8 +17,6 @@ exclude = [
     "crates/voipc-opus-wasm",
     "crates/voipc-media-wasm",
     "fuzz",
-    # Third-party code with its own lints and layout, patched in below
-    "third_party/audiopus_sys",
 ]
 
 [workspace.package]
@@ -33,12 +28,15 @@ rust-version = "1.99"
 
 [workspace.dependencies]
 voipc-protocol = { path = "crates/voipc-protocol" }
-l4f-audio = { path = "crates/l4f-audio" }
 voipc-game = { path = "crates/voipc-game" }
-l4f-video = { path = "crates/l4f-video" }
 voipc-crypto = { path = "crates/voipc-crypto" }
 voipc-relay-control = { path = "crates/voipc-relay-control" }
 voipc-relay-rate = { path = "crates/voipc-relay-rate" }
+# Our libraries in their own repositories; a bump is a new tag here (and in fuzz/,
+# crates/voipc-media-wasm), with the CHANGELOG naming it.
+l4f-audio = { git = "https://github.com/luki4fun/l4f-audio.git", tag = "v0.1.0" }
+l4f-media = { git = "https://github.com/luki4fun/l4f-media.git", tag = "v0.1.0" }
+l4f-video = { git = "https://github.com/luki4fun/l4f-video.git", tag = "v0.1.0" }
 
 serde = { version = "1.0", features = ["derive"] }
 postcard = { version = "1.1", features = ["alloc"] }
@@ -76,6 +74,6 @@ debug = false
 wtransport = { git = "https://github.com/luki4fun/wtransport.git", tag = "0.7.2-voipc.1" }
 # The one libopus every build links (1.15.0): audiopus_sys 0.2.2's bindings over
 # xiph's libopus 1.6.1, built from the release tarball pinned by SHA-256 and
-# linked statically, never the system's. third_party/audiopus_sys/README.md.
+# linked statically, never the system's (l4f-audiopus-sys's README.md).
 # fuzz/Cargo.toml carries the same line.
-audiopus_sys = { path = "third_party/audiopus_sys" }
+audiopus_sys = { git = "https://github.com/luki4fun/l4f-audiopus-sys.git", tag = "v0.1.0" }

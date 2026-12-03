@@ -1,13 +1,17 @@
 # Voice bench
 
-Measures what a listener hears. Dev only, but for one CI gate (1.15): `ci-gate.sh` runs ten synthetic rows (no
-downloaded assets, no Python) and `gate.mjs` checks the bench's own deterministic counters against
-`gate-limits.json` (glitches, underrun holes, concealment, jitter depth, the one packet size; where each limit
-came from is written in that file). Run it locally under `flock target/heavy.lock`; `SEED_OFFSET=100|200` runs
-the other seed sets, which the limits cover too. It reads no waveform: a removed fade passes it (score.py's
-clicks catch that).
+Measures what a listener hears. Dev only. Its CI gate (1.15) lives with the code it measures, in
+[l4f-audio](https://github.com/luki4fun/l4f-audio): `bench/ci-gate.sh` runs ten synthetic rows (no downloaded
+assets, no Python) and `bench/gate.mjs` checks the bench's own deterministic counters against
+`bench/gate-limits.json` (glitches, underrun holes, concealment, jitter depth, the one packet size; where each
+limit came from is written in that file). `SEED_OFFSET=100|200` runs the other seed sets. It reads no waveform: a
+removed fade passes it (score.py's clicks catch that).
 
-- **Native bench** (`crates/l4f-audio/examples/voice_bench/`): sender → seeded network → receiver → simulated
+The native scripts here (`run.sh`, `echo-matrix.sh`, `ptt_press.sh`, `dred_compat.sh`) build the bench in a clone
+of l4f-audio: `L4F_AUDIO`, by default `../l4f-fix/l4f-audio` beside this repository. They measure what that clone
+holds, so check it out at the tag this repository pins (`Cargo.toml`) to measure what the app ships.
+
+- **Native bench** (l4f-audio's `examples/voice_bench/`): sender → seeded network → receiver → simulated
   playback device, in virtual time (60 s of call in about 1 s, bit-for-bit repeatable per seed). It drives the
   product code the app runs: `voice_send::CaptureChain` / `FrameAssembler`, `capture::push_input`,
   `voice_mix::Lane` / `Playout` / `wake`, `playback::fill_output` / `playback_ring`, the jitter buffer on an
@@ -41,7 +45,7 @@ SEED_OFFSET=100 tools/voice-bench/run.sh quick NAME-s100
   the bench and writes `out/<mode>-<NAME>/`: per run `counters.json`, `timeline.json`, `scores.json`,
   `manifest.json`; per matrix `report.md` and `manifest.json`.
 - **The libopus it links** is the one every build links since 1.15.0: libopus 1.6.1, pinned and built by
-  `third_party/audiopus_sys` (a `[patch.crates-io]` in the workspace), in the bench's own target dir
+  `l4f-audiopus-sys` (a `[patch.crates-io]` in l4f-audio's `.cargo/config.toml`), in the bench's own target dir
   `target/voice-bench/build`. The marked block at the top of `run.sh` says so. Every manifest records the linked
   library's version string; the matrix manifest adds the `audiopus_sys` version (`0.2.2+opus.1.6.1`).
 - `paired.py BASE_PREFIX NEW_PREFIX` prints the paired table of two matrices made on the three seed sets, with a

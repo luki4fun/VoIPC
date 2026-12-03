@@ -329,16 +329,18 @@ Client-side data at rest:
 
 ### Project Structure
 
+The voice engine, video codecs and picture sanitizer are our own libraries in their own repositories:
+[l4f-audio](https://github.com/luki4fun/l4f-audio), [l4f-video](https://github.com/luki4fun/l4f-video) and
+[l4f-media](https://github.com/luki4fun/l4f-media), with the pinned libopus in
+[l4f-audiopus-sys](https://github.com/luki4fun/l4f-audiopus-sys). `Cargo.toml` pins each by tag.
+
 ```
 VoIPC/
 ├── crates/
 │   ├── voipc-protocol/     # Message types, packet formats, codec
 │   ├── voipc-server/       # Server binary (QUIC/WebTransport endpoint, HTTPS page, TCP fallback)
-│   ├── l4f-audio/          # Capture, playback, Opus, RNNoise, VAD, jitter buffer
 │   ├── voipc-game/         # Game SDK contract: mod messages and MumbleLink into placements
-│   ├── l4f-video/          # H.264/H.265 encoding, H.264/H.265/VP8/VP9 decoding, fragment assembly
 │   ├── voipc-crypto/       # Signal Protocol, AES-256-GCM, key management
-│   ├── l4f-media/          # Sanitizes pictures from others (chat photos, emotes, stickers)
 │   ├── voipc-import/       # Reads a Discord server for the desktop importer; no HTTP client, no disk
 │   ├── voipc-web/          # wasm build of protocol + crypto for the browser client
 │   ├── voipc-opus-wasm/    # The browser's Opus decoder, run in the mixer's AudioWorklet

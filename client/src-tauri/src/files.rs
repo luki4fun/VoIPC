@@ -2083,7 +2083,7 @@ mod tests {
         );
         // A real moving picture; the relay handles one session's messages in
         // order, so the login is done before the add
-        let file: &[u8] = include_bytes!("../../../crates/l4f-media/tests/fixtures/anim3.webp");
+        let file: &[u8] = include_bytes!("../tests/fixtures/anim3.webp");
         let hash = sha256(file);
         let name = format!("live_{n}");
         admin

@@ -2,7 +2,7 @@
 //
 // A picture is never handed to the browser's or the WebView's own decoder as
 // it came: a crafted one (libwebp's CVE-2023-4863, say) runs code there. It
-// is decoded by memory-safe Rust (crates/l4f-media: natively on the
+// is decoded by memory-safe Rust (l4f-media: natively on the
 // desktop and Android, as wasm in a worker in the browser) and only the PNG
 // written for it is drawn (`pictureUrl`). Video and sound cannot be made
 // safe that way; they play through the system's decoders only where the
@@ -15,7 +15,7 @@ import type { Shown } from "./file-sniff";
 import type { UiPrefs } from "./ui-prefs";
 import { isAndroidApp, isWeb } from "./stores/platform";
 
-/** crates/l4f-media `Profile`. */
+/** l4f-media `Profile`. */
 export const PROFILE = { emote: 0, sticker: 1, photo: 2 } as const;
 
 /** A file's picture: the PNG it may be shown as, and why it stands still

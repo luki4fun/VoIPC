@@ -11,6 +11,10 @@
 set -euo pipefail
 NAME=${1:?name}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# l4f-audio's own repository, where the bench's examples live: a clone, by default beside
+# this one at ../l4f-fix/l4f-audio. It builds with its own .cargo/config.toml (pinned libopus).
+L4F_AUDIO=${L4F_AUDIO:-$ROOT/../l4f-fix/l4f-audio}
+[ -f "$L4F_AUDIO/Cargo.toml" ] || { echo "no l4f-audio clone at $L4F_AUDIO (set L4F_AUDIO)" >&2; exit 1; }
 MAIN=$(cd "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo "$ROOT/.git")/.." && pwd)
 VB=${VOICE_BENCH_DIR:-$ROOT/target/voice-bench}
 PY="$VB/venv/bin/python -I"
@@ -31,7 +35,7 @@ while :; do
     sleep 30
 done
 if [ "${NO_BUILD:-0}" != 1 ]; then
-    (cd "$ROOT" && cargo build --release --example voice_bench -p l4f-audio)
+    (cd "$L4F_AUDIO" && cargo build --release --example voice_bench)
 fi
 
 seed=$((1 + OFF))
