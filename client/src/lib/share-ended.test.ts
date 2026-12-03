@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { shareEndedLine } from "./share-ended.ts";
@@ -30,9 +30,11 @@ test("a code this app does not know yet still reads as words", () => {
 
 test("every code the relay sends has its words", () => {
   // The relay's codes, read from its source, so a new one is not left to the fallback
+  // Every source file, wherever the code that ends a watch lives
   const root = join(import.meta.dirname, "../../../crates/voipc-server/src");
+  const files = readdirSync(root, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".rs") && !f.includes("tests"));
   const codes = new Set<string>();
-  for (const file of ["session.rs", "state.rs"]) {
+  for (const file of files) {
     const src = readFileSync(join(root, file), "utf8");
     for (const m of src.matchAll(/StoppedWatchingScreenShare\s*\{\s*reason:\s*"([a-z_]+)"/g)) codes.add(m[1]);
   }
