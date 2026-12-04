@@ -563,8 +563,8 @@ pub fn run() {
             commands::set_spatial_setting,
             commands::start_spatial_test,
             commands::stop_spatial_test,
-            sdk::get_sdk_status,
-            sdk::set_sdk_config,
+            commands::get_sdk_status,
+            commands::set_sdk_config,
             // E2E Encryption
             commands::forget_server_pin,
             network::messaging::send_channel_history,
