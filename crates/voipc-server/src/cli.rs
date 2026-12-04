@@ -184,13 +184,13 @@ pub(super) async fn run_ban(config: &ServerConfig, command: BanCommand) -> Resul
                         .await?
                         .with_context(|| format!("no account named {name:?}"))?;
                     relay
-                        .modlog_put(&accounts::modlog::Entry {
+                        .modlog_put(&accounts::db::modlog::Entry {
                             action: "ban",
                             actor_name: SHELL,
                             target: Some(user.id.0),
                             target_name: &user.username,
                             reason: &reason,
-                            detail: &accounts::modlog::ban_detail("account", secs),
+                            detail: &accounts::db::modlog::ban_detail("account", secs),
                             ..Default::default()
                         })
                         .await
@@ -209,12 +209,12 @@ pub(super) async fn run_ban(config: &ServerConfig, command: BanCommand) -> Resul
                     let label = "(from the server shell)";
                     if let Some(relay) = &state.accounts {
                         relay
-                            .modlog_put(&accounts::modlog::Entry {
+                            .modlog_put(&accounts::db::modlog::Entry {
                                 action: "ban",
                                 actor_name: SHELL,
                                 target_name: label,
                                 reason: &reason,
-                                detail: &accounts::modlog::ban_detail("address", secs),
+                                detail: &accounts::db::modlog::ban_detail("address", secs),
                                 ..Default::default()
                             })
                             .await
@@ -248,7 +248,7 @@ pub(super) async fn run_ban(config: &ServerConfig, command: BanCommand) -> Resul
             });
             if let (Some(relay), Some((name, covers))) = (&state.accounts, ban) {
                 relay
-                    .modlog_put(&accounts::modlog::Entry {
+                    .modlog_put(&accounts::db::modlog::Entry {
                         action: "unban",
                         actor_name: SHELL,
                         target_name: &name,

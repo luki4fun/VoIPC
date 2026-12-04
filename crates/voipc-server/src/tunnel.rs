@@ -68,7 +68,8 @@ const CONTROL_CHUNK: usize = 16 * 1024;
 /// dead peer is found by keepalive and TCP_USER_TIMEOUT long before this.
 /// Before sign-in there is no Ping, and a person may hold a prompt this long.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(310);
-const _: () = assert!(IDLE_TIMEOUT.as_secs() > crate::accounts::provider::CHOICE_WAIT.as_secs());
+const _: () =
+    assert!(IDLE_TIMEOUT.as_secs() > crate::accounts::db::provider::CHOICE_WAIT.as_secs());
 /// Datagram lane, in packets: voice from every speaker, pongs, screen audio.
 /// A full lane drops the new packet, as UDP would, and the writer drops what
 /// waited too long ([`MEDIA_MAX_AGE`]).

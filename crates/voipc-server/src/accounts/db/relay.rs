@@ -212,8 +212,9 @@ pub struct Relay {
     pub imported_groups: DashMap<String, ()>,
     /// How long what came from Discord is kept, by when it was written. 0: until removed.
     pub archive_days: u32,
-    /// What people said about the archive's rows (`archive::load`).
-    pub(in super::super) archive_wishes: std::sync::RwLock<Arc<archive::Wishes>>,
+    /// What people said about the archive's rows (`crate::accounts::db::archive::load`).
+    pub(in super::super) archive_wishes:
+        std::sync::RwLock<Arc<crate::accounts::db::archive::Wishes>>,
     /// Which Discord channels hold rows, and when that was read (`archive::reading::channels`).
     pub(in super::super) archive_held:
         tokio::sync::Mutex<Option<(std::time::Instant, Arc<std::collections::HashSet<i64>>)>>,
@@ -234,9 +235,9 @@ pub struct Relay {
     /// vault's recovery slot, so they are few (5, then one per 3 minutes).
     pub(in super::super) resets: DashMap<IpAddr, voipc_relay_rate::RateLimiter>,
     /// Sign-ins out at a provider's page.
-    pub(in super::super) providers: provider::Flows,
+    pub(in super::super) providers: crate::accounts::db::provider::Flows,
     /// Pairings in progress, and how often each account may ask for one.
-    pub(in super::super) pairs: DashMap<u64, provider::pairing::PairLink>,
+    pub(in super::super) pairs: DashMap<u64, crate::accounts::db::provider::pairing::PairLink>,
     pub(in super::super) pair_asks: DashMap<AccountId, voipc_relay_rate::RateLimiter>,
     /// One claim of a provider's account at a time (`provider::back::claim`).
     pub(in super::super) claiming: tokio::sync::Mutex<()>,
@@ -307,7 +308,7 @@ impl Relay {
         let master = master_key(&cfg.key_file, made_with_key)?;
         let mut relay = Self::open_with(cfg, store, &master).await?;
         if !cfg.public_url.is_empty() {
-            match provider::from_env()? {
+            match crate::accounts::db::provider::from_env()? {
                 Some(oauth) => relay = relay.with_providers(oauth),
                 None => warn!(
                     "[accounts] public_url is set, but no VOIPC_OAUTH_<PROVIDER>_ID and _SECRET are"
@@ -369,7 +370,7 @@ impl Relay {
             archive_wishes: std::sync::RwLock::default(),
             archive_held: tokio::sync::Mutex::default(),
             archive_kick: tokio::sync::Notify::new(),
-            archive_searches: Semaphore::new(archive::SEARCHES),
+            archive_searches: Semaphore::new(crate::accounts::db::archive::SEARCHES),
             // As many at once as the database takes, so a storm keeps it busy
             pending: Arc::new(Semaphore::new(
                 PENDING_SIGN_INS.max(cfg.db_connections as usize),
@@ -380,7 +381,7 @@ impl Relay {
             ban_key,
             placeholder_key,
             resets: DashMap::new(),
-            providers: provider::Flows::default(),
+            providers: crate::accounts::db::provider::Flows::default(),
             pairs: DashMap::new(),
             pair_asks: DashMap::new(),
             claiming: tokio::sync::Mutex::new(()),
@@ -390,7 +391,7 @@ impl Relay {
             devkey_signins: DashMap::new(),
         };
         placeholder::load(&relay).await?;
-        archive::load(&relay).await?;
+        crate::accounts::db::archive::load(&relay).await?;
         Ok(relay)
     }
 

@@ -975,7 +975,7 @@ async fn the_modlog_sweep_takes_only_what_is_past_retention() {
     let relay = state.accounts.clone().unwrap();
     for target_name in ["old", "young"] {
         relay
-            .modlog_put(&crate::accounts::modlog::Entry {
+            .modlog_put(&crate::accounts::db::modlog::Entry {
                 action: "ban",
                 actor_name: "ann",
                 target_name,
@@ -994,8 +994,8 @@ async fn the_modlog_sweep_takes_only_what_is_past_retention() {
         .await
         .unwrap();
     }
-    assert_eq!(crate::accounts::modlog::sweep(&relay).await.unwrap(), 1);
-    assert_eq!(crate::accounts::modlog::sweep(&relay).await.unwrap(), 0);
+    assert_eq!(crate::accounts::db::modlog::sweep(&relay).await.unwrap(), 1);
+    assert_eq!(crate::accounts::db::modlog::sweep(&relay).await.unwrap(), 0);
     assert_eq!(
         crate::accounts::raw(
             &relay,
@@ -1058,7 +1058,7 @@ async fn modlog_pages_fit_a_frame_and_lose_nothing() {
     let wide = "\u{1F600}".repeat(300);
     for _ in 0..500 {
         relay
-            .modlog_put(&crate::accounts::modlog::Entry {
+            .modlog_put(&crate::accounts::db::modlog::Entry {
                 action: "channel_kick",
                 actor_name: &wide,
                 target_name: &wide,
@@ -1251,7 +1251,7 @@ async fn a_gated_channel_stays_hidden_in_the_log() {
         ("ephemeral", ""),
     ] {
         relay
-            .modlog_put(&crate::accounts::modlog::Entry {
+            .modlog_put(&crate::accounts::db::modlog::Entry {
                 action: "channel_kick",
                 actor_name: "ann",
                 target_name: name,
@@ -1331,7 +1331,7 @@ async fn a_note_is_marked_advisory_names_its_sender_and_is_capped() {
     assert_eq!(r.detail.len(), 64, "clipped");
 
     // A real step is not advisory
-    let ban_row = crate::accounts::modlog::Entry {
+    let ban_row = crate::accounts::db::modlog::Entry {
         action: "ban",
         actor_name: "boss",
         target_name: "evidence",
@@ -1420,7 +1420,7 @@ async fn a_note_is_marked_advisory_names_its_sender_and_is_capped() {
         .unwrap(),
         1
     );
-    crate::accounts::modlog::sweep(&relay).await.unwrap();
+    crate::accounts::db::modlog::sweep(&relay).await.unwrap();
     assert_eq!(rows_written(&state).await, 121);
 
     // And it is one actor's cap: another's note still goes
@@ -3770,6 +3770,6 @@ async fn the_sweep_that_takes_a_mark_drops_the_copy_connects_are_told() {
         n
     };
     assert_eq!(marks_told().await, 1);
-    assert_eq!(crate::accounts::modlog::sweep(&relay).await.unwrap(), 1);
+    assert_eq!(crate::accounts::db::modlog::sweep(&relay).await.unwrap(), 1);
     assert_eq!(marks_told().await, 0, "not the copy from before the sweep");
 }

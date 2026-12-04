@@ -320,7 +320,7 @@ pub(super) async fn handle_kick_user(
             return Ok(());
         }
         let (target, target_name) = modlog::target_of(state, target_id, Some(channel_id)).await;
-        let row = modlog::Entry {
+        let row = crate::accounts::db::modlog::Entry {
             action: "channel_kick",
             target,
             target_name: &target_name,

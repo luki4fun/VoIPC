@@ -51,7 +51,7 @@ pub(super) async fn handle_send_invite(
             .get(&channel_id)
             .map(|c| (c.gate_key.clone(), c.info.name.clone()))
             .unwrap_or_default();
-        let row = modlog::Entry {
+        let row = crate::accounts::db::modlog::Entry {
             action: "summon",
             target,
             target_name: &target_name,

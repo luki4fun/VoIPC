@@ -324,7 +324,7 @@ pub(in super::super) async fn delete(
 ) -> Result<AccountReply> {
     let by = (author != 0).then_some(author);
     let rows = rows_under(relay, by, wish).await?;
-    let row = modlog::Entry {
+    let row = crate::accounts::db::modlog::Entry {
         action: "archive_delete",
         detail: &imported_posts(rows),
         ..Default::default()

@@ -7,8 +7,8 @@ use l4f_accounts::model::{AccountId, Role};
 use l4f_accounts::store::Store;
 use voipc_protocol::types::{ChannelCategory, ChannelGate, GroupStyle};
 
+use super::super::Relay;
 use super::import::{KIND_CATEGORY, KIND_CHANNEL};
-use super::Relay;
 use crate::channels::ChannelEntry;
 
 type Row = (String, Option<String>, i64, Option<i64>);

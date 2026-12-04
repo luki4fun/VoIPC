@@ -169,7 +169,7 @@ pub async fn sign_in<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(ANSWERED.into());
         }
         AccountStart::Provider { kind } => {
-            relay.provider_open(stream, kind, ip, binding).await?;
+            super::provider::provider_open(relay, stream, kind, ip, binding).await?;
             return Err(ANSWERED.into());
         }
         AccountStart::ProviderResume { ticket } => {

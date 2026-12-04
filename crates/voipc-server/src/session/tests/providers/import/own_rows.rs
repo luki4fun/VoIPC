@@ -117,7 +117,8 @@ async fn a_count_reads_none_after_delete_all_before_the_worker_runs() {
 /// and the next pass takes the rest.
 #[tokio::test]
 async fn a_worker_stopped_midway_finishes_next_time() {
-    use crate::accounts::archive::{worker::tidy, BATCH};
+    use crate::accounts::archive::worker::tidy;
+    use crate::accounts::db::archive::BATCH;
     let (state, _db, _) = relay(RegistrationMode::Open).await;
     let (_ann, _, _) = filing(&state).await;
     let n = 2 * BATCH + 100;
@@ -462,7 +463,7 @@ async fn a_delete_of_whoever_wrote_it_settles_on_a_threads_first_post() {
     let (_ann, _, run) = filing(&state).await;
     let first = 5000i64;
     // Past a batch, or a worker that matches them again never ends
-    let n = crate::accounts::archive::BATCH + 1;
+    let n = crate::accounts::db::archive::BATCH + 1;
     sql(
         &state,
         &format!(

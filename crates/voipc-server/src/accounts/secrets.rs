@@ -390,7 +390,7 @@ pub(super) async fn delete_account(
     relay.gk_account_gone(&user.id.0, gk_cause::DELETED).await;
     // `Host::delete_user` left them out for good: a frame coming now must know, and no
     // reader gets what they wrote from here on
-    if let Err(e) = archive::load(relay).await {
+    if let Err(e) = crate::accounts::db::archive::load(relay).await {
         warn!("reading the archive's wishes: {e:#}");
     }
     relay.archive_kick.notify_one();

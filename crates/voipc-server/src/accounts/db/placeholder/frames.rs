@@ -9,7 +9,7 @@ const MEMBER_ROLES: usize = 250;
 /// `AdminOp::ImportRoles`, past `import::frame`. Each role is a plain group and, when it
 /// could do anything, a twin. A delta moves badge, colour and order; the name stays, since
 /// gates name groups by it. It never touches what a twin holds, and says if that differs.
-pub(in super::super) async fn roles(
+pub(in super::super::super) async fn roles(
     relay: &Relay,
     ctx: &Ctx,
     actor: Actor<'_>,
@@ -38,8 +38,12 @@ pub(in super::super) async fn roles(
         }
     }
     let held: HashMap<[u8; 16], Role> = in_order.into_iter().map(|(r, _)| (r.id.0, r)).collect();
-    let deleted = relay.import_items(import::KIND_GROUP_DELETED).await?;
-    let twin_deleted = relay.import_items(import::KIND_TWIN_DELETED).await?;
+    let deleted = relay
+        .import_items(crate::accounts::db::import::KIND_GROUP_DELETED)
+        .await?;
+    let twin_deleted = relay
+        .import_items(crate::accounts::db::import::KIND_TWIN_DELETED)
+        .await?;
     let (mut made, mut updated) = (0u32, 0u32);
     let (mut skipped, mut power_changed) = (Vec::new(), Vec::new());
     for r in &rows {
@@ -94,7 +98,7 @@ pub(in super::super) async fn roles(
         match ledger.twin.get(&r.dc_id).and_then(|id| held.get(&id.0)) {
             Some(twin) => {
                 // Discord never says Share history: an admin added it, and it is no change
-                if super::super::without_share(&twin.scopes) != scopes {
+                if super::super::super::without_share(&twin.scopes) != scopes {
                     power_changed.push(twin.name.clone());
                 }
             }
@@ -178,7 +182,7 @@ async fn make_group(
 }
 
 /// `AdminOp::ImportMembers`, past `import::frame`.
-pub(in super::super) async fn members(
+pub(in super::super::super) async fn members(
     relay: &Relay,
     by: AccountId,
     run: i64,
@@ -194,7 +198,7 @@ pub(in super::super) async fn members(
         .roles()
         .await?
         .into_iter()
-        .filter(|r| super::super::no_power_over_anyone(&r.scopes))
+        .filter(|r| super::super::super::no_power_over_anyone(&r.scopes))
         .map(|r| r.id.0)
         .collect();
     ledger.plain.retain(|_, role| no_power.contains(&role.0));
@@ -371,7 +375,7 @@ async fn groups_of(
 /// lifted ban stays lifted, since a lift leaves the id on the excluded list; someone's own
 /// exclusion (they deleted their account) does not stop a ban, until one was lifted for them
 /// (`lifted`, W1-31).
-pub(in super::super) async fn bans(
+pub(in super::super::super) async fn bans(
     relay: &Relay,
     ctx: &Ctx,
     run: i64,
@@ -467,13 +471,13 @@ pub(in super::super) async fn bans(
 }
 
 /// Whether a frame's rows are of a size and shape this takes at all. Refused whole.
-pub(in super::super) fn members_ok(rows: &[ImportMember]) -> bool {
+pub(in super::super::super) fn members_ok(rows: &[ImportMember]) -> bool {
     rows.len() <= IMPORT_FRAME_ROWS
         && rows
             .iter()
             .all(|m| id_ok(m.dc_id) && m.roles.len() <= MEMBER_ROLES)
 }
 
-pub(in super::super) fn bans_ok(rows: &[ImportBan]) -> bool {
+pub(in super::super::super) fn bans_ok(rows: &[ImportBan]) -> bool {
     rows.len() <= IMPORT_FRAME_ROWS && rows.iter().all(|b| id_ok(b.dc_id))
 }

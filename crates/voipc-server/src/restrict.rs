@@ -611,12 +611,12 @@ async fn restrict(
         what.to_string()
     };
     let reason = ban_reason(ask.reason);
-    let row = modlog::Entry {
+    let row = crate::accounts::db::modlog::Entry {
         action: "restrict",
         target: row_target,
         target_name: row_name,
         reason: &reason,
-        detail: &modlog::ban_detail(&covers, u64::from(duration)),
+        detail: &crate::accounts::db::modlog::ban_detail(&covers, u64::from(duration)),
         ..Default::default()
     };
     if let Err(e) = modlog::put(state, session_id, row).await {
@@ -628,7 +628,7 @@ async fn restrict(
     let held = Held {
         voice: ask.voice,
         text: ask.text,
-        by: modlog::clip(&banned_by(state, session_id), 64),
+        by: crate::accounts::db::modlog::clip(&banned_by(state, session_id), 64),
         reason,
         expires_at: (duration > 0).then(|| now.saturating_add(i64::from(duration))),
     };
@@ -656,7 +656,7 @@ async fn lift(
         admin_error(tx, "no moderator has restricted them").await;
         return false;
     }
-    let row = modlog::Entry {
+    let row = crate::accounts::db::modlog::Entry {
         action: "unrestrict",
         target: row_target,
         target_name: row_name,

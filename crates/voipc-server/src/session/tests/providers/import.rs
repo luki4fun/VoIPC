@@ -711,7 +711,7 @@ async fn wish(state: &ServerState, author: i64, low: i64, high: i64, erase: bool
                  VALUES ({author}, 0, {low}, {high}, {erase}, 1)"
     );
     sql(state, &q).await;
-    crate::accounts::archive::load(relay_of(state))
+    crate::accounts::db::archive::load(relay_of(state))
         .await
         .unwrap();
 }

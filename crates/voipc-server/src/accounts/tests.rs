@@ -1471,7 +1471,7 @@ mod moderator_group {
                 .unwrap();
             let wide = "\u{1F600}x\0".repeat(400);
             let key = format!("c:{}", "k".repeat(78));
-            let entry = |action| modlog::Entry {
+            let entry = |action| crate::accounts::db::modlog::Entry {
                 action,
                 actor: Some([1; 16]),
                 actor_name: &wide,
@@ -1485,7 +1485,7 @@ mod moderator_group {
             relay.modlog_put(&entry("ban")).await.unwrap();
             relay.modlog_put(&entry("hide")).await.unwrap();
             relay
-                .modlog_put(&modlog::Entry {
+                .modlog_put(&crate::accounts::db::modlog::Entry {
                     action: "kick",
                     actor_name: "server shell",
                     target_name: "kim",
@@ -1519,7 +1519,7 @@ mod moderator_group {
                 "the note, not the ban, and only this actor's"
             );
             assert_eq!(relay.modlog_notes_since([2; 16], 0).await.unwrap(), 0);
-            assert_eq!(modlog::sweep(&relay).await.unwrap(), 0);
+            assert_eq!(crate::accounts::db::modlog::sweep(&relay).await.unwrap(), 0);
             // The bind of a cutoff in the past takes what is older, on both
             let old = util::now() - 181 * 86_400;
             db!(store, pool => {
@@ -1529,7 +1529,7 @@ mod moderator_group {
                     .await
                     .unwrap();
             });
-            assert_eq!(modlog::sweep(&relay).await.unwrap(), 1);
+            assert_eq!(crate::accounts::db::modlog::sweep(&relay).await.unwrap(), 1);
 
             // What the log calls someone an admin banned, across a restart
             let ban = crate::bans::Ban {
@@ -1678,7 +1678,7 @@ mod moderator_group {
                 });
             }
             let wide = "\u{1F600}x\0".repeat(400);
-            let row = modlog::Entry {
+            let row = crate::accounts::db::modlog::Entry {
                 action: "remove_posts",
                 actor: Some([1; 16]),
                 actor_name: &wide,
@@ -1703,7 +1703,7 @@ mod moderator_group {
                     .unwrap();
                 }
             });
-            let imported = modlog::Imported {
+            let imported = crate::accounts::db::modlog::Imported {
                 ids: &[77],
                 low: 10,
                 high: 50,
@@ -1725,13 +1725,13 @@ mod moderator_group {
             });
             assert_eq!(left, 3);
             // A guest's deletes nothing, and has no account to name
-            let guest = modlog::Entry {
+            let guest = crate::accounts::db::modlog::Entry {
                 action: "remove_posts",
                 actor_name: "boss",
                 target_name: "gus#0001",
                 ..Default::default()
             };
-            let imported = modlog::Imported {
+            let imported = crate::accounts::db::modlog::Imported {
                 ids: &[],
                 low: 0,
                 high: 0,
@@ -1764,15 +1764,15 @@ mod moderator_group {
             assert_eq!(marks[1].by.chars().count(), 64);
             let rows = relay.modlog_rows(0, 200).await.unwrap();
             assert_eq!(rows[1].8, "2 kept messages, last hour, 2 imported");
-            archive::load(&relay).await.unwrap();
+            crate::accounts::db::archive::load(&relay).await.unwrap();
             let wishes = relay.wishes();
-            use archive::{verdict, Verdict};
+            use crate::accounts::db::archive::{verdict, Verdict};
             assert_eq!(verdict(&wishes, Some(77), 6, 11), Verdict::Erased);
             assert_eq!(verdict(&wishes, Some(77), 5, 90), Verdict::Shown);
             assert_eq!(verdict(&wishes, Some(78), 5, 12), Verdict::Shown);
             // Others' rows are no removals
             relay
-                .modlog_put(&modlog::Entry {
+                .modlog_put(&crate::accounts::db::modlog::Entry {
                     action: "ban",
                     target_name: "kim",
                     ..Default::default()

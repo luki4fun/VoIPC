@@ -369,7 +369,7 @@ async fn a_hide_does_not_stop_a_row_arriving() {
     let rows = vec![a_row(100, 7, "hidden, not gone")];
     assert_eq!(acked(&mut ann, run, 601, None, 100, rows).await, (1, 0));
     assert!(row_at(&state, 601, 0, 100).await.is_some());
-    use crate::accounts::archive::{verdict, Verdict};
+    use crate::accounts::db::archive::{verdict, Verdict};
     let wishes = relay_of(&state).wishes();
     assert_eq!(verdict(&wishes, Some(7), 601, 100), Verdict::Hidden);
     assert_eq!(verdict(&wishes, Some(8), 601, 100), Verdict::Shown);
@@ -387,7 +387,7 @@ async fn leaving_out_stops_their_rows_and_holding_does_not() {
                  (3001, FALSE, TRUE, 1), (3002, FALSE, FALSE, 1)",
     )
     .await;
-    crate::accounts::archive::load(relay_of(&state))
+    crate::accounts::db::archive::load(relay_of(&state))
         .await
         .unwrap();
     let rows = vec![
@@ -414,7 +414,7 @@ async fn what_was_wished_holds_after_a_start() {
                      VALUES (7, 601, 100, 100, FALSE, 1)";
     sql(&state, q).await;
     let after = super::super::layouts::restart(&db, Vec::new()).await;
-    use crate::accounts::archive::{verdict, Verdict};
+    use crate::accounts::db::archive::{verdict, Verdict};
     let wishes = after.accounts.as_ref().unwrap().wishes();
     assert_eq!(verdict(&wishes, Some(3001), 1, 1), Verdict::Erased);
     assert_eq!(verdict(&wishes, Some(7), 601, 100), Verdict::Hidden);

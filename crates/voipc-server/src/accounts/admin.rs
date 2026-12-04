@@ -113,7 +113,7 @@ pub(super) async fn handle(
             match super::import::frame(state, relay, session_id, &scopes, $run).await {
                 Ok(Ok(guild)) => guild,
                 Ok(Err(r)) => return Ok(r),
-                Err(e) => return Ok(super::import::frame_failed(e)),
+                Err(e) => return Ok(super::db::import::frame_failed(e)),
             }
         };
     }
@@ -333,7 +333,7 @@ pub(super) async fn handle(
             let Some(whose) = relay.store().user_by_id(AccountId(id)).await? else {
                 return Ok(refused("Admin", "No such account."));
             };
-            let row = super::modlog::Entry {
+            let row = super::db::modlog::Entry {
                 action: "profile_reset",
                 target: Some(id),
                 target_name: &whose.username,
@@ -760,47 +760,47 @@ pub(super) async fn handle(
             frame!(run);
             Ok(super::import::end(state, relay, session_id, run, &report)
                 .await
-                .unwrap_or_else(super::import::frame_failed))
+                .unwrap_or_else(super::db::import::frame_failed))
         }
         AdminOp::ImportReport { run } => {
             if !super::is_star(&scopes) {
                 return Ok(refused("Admin", NOT_STAR));
             }
-            super::import::report(relay, run).await
+            super::db::import::report(relay, run).await
         }
         AdminOp::ImportRoles { run, roles } => {
             let guild = frame!(run);
             if roles.len() > voipc_protocol::types::IMPORT_FRAME_ROWS {
-                return Ok(super::import::no_frame("Too many roles in one frame."));
+                return Ok(super::db::import::no_frame("Too many roles in one frame."));
             }
             Ok(
                 super::placeholder::frames::roles(relay, ctx, actor, run, guild, roles)
                     .await
                     .map(AccountReply::Admin)
-                    .unwrap_or_else(super::import::frame_failed),
+                    .unwrap_or_else(super::db::import::frame_failed),
             )
         }
         AdminOp::ImportMembers { run, members } => {
             let guild = frame!(run);
             if !super::placeholder::frames::members_ok(&members) {
-                return Ok(super::import::no_frame("That frame cannot be right."));
+                return Ok(super::db::import::no_frame("That frame cannot be right."));
             }
             Ok(
                 super::placeholder::frames::members(relay, user.id, run, guild, &members)
                     .await
                     .map(AccountReply::Admin)
-                    .unwrap_or_else(super::import::frame_failed),
+                    .unwrap_or_else(super::db::import::frame_failed),
             )
         }
         AdminOp::ImportBans { run, bans } => {
             frame!(run);
             if !super::placeholder::frames::bans_ok(&bans) {
-                return Ok(super::import::no_frame("That frame cannot be right."));
+                return Ok(super::db::import::no_frame("That frame cannot be right."));
             }
             Ok(super::placeholder::frames::bans(relay, ctx, run, &bans)
                 .await
                 .map(AccountReply::Admin)
-                .unwrap_or_else(super::import::frame_failed))
+                .unwrap_or_else(super::db::import::frame_failed))
         }
         AdminOp::PowerWaiting { offset } => {
             if !super::is_star(&scopes) {
@@ -822,7 +822,7 @@ pub(super) async fn handle(
                 }
                 step_up!();
             }
-            let row = super::modlog::Entry {
+            let row = super::db::modlog::Entry {
                 action: if grant { "power_grant" } else { "power_drop" },
                 target: Some(id),
                 target_name: &name,
@@ -851,37 +851,41 @@ pub(super) async fn handle(
         AdminOp::ImportCategories { run, rows } => {
             frame!(run);
             if rows.len() > IMPORT_FRAME_ROWS {
-                return Ok(super::import::no_frame("Too many categories in one frame."));
+                return Ok(super::db::import::no_frame(
+                    "Too many categories in one frame.",
+                ));
             }
             Ok(crate::layout::import_categories(state, relay, run, &rows)
                 .await
                 .map(|refused| AccountReply::Admin(AdminReply::ImportChannelsDone { refused }))
-                .unwrap_or_else(super::import::frame_failed))
+                .unwrap_or_else(super::db::import::frame_failed))
         }
         AdminOp::ImportChannels { run, rows } => {
             frame!(run);
             if rows.len() > IMPORT_CHANNEL_ROWS {
-                return Ok(super::import::no_frame("Too many channels in one frame."));
+                return Ok(super::db::import::no_frame(
+                    "Too many channels in one frame.",
+                ));
             }
             Ok(crate::layout::import_channels(state, relay, run, &rows)
                 .await
                 .map(|refused| AccountReply::Admin(AdminReply::ImportChannelsDone { refused }))
-                .unwrap_or_else(super::import::frame_failed))
+                .unwrap_or_else(super::db::import::frame_failed))
         }
         AdminOp::ImportEmote { run, dc_id, name } => {
             frame!(run);
             if !super::placeholder::id_ok(dc_id) || !valid_emote_name(&name) {
-                return Ok(super::import::no_frame("That frame cannot be right."));
+                return Ok(super::db::import::no_frame("That frame cannot be right."));
             }
-            Ok(super::import::emote(relay, run, dc_id, &name)
+            Ok(super::db::import::emote(relay, run, dc_id, &name)
                 .await
-                .unwrap_or_else(super::import::frame_failed))
+                .unwrap_or_else(super::db::import::frame_failed))
         }
         AdminOp::ImportThreads { run, rows } => {
             frame!(run);
             Ok(super::archive::filing::threads(state, relay, run, &rows)
                 .await
-                .unwrap_or_else(super::import::frame_failed))
+                .unwrap_or_else(super::db::import::frame_failed))
         }
         AdminOp::ImportMessages {
             run,
@@ -894,14 +898,14 @@ pub(super) async fn handle(
             Ok(
                 super::archive::filing::messages(state, relay, run, channel, thread, high, &rows)
                     .await
-                    .unwrap_or_else(super::import::frame_failed),
+                    .unwrap_or_else(super::db::import::frame_failed),
             )
         }
         AdminOp::ImportCursors { after } => {
             if !super::is_star(&scopes) {
                 return Ok(refused("Admin", NOT_STAR));
             }
-            super::import::cursors(relay, after).await
+            super::db::import::cursors(relay, after).await
         }
         AdminOp::MoveAccounts {
             search,
@@ -932,7 +936,7 @@ pub(super) async fn handle(
             let after = if after.is_empty() {
                 Some(0)
             } else {
-                super::archive::id_of(&after)
+                super::db::archive::id_of(&after)
             };
             let Some(after) = after else {
                 return Ok(refused("Admin", NOT_A_DISCORD_ID));
@@ -945,7 +949,7 @@ pub(super) async fn handle(
             if !super::is_star(&scopes) {
                 return Ok(refused("Admin", NOT_STAR));
             }
-            let Some(dc_id) = super::archive::id_of(&dc_id) else {
+            let Some(dc_id) = super::db::archive::id_of(&dc_id) else {
                 return Ok(refused("Admin", NOT_A_DISCORD_ID));
             };
             if let Some(reason) =
@@ -956,15 +960,14 @@ pub(super) async fn handle(
             // It removes for good, as `RemovePosts` does
             step_up!();
             Ok(answered(
-                super::placeholder::left_out::exclude(state, relay, session_id, dc_id, on, erase)
-                    .await,
+                super::left_out::exclude(state, relay, session_id, dc_id, on, erase).await,
             ))
         }
         AdminOp::ImportUndoPreview { run } => {
             if !super::is_star(&scopes) {
                 return Ok(refused("Admin", NOT_STAR));
             }
-            Ok(answered(super::import::undo_preview(relay, run).await))
+            Ok(answered(super::db::import::undo_preview(relay, run).await))
         }
         AdminOp::ImportUndo { run } => {
             if !super::is_star(&scopes) {

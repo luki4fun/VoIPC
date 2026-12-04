@@ -197,7 +197,7 @@ pub(super) async fn handle_admin_kick(
     let (row_target, row_name) = modlog::target_of(state, target_sid, None).await;
 
     let Some((duration_secs, with_account)) = ban else {
-        let row = modlog::Entry {
+        let row = crate::accounts::db::modlog::Entry {
             action: "kick",
             target: row_target,
             target_name: &row_name,
@@ -242,12 +242,12 @@ pub(super) async fn handle_admin_kick(
     } else {
         "address"
     };
-    let row = modlog::Entry {
+    let row = crate::accounts::db::modlog::Entry {
         action: "ban",
         target: row_target,
         target_name: &row_name,
         reason: &reason,
-        detail: &modlog::ban_detail(covers, u64::from(duration_secs)),
+        detail: &crate::accounts::db::modlog::ban_detail(covers, u64::from(duration_secs)),
         ..Default::default()
     };
     if let Err(e) = modlog::put(state, admin_user_id, row).await {
@@ -338,12 +338,12 @@ pub(super) async fn handle_admin_ban_account(
     }
     let duration = (duration_secs > 0).then(|| Duration::from_secs(u64::from(duration_secs)));
     let reason = ban_reason(reason);
-    let row = modlog::Entry {
+    let row = crate::accounts::db::modlog::Entry {
         action: "ban",
         target: Some(user.id.0),
         target_name: &user.username,
         reason: &reason,
-        detail: &modlog::ban_detail("account", u64::from(duration_secs)),
+        detail: &crate::accounts::db::modlog::ban_detail("account", u64::from(duration_secs)),
         ..Default::default()
     };
     if let Err(e) = modlog::put(state, session_id, row).await {
@@ -386,7 +386,7 @@ pub(super) async fn handle_admin_unban(
         (e.value().log_name().to_string(), covers)
     });
     if let Some((name, covers)) = ban {
-        let row = modlog::Entry {
+        let row = crate::accounts::db::modlog::Entry {
             action: "unban",
             target_name: &name,
             detail: covers,

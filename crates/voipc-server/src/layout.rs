@@ -20,7 +20,7 @@ use voipc_protocol::types::{
     ImportChannel, ImportGate, SessionId,
 };
 
-use crate::accounts::import::{KIND_CATEGORY, KIND_CHANNEL};
+use crate::accounts::db::import::{KIND_CATEGORY, KIND_CHANNEL};
 use crate::accounts::layout::KeptRows;
 use crate::accounts::placeholder::id_ok;
 use crate::accounts::{Powers, Relay};
@@ -966,7 +966,7 @@ pub async fn channel_delete(
     let relay = state.accounts.clone().ok_or(GONE)?;
     channel_delete_refusal(state, session_id, channel_id).await?;
     let (info, gate, _, conv) = reachable(state, session_id, channel_id).await?;
-    let row = crate::accounts::modlog::Entry {
+    let row = crate::accounts::db::modlog::Entry {
         action: "channel_delete",
         channel_key: &conv,
         channel_name: &info.name,

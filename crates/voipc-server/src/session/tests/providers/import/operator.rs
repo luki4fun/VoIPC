@@ -78,7 +78,7 @@ async fn what_cannot_be_kept_deletes_nothing() {
     let q = "SELECT CAST(COUNT(*) AS BIGINT) FROM voipc_archive_wishes";
     assert_eq!(count(&state, q).await, 0);
     let wishes = relay_of(&state).wishes();
-    use crate::accounts::archive::{verdict, Verdict};
+    use crate::accounts::db::archive::{verdict, Verdict};
     assert_eq!(verdict(&wishes, Some(7), 601, 100), Verdict::Shown);
 }
 
@@ -144,11 +144,11 @@ async fn an_excluded_id_of_0_erases_nobody() {
         "INSERT INTO voipc_import_excluded (dc_id, own, erase, at) VALUES (0, TRUE, TRUE, 1)",
     )
     .await;
-    crate::accounts::archive::load(relay_of(&state))
+    crate::accounts::db::archive::load(relay_of(&state))
         .await
         .unwrap();
     let wishes = relay_of(&state).wishes();
-    use crate::accounts::archive::{verdict, Verdict};
+    use crate::accounts::db::archive::{verdict, Verdict};
     assert_eq!(verdict(&wishes, Some(7), 601, 100), Verdict::Shown);
     assert_eq!(verdict(&wishes, None, 601, 100), Verdict::Shown);
 }

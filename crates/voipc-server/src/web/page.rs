@@ -91,9 +91,11 @@ pub(super) async fn handle_request(
     let path = req.uri().path();
     let mut resp = if crate::files::is_file_path(path) {
         files(req, state, peer_ip).await
-    } else if req.method() == Method::POST && path == provider::CONFIRM_PATH {
+    } else if req.method() == Method::POST && path == crate::accounts::db::provider::CONFIRM_PATH {
         provider_confirm(req, state, peer_ip).await
-    } else if req.method() == Method::GET && path.starts_with(provider::CALLBACK_PREFIX) {
+    } else if req.method() == Method::GET
+        && path.starts_with(crate::accounts::db::provider::CALLBACK_PREFIX)
+    {
         provider::page::callback(state, path, req.uri().query().unwrap_or_default())
     } else if req.method() == Method::GET || head_only {
         route(req.uri().path(), wt)

@@ -1,4 +1,4 @@
-// The kept path at a big community's shape, through the relay's own `accounts/log.rs`, on a
+// The kept path at a big community's shape, through the relay's own `accounts/db/log.rs`, on a
 // scratch database: rows, bytes a row, disk, and the lines `kept_seats`'s default rests on.
 //
 //   kept_load <database url> [--seats 2000] [--channels 300] [--pairs 1500] [--chains 20]
@@ -49,7 +49,7 @@ macro_rules! db {
 
 // The real file. This run uses part of it.
 #[allow(dead_code)]
-#[path = "../src/accounts/log.rs"]
+#[path = "../src/accounts/db/log.rs"]
 mod log;
 
 /// What `log` reads of the real `accounts::Relay`, whose `open` needs the whole server.

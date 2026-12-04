@@ -1,7 +1,8 @@
 use super::dashboard::{move_accounts, move_status, waiting_page};
 use super::frames::{bans, members, roles};
-use super::left_out::{exclude, exclude_refusal, excluded_page};
+use super::left_out::{exclude_refusal, excluded_page};
 use super::*;
+use crate::accounts::left_out::exclude;
 
 const ID: u64 = 175_928_847_299_117_063;
 
@@ -498,7 +499,7 @@ async fn the_moves_statements_run_on_both_backends() {
 
         // The end of a run, and an undo's mark
         assert!(r.run_finish(s.run, "{}").await.unwrap());
-        let kept = crate::accounts::import::report(r, s.run).await.unwrap();
+        let kept = crate::accounts::db::import::report(r, s.run).await.unwrap();
         assert!(
             matches!(kept, AccountReply::Admin(AdminReply::ImportReport { ref report, .. }) if report == "{}"),
             "{kept:?}"
@@ -522,7 +523,8 @@ async fn the_moves_statements_run_on_both_backends() {
 /// database a relay can run on.
 #[tokio::test]
 async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
-    use crate::accounts::archive::{self, reading::Viewer, search::Budget, search::SearchAt, Wish};
+    use crate::accounts::archive::{self, reading::Viewer, search::Budget, search::SearchAt};
+    use crate::accounts::db::archive::Wish;
     use crate::accounts::import;
     use crate::settings::ServerSettings;
     use crate::state::ServerState;
@@ -613,7 +615,9 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
         .await
         .unwrap();
         assert!(left.is_empty(), "{left:?}");
-        import::emote(r, run, 701, "wave").await.unwrap();
+        crate::accounts::db::import::emote(r, run, 701, "wave")
+            .await
+            .unwrap();
 
         let row = |id: u64, author: u64, body: &str, pinned| ImportMessage {
             id,
@@ -667,7 +671,9 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
             .unwrap();
 
         // Reading, in each of its shapes
-        let ids_of = |rows: &[archive::ReadRow]| rows.iter().map(|r| r.1).collect::<Vec<_>>();
+        let ids_of = |rows: &[crate::accounts::db::archive::ReadRow]| {
+            rows.iter().map(|r| r.1).collect::<Vec<_>>()
+        };
         let t = top as i64;
         let page = archive::reading::read_page(r, ca, 0, i64::MAX, false)
             .await
@@ -772,7 +778,7 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
             1,
             "an erase stays"
         );
-        archive::load(r).await.unwrap();
+        crate::accounts::db::archive::load(r).await.unwrap();
         assert_eq!(archive::worker::tidy(&state, r).await.unwrap(), 1);
         assert_eq!(
             archive::wishes::rows_under(r, Some(1001), &hide)
@@ -789,7 +795,7 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
             erase: true,
         };
         archive::wishes::wish_put(r, &[0], &one).await.unwrap();
-        archive::load(r).await.unwrap();
+        crate::accounts::db::archive::load(r).await.unwrap();
         assert_eq!(archive::worker::tidy(&state, r).await.unwrap(), 1);
         let flow_left = archive::reading::read_page(r, ca, 0, i64::MAX, false)
             .await
@@ -949,7 +955,9 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
 
         // The preview, and a whole undo, a call at a time
         assert!(r.run_finish(run, "{}").await.unwrap());
-        let got = import::undo_preview(r, run).await.unwrap();
+        let got = crate::accounts::db::import::undo_preview(r, run)
+            .await
+            .unwrap();
         let AccountReply::Admin(AdminReply::ImportUndoPreview { counts, .. }) = got else {
             panic!("{got:?}")
         };
@@ -1055,7 +1063,9 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
         assert_eq!(ids_of(&page), [t + 11, t + 10]);
 
         // The ledger follows an emote's new name, or its removal
-        import::emote(r, run2, 702, "hey").await.unwrap();
+        crate::accounts::db::import::emote(r, run2, 702, "hey")
+            .await
+            .unwrap();
         r.emote_item_moved("hey", "hello").await.unwrap();
         let got = r.import_items(3).await.unwrap();
         assert_eq!(got[&702], "hello");
@@ -1068,7 +1078,7 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
 /// What the review of the move changed, on every database a relay can run on.
 #[tokio::test]
 async fn the_review_fixes_statements_run_on_both_backends() {
-    use crate::accounts::{archive, import};
+    use crate::accounts::archive;
     use crate::settings::ServerSettings;
     use crate::state::ServerState;
     use std::sync::Arc;
@@ -1114,8 +1124,8 @@ async fn the_review_fixes_statements_run_on_both_backends() {
         }
         assert_eq!(r.group_ledger_row("no such").await.unwrap(), None);
         for (kind, id) in [
-            (import::KIND_GROUP_DELETED, 12),
-            (import::KIND_TWIN_DELETED, 11),
+            (crate::accounts::db::import::KIND_GROUP_DELETED, 12),
+            (crate::accounts::db::import::KIND_TWIN_DELETED, 11),
         ] {
             assert_eq!(r.import_items(kind).await.unwrap()[&id], "");
         }
@@ -1277,7 +1287,7 @@ async fn the_review_fixes_statements_run_on_both_backends() {
             "its own"
         );
 
-        let everything = archive::Wish {
+        let everything = crate::accounts::db::archive::Wish {
             channel: 0,
             low: 0,
             high: i64::MAX,
@@ -1286,14 +1296,14 @@ async fn the_review_fixes_statements_run_on_both_backends() {
         archive::wishes::wish_put(r, &[55], &everything)
             .await
             .unwrap();
-        let one = archive::Wish {
+        let one = crate::accounts::db::archive::Wish {
             channel: c,
             low: c + 2,
             high: c + 2,
             erase: true,
         };
         archive::wishes::wish_put(r, &[0], &one).await.unwrap();
-        let hide = archive::Wish {
+        let hide = crate::accounts::db::archive::Wish {
             channel: c,
             low: 1,
             high: 2,
@@ -1308,7 +1318,7 @@ async fn the_review_fixes_statements_run_on_both_backends() {
             archive::wishes::hides_drop(r, &[77], &hide).await.unwrap(),
             0
         );
-        archive::load(r).await.unwrap();
+        crate::accounts::db::archive::load(r).await.unwrap();
         let plain = ImportMessage {
             id: TOP + 4,
             ..row.clone()
@@ -1323,7 +1333,7 @@ async fn the_review_fixes_statements_run_on_both_backends() {
         archive::filing::archive_put(r, run, c, 0, &[by_88], (c, c + 4))
             .await
             .unwrap();
-        archive::load(r).await.unwrap();
+        crate::accounts::db::archive::load(r).await.unwrap();
         assert_eq!(
             archive::worker::tidy(&state, r).await.unwrap(),
             1,
@@ -1444,7 +1454,7 @@ async fn the_review_fixes_statements_run_on_both_backends() {
 /// `archive.rs`'s, and `import.rs`'s ledger and cursors.
 #[tokio::test]
 async fn the_archives_statements_run_on_both_backends() {
-    use crate::accounts::{archive, import};
+    use crate::accounts::archive;
     use crate::settings::ServerSettings;
     use crate::state::ServerState;
     use std::sync::Arc;
@@ -1531,7 +1541,10 @@ async fn the_archives_statements_run_on_both_backends() {
         assert!(left.is_empty(), "{left:?}");
         assert_eq!(state.layout.read().await.categories.len(), 2);
         assert_eq!(
-            r.import_items(import::KIND_CATEGORY).await.unwrap().len(),
+            r.import_items(crate::accounts::db::import::KIND_CATEGORY)
+                .await
+                .unwrap()
+                .len(),
             2
         );
 
@@ -1567,7 +1580,10 @@ async fn the_archives_statements_run_on_both_backends() {
             .await
             .unwrap();
         assert!(left.is_empty(), "{left:?}");
-        let items = r.import_items(import::KIND_CHANNEL).await.unwrap();
+        let items = r
+            .import_items(crate::accounts::db::import::KIND_CHANNEL)
+            .await
+            .unwrap();
         assert_eq!(items[&(TOP as i64)], format!("c:dc-{TOP}"));
         let rows_read = r.layout_rows().await.unwrap();
         assert_eq!(rows_read.rows.len(), 3);
@@ -1606,7 +1622,10 @@ async fn the_archives_statements_run_on_both_backends() {
         r.category_delete(2, std::slice::from_ref(&one))
             .await
             .unwrap();
-        let held = r.import_items(import::KIND_CATEGORY).await.unwrap();
+        let held = r
+            .import_items(crate::accounts::db::import::KIND_CATEGORY)
+            .await
+            .unwrap();
         assert_eq!((held[&501].as_str(), held[&502].as_str()), ("1", ""));
         let back = r.layout_rows().await.unwrap();
         assert_eq!(back.categories, [one]);
@@ -1766,7 +1785,7 @@ async fn the_archives_statements_run_on_both_backends() {
                 .unwrap();
             }
         });
-        archive::load(r).await.unwrap();
+        crate::accounts::db::archive::load(r).await.unwrap();
         let by = |id: u64, author: u64| ImportMessage {
             id,
             author: Some(author),
@@ -1789,7 +1808,9 @@ async fn the_archives_statements_run_on_both_backends() {
         assert_eq!(got, (2, 2), "the one held stays");
 
         // An emote, and how far everything is
-        let emote = import::emote(r, run, 701, "wave").await.unwrap();
+        let emote = crate::accounts::db::import::emote(r, run, 701, "wave")
+            .await
+            .unwrap();
         assert!(matches!(
             emote,
             AccountReply::Admin(AdminReply::ImportAcked {
@@ -1797,7 +1818,9 @@ async fn the_archives_statements_run_on_both_backends() {
                 skipped: 0
             })
         ));
-        let emote = import::emote(r, run, 701, "wave").await.unwrap();
+        let emote = crate::accounts::db::import::emote(r, run, 701, "wave")
+            .await
+            .unwrap();
         assert!(matches!(
             emote,
             AccountReply::Admin(AdminReply::ImportAcked {
@@ -1806,7 +1829,7 @@ async fn the_archives_statements_run_on_both_backends() {
             })
         ));
         let AccountReply::Admin(AdminReply::ImportCursors { rows, more }) =
-            import::cursors(r, 0).await.unwrap()
+            crate::accounts::db::import::cursors(r, 0).await.unwrap()
         else {
             panic!()
         };

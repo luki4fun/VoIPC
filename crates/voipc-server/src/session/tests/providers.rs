@@ -1,5 +1,6 @@
 use super::*;
-use crate::accounts::provider::{self, NOT_YET};
+use crate::accounts::db::provider::NOT_YET;
+use crate::accounts::provider;
 use l4f_accounts::oauth::{Kind, Provider};
 use l4f_accounts::service::OAuth;
 use std::sync::Mutex;

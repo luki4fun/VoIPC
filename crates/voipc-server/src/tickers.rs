@@ -144,7 +144,7 @@ pub(crate) fn accounts_sweep(relay: &Arc<accounts::Relay>) {
                 Ok(_) => {}
                 Err(e) => warn!("stored-message sweep: {e}"),
             }
-            match accounts::modlog::sweep(&sweeper).await {
+            match accounts::db::modlog::sweep(&sweeper).await {
                 Ok(n) if n > 0 => info!(dropped = n, "moderation log rows past their time"),
                 Ok(_) => {}
                 Err(e) => warn!("moderation log sweep: {e}"),

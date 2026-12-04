@@ -64,19 +64,17 @@ macro_rules! db {
 
 mod admin;
 pub mod archive;
-pub mod at_connect;
-mod db;
-pub use db::{links, scopes};
+pub(crate) mod db;
+use db::refused;
+pub use db::{at_connect, layout, links, log, placeholder, scopes};
 use db::{bootstrap, relay};
 #[cfg(test)]
 mod gk_tables_tests;
 pub mod import;
 #[cfg(test)]
 mod kept_sync_tests;
-pub mod layout;
-pub mod log;
+mod left_out;
 pub mod modlog;
-pub mod placeholder;
 pub mod profile;
 pub mod provider;
 pub use scopes::*;
@@ -134,13 +132,6 @@ pub(crate) fn asked(ask: Option<u32>, reply: AccountReply) -> AccountReply {
 }
 
 const GROUP_KEY_OFF: &str = "This relay does not use the group key.";
-
-fn refused(request: &str, reason: &str) -> AccountReply {
-    AccountReply::Error {
-        request: request.into(),
-        reason: reason.into(),
-    }
-}
 
 /// A database error reading the log: answered, since the client waits for
 /// this reply before it reads its next conversation, and in the words that

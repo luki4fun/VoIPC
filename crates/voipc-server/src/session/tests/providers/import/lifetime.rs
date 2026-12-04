@@ -102,7 +102,7 @@ async fn expiry_does_not_erase_what_a_person_never_asked_about() {
     let relay = relay_of(&state);
     assert_eq!(crate::accounts::placeholder::sweep(relay).await.unwrap(), 1);
     assert_eq!(excluded_rows(&state).await, 0);
-    crate::accounts::archive::load(relay).await.unwrap();
+    crate::accounts::db::archive::load(relay).await.unwrap();
     assert_eq!(tidied(&state).await, 0);
     assert_eq!(rows_here(&state).await, 1);
 }

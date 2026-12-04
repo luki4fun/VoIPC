@@ -112,7 +112,11 @@ pub(super) async fn on_pair_nonce(cx: &AccountCx<'_>, pair: u64, nonce: Vec<u8>)
     let AccountCx { relay, user, .. } = *cx;
     if nonce.len() == voipc_crypto::pair::NONCE_LEN {
         relay
-            .pair_event(user.id, pair, provider::pairing::PairEvent::Nonce(nonce))
+            .pair_event(
+                user.id,
+                pair,
+                crate::accounts::db::provider::pairing::PairEvent::Nonce(nonce),
+            )
             .await;
     }
     Ok(())
@@ -127,7 +131,7 @@ pub(super) async fn on_pair_approve(cx: &AccountCx<'_>, pair: u64, wrapped: Vec<
             .pair_event(
                 user.id,
                 pair,
-                provider::pairing::PairEvent::Wrapped(wrapped),
+                crate::accounts::db::provider::pairing::PairEvent::Wrapped(wrapped),
             )
             .await;
     }
@@ -138,7 +142,11 @@ pub(super) async fn on_pair_approve(cx: &AccountCx<'_>, pair: u64, wrapped: Vec<
 pub(super) async fn on_pair_decline(cx: &AccountCx<'_>, pair: u64) -> Result<()> {
     let AccountCx { relay, user, .. } = *cx;
     relay
-        .pair_event(user.id, pair, provider::pairing::PairEvent::Declined)
+        .pair_event(
+            user.id,
+            pair,
+            crate::accounts::db::provider::pairing::PairEvent::Declined,
+        )
         .await;
     Ok(())
 }

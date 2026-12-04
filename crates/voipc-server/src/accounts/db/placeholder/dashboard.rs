@@ -95,7 +95,7 @@ async fn account_rows(
 /// `AdminOp::MoveAccounts`: a Discord id goes only to `star`, and so does who was banned there,
 /// by the mark and never by the name. `AdminUser` and its op stay as they are, which would need
 /// a row for every older protocol.
-pub(in super::super) async fn move_accounts(
+pub(in super::super::super) async fn move_accounts(
     relay: &Relay,
     star: bool,
     search: String,
@@ -161,7 +161,7 @@ pub(in super::super) async fn move_accounts(
 
 /// `AdminOp::Users` past `*`: the list less those banned on Discord. What is typed looks at the
 /// name only, as `move_accounts` does: this app asks that op, and only an older one asks this.
-pub(in super::super) async fn users_page(
+pub(in super::super::super) async fn users_page(
     relay: &Relay,
     search: String,
     offset: u32,
@@ -188,7 +188,7 @@ pub(in super::super) async fn users_page(
 
 /// `AdminOp::GroupMembers` past `*`: a banned row holds `user` and keeps its plain groups.
 /// l4f has said the group exists and that this may be read.
-pub(in super::super) async fn members_not_banned(
+pub(in super::super::super) async fn members_not_banned(
     relay: &Relay,
     group: &str,
     offset: u32,
@@ -239,7 +239,7 @@ pub(in super::super) async fn members_not_banned(
 }
 
 /// `AdminOp::MoveStatus`: what the dashboard shows, the newest runs first.
-pub(in super::super) async fn move_status(relay: &Relay) -> Result<AccountReply> {
+pub(in super::super::super) async fn move_status(relay: &Relay) -> Result<AccountReply> {
     let ((claimed, waiting, banned), power_waiting, excluded, runs): (
         (i64, i64, i64),
         i64,
@@ -320,7 +320,10 @@ pub(in super::super) async fn move_status(relay: &Relay) -> Result<AccountReply>
 }
 
 /// `AdminOp::PowerWaiting`: who has opened their account first, then by name.
-pub(in super::super) async fn waiting_page(relay: &Relay, offset: u32) -> Result<AccountReply> {
+pub(in super::super::super) async fn waiting_page(
+    relay: &Relay,
+    offset: u32,
+) -> Result<AccountReply> {
     let (rows, total): (Vec<WaitRow>, i64) = db!(relay.store(), pool => {
         (
             sqlx::query_as(
