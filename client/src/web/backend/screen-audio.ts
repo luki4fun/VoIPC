@@ -1,5 +1,5 @@
 // Our own screen share's sound: the shared tab's or screen's audio captured, encoded to Opus and
-// sent beside the video. Hearing someone's share is the playback in audio.ts.
+// sent beside the video. Hearing someone's share is the playback in mixer.ts.
 
 import { wasm } from "./wasm";
 import type { ScreenAudioApi } from "./types";

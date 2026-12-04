@@ -94,7 +94,7 @@ export class ShareWatch {
         this.s.sendControl({ EdgeFailed: { sharer_user_id: sharerUserId, placement } }),
       video: (bytes) => this.onEdgeVideo(bytes),
       datagram: (bytes) => {
-        if (this.s.carriesVoice()) audio.onScreenAudioPacket(bytes);
+        if (this.s.carriesVoice()) audio.mixer.onScreenAudioPacket(bytes);
       },
       tunnel: () => this.s.transport?.tcp ?? false,
       state: (e) => this.s.emit("edge-view", e),

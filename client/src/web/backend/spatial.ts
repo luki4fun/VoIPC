@@ -220,7 +220,7 @@ export class Spatial implements SpatialApi {
    * empty list clears the worklet's map, so this is also how placements are
    * dropped — the settings panel's test keeps its own gains through that.
    */
-  pushSpatialGains(mixer: AudioWorkletNode | null = this.a.mixer): void {
+  pushSpatialGains(mixer: AudioWorkletNode | null = this.a.mixerNode): void {
     if (!mixer) return;
     const entries: [number, number, number, number][] = [];
     const push = (key: number, g: Gains) => entries.push([key, g.l, g.r, g.lpA]);
@@ -272,7 +272,7 @@ export class Spatial implements SpatialApi {
   private spatialTestTick(): void {
     const test = this.spatialTest;
     const ac = this.a.audioContext;
-    if (!test || !this.a.mixer || !ac) return;
+    if (!test || !this.a.mixerNode || !ac) return;
     // Scheduled against the audio clock, not the timer: a throttled or late
     // timer posts the backlog at once instead of drifting, and a suspended
     // context (autoplay policy) does not pile frames up at all.
@@ -281,7 +281,7 @@ export class Spatial implements SpatialApi {
       const pcm = testVoiceFrame(test.sample);
       test.sample += pcm.length;
       test.posted++;
-      this.a.mixer.port.postMessage(
+      this.a.mixerNode.port.postMessage(
         { type: "frame", source: SPATIAL_TEST_KEY, sequence: test.sequence++, pcm },
         [pcm.buffer],
       );
@@ -294,15 +294,15 @@ export class Spatial implements SpatialApi {
     if (!test) return;
     clearInterval(test.timer);
     this.spatialTest = null;
-    if (this.a.mixer) {
+    if (this.a.mixerNode) {
       // One frame faded to silence: cutting mid-syllable would click
       const pcm = testVoiceFrame(test.sample);
       for (let i = 0; i < pcm.length; i++) pcm[i] *= 1 - i / pcm.length;
-      this.a.mixer.port.postMessage(
+      this.a.mixerNode.port.postMessage(
         { type: "frame", source: SPATIAL_TEST_KEY, sequence: test.sequence, pcm },
         [pcm.buffer],
       );
-      this.a.mixer.port.postMessage({ type: "eot", source: SPATIAL_TEST_KEY });
+      this.a.mixerNode.port.postMessage({ type: "eot", source: SPATIAL_TEST_KEY });
     }
     // No gain push: the worklet keeps the last gains for the buffered tail,
     // and the next push (any placement change) drops the key.

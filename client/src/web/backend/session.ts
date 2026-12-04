@@ -491,13 +491,13 @@ export class Session implements SessionContext, AccountHost {
     if (__SELFTEST__) traceVoice(bytes, false);
     switch (bytes[0]) {
       case 0x05:
-        if (this === voiceOwner) audio.onVoicePacket(bytes);
+        if (this === voiceOwner) audio.mixer.onVoicePacket(bytes);
         break;
       case 0x02:
-        if (this === voiceOwner) audio.onEotPacket(bytes);
+        if (this === voiceOwner) audio.mixer.onEotPacket(bytes);
         break;
       case 0x15:
-        if (this === voiceOwner) audio.onScreenAudioPacket(bytes);
+        if (this === voiceOwner) audio.mixer.onScreenAudioPacket(bytes);
         break;
       case 0x06:
         if (this === voiceOwner) audio.spatial.onPositionPacket(bytes);

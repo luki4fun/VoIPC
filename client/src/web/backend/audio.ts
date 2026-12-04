@@ -1,75 +1,38 @@
-// Web audio pipeline. Capture: microphone -> GainNode (input gain) -> capture
-// worklet (20 ms frames + level) -> VAD -> WebCodecs Opus encoder -> encrypted
-// voice datagrams. Playback: voice / screen-audio datagrams -> one WebCodecs
-// Opus decoder per source -> mixer worklet (jitter buffer + mix) -> master
-// gain -> speakers.
+// The browser's voice engine: the audio graph our voice goes into and comes out of. Capture:
+// microphone -> GainNode (input gain) -> capture worklet (20 ms frames + level) -> VAD or
+// push-to-talk -> WebCodecs Opus encoder -> encrypted voice datagrams. The graph: mixer worklet
+// (jitter buffer + mix) -> master gain -> speakers, on the chosen output. What goes into the
+// mixer worklet is mixer.ts's (the engine builds the worklet and hands it over).
 //
-// Port of the voice parts of client/src-tauri/src/network.rs
-// (spawn_capture_encode_task, voice_mixer_task, udp_receiver_task) and the
-// voice commands in client/src-tauri/src/commands.rs. Every event name and
+// Port of client/src-tauri/src/network/capture.rs (the microphone, transmit and mute) and the
+// device and settings commands in client/src-tauri/src/commands.rs. Every event name and
 // payload matches what the Rust backend emits.
 
 import { emit } from "./events";
 import { wasm } from "./wasm";
-import { SCREEN_AUDIO_FLAG, type AudioApi, type CallStats, type SessionContext } from "./types";
-import { uplinkPercent } from "./uplink";
-import { callStatsOf, playbackUnderruns, type VoiceCounts } from "./call-stats";
+import { type AudioApi, type SessionContext } from "./types";
 import { ContextWatch, inputComesBack, outputChange } from "./audio-lifecycle";
 import { MAX_LEVEL, MAX_MUFFLE, muffleLpA, type ProximityMode } from "../../lib/spatial";
 // One copy of the effect chain, shared with the mixer worklet. Importing it
 // here runs its module body on the main thread, which is what the three
 // `globalThis ??=` lines at the top of that file exist for.
-import {
-  FX_NONE,
-  ReverbWater,
-  applySenderFx,
-  effectFromId,
-  newFxState,
-  preset,
-} from "./worklets/mixer-worklet.js";
+import { FX_NONE, ReverbWater, applySenderFx, effectFromId, newFxState } from "./worklets/mixer-worklet.js";
 import { Spatial } from "./spatial";
 import { DeviceTests } from "./device-tests";
 import { ScreenAudio } from "./screen-audio";
 import { SAMPLE_RATE, FRAME_US, type CaptureFrame, describeError, rampGain, Capture } from "./capture";
-
-/** One scalable effect's level, rounded and clamped to its scale. */
-const clamp10 = (v: number, max: number) => Math.min(Math.max(Math.round(v), 0), max);
+import { Mixer, clamp10 } from "./mixer";
 
 /** The loss the voice encoder's in-band FEC is tuned for, percent (native: encoder.rs
  *  FEC_EXPECTED_LOSS_PERC, chosen on libopus 1.6.1 by the voice bench). */
 const FEC_EXPECTED_LOSS_PERC = 5;
 
 /**
- * The worklet's Opus decoder (crates/voipc-opus-wasm), fetched once here: a
- * worklet cannot fetch. The bytes go to the worklet, which compiles them —
- * Chromium will not hand a compiled `WebAssembly.Module` to an AudioWorklet
- * (the port fires `messageerror`). `null` when it cannot be had; WebCodecs
- * then decodes as before.
- */
-let opusBytes: Promise<ArrayBuffer | null> | null = null;
-function fetchOpus(): Promise<ArrayBuffer | null> {
-  opusBytes ??= fetch(new URL("../../lib/wasm/voipc_opus.wasm", import.meta.url))
-    .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
-    .catch((e) => {
-      console.warn("no wasm Opus decoder for the worklet, using WebCodecs:", e);
-      return null;
-    });
-  return opusBytes;
-}
-/** Decoders with no packets for this long are dropped (mirrors the mixer). */
-const SOURCE_IDLE_PRUNE_MS = 60_000;
-const SPEAKING_TIMEOUT_MS = 500;
-const SPEAKING_SWEEP_MS = 300;
-/**
  * Copies of every end of transmission and the gap between them: one copy is a single point of loss,
  * and back-to-back copies are lost together (network.rs `EOT_COPIES`).
  */
 const EOT_COPIES = 3;
 const EOT_REPEAT_MS = 20;
-/** How far back a voice sequence still counts as before another (voice_mix.rs `SEQ_WINDOW`). */
-const SEQ_WINDOW = 1000;
-/** `a` is `b` or after it, by less than SEQ_WINDOW (wrap-safe). */
-const atOrAfter = (a: number, b: number) => ((a - b) >>> 0) < SEQ_WINDOW;
 /** "Waiting for media key" warning after this long without a key. */
 const KEY_MISSING_WARN_MS = 2_000;
 /** vad.rs: 300 ms hold / 20 ms frames. */
@@ -101,18 +64,6 @@ const PTT_DEFAULT_LATENCY_S = 0.05;
 const PTT_SETTLE_S = 0.005;
 const PTT_RAMP_S = 0.005;
 
-/** One remote audio stream: its decoder and the sequences awaiting output. */
-interface Source {
-  decoder: AudioDecoder;
-  /** Sequence numbers of chunks submitted to the decoder, in order. */
-  pending: number[];
-  /** An EOT that arrived while frames were still decoding: posted after them. */
-  eotAfter: boolean;
-  /** Where that EOT said the next phrase starts (0: not said). */
-  eotSequence: number;
-  lastActivity: number;
-}
-
 /** The microphone chosen by name is not listed (dive 6 F8). */
 
 class DeviceGone extends Error {}
@@ -122,6 +73,10 @@ function fallbackDeviceName(kind: MediaDeviceKind, index: number): string {
 }
 
 export class AudioEngine implements AudioApi {
+  /** What we hear of the call: every source decoded into the mixer worklet, each person's
+   *  volume and effect, the call's figures. */
+  readonly mixer = new Mixer(this);
+
   /** Our own screen share's sound: captured, encoded and sent. */
   readonly screenAudio = new ScreenAudio(this);
 
@@ -147,7 +102,7 @@ export class AudioEngine implements AudioApi {
   // Audio graph (created lazily; resumed from user-gesture paths)
   audioContext: AudioContext | null = null;
   private graphReady: Promise<void> | null = null;
-  mixer: AudioWorkletNode | null = null;
+  mixerNode: AudioWorkletNode | null = null;
   private masterGain: GainNode | null = null;
   private gestureArmed = false;
   /** Resumes a stopped context, or asks for a click (1.15 T5.2; audio-lifecycle.ts). */
@@ -201,22 +156,7 @@ export class AudioEngine implements AudioApi {
   private levelDb = -96;
   private keyMissingSince: number | null = null;
   private keyMissingEmitted = false;
-  /** A browser without an Opus decoder is reported once, not per packet. */
-  private noDecoderEmitted = false;
 
-  /** Latest per-source RMS from the worklet, for the mixer's meters. */
-  private sourceLevels: [number, number][] = [];
-
-  // Playback
-  private sources = new Map<number, Source>();
-  private userVolumes = new Map<number, number>();
-  /**
-   * user id -> one incoming lane, as the listener set it:
-   * [effect id, muffle coefficient, muffle level, reverb, water].
-   * The muffle level is kept so a strip can show what was picked; the worklet
-   * only ever needs the coefficient.
-   */
-  private userFx = new Map<number, [number, number, number, number, number]>();
   /**
    * Our own microphone's lane: the same four controls an incoming one has, and
    * the state its filters and delay lines carry between frames.
@@ -237,33 +177,9 @@ export class AudioEngine implements AudioApi {
    */
   sidetoneFxState = newFxState();
   sidetoneRoom = new ReverbWater();
-  private framesPlayed = 0;
-  private framesLost = 0;
-  /** The voice lanes' [frames, concealed, network-lost] for the connection bars, then
-   *  [FEC-rebuilt, stall] for the stats panel. */
-  private voiceCounts: VoiceCounts = [0, 0, 0, 0, 0];
-  /** The deepest voice lane's jitter target, in frames (the stats panel). */
-  private voiceJitter = 0;
-  /** The relay's last [listeners, lossy listeners] of our voice (the stats panel). */
-  private voiceListeners: [number, number] | null = null;
-  /** The relay's last count of our voice lost on its way there (VoiceLossSummary,
-   *  protocol 27), per thousand, and when it came (performance.now(); null: never). */
-  private uplinkPermille = 0;
-  private uplinkAt: number | null = null;
-  /** The mixer worklet decodes Opus itself: packets go to it undecoded. */
-  private opusInWorklet = false;
-  private screenAudioRecv = 0;
   screenAudioSent = 0;
-  /** session_id -> last voice packet time (edge-triggered speaking indicator). */
-  private speaking = new Map<number, number>();
-  /**
-   * session_id -> the newest voice sequence heard and the last end of transmission taken: a repeated
-   * or stale copy of an end is not news (the worklet's lane keeps the same rule for the audio).
-   */
-  private eotOrder = new Map<number, { newest: number | null; end: number | null }>();
   /** Voice frames numbered so far: an end's repeats stop once this moves (a new phrase began). */
   private voiceNumbered = 0;
-  private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   get muted(): boolean {
     return this._muted;
@@ -280,29 +196,14 @@ export class AudioEngine implements AudioApi {
     this.leaving = false;
     // Each call says once that the chosen microphone is missing (review R3)
     this.saidMissing = null;
-    this.framesPlayed = 0;
-    this.framesLost = 0;
-    this.voiceCounts = [0, 0, 0, 0, 0];
-    this.voiceJitter = 0;
-    this.voiceListeners = null;
-    this.uplinkAt = null;
-    this.screenAudioRecv = 0;
+    this.mixer.begin();
     this.screenAudioSent = 0;
     this.keyMissingSince = null;
     this.keyMissingEmitted = false;
-    this.noDecoderEmitted = false;
-    this.userVolumes.clear();
-    // Per-user effects die with the connection: a user id is a session id,
-    // and the next one hands it to somebody else. The room is the listener's
-    // and survives, like the spatial preferences.
-    this.userFx.clear();
     this.spatial.clearPositions();
     this.spatial.positionSync = false;
     this.spatial.proximity = "off";
-    this.mixer?.port.postMessage({ type: "reset" });
-    if (!this.sweepTimer) {
-      this.sweepTimer = setInterval(() => this.sweep(), SPEAKING_SWEEP_MS);
-    }
+    this.mixerNode?.port.postMessage({ type: "reset" });
     if (!this.spatial.beaconTimer) {
       this.spatial.beaconTimer = setInterval(() => this.spatial.sendPositionBeacon(), POSITION_TICK_MS);
     }
@@ -322,17 +223,11 @@ export class AudioEngine implements AudioApi {
     this.pttCloseAt = null;
     this.stopCapture();
     this.screenAudio.stopScreenAudio();
-    this.dropSources();
-    this.mixer?.port.postMessage({ type: "clear" });
-    this.speaking.clear();
-    this.eotOrder.clear();
+    this.mixer.end();
+    this.mixerNode?.port.postMessage({ type: "clear" });
     this.spatial.clearPositions();
     this.spatial.positionSync = false;
     this.spatial.proximity = "off";
-    if (this.sweepTimer) {
-      clearInterval(this.sweepTimer);
-      this.sweepTimer = null;
-    }
     if (this.spatial.beaconTimer) {
       clearInterval(this.spatial.beaconTimer);
       this.spatial.beaconTimer = null;
@@ -346,190 +241,11 @@ export class AudioEngine implements AudioApi {
    */
   onChannelChanged(proximity: ProximityMode = "off"): void {
     this.leaving = false;
-    this.dropSources();
-    this.mixer?.port.postMessage({ type: "clear" });
+    this.mixer.dropSources();
+    this.mixerNode?.port.postMessage({ type: "clear" });
     this.spatial.positionSync = false;
     this.spatial.clearPositions();
     this.spatial.setProximityMode(proximity);
-  }
-
-  // ── Incoming media ───────────────────────────────────────────────────
-
-  onVoicePacket(bytes: Uint8Array): void {
-    const c = this.ctx;
-    if (!c?.mediaKeys.hasChannel(c.channelId)) return; // never feed undecryptable audio anywhere
-    let info;
-    try {
-      info = wasm().decryptVoicePacket(c.mediaKeys, c.channelId, bytes);
-    } catch (e) {
-      console.warn("voice decryption failed:", e);
-      return;
-    }
-    this.feedSource(info.session_id, info.sequence, info.opus);
-    const order = this.eotOrder.get(info.session_id);
-    const seq = info.sequence >>> 0;
-    if (!order) this.eotOrder.set(info.session_id, { newest: seq, end: null });
-    else if (order.newest === null || atOrAfter(seq, order.newest) || !atOrAfter(order.newest, seq)) {
-      order.newest = seq;
-    }
-    // Edge-triggered: only the first packet of a burst emits speaking:true;
-    // the sweep and the EOT branch emit speaking:false and clear the entry.
-    if (!this.speaking.has(info.session_id)) {
-      c.emit("user-speaking", { user_id: info.session_id, speaking: true });
-    }
-    this.speaking.set(info.session_id, performance.now());
-  }
-
-  onEotPacket(bytes: Uint8Array): void {
-    let info;
-    try {
-      info = wasm().parseVoiceHeader(bytes);
-    } catch {
-      return;
-    }
-    // Senders repeat it and say where the next phrase starts: a copy of the
-    // end already taken, or one older than voice already heard, is not news
-    // (a late copy would blink a talker who already went on).
-    const sequence = info.sequence >>> 0;
-    if (sequence !== 0) {
-      const order = this.eotOrder.get(info.session_id) ?? { newest: null, end: null };
-      if (order.end === sequence || (order.newest !== null && atOrAfter(order.newest, sequence))) return;
-      order.end = sequence;
-      this.eotOrder.set(info.session_id, order);
-    }
-    // The mixer resets the jitter buffer once the buffered tail drained. Frames
-    // still in the decoder come out after this packet, and the worklet reads
-    // any frame as "talking again": post it behind them, or it is cancelled.
-    const src = this.sources.get(info.session_id);
-    if (src && src.pending.length > 0) {
-      src.eotAfter = true;
-      src.eotSequence = sequence;
-    } else this.mixer?.port.postMessage({ type: "eot", source: info.session_id, sequence });
-    this.speaking.delete(info.session_id);
-    this.ctx?.emit("user-speaking", { user_id: info.session_id, speaking: false });
-  }
-
-  onScreenAudioPacket(bytes: Uint8Array): void {
-    const c = this.ctx;
-    if (!c?.mediaKeys.hasChannel(c.channelId)) return;
-    let info;
-    try {
-      info = wasm().parseScreenAudioPacket(c.mediaKeys, c.channelId, bytes);
-    } catch (e) {
-      console.warn("screen audio decryption failed:", e);
-      return;
-    }
-    this.feedSource((info.session_id | SCREEN_AUDIO_FLAG) >>> 0, info.sequence, info.opus);
-    this.screenAudioRecv++;
-  }
-
-  private feedSource(key: number, sequence: number, opus: Uint8Array): void {
-    // The worklet decodes it when it plays, in order, with FEC and PLC (H3-05)
-    if (this.opusInWorklet && this.mixer) {
-      const packet = opus.slice();
-      this.mixer.port.postMessage({ type: "packet", source: key, sequence, opus: packet }, [packet.buffer]);
-      return;
-    }
-    if (typeof AudioDecoder === "undefined") {
-      // Silence would look like everyone else being quiet: say why, once.
-      if (!this.noDecoderEmitted) {
-        this.noDecoderEmitted = true;
-        emit("audio-device-error", {
-          error: "This browser has no WebCodecs audio decoder (needs Chrome/Edge 94+, Firefox 130+ or Safari 17+)",
-        });
-      }
-      return;
-    }
-    let src = this.sources.get(key);
-    if (!src) {
-      src = this.createSource(key);
-      this.sources.set(key, src);
-    }
-    src.lastActivity = performance.now();
-    if (src.decoder.state !== "configured") return;
-    // bernd: packets are decoded on arrival, so a reordered packet reaches
-    // the Opus decoder out of order (the jitter buffer reorders the PCM).
-    src.pending.push(sequence);
-    src.eotAfter = false; // new audio cancels the EOT, the worklet's own rule
-    try {
-      src.decoder.decode(
-        new EncodedAudioChunk({ type: "key", timestamp: sequence * FRAME_US, data: opus }),
-      );
-    } catch (e) {
-      src.pending.pop();
-      console.warn(`Opus decode submit failed for source ${key.toString(16)}:`, e);
-    }
-  }
-
-  private createSource(key: number): Source {
-    const src: Source = {
-      decoder: null as unknown as AudioDecoder,
-      pending: [],
-      eotAfter: false,
-      eotSequence: 0,
-      lastActivity: 0,
-    };
-    src.decoder = new AudioDecoder({
-      output: (data) => {
-        const sequence = src.pending.shift();
-        if (sequence === undefined || !this.mixer) {
-          data.close();
-          return;
-        }
-        const pcm = new Float32Array(data.numberOfFrames);
-        const opts: AudioDataCopyToOptions = { planeIndex: 0 };
-        if (data.format !== "f32" && data.format !== "f32-planar") opts.format = "f32-planar";
-        try {
-          data.copyTo(pcm, opts);
-        } finally {
-          data.close();
-        }
-        this.mixer.port.postMessage({ type: "frame", source: key, sequence, pcm }, [pcm.buffer]);
-        if (src.eotAfter && src.pending.length === 0) {
-          src.eotAfter = false;
-          this.mixer.port.postMessage({ type: "eot", source: key, sequence: src.eotSequence });
-        }
-      },
-      error: (e) => {
-        console.warn(`Opus decode error from source ${key.toString(16)}: ${e.message}`);
-        // The decoder is closed now; the next packet creates a fresh one
-        this.sources.delete(key);
-      },
-    });
-    src.decoder.configure({ codec: "opus", sampleRate: SAMPLE_RATE, numberOfChannels: 1 });
-    return src;
-  }
-
-  private dropSources(): void {
-    for (const src of this.sources.values()) {
-      try {
-        src.decoder.close();
-      } catch {
-        // already closed
-      }
-    }
-    this.sources.clear();
-  }
-
-  /** 300 ms sweep: speaking timeouts (network.rs) and idle decoder pruning. */
-  private sweep(): void {
-    const now = performance.now();
-    for (const [userId, t] of this.speaking) {
-      if (now - t > SPEAKING_TIMEOUT_MS) {
-        this.speaking.delete(userId);
-        this.ctx?.emit("user-speaking", { user_id: userId, speaking: false });
-      }
-    }
-    for (const [key, src] of this.sources) {
-      if (now - src.lastActivity >= SOURCE_IDLE_PRUNE_MS) {
-        this.sources.delete(key);
-        try {
-          src.decoder.close();
-        } catch {
-          // already closed
-        }
-      }
-    }
   }
 
   // ── Audio graph ──────────────────────────────────────────────────────
@@ -565,57 +281,11 @@ export class AudioEngine implements AudioApi {
           // channel writes the same samples to both, as before.
           outputChannelCount: [2],
         });
-        mixer.port.onmessage = (
-          e: MessageEvent<{
-            type: string;
-            played: number;
-            lost: number;
-            voiceFrames: number;
-            voiceConcealed: number;
-            voiceNetLost: number;
-            voiceFec?: number;
-            voiceStall?: number;
-            jitter?: number;
-            levels: [number, number][];
-          }>,
-        ) => {
-          if (e.data?.type === "stats") {
-            this.framesPlayed = e.data.played;
-            this.framesLost = e.data.lost;
-            this.voiceCounts = [
-              e.data.voiceFrames,
-              e.data.voiceConcealed,
-              e.data.voiceNetLost,
-              e.data.voiceFec ?? 0,
-              e.data.voiceStall ?? 0,
-            ];
-            this.voiceJitter = e.data.jitter ?? 0;
-          } else if (e.data?.type === "levels") {
-            this.sourceLevels = e.data.levels;
-          } else if (e.data?.type === "opus-ready") {
-            this.opusInWorklet = this.mixer === mixer;
-          } else if (e.data?.type === "opus-failed") {
-            // WebCodecs again, which plays a lost frame as silence
-            console.warn("the worklet's Opus decoder failed:", (e.data as { error?: string }).error);
-            this.opusInWorklet = false;
-          }
-        };
+        mixer.port.onmessage = (e) => this.mixer.onWorkletMessage(mixer, e);
         mixer.connect(master);
-        // A new worklet decodes nothing until its own decoder is ready
-        this.opusInWorklet = false;
-        void fetchOpus().then((bytes) => {
-          if (bytes) mixer.port.postMessage({ type: "opus", bytes });
-        });
         mixer.port.postMessage({ type: "deafen", value: this._deafened });
-        for (const [userId, gain] of this.userVolumes) {
-          mixer.port.postMessage({ type: "user-volume", userId, gain });
-        }
-        // A rebuilt graph (reconnect, output-device change) starts a fresh
-        // worklet at its defaults, so everything local has to be replayed
-        for (const [userId, [fx, lpA, , reverb, water]] of this.userFx) {
-          mixer.port.postMessage({ type: "user-fx", userId, fx, lpA, reverb, water });
-        }
-        this.mixer = mixer;
+        this.mixer.newWorklet(mixer);
+        this.mixerNode = mixer;
         this.spatial.pushSpatialGains(mixer);
         this.masterGain = master;
         await this.applyOutputDevice();
@@ -690,7 +360,7 @@ export class AudioEngine implements AudioApi {
       emit("audio-device-restored");
     }
     // Re-resolved every time: the default itself may have changed
-    if (this.mixer) await this.applyOutputDevice();
+    if (this.mixerNode) await this.applyOutputDevice();
     if (inputComesBack(list, this.inputDevice, this.transmitting && this.capture !== null, this.captureChosen)) {
       // The same reopen as choosing it in Settings: only while transmitting
       await this.setInputDevice(this.inputDevice as string);
@@ -1125,7 +795,7 @@ export class AudioEngine implements AudioApi {
 
   async toggleDeafen(): Promise<boolean> {
     this._deafened = !this._deafened;
-    this.mixer?.port.postMessage({ type: "deafen", value: this._deafened });
+    this.mixerNode?.port.postMessage({ type: "deafen", value: this._deafened });
     // Push-to-talk: deafened closes the microphone between presses (a held press keeps it
     // until its release, which then closes it)
     if (this._deafened && this.voiceMode === "ptt" && this.ctx && this.transmitting && !this.pttHeld) {
@@ -1152,41 +822,7 @@ export class AudioEngine implements AudioApi {
     if (this.masterGain) rampGain(this.masterGain.gain, this.volume, this.masterGain.context.currentTime);
   }
 
-  setUserVolume(userId: number, volume: number): void {
-    const gain = Math.min(Math.max(volume, 0), 2);
-    if (gain === 1) this.userVolumes.delete(userId);
-    else this.userVolumes.set(userId, gain);
-    this.mixer?.port.postMessage({ type: "user-volume", userId, gain });
-  }
-
-  getUserVolume(userId: number): number {
-    return this.userVolumes.get(userId) ?? 1;
-  }
-
-  // ── Effects the listener chose ───────────────────────────────────────
-
-  /** One incoming lane: an effect, plus muffle, reverb and water, each 0-10. */
-  setUserFx(userId: number, effect: string, muffle: number, reverb: number, water: number): void {
-    const fx = effectFromId(effect);
-    const level = clamp10(muffle, MAX_MUFFLE);
-    const rv = clamp10(reverb, MAX_LEVEL);
-    const wt = clamp10(water, MAX_LEVEL);
-    const lpA = muffleLpA(level);
-    if (fx === FX_NONE && level === 0 && rv === 0 && wt === 0) this.userFx.delete(userId);
-    else this.userFx.set(userId, [fx, lpA, level, rv, wt]);
-    this.mixer?.port.postMessage({ type: "user-fx", userId, fx, lpA, reverb: rv, water: wt });
-  }
-
-  /** Every source's level, keyed by user id, for the mixer's meters. */
-  getSourceLevels(): Record<number, number> {
-    return Object.fromEntries(this.sourceLevels);
-  }
-
-  getUserFx(userId: number): [string, number, number, number] {
-    const entry = this.userFx.get(userId);
-    if (!entry) return ["none", 0, 0, 0];
-    return [preset(entry[0])?.id ?? "none", entry[2], entry[3], entry[4]];
-  }
+  // ── Our microphone's effects ─────────────────────────────────────────
 
   /**
    * Our own microphone's lane. The same four controls, in the same order, as
@@ -1241,7 +877,7 @@ export class AudioEngine implements AudioApi {
   }): void {
     this._muted = s.muted;
     this._deafened = s.deafened;
-    this.mixer?.port.postMessage({ type: "deafen", value: this._deafened });
+    this.mixerNode?.port.postMessage({ type: "deafen", value: this._deafened });
     // Push-to-talk: a mute or deafen from settings closes an idle open microphone too
     if (this.ctx && this.transmitting && this.voiceMode === "ptt" && (this._muted || (this._deafened && !this.pttHeld))) {
       this.closeMic(this.ctx);
@@ -1258,7 +894,7 @@ export class AudioEngine implements AudioApi {
     this.spatial.screenAudioSpatial = s.screen_audio_spatial ?? true;
     this.setMicFx(s.mic_effect ?? "none", s.mic_muffle ?? 0, s.mic_reverb ?? 0, s.mic_water ?? 0);
     this.spatial.pushSpatialGains();
-    if (this.mixer) void this.applyOutputDevice();
+    if (this.mixerNode) void this.applyOutputDevice();
   }
 
   // ── Devices ──────────────────────────────────────────────────────────
@@ -1321,8 +957,6 @@ export class AudioEngine implements AudioApi {
     await this.applyOutputDevice();
   }
 
-  // ── Mic test ─────────────────────────────────────────────────────────
-
   // ── Output test ──────────────────────────────────────────────────────
 
   /**
@@ -1353,47 +987,6 @@ export class AudioEngine implements AudioApi {
     } catch (e) {
       throw describeError(e);
     }
-  }
-
-  // ── Screen-share audio (send side) ───────────────────────────────────
-
-  // ── Stats ────────────────────────────────────────────────────────────
-
-  /** Which decoder plays incoming voice: the worklet's wasm Opus, or WebCodecs. */
-  voiceDecoder(): "worklet" | "webcodecs" {
-    return this.opusInWorklet ? "worklet" : "webcodecs";
-  }
-
-  /** The relay's summary of our voice's last second (protocol 27). A browser cannot send
-   *  DRED, so only the uplink figure comes of it here. */
-  onVoiceLossSummary(uplinkPermille: number, listeners?: number, lossyListeners?: number): void {
-    this.uplinkPermille = Math.min(Math.max(uplinkPermille, 0), 1000);
-    this.uplinkAt = performance.now();
-    this.voiceListeners =
-      typeof listeners === "number" && typeof lossyListeners === "number"
-        ? [listeners, Math.min(lossyListeners, listeners)]
-        : null;
-  }
-
-  getVoiceStats(): [number, number, number, number, number, number | null] {
-    const uplink = uplinkPercent(this.uplinkPermille, this.uplinkAt, performance.now());
-    const [frames, concealed, networkLost] = this.voiceCounts;
-    return [this.framesPlayed, this.framesLost, frames, concealed, networkLost, uplink];
-  }
-
-  getCallStats(): CallStats {
-    const uplink = uplinkPercent(this.uplinkPermille, this.uplinkAt, performance.now());
-    return callStatsOf(
-      this.voiceCounts,
-      this.voiceJitter,
-      uplink,
-      this.voiceListeners,
-      playbackUnderruns(this.audioContext),
-    );
-  }
-
-  getScreenAudioStatus(): [number, number] {
-    return [this.screenAudioSent, this.screenAudioRecv];
   }
 }
 

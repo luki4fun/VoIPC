@@ -59,7 +59,7 @@ export const handlers: Record<string, Handler> = {
   // the lossy listeners (the stats panel). The browser cannot send DRED, so nothing
   // switches here.
   VoiceLossSummary: (s, b) => {
-    if (s.carriesVoice()) audio.onVoiceLossSummary(b.uplink_permille, b.listeners, b.lossy_listeners);
+    if (s.carriesVoice()) audio.mixer.onVoiceLossSummary(b.uplink_permille, b.listeners, b.lossy_listeners);
   },
   ScreenShareError: (s, b) => s.handleScreenShareError(b),
   PreKeyBundle: (s, b) => s.e2e.handlePreKeyBundle(b),

@@ -81,7 +81,7 @@ export const voiceCommands: Record<string, Handler> = {
   },
   set_user_volume: ({ userId, volume }) => {
     voice();
-    audio.setUserVolume(u32(userId, "userId"), clamp(num(volume, "volume"), 0, 2));
+    audio.mixer.setUserVolume(u32(userId, "userId"), clamp(num(volume, "volume"), 0, 2));
   },
   set_user_position: ({ userId, pos, range, volume, muffle, direct }) => {
     voice();
@@ -135,13 +135,13 @@ export const voiceCommands: Record<string, Handler> = {
   },
   get_user_volume: ({ userId }) => {
     voice();
-    return audio.getUserVolume(u32(userId, "userId"));
+    return audio.mixer.getUserVolume(u32(userId, "userId"));
   },
   // Audio effects. Validated here as well as in the Rust command: for a web
   // build this handler *is* the trust boundary, not a mirror of one.
   set_user_fx: ({ userId, effect, muffle, reverb, water }) => {
     voice();
-    audio.setUserFx(
+    audio.mixer.setUserFx(
       u32(userId, "userId"),
       laneEffect(effect),
       clamp(num(muffle, "muffle"), 0, 10),
@@ -151,11 +151,11 @@ export const voiceCommands: Record<string, Handler> = {
   },
   get_source_levels: () => {
     voice();
-    return audio.getSourceLevels();
+    return audio.mixer.getSourceLevels();
   },
   get_user_fx: ({ userId }) => {
     voice();
-    return audio.getUserFx(u32(userId, "userId"));
+    return audio.mixer.getUserFx(u32(userId, "userId"));
   },
   // Our own microphone's lane: the same four controls, the same validation.
   // No session needed: a preference, settable while disconnected, like the others.
@@ -229,16 +229,16 @@ export const voiceCommands: Record<string, Handler> = {
   stop_spatial_test: () => audio.spatial.stopSpatialTest(),
   get_voice_stats: () => {
     voice();
-    return audio.getVoiceStats();
+    return audio.mixer.getVoiceStats();
   },
   get_call_stats: () => {
     voice();
-    return audio.getCallStats();
+    return audio.mixer.getCallStats();
   },
   // Web only (the self-test asks it): native voice is decoded in Rust
-  get_voice_decoder: () => audio.voiceDecoder(),
+  get_voice_decoder: () => audio.mixer.voiceDecoder(),
   get_screen_audio_status: () => {
     voice();
-    return audio.getScreenAudioStatus();
+    return audio.mixer.getScreenAudioStatus();
   },
 };

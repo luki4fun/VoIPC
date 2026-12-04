@@ -68,7 +68,7 @@ export class DeviceTests implements DeviceTestsApi {
         // that is already up. The same message a real source uses, so deafen
         // and the master volume apply as they should — and the whole lane, so
         // "hear myself" is what everybody else hears.
-        if (monitor && this.a.mixer) {
+        if (monitor && this.a.mixerNode) {
           const frame = new Float32Array(pcm);
           applySenderFx(
             frame,
@@ -80,7 +80,7 @@ export class DeviceTests implements DeviceTestsApi {
             this.a.senderWater,
             this.a.senderReverb,
           );
-          this.a.mixer.port.postMessage(
+          this.a.mixerNode.port.postMessage(
             { type: "frame", source: SIDETONE_KEY, sequence: this.sidetoneSequence++, pcm: frame },
             [frame.buffer],
           );
