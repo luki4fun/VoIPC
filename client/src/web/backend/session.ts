@@ -1,12 +1,12 @@
 // One connection to a relay in the browser: its transport and control stream, signing in, and
-// the parts it holds (roster.ts, gk.ts, e2e.ts, messaging.ts, share-watch.ts; dispatch.ts routes
-// to them). Which connections are open is sessions.ts; opening and closing them, connecting.ts.
-// It ports the connection of client/src-tauri/src/network.rs; media packets go to audio.ts and
-// video.ts, which see it only through the SessionContext interface.
+// the parts it holds (roster.ts, gk.ts, live-path.ts, e2e.ts, messaging.ts, share-watch.ts;
+// dispatch.ts routes to them). Which connections are open is sessions.ts; opening and closing
+// them, connecting.ts. It ports the connection of client/src-tauri/src/network.rs; media packets
+// go to audio.ts and video.ts, which see it only through the SessionContext interface.
 
 import { emit as emitEvent } from "./events";
 import { getConfig } from "./config";
-import { wasm, type LiveOut, type MediaKeys, type SignalClient } from "./wasm";
+import { wasm, type MediaKeys, type SignalClient } from "./wasm";
 import { AccountDriver, frameGoesOn, type AccountHost } from "./account";
 import type { Transport } from "./transport";
 import type { SessionContext } from "./types";
@@ -18,7 +18,7 @@ import { Emotes, emoteLimitsOf } from "./emotes";
 import { motionOf } from "./media";
 import { passthrough } from "./passthrough";
 import { traceVoice } from "./share-trace";
-import { gkPathAfter, gkPosts, gkRuns, LivePump } from "./live";
+import { gkPathAfter, gkPosts, gkRuns } from "./live";
 import { E2e } from "./e2e";
 import { Messaging } from "./messaging";
 import { ShareWatch } from "./share-watch";
@@ -30,13 +30,12 @@ import { metered, gkPageState } from "./page";
 import { heard, said, told, barriers } from "./taps";
 import { Roster } from "./roster";
 import { Gk } from "./gk";
+import { LivePath } from "./live-path";
 
 /** Bound for the authentication response (network.rs CONNECT_TIMEOUT). */
 export const AUTH_TIMEOUT_MS = 10_000;
 /** Datagram keepalive period: measures RTT (a dead QUIC path closes the transport). */
 const KEEPALIVE_MS = 10_000;
-/** The live path's clock (`ChannelKeying::live_tick`). */
-const LIVE_TICK_MS = 1_000;
 /** voipc_protocol::voice::VOICE_HEADER_SIZE */
 const VOICE_HEADER_SIZE = 9;
 
@@ -55,6 +54,9 @@ const nowU32 = () => Date.now() >>> 0;
 const VOICE_ASK_TTL_MS = 10_000;
 
 export class Session implements SessionContext, AccountHost {
+  /** The live path: the frames keying holds back, run when their turn comes (live-path.ts). */
+  readonly live = new LivePath(this);
+
   /** The group key on this connection (plan 3i). */
   readonly gk = new Gk(this);
 
@@ -102,17 +104,6 @@ export class Session implements SessionContext, AccountHost {
   emotes: Emotes | null = null;
 
   private keepalive: ReturnType<typeof setInterval> | undefined;
-  private liveClock: ReturnType<typeof setInterval> | undefined;
-  /** Key frames, one in the queue at a time (live.ts). */
-  readonly live = new LivePump({
-    nextFrame: (inCall) => this.signal.liveNextFrame(inCall),
-    send: (frame) => this.sendRaw(frame),
-    queued: () => this.controlQueue.length + (this.transport?.controlBacklog() ?? 0),
-    inCall: () => this.inCall(),
-    // A wrap in a session kept from before names its peer's identity only now
-    checked: () => this.e2e.checkSeen(),
-    over: () => this.ended,
-  });
   /** We are an admin here: names in a room that hides its members are shown to us. */
   isAdmin = false;
   /** The new-member wait holds our direct messages, so a sealed ask would be refused:
@@ -257,6 +248,11 @@ export class Session implements SessionContext, AccountHost {
     return this.controlQueue.length === 0 && this.transport.controlBacklog() === 0;
   }
 
+  /** Control frames not on the wire yet: the pacer's queue and the transport's. */
+  controlQueued(): number {
+    return this.controlQueue.length + (this.transport?.controlBacklog() ?? 0);
+  }
+
   replaceSignal(client: SignalClient): void {
     this.signal.free();
     this.signal = client;
@@ -366,7 +362,7 @@ export class Session implements SessionContext, AccountHost {
     // can see who asking would reach. A switch that does not count here reads as
     // off: the relay is not told it is on.
     this.sendControl({ SetHistorySharing: { enabled: getConfig().share_channel_history && this.mayShare() } });
-    this.liveClock = setInterval(() => this.liveTick(), LIVE_TICK_MS);
+    this.live.start();
 
     // RTT probe only: media and control share one QUIC connection, so a dead
     // path surfaces as connection-lost instead of a separate watchdog.
@@ -384,7 +380,7 @@ export class Session implements SessionContext, AccountHost {
     this.ended = true;
     if (sessions.get(this.server) === this) sessions.delete(this.server);
     clearInterval(this.keepalive);
-    clearInterval(this.liveClock);
+    this.live.stop();
     this.watch.closeEdge();
     this.files?.close();
     this.emotes?.close();
@@ -479,7 +475,7 @@ export class Session implements SessionContext, AccountHost {
     }
     this.e2e.checkSeen();
     // A session a queued ask waited for may have come up
-    if (!this.ended && this.signal.liveHasWork()) this.live.wake();
+    if (!this.ended && this.signal.liveHasWork()) this.live.pump.wake();
   }
 
   onVideoPacket(bytes: Uint8Array): void {
@@ -629,7 +625,7 @@ export class Session implements SessionContext, AccountHost {
     this.gk.news();
     // The pages of pins came in: the key jobs that waited for them, then the rest
     if (this.account?.takePinsIn()) {
-      this.runLive(this.signal.livePinsIn(this.channelId));
+      this.live.run(this.signal.livePinsIn(this.channelId));
       for (const held of this.pinHeld.splice(0)) {
         try {
           this.handleServerMessage(held.msg, held.payload);
@@ -709,7 +705,7 @@ export class Session implements SessionContext, AccountHost {
       // Posts that waited for it to be tracked are dropped, told why
       if (gkPosts(this.gk.path)) this.gk.run(() => this.signal.gkJoinRefused(channelId));
     }
-    this.liveFrame(payload);
+    this.live.frame(payload);
     this.gk.trackAll();
   }
 
@@ -717,7 +713,7 @@ export class Session implements SessionContext, AccountHost {
     // Our chain there ends at our next post, whatever the relay says after this.
     const log = this.roster.channels.find((c) => c.channel_id === b.channel_id)?.log;
     if (log) this.account?.memberGone(log, b.user_id);
-    this.liveFrame(payload);
+    this.live.frame(payload);
   }
 
   handleAdminStatus(b: Body): void {
@@ -726,47 +722,6 @@ export class Session implements SessionContext, AccountHost {
       this.isAdmin = b.is_admin;
       this.gk.trackAll();
     }
-  }
-
-  /** One frame of the live path, through `ChannelKeying`, and whatever it says to do. */
-  liveFrame(payload: Uint8Array): void {
-    const out = this.signal.liveFrame(this.channelId, payload);
-    // Channels newly followed: keep their logs, all in one frame, and read what they kept.
-    const logOf = (channelId: number) => this.roster.channels.find((c) => c.channel_id === channelId)?.log;
-    for (const channelId of out.gated) {
-      const log = logOf(channelId);
-      if (log) this.account?.noteGatedLog(log);
-    }
-    const logs = [...out.entered].map(logOf);
-    this.account?.enterMany(this, logs.filter((log): log is string => !!log));
-    this.runLive(out);
-  }
-
-  /** What the live path asked for: the pins checked first, then its frames and events
-   *  (network.rs run_live). */
-  runLive(out: LiveOut): void {
-    this.account?.noteGatedPeople(out.gated_people);
-    for (const seen of out.seen) {
-      this.account?.notePerson(this, seen.user_id, seen.account, seen.name);
-      if (seen.identity) this.account?.checkIdentity(this, seen.user_id, seen.identity);
-    }
-    for (const { user_id, key } of out.check) this.account?.checkIdentity(this, user_id, key);
-    for (const frame of out.send) this.sendRaw(frame);
-    for (const { name, payload } of out.emit) this.emit(name, payload);
-    for (const userId of out.made) this.e2e.markEstablished(userId);
-    for (const userId of out.gone) this.e2e.establishedSessions.delete(userId);
-    if (out.work) this.live.wake();
-  }
-
-  /** A second's work: posts and rounds that ran out, and old session keys going. */
-  private liveTick(): void {
-    if (this.ended) return;
-    try {
-      this.runLive(this.signal.liveTick());
-    } catch (e) {
-      console.warn("the live path's tick failed:", e);
-    }
-    if (gkRuns(this.gk.path)) this.gk.run(() => this.signal.gkTick());
   }
 
   // ── E2E helpers (network.rs request_prekey_bundles_for_users .. drain_pending_channel_messages) ──
@@ -785,11 +740,6 @@ export class Session implements SessionContext, AccountHost {
     const now = Date.now();
     this.voiceAsks = this.voiceAsks.filter((at) => now - at < VOICE_ASK_TTL_MS);
     return this.voiceAsks.shift() !== undefined;
-  }
-
-  /** A person's answer to `key-job-ask`: go on with it, or drop what waits behind it. */
-  keyJobAnswer(channelId: number, go: boolean): void {
-    this.runLive(this.signal.liveAnswerJob(channelId, go));
   }
 
 }

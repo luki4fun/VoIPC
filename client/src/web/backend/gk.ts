@@ -84,7 +84,7 @@ export class Gk {
       return;
     }
     if (!out) return;
-    // Who posted, against the pins first (`runLive`)
+    // Who posted, against the pins first (`LivePath.run`)
     for (const s of out.seen) this.s.account?.notePerson(this.s, s.user_id, s.account, s.name);
     for (const frame of out.send) this.s.sendRaw(frame);
     for (const { name, payload } of out.emit) this.s.emit(name, payload);

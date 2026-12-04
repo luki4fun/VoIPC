@@ -353,7 +353,7 @@ export class Messaging {
     // shows it as sent: the check and the keys are the app's to do, and
     // `channel-undelivered` says so if they cannot be.
     if (text) {
-      this.s.runLive(this.s.signal.livePost(channelId, envelope));
+      this.s.live.run(this.s.signal.livePost(channelId, envelope));
       this.s.emit("channel-chat-message", { ...event, encrypted: true });
       return;
     }
@@ -409,7 +409,7 @@ export class Messaging {
     // message is refused, so there the plain frames below ask whoever already has a session.
     if (historyAskSealed(text, this.s.gk.room(channelId), this.s.directHeld)) {
       const asked = this.s.signal.liveAskHistory(channelId, Uint32Array.from(targetUserIds));
-      if (asked.length > 0) this.s.live.wake();
+      if (asked.length > 0) this.s.live.pump.wake();
       return [...asked];
     }
     // A pairwise session is all an answer needs — history travels over that,

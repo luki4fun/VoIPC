@@ -56,7 +56,7 @@ export const channelsCommands: Record<string, Handler> = {
   },
   watch_lobby: ({ server, on }) => need(server).sendControl({ WatchLobby: { on: bool(on, "on") } }),
   set_metered: ({ metered }) => setMetered(bool(metered, "metered")),
-  key_job_answer: ({ server, channelId, go }) => need(server).keyJobAnswer(u32(channelId, "channelId"), bool(go, "go")),
+  key_job_answer: ({ server, channelId, go }) => need(server).live.keyJobAnswer(u32(channelId, "channelId"), bool(go, "go")),
   create_channel: ({ server, name, password, proximity, anonymous, text }) => {
     const channelName = str(name, "name");
     if (channelName.length === 0 || byteLength(channelName) > 128) fail("channel name must be 1-128 characters");
