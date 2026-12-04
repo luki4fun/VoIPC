@@ -1,7 +1,7 @@
-//! `AccountRequest::Admin` (1.7): users, groups (l4f roles) and their
-//! privileges (scopes), invites and channel gates, from the app. l4f checks
-//! every scope (`Actor`), and the steps whose answers say what exists ask first
-//! (`need!`); this adds the step-up and what a change does to the people online.
+//! `AccountRequest::Admin` (1.7): each admin step from the app (`AdminOp`) routed to its area in
+//! `admin/`, with what the areas share: who asks (`Cx`), the step checks that take it (`need!`
+//! first where an answer says what exists, `step_up!` for a fresh code, `frame!` for a run's
+//! frame; l4f checks every scope again through `Actor`), and the answers several areas give.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,51 +9,67 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use l4f_accounts::model::{AccountId, User};
-use l4f_accounts::scope;
-use l4f_accounts::service::{Actor, Ctx, Error, RoleForm, SecondFactor};
+use l4f_accounts::service::{Actor, Ctx, Error, SecondFactor};
 use voipc_protocol::messages::{AccountReply, AdminOp, AdminReply};
-use voipc_protocol::types::{
-    valid_emote_name, AdminUser, AuditRow, GroupInfo, InviteInfo, IMPORT_CHANNEL_ROWS,
-    IMPORT_FRAME_ROWS,
-};
+use voipc_protocol::types::AdminUser;
 
-use super::{refused, Powers, Relay};
-use crate::config::RegistrationMode;
+use super::requests::AccountCx;
+use super::{refused, Relay};
 use crate::state::ServerState;
+
+// The steps' own checks, each a `return` from the step that runs it (its context: `Cx`).
+// A step that hands out power asks for a fresh code first
+macro_rules! step_up {
+    ($cx:expr) => {
+        if let Some(r) = $cx.step_up().await {
+            return Ok(r);
+        }
+    };
+}
+// Power first: what these steps answer past here says which groups and unopened
+// accounts exist. l4f checks again, with the target.
+macro_rules! need {
+    ($cx:expr, $scope:expr) => {
+        if !l4f_accounts::scope::allowed(&$cx.scopes, $scope) {
+            return Ok($crate::accounts::admin::no(
+                l4f_accounts::service::Error::Forbidden,
+            ));
+        }
+    };
+}
+// A frame of a run: `*`, and the run is this session's. Gives the run's guild
+macro_rules! frame {
+    ($cx:expr, $run:expr) => {
+        match $crate::accounts::import::frame(
+            $cx.state,
+            $cx.relay,
+            $cx.session_id,
+            &$cx.scopes,
+            $run,
+        )
+        .await
+        {
+            Ok(Ok(guild)) => guild,
+            Ok(Err(r)) => return Ok(r),
+            Err(e) => return Ok($crate::accounts::db::import::frame_failed(e)),
+        }
+    };
+}
+
+mod groups;
+mod invites;
+mod layout;
+mod moderation;
+mod moving;
+mod profile;
+mod users;
 
 /// Accounts a page of the user list holds.
 const PAGE: u32 = 50;
 /// How long a code given for a step-up lasts.
 const STEP_UP: Duration = Duration::from_secs(10 * 60);
-/// What an account's history shows here: what admins and the account did
-/// to its access, not every sign-in.
-const AUDIT_EVENTS: &[&str] = &[
-    "account_delete",
-    "devkey_add",
-    "devkey_revoke",
-    "disable",
-    "enable",
-    "invite_create",
-    "invite_revoke",
-    "invite_link_new",
-    "invite_link_revoke",
-    "invite_link_used",
-    "password_change",
-    "profile_reset",
-    "recovery_new",
-    "register",
-    "rename",
-    "role_grant",
-    "role_revoke",
-    "totp_off",
-    "totp_on",
-    "totp_reset",
-];
 
-const NOT_STAR: &str = "Only an admin may import.";
-const NOT_STAR_POWER: &str = "Only an admin may answer for what waits.";
 const NOT_OPENED: &str = "Nobody has opened this account yet.";
-const NOT_A_DISCORD_ID: &str = "That is not a Discord id.";
 
 fn no(e: Error) -> AccountReply {
     refused("Admin", e.message())
@@ -68,524 +84,124 @@ fn admin_user(u: &User) -> AdminUser {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn handle(
-    state: &Arc<ServerState>,
-    relay: &Relay,
+/// Who asks an admin step, and with what (rule 7): the relay, the session and its account, the
+/// account's powers, and the code and the ask that came with the step.
+struct Cx<'a> {
+    state: &'a Arc<ServerState>,
+    relay: &'a Relay,
     session_id: u32,
-    user: &User,
-    ctx: &Ctx,
-    op: AdminOp,
+    user: &'a User,
+    ctx: &'a Ctx,
     code: Option<String>,
     ask: Option<u32>,
+    scopes: Vec<String>,
+}
+
+impl Cx<'_> {
+    /// The account acting, as l4f checks it.
+    fn actor(&self) -> Actor<'_> {
+        Actor {
+            user: self.user,
+            scopes: &self.scopes,
+        }
+    }
+
+    /// `None` once the session has a fresh step-up (now, with `code`, or within
+    /// the last ten minutes); otherwise what to answer.
+    async fn step_up(&self) -> Option<AccountReply> {
+        let (state, relay, session_id, user, ctx) =
+            (self.state, self.relay, self.session_id, self.user, self.ctx);
+        let code = self.code.as_deref();
+        let fresh = state.sessions.get(&session_id).is_some_and(|s| {
+            s.account
+                .as_ref()
+                .and_then(|a| a.step_up_at)
+                .is_some_and(|t| t.elapsed() < STEP_UP)
+        });
+        if fresh {
+            return None;
+        }
+        let Some(code) = code.map(str::trim).filter(|c| !c.is_empty()) else {
+            return Some(AccountReply::Admin(AdminReply::StepUp));
+        };
+        if let Err(e) = relay
+            .accounts
+            .second_factor_check(ctx, user, SecondFactor::Totp(code))
+            .await
+        {
+            return Some(no(e));
+        }
+        if let Some(mut s) = state.sessions.get_mut(&session_id) {
+            if let Some(a) = s.account.as_mut() {
+                a.step_up_at = Some(Instant::now());
+            }
+        }
+        None
+    }
+}
+
+/// An admin step's answer.
+fn out(r: AdminReply) -> Result<AccountReply> {
+    Ok(AccountReply::Admin(r))
+}
+
+/// Routes one admin step to its area (`admin/`); the step holds the rules.
+pub(super) async fn handle(
+    rq: &AccountCx<'_>,
+    op: AdminOp,
+    code: Option<String>,
 ) -> Result<AccountReply> {
+    let (state, session_id) = (rq.state, rq.session_id);
     let scopes = state
         .sessions
         .get(&session_id)
         .and_then(|s| s.account.as_ref().map(|a| a.scopes.clone()))
         .unwrap_or_default();
-    let actor = Actor {
-        user,
-        scopes: &scopes,
+    let cx = Cx {
+        state,
+        relay: rq.relay,
+        session_id,
+        user: rq.user,
+        ctx: rq.ctx,
+        code,
+        ask: rq.ask,
+        scopes,
     };
-    let a = &relay.accounts;
-    let out = |r: AdminReply| Ok(AccountReply::Admin(r));
-    // A step that hands out power asks for a fresh code first
-    macro_rules! step_up {
-        () => {
-            if let Some(r) = step_up(state, relay, session_id, user, ctx, code.as_deref()).await {
-                return Ok(r);
-            }
-        };
-    }
-    // Power first: what these arms answer past here says which groups and unopened
-    // accounts exist. l4f checks again, with the target.
-    macro_rules! need {
-        ($scope:expr) => {
-            if !scope::allowed(&scopes, $scope) {
-                return Ok(no(Error::Forbidden));
-            }
-        };
-    }
-    // A frame of a run: `*`, and the run is this session's. Gives the run's guild
-    macro_rules! frame {
-        ($run:expr) => {
-            match super::import::frame(state, relay, session_id, &scopes, $run).await {
-                Ok(Ok(guild)) => guild,
-                Ok(Err(r)) => return Ok(r),
-                Err(e) => return Ok(super::db::import::frame_failed(e)),
-            }
-        };
-    }
     match op {
-        AdminOp::Users { search, offset } => {
-            // Who was banned on Discord is `*`'s. Whoever may not read this hears it from l4f
-            if scope::allowed(&scopes, "users:read") && !super::is_star(&scopes) {
-                return Ok(answered(
-                    super::placeholder::dashboard::users_page(relay, search, offset).await,
-                ));
-            }
-            let q = Some(search.trim()).filter(|s| !s.is_empty());
-            match a.list_users(actor, q, PAGE, offset).await {
-                Ok((users, total)) => out(AdminReply::Users {
-                    search,
-                    offset,
-                    total: total.clamp(0, u32::MAX as i64) as u32,
-                    users: users.iter().map(admin_user).collect(),
-                }),
-                Err(e) => Ok(no(e)),
-            }
-        }
-        AdminOp::User { id } => Ok(user_reply(relay, actor, AccountId(id)).await),
-        AdminOp::Grant { id, group } => {
-            need!("users:admin");
-            if holds_power(relay, &group).await {
-                // It would go to whoever opens the account next
-                if relay.power_would_wait(AccountId(id)).await? {
-                    return Ok(refused("Admin", NOT_OPENED));
-                }
-                step_up!();
-            }
-            if let Err(e) = a.grant_role(ctx, actor, AccountId(id), &group).await {
-                return Ok(no(e));
-            }
-            // Given by hand, it no longer waits for the owner's OK
-            if let Some((role, _)) = relay.waiting_row(AccountId(id), &group).await? {
-                relay.waiting_drop(AccountId(id), role).await?;
-            }
-            if let Some(sid) = online(state, &id) {
-                told(state, relay, sid, AccountId(id)).await;
-            }
-            // They may be away, where no session's scopes change
-            super::refresh_chat_mods(state).await;
-            crate::gates::prune_soon(state);
-            Ok(user_reply(relay, actor, AccountId(id)).await)
-        }
-        AdminOp::Revoke { id, group } => {
-            need!("users:admin");
-            let power = holds_power(relay, &group).await;
-            if power {
-                step_up!();
-            }
-            if let Err(e) = a.revoke_role(ctx, actor, AccountId(id), &group).await {
-                return Ok(no(e));
-            }
-            if let Some(sid) = online(state, &id) {
-                if power {
-                    // l4f ended its sessions: the connection's too
-                    crate::session::eject(
-                        state,
-                        sid,
-                        "Your groups on this server changed. Sign in again.",
-                    )
-                    .await;
-                } else {
-                    told(state, relay, sid, AccountId(id)).await;
-                }
-            }
-            super::refresh_chat_mods(state).await;
-            crate::gates::prune_soon(state);
-            Ok(user_reply(relay, actor, AccountId(id)).await)
-        }
-        AdminOp::Reset2fa { id } => {
-            need!("users:admin");
-            step_up!();
-            if let Err(e) = a.reset_2fa(ctx, actor, AccountId(id)).await {
-                return Ok(no(e));
-            }
-            if let Some(sid) = online(state, &id) {
-                crate::session::force_disconnect(
-                    state,
-                    sid,
-                    "An admin reset your two-factor codes. Sign in with your password.",
-                )
-                .await;
-            }
-            Ok(user_reply(relay, actor, AccountId(id)).await)
-        }
-        AdminOp::Groups => Ok(groups_reply(relay, actor).await),
-        AdminOp::GroupSave { create, group } => {
-            need!("roles:admin");
-            if !create
-                && !super::no_power_over_anyone(&group.scopes)
-                && relay
-                    .imported_groups
-                    .contains_key(&group.name.trim().to_ascii_lowercase())
-            {
-                return Ok(refused(
-                    "Admin",
-                    "This group came from Discord and reaches people who have not signed in yet. Use its -power group.",
-                ));
-            }
-            if !relay.group_save_fits(create, &group).await? {
-                return Ok(refused(
-                    "Admin",
-                    "One group list cannot hold that: shorten a description.",
-                ));
-            }
-            step_up!();
-            let form = RoleForm {
-                name: &group.name,
-                description: &group.description,
-                badge: &group.badge,
-                scopes: &group.scopes,
-            };
-            let r = if create {
-                a.create_role(ctx, actor, form).await.map(|_| ())
-            } else {
-                a.update_role(ctx, actor, form).await
-            };
-            if let Err(e) = r {
-                return Ok(no(e));
-            }
-            // Its holders' privileges and badges, wherever they are: in its own task, since it
-            // reads every connected account, and in this frame it held the admin's own
-            // connection for as long
-            let all = state.clone();
-            tokio::spawn(async move {
-                super::revalidate(&all).await;
-                crate::gates::prune_soon(&all);
-            });
-            crate::layout::send_styles_all(state).await;
-            Ok(groups_reply(relay, actor).await)
-        }
-        AdminOp::GroupDelete { name } => {
-            need!("roles:admin");
-            step_up!();
-            // As `delete_role` reads it, or " CREW " would pass this and delete what a gate names
-            let name = name.trim().to_ascii_lowercase();
-            match crate::gates::uses(state, session_id, &name).await {
-                Some(Some(channel)) => {
-                    return Ok(refused(
-                        "Admin",
-                        &format!(
-                            "#{channel} lets in or speaks by this group. Change that channel first."
-                        ),
-                    ));
-                }
-                Some(None) => {
-                    return Ok(refused(
-                        "Admin",
-                        "A channel you cannot see lets in or speaks by this group. An admin can change it.",
-                    ));
-                }
-                None => {}
-            }
-            let from_a_role = relay.group_ledger_row(&name).await?;
-            if let Err(e) = a.delete_role(ctx, actor, &name).await {
-                return Ok(no(e));
-            }
-            if let Some(row) = from_a_role {
-                relay.group_deleted_here(row).await?;
-            }
-            super::placeholder::load(relay).await?;
-            super::revalidate(state).await;
-            crate::layout::send_styles_all(state).await;
-            Ok(groups_reply(relay, actor).await)
-        }
+        AdminOp::Users { search, offset } => users::on_users(&cx, search, offset).await,
+        AdminOp::User { id } => users::on_user(&cx, id).await,
+        AdminOp::Grant { id, group } => users::on_grant(&cx, id, group).await,
+        AdminOp::Revoke { id, group } => users::on_revoke(&cx, id, group).await,
+        AdminOp::Reset2fa { id } => users::on_reset2fa(&cx, id).await,
+        AdminOp::Groups => groups::on_groups(&cx).await,
+        AdminOp::GroupSave { create, group } => groups::on_group_save(&cx, create, group).await,
+        AdminOp::GroupDelete { name } => groups::on_group_delete(&cx, name).await,
         AdminOp::GroupStyle {
             name,
             color,
             section,
-        } => {
-            if !scope::covers(&scopes, &["roles:admin".to_string()]) {
-                return Ok(refused("Admin", "You may not change groups."));
-            }
-            if color.is_some_and(|c| c > 0xff_ffff) {
-                return Ok(refused("Admin", "That is not a colour."));
-            }
-            let Some(role) = relay
-                .store()
-                .roles()
-                .await?
-                .into_iter()
-                .find(|r| r.name == name)
-            else {
-                return Ok(refused("Admin", "No such group."));
-            };
-            if !scope::covers(&scopes, &role.scopes) {
-                return Ok(refused("Admin", "You may not change that group."));
-            }
-            relay.group_style_put(role.id, color, section).await?;
-            crate::layout::send_styles_all(state).await;
-            Ok(groups_reply(relay, actor).await)
-        }
+        } => groups::on_group_style(&cx, name, color, section).await,
         AdminOp::ProfileReset { id, name, picture } => {
-            if !scope::allowed(&scopes, super::PROFILES) {
-                return Ok(refused("Admin", "You may not change profiles."));
-            }
-            let target = relay.store().user_scopes(AccountId(id)).await?;
-            if !scope::covers(&scopes, &super::without_share(&target)) {
-                return Ok(refused("Admin", "You may not change that account."));
-            }
-            if !name && !picture {
-                return Ok(refused("Admin", "That clears nothing."));
-            }
-            // Each goes to everyone connected, and writes a row
-            if !state.spend(session_id, |s| &mut s.state_change_rate) {
-                return Ok(refused("Admin", super::profile::TOO_FAST));
-            }
-            let cleared = match (name, picture) {
-                (true, true) => "name and picture",
-                (true, false) => "name",
-                _ => "picture",
-            };
-            let Some(whose) = relay.store().user_by_id(AccountId(id)).await? else {
-                return Ok(refused("Admin", "No such account."));
-            };
-            let row = super::db::modlog::Entry {
-                action: "profile_reset",
-                target: Some(id),
-                target_name: &whose.username,
-                detail: cleared,
-                ..Default::default()
-            };
-            if let Err(e) = super::modlog::put(state, session_id, row).await {
-                tracing::warn!("keeping a profile reset: {e:#}");
-                return Ok(refused("Admin", "That could not be kept."));
-            }
-            if name {
-                relay.profile_name_put(AccountId(id), None).await?;
-            }
-            if picture {
-                relay.profile_picture_put(AccountId(id), None).await?;
-            }
-            relay
-                .store()
-                .audit(
-                    Some(AccountId(id)),
-                    Some(user.id),
-                    "profile_reset",
-                    cleared,
-                    "",
-                )
-                .await?;
-            super::profile::tell(state, relay, id).await;
-            Ok(AccountReply::ProfileDone)
+            profile::on_profile_reset(&cx, id, name, picture).await
         }
         AdminOp::ServerProfileSet { name, description } => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", "Only an admin may change that."));
-            }
-            step_up!();
-            let checked = super::profile::server_name_ok(&name)
-                .and_then(|n| Ok((n, super::profile::server_description_ok(&description)?)));
-            let (name, description) = match checked {
-                Ok(c) => c,
-                Err(reason) => return Ok(refused("Admin", &reason)),
-            };
-            relay.server_profile_put(name, description).await?;
-            super::profile::send_server_profile_all(state).await;
-            Ok(AccountReply::ProfileDone)
+            profile::on_server_profile_set(&cx, name, description).await
         }
-        AdminOp::ServerIconSet { image } => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", "Only an admin may change that."));
-            }
-            step_up!();
-            if image
-                .as_deref()
-                .is_some_and(|i| !super::profile::picture_ok(i))
-            {
-                return Ok(refused(
-                    "Admin",
-                    "An icon is a PNG or WebP of at most 32 KB.",
-                ));
-            }
-            relay.server_icon_put(image.as_deref()).await?;
-            super::profile::send_server_profile_all(state).await;
-            Ok(AccountReply::ProfileDone)
-        }
-        AdminOp::InviteLinks => {
-            if !scope::allowed(&scopes, "users:admin") {
-                return Ok(refused("Admin", "You may not manage invites."));
-            }
-            links_reply(relay).await
-        }
+        AdminOp::ServerIconSet { image } => profile::on_server_icon_set(&cx, image).await,
+        AdminOp::InviteLinks => invites::on_invite_links(&cx).await,
         AdminOp::InviteLinkNew {
             max_uses,
             days,
             group,
-        } => {
-            if !scope::allowed(&scopes, "users:admin") {
-                return Ok(refused("Admin", "You may not manage invites."));
-            }
-            if relay.registration == RegistrationMode::Closed {
-                return Ok(refused(
-                    "Admin",
-                    "Sign-up is closed here: a link would let nobody in.",
-                ));
-            }
-            if !(1..=super::links::MAX_USES).contains(&max_uses) || days > super::links::MAX_DAYS {
-                return Ok(refused("Admin", "That is outside what a link can be."));
-            }
-            let group = group.filter(|g| !g.trim().is_empty());
-            if let Some(name) = &group {
-                let role = relay.store().role_by_name(name).await?;
-                if !role.is_some_and(|r| super::no_power_over_anyone(&r.scopes)) {
-                    return Ok(refused(
-                        "Admin",
-                        "A link's starting group must hold no privileges, Share history aside: anyone with the link gets it.",
-                    ));
-                }
-            }
-            match relay
-                .link_new(max_uses, days, group.as_deref(), user.id)
-                .await?
-            {
-                Some((code, id)) => {
-                    let what = format!(
-                        "{id}: {max_uses} people{}",
-                        group
-                            .as_deref()
-                            .map(|g| format!(", starting in {g}"))
-                            .unwrap_or_default()
-                    );
-                    relay
-                        .store()
-                        .audit(Some(user.id), Some(user.id), "invite_link_new", &what, "")
-                        .await?;
-                    out(AdminReply::InviteLinkCode { code })
-                }
-                None => Ok(refused(
-                    "Admin",
-                    "This server keeps 100 links at most. Revoke one first.",
-                )),
-            }
-        }
-        AdminOp::InviteLinkRevoke { id } => {
-            if !scope::allowed(&scopes, "users:admin") {
-                return Ok(refused("Admin", "You may not manage invites."));
-            }
-            if relay.link_revoke(&id).await? {
-                relay
-                    .store()
-                    .audit(Some(user.id), Some(user.id), "invite_link_revoke", &id, "")
-                    .await?;
-            }
-            links_reply(relay).await
-        }
-        AdminOp::GroupOrder { names } => {
-            if !scope::covers(&scopes, &["roles:admin".to_string()]) {
-                return Ok(refused("Admin", "You may not change groups."));
-            }
-            let now = relay.groups_in_order().await?;
-            let mut asked = names.clone();
-            asked.sort();
-            let mut held: Vec<&str> = now.iter().map(|(r, _)| r.name.as_str()).collect();
-            held.sort();
-            if asked != held {
-                return Ok(refused("Admin", "The groups changed meanwhile. Try again."));
-            }
-            // A row's top badge and its section go by this: a group they could not
-            // have made themselves stays where it is, and nothing crosses it
-            let mut side = HashMap::new();
-            let mut crossed = 0;
-            for (i, (role, _)) in now.iter().enumerate() {
-                if !scope::covers(&scopes, &role.scopes) {
-                    if names[i] != role.name {
-                        return Ok(refused(
-                            "Admin",
-                            &format!(
-                                "You may not move {}, or put a group in its place.",
-                                role.name
-                            ),
-                        ));
-                    }
-                    crossed += 1;
-                }
-                side.insert(role.name.as_str(), crossed);
-            }
-            let mut crossed = 0;
-            for (i, (role, _)) in now.iter().enumerate() {
-                if !scope::covers(&scopes, &role.scopes) {
-                    crossed += 1;
-                }
-                if side.get(names[i].as_str()) != Some(&crossed) {
-                    return Ok(refused(
-                        "Admin",
-                        "A group cannot move past one you could not have made.",
-                    ));
-                }
-            }
-            for (i, name) in names.iter().enumerate() {
-                if let Some((role, _)) = now.iter().find(|(r, _)| r.name == *name) {
-                    relay.group_position_put(role.id, i as i64).await?;
-                }
-            }
-            // Not a whole server's rows again: clients sort what they have
-            crate::layout::send_styles_all(state).await;
-            Ok(groups_reply(relay, actor).await)
-        }
-        AdminOp::GroupMembers { name, offset } => {
-            // l4f first, for its refusals
-            let (users, total) = match a.role_members(actor, &name, PAGE, offset).await {
-                Ok(_) if !super::is_star(&scopes) => {
-                    match super::placeholder::dashboard::members_not_banned(relay, &name, offset)
-                        .await
-                    {
-                        Ok(page) => page,
-                        Err(e) => return Ok(answered(Err(e))),
-                    }
-                }
-                Ok((users, total)) => (users.iter().map(admin_user).collect(), total),
-                Err(e) => return Ok(no(e)),
-            };
-            out(AdminReply::Members {
-                name,
-                offset,
-                total: total.clamp(0, u32::MAX as i64) as u32,
-                users,
-            })
-        }
-        AdminOp::Invites => Ok(invites_reply(relay, actor).await),
-        AdminOp::InviteNew { name, days } => {
-            let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-            if relay.registration == RegistrationMode::Closed && name.is_none() {
-                return Ok(refused(
-                    "Admin",
-                    "Sign-up is closed here: an invite names the account it makes.",
-                ));
-            }
-            match a
-                .invite_create(ctx, actor, name.as_deref(), i64::from(days))
-                .await
-            {
-                Ok(code) => out(AdminReply::InviteCode { code }),
-                Err(e) => Ok(no(e)),
-            }
-        }
-        AdminOp::InviteRevoke { id } => {
-            if let Err(e) = a.invite_revoke(ctx, actor, &id).await {
-                return Ok(no(e));
-            }
-            Ok(invites_reply(relay, actor).await)
-        }
-        AdminOp::GateGet { channel_id } => {
-            if !state.can(session_id, Powers::CHANNELS) {
-                return Ok(refused("Admin", "You may not change channels' gates."));
-            }
-            let gate = state
-                .channels
-                .read()
-                .await
-                .get(&channel_id)
-                .filter(|c| state.passes(session_id, &c.gate.groups))
-                .map(|c| c.gate.clone());
-            let Some(gate) = gate else {
-                return Ok(refused("Admin", "channel does not exist"));
-            };
-            gate_reply(relay, channel_id, gate).await
-        }
-        AdminOp::GateSet { channel_id, gate } => {
-            if !state.can(session_id, Powers::CHANNELS) {
-                return Ok(refused("Admin", "You may not change channels' gates."));
-            }
-            match crate::gates::set(state, session_id, channel_id, gate).await {
-                Ok(gate) => gate_reply(relay, channel_id, gate).await,
-                Err(reason) => Ok(refused("Admin", &reason)),
-            }
-        }
+        } => invites::on_invite_link_new(&cx, max_uses, days, group).await,
+        AdminOp::InviteLinkRevoke { id } => invites::on_invite_link_revoke(&cx, id).await,
+        AdminOp::GroupOrder { names } => groups::on_group_order(&cx, names).await,
+        AdminOp::GroupMembers { name, offset } => groups::on_group_members(&cx, name, offset).await,
+        AdminOp::Invites => invites::on_invites(&cx).await,
+        AdminOp::InviteNew { name, days } => invites::on_invite_new(&cx, name, days).await,
+        AdminOp::InviteRevoke { id } => invites::on_invite_revoke(&cx, id).await,
+        AdminOp::GateGet { channel_id } => layout::on_gate_get(&cx, channel_id).await,
+        AdminOp::GateSet { channel_id, gate } => layout::on_gate_set(&cx, channel_id, gate).await,
         AdminOp::ChannelSave {
             id,
             name,
@@ -595,421 +211,74 @@ pub(super) async fn handle(
             category,
             gate,
         } => {
-            if !state.can(session_id, Powers::CHANNELS) {
-                return Ok(refused("Admin", "You may not change channels."));
-            }
-            Ok(done(
-                crate::layout::channel_save(
-                    state,
-                    session_id,
-                    id,
-                    &name,
-                    &description,
-                    text,
-                    auto_join,
-                    category,
-                    gate,
-                )
+            layout::on_channel_save(&cx, id, name, description, text, auto_join, category, gate)
                 .await
-                .map(Some),
-            ))
         }
-        AdminOp::ChannelDelete { id } => {
-            if !state.can(session_id, Powers::CHANNELS) {
-                return Ok(refused("Admin", "You may not change channels."));
-            }
-            if let Err(reason) = crate::layout::channel_delete_refusal(state, session_id, id).await
-            {
-                return Ok(refused("Admin", &reason));
-            }
-            // Everything kept in it goes: not a step for one stolen session
-            step_up!();
-            Ok(done(
-                crate::layout::channel_delete(state, session_id, id)
-                    .await
-                    .map(|()| None),
-            ))
-        }
-        AdminOp::CategorySave { id, name } => {
-            if !state.can(session_id, Powers::CHANNELS) {
-                return Ok(refused("Admin", "You may not change channels."));
-            }
-            Ok(done(
-                crate::layout::category_save(state, session_id, id, &name)
-                    .await
-                    .map(|_| None),
-            ))
-        }
-        AdminOp::CategoryDelete { id } => {
-            if !state.can(session_id, Powers::CHANNELS) {
-                return Ok(refused("Admin", "You may not change channels."));
-            }
-            Ok(done(
-                crate::layout::category_delete(state, session_id, id)
-                    .await
-                    .map(|()| None),
-            ))
-        }
+        AdminOp::ChannelDelete { id } => layout::on_channel_delete(&cx, id).await,
+        AdminOp::CategorySave { id, name } => layout::on_category_save(&cx, id, name).await,
+        AdminOp::CategoryDelete { id } => layout::on_category_delete(&cx, id).await,
         AdminOp::LayoutSet {
             categories,
             channels,
-        } => {
-            if !state.can(session_id, Powers::CHANNELS) {
-                return Ok(refused("Admin", "You may not change channels."));
-            }
-            Ok(done(
-                crate::layout::layout_set(state, session_id, &categories, &channels)
-                    .await
-                    .map(|()| None),
-            ))
-        }
-        AdminOp::WelcomeSet { channel_id } => {
-            if !state.can(session_id, Powers::CHANNELS) {
-                return Ok(refused("Admin", "You may not change channels."));
-            }
-            Ok(done(
-                crate::layout::welcome_set(state, session_id, channel_id)
-                    .await
-                    .map(|()| None),
-            ))
-        }
-        AdminOp::ModLog { before } => {
-            if !scope::allowed(&scopes, super::MODLOG) {
-                return Ok(refused("Admin", "You may not read the moderation log."));
-            }
-            Ok(super::modlog::page(state, relay, session_id, &scopes, before).await)
-        }
+        } => layout::on_layout_set(&cx, categories, channels).await,
+        AdminOp::WelcomeSet { channel_id } => layout::on_welcome_set(&cx, channel_id).await,
+        AdminOp::ModLog { before } => moderation::on_mod_log(&cx, before).await,
         AdminOp::ModNote {
             channel_id,
             target,
             message,
             on,
-        } => {
-            if !scope::allowed(&scopes, super::HIDE) {
-                return Ok(refused("Admin", "You may not hide messages."));
-            }
-            Ok(
-                super::modlog::note(state, relay, session_id, channel_id, &target, &message, on)
-                    .await,
-            )
-        }
+        } => moderation::on_mod_note(&cx, channel_id, target, message, on).await,
         AdminOp::RemovePosts { name, window_secs } => {
-            if !state.can(session_id, Powers::BAN) && !state.can(session_id, Powers::BANS) {
-                return Ok(refused("Admin", "You may not remove posts."));
-            }
-            let who = match super::modlog::removal_of(
-                state,
-                relay,
-                session_id,
-                &scopes,
-                &name,
-                window_secs,
-            )
-            .await?
-            {
-                Ok(who) => who,
-                Err(reason) => return Ok(refused("Admin", reason)),
-            };
-            // Gone for good: not a step for one stolen session
-            step_up!();
-            Ok(super::modlog::remove_posts(state, relay, session_id, who).await)
+            moderation::on_remove_posts(&cx, name, window_secs).await
         }
-        AdminOp::ImportFacts => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", NOT_STAR));
-            }
-            super::import::facts(state, relay, session_id).await
-        }
+        AdminOp::ImportFacts => moving::on_import_facts(&cx).await,
         AdminOp::ImportBegin {
             guild_id,
             options,
             backup_taken,
-        } => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", NOT_STAR));
-            }
-            let active = state.import.lock().await;
-            let begin = match super::import::before_the_code(
-                state,
-                relay,
-                session_id,
-                &active,
-                &guild_id,
-                &options,
-                backup_taken,
-            )
-            .await?
-            {
-                Ok(begin) => begin,
-                Err(reason) => return Ok(refused("Admin", &reason)),
-            };
-            step_up!();
-            super::import::begin(
-                state,
-                relay,
-                session_id,
-                &user.username,
-                active,
-                begin,
-                &options,
-                ask,
-            )
-            .await
-        }
-        AdminOp::ImportEnd { run, report } => {
-            frame!(run);
-            Ok(super::import::end(state, relay, session_id, run, &report)
-                .await
-                .unwrap_or_else(super::db::import::frame_failed))
-        }
-        AdminOp::ImportReport { run } => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", NOT_STAR));
-            }
-            super::db::import::report(relay, run).await
-        }
-        AdminOp::ImportRoles { run, roles } => {
-            let guild = frame!(run);
-            if roles.len() > voipc_protocol::types::IMPORT_FRAME_ROWS {
-                return Ok(super::db::import::no_frame("Too many roles in one frame."));
-            }
-            Ok(
-                super::placeholder::frames::roles(relay, ctx, actor, run, guild, roles)
-                    .await
-                    .map(AccountReply::Admin)
-                    .unwrap_or_else(super::db::import::frame_failed),
-            )
-        }
+        } => moving::on_import_begin(&cx, guild_id, options, backup_taken).await,
+        AdminOp::ImportEnd { run, report } => moving::on_import_end(&cx, run, report).await,
+        AdminOp::ImportReport { run } => moving::on_import_report(&cx, run).await,
+        AdminOp::ImportRoles { run, roles } => moving::on_import_roles(&cx, run, roles).await,
         AdminOp::ImportMembers { run, members } => {
-            let guild = frame!(run);
-            if !super::placeholder::frames::members_ok(&members) {
-                return Ok(super::db::import::no_frame("That frame cannot be right."));
-            }
-            Ok(
-                super::placeholder::frames::members(relay, user.id, run, guild, &members)
-                    .await
-                    .map(AccountReply::Admin)
-                    .unwrap_or_else(super::db::import::frame_failed),
-            )
+            moving::on_import_members(&cx, run, members).await
         }
-        AdminOp::ImportBans { run, bans } => {
-            frame!(run);
-            if !super::placeholder::frames::bans_ok(&bans) {
-                return Ok(super::db::import::no_frame("That frame cannot be right."));
-            }
-            Ok(super::placeholder::frames::bans(relay, ctx, run, &bans)
-                .await
-                .map(AccountReply::Admin)
-                .unwrap_or_else(super::db::import::frame_failed))
-        }
-        AdminOp::PowerWaiting { offset } => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", NOT_STAR_POWER));
-            }
-            super::placeholder::dashboard::waiting_page(relay, offset).await
-        }
+        AdminOp::ImportBans { run, bans } => moving::on_import_bans(&cx, run, bans).await,
+        AdminOp::PowerWaiting { offset } => moving::on_power_waiting(&cx, offset).await,
         AdminOp::PowerAnswer { id, group, grant } => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", NOT_STAR_POWER));
-            }
-            let who = AccountId(id);
-            let Some((role, name)) = relay.waiting_row(who, &group).await? else {
-                return Ok(refused("Admin", "That is not waiting any more."));
-            };
-            if grant {
-                if relay.power_would_wait(who).await? {
-                    return Ok(refused("Admin", NOT_OPENED));
-                }
-                step_up!();
-            }
-            let row = super::db::modlog::Entry {
-                action: if grant { "power_grant" } else { "power_drop" },
-                target: Some(id),
-                target_name: &name,
-                detail: &group,
-                ..Default::default()
-            };
-            if let Err(e) = super::modlog::put(state, session_id, row).await {
-                tracing::warn!("keeping an answer on held-back power: {e:#}");
-                return Ok(refused("Admin", "That could not be kept."));
-            }
-            if grant {
-                if let Err(e) = a.grant_role(ctx, actor, who, &group).await {
-                    return Ok(no(e));
-                }
-            }
-            relay.waiting_drop(who, role).await?;
-            if grant {
-                if let Some(sid) = online(state, &id) {
-                    told(state, relay, sid, who).await;
-                }
-                super::refresh_chat_mods(state).await;
-                crate::gates::prune_soon(state);
-            }
-            super::placeholder::dashboard::waiting_page(relay, 0).await
+            moving::on_power_answer(&cx, id, group, grant).await
         }
         AdminOp::ImportCategories { run, rows } => {
-            frame!(run);
-            if rows.len() > IMPORT_FRAME_ROWS {
-                return Ok(super::db::import::no_frame(
-                    "Too many categories in one frame.",
-                ));
-            }
-            Ok(crate::layout::import_categories(state, relay, run, &rows)
-                .await
-                .map(|refused| AccountReply::Admin(AdminReply::ImportChannelsDone { refused }))
-                .unwrap_or_else(super::db::import::frame_failed))
+            moving::on_import_categories(&cx, run, rows).await
         }
-        AdminOp::ImportChannels { run, rows } => {
-            frame!(run);
-            if rows.len() > IMPORT_CHANNEL_ROWS {
-                return Ok(super::db::import::no_frame(
-                    "Too many channels in one frame.",
-                ));
-            }
-            Ok(crate::layout::import_channels(state, relay, run, &rows)
-                .await
-                .map(|refused| AccountReply::Admin(AdminReply::ImportChannelsDone { refused }))
-                .unwrap_or_else(super::db::import::frame_failed))
-        }
+        AdminOp::ImportChannels { run, rows } => moving::on_import_channels(&cx, run, rows).await,
         AdminOp::ImportEmote { run, dc_id, name } => {
-            frame!(run);
-            if !super::placeholder::id_ok(dc_id) || !valid_emote_name(&name) {
-                return Ok(super::db::import::no_frame("That frame cannot be right."));
-            }
-            Ok(super::db::import::emote(relay, run, dc_id, &name)
-                .await
-                .unwrap_or_else(super::db::import::frame_failed))
+            moving::on_import_emote(&cx, run, dc_id, name).await
         }
-        AdminOp::ImportThreads { run, rows } => {
-            frame!(run);
-            Ok(super::archive::filing::threads(state, relay, run, &rows)
-                .await
-                .unwrap_or_else(super::db::import::frame_failed))
-        }
+        AdminOp::ImportThreads { run, rows } => moving::on_import_threads(&cx, run, rows).await,
         AdminOp::ImportMessages {
             run,
             channel,
             thread,
             high,
             rows,
-        } => {
-            frame!(run);
-            Ok(
-                super::archive::filing::messages(state, relay, run, channel, thread, high, &rows)
-                    .await
-                    .unwrap_or_else(super::db::import::frame_failed),
-            )
-        }
-        AdminOp::ImportCursors { after } => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", NOT_STAR));
-            }
-            super::db::import::cursors(relay, after).await
-        }
+        } => moving::on_import_messages(&cx, run, channel, thread, high, rows).await,
+        AdminOp::ImportCursors { after } => moving::on_import_cursors(&cx, after).await,
         AdminOp::MoveAccounts {
             search,
             offset,
             filter,
-        } => {
-            if !scope::allowed(&scopes, "users:read") {
-                return Ok(refused("Admin", "You may not read the list of accounts."));
-            }
-            let star = super::is_star(&scopes);
-            Ok(answered(
-                super::placeholder::dashboard::move_accounts(relay, star, search, offset, filter)
-                    .await,
-            ))
-        }
-        AdminOp::MoveStatus => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", NOT_STAR));
-            }
-            Ok(answered(
-                super::placeholder::dashboard::move_status(relay).await,
-            ))
-        }
-        AdminOp::MoveExcluded { after } => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", NOT_STAR));
-            }
-            let after = if after.is_empty() {
-                Some(0)
-            } else {
-                super::db::archive::id_of(&after)
-            };
-            let Some(after) = after else {
-                return Ok(refused("Admin", NOT_A_DISCORD_ID));
-            };
-            Ok(answered(
-                super::placeholder::left_out::excluded_page(relay, after).await,
-            ))
-        }
+        } => moving::on_move_accounts(&cx, search, offset, filter).await,
+        AdminOp::MoveStatus => moving::on_move_status(&cx).await,
+        AdminOp::MoveExcluded { after } => moving::on_move_excluded(&cx, after).await,
         AdminOp::MoveExclude { dc_id, on, erase } => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", NOT_STAR));
-            }
-            let Some(dc_id) = super::db::archive::id_of(&dc_id) else {
-                return Ok(refused("Admin", NOT_A_DISCORD_ID));
-            };
-            if let Some(reason) =
-                super::placeholder::left_out::exclude_refusal(relay, dc_id, on).await?
-            {
-                return Ok(refused("Admin", reason));
-            }
-            // It removes for good, as `RemovePosts` does
-            step_up!();
-            Ok(answered(
-                super::left_out::exclude(state, relay, session_id, dc_id, on, erase).await,
-            ))
+            moving::on_move_exclude(&cx, dc_id, on, erase).await
         }
-        AdminOp::ImportUndoPreview { run } => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", NOT_STAR));
-            }
-            Ok(answered(super::db::import::undo_preview(relay, run).await))
-        }
-        AdminOp::ImportUndo { run } => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", NOT_STAR));
-            }
-            let active = state.import.lock().await;
-            if let Some(reason) =
-                super::import::undo_refusal(state, relay, session_id, &active, run).await?
-            {
-                return Ok(refused("Admin", reason));
-            }
-            // On each call: past ten minutes the panel asks again
-            step_up!();
-            Ok(answered(
-                super::import::undo(state, relay, session_id, ctx, actor, active, run).await,
-            ))
-        }
-        AdminOp::ArchiveDelete { target } => {
-            if !super::is_star(&scopes) {
-                return Ok(refused(
-                    "Admin",
-                    "Only an admin may delete what came from Discord.",
-                ));
-            }
-            let (author, wish) = match super::archive::wishes::delete_target(state, &target).await {
-                Ok(what) => what,
-                Err(reason) => return Ok(refused("Admin", reason)),
-            };
-            // Gone for good: not a step for one stolen session
-            step_up!();
-            Ok(answered(
-                super::archive::wishes::delete(state, relay, session_id, author, &wish).await,
-            ))
-        }
-        AdminOp::ArchiveWishes { after } => {
-            if !super::is_star(&scopes) {
-                return Ok(refused("Admin", NOT_STAR));
-            }
-            Ok(answered(
-                crate::accounts::db::archive::wishes::wishes_page(relay, after).await,
-            ))
-        }
+        AdminOp::ImportUndoPreview { run } => moving::on_import_undo_preview(&cx, run).await,
+        AdminOp::ImportUndo { run } => moving::on_import_undo(&cx, run).await,
+        AdminOp::ArchiveDelete { target } => moving::on_archive_delete(&cx, target).await,
+        AdminOp::ArchiveWishes { after } => moving::on_archive_wishes(&cx, after).await,
     }
 }
 
@@ -1020,62 +289,6 @@ fn answered(r: Result<AccountReply>) -> AccountReply {
         tracing::warn!("a step of the move: {e:#}");
         refused("Admin", "That did not go through. Try it again.")
     })
-}
-
-async fn links_reply(relay: &Relay) -> Result<AccountReply> {
-    Ok(AccountReply::Admin(AdminReply::InviteLinks {
-        links: relay.links().await?,
-    }))
-}
-
-/// What a channel step came to.
-fn done(r: Result<Option<u32>, String>) -> AccountReply {
-    match r {
-        Ok(channel_id) => AccountReply::Admin(AdminReply::ChannelDone { channel_id }),
-        Err(reason) => refused("Admin", &reason),
-    }
-}
-
-/// `None` once the session has a fresh step-up (now, with `code`, or within
-/// the last ten minutes); otherwise what to answer.
-async fn step_up(
-    state: &ServerState,
-    relay: &Relay,
-    session_id: u32,
-    user: &User,
-    ctx: &Ctx,
-    code: Option<&str>,
-) -> Option<AccountReply> {
-    let fresh = state.sessions.get(&session_id).is_some_and(|s| {
-        s.account
-            .as_ref()
-            .and_then(|a| a.step_up_at)
-            .is_some_and(|t| t.elapsed() < STEP_UP)
-    });
-    if fresh {
-        return None;
-    }
-    let Some(code) = code.map(str::trim).filter(|c| !c.is_empty()) else {
-        return Some(AccountReply::Admin(AdminReply::StepUp));
-    };
-    if let Err(e) = relay
-        .accounts
-        .second_factor_check(ctx, user, SecondFactor::Totp(code))
-        .await
-    {
-        return Some(no(e));
-    }
-    if let Some(mut s) = state.sessions.get_mut(&session_id) {
-        if let Some(a) = s.account.as_mut() {
-            a.step_up_at = Some(Instant::now());
-        }
-    }
-    None
-}
-
-/// Whether the group hands out privileges (an unknown one is checked by l4f).
-async fn holds_power(relay: &Relay, group: &str) -> bool {
-    !matches!(relay.store().role_by_name(group.trim()).await, Ok(Some(r)) if r.scopes.is_empty())
 }
 
 /// Someone online hears of a change made to them. Their connection may be ending just now,
@@ -1110,98 +323,4 @@ async fn name_of(
         .map(|u| u.username);
     names.insert(a, n.clone());
     n
-}
-
-async fn user_reply(relay: &Relay, actor: Actor<'_>, id: AccountId) -> AccountReply {
-    let detail = match relay.accounts.user_detail(actor, id).await {
-        Ok(d) => d,
-        Err(e) => return no(e),
-    };
-    // After l4f's check: without `users:read` this id is answered as any other is
-    if !super::is_star(actor.scopes) && relay.banned_place(id).await.unwrap_or(true) {
-        return no(Error::NotFound);
-    }
-    let mut names: HashMap<AccountId, Option<String>> = HashMap::new();
-    let mut audit = Vec::new();
-    for e in detail
-        .audit
-        .iter()
-        .filter(|e| AUDIT_EVENTS.contains(&e.event.as_str()))
-    {
-        let actor = name_of(relay, &mut names, e.actor_id.filter(|a| *a != id)).await;
-        audit.push(AuditRow {
-            event: e.event.clone(),
-            actor,
-            detail: e.detail.clone(),
-            at: e.at,
-        });
-    }
-    AccountReply::Admin(AdminReply::User {
-        user: admin_user(&detail.user),
-        groups: detail.roles.into_iter().map(|r| r.name).collect(),
-        audit,
-    })
-}
-
-/// In the server's order.
-async fn groups_reply(relay: &Relay, actor: Actor<'_>) -> AccountReply {
-    if let Err(e) = relay.accounts.roles(actor).await {
-        return no(e);
-    }
-    match relay.groups_in_order().await {
-        Ok(roles) => AccountReply::Admin(AdminReply::Groups {
-            groups: roles
-                .into_iter()
-                .map(|(r, _)| GroupInfo {
-                    name: r.name,
-                    description: r.description,
-                    badge: r.badge.unwrap_or_default(),
-                    scopes: r.scopes,
-                    builtin: r.builtin,
-                })
-                .collect(),
-        }),
-        Err(e) => {
-            tracing::warn!("reading groups: {e:#}");
-            refused("Admin", "Could not read the groups.")
-        }
-    }
-}
-
-async fn invites_reply(relay: &Relay, actor: Actor<'_>) -> AccountReply {
-    let invites = match relay.accounts.invites(actor).await {
-        Ok(i) => i,
-        Err(e) => return no(e),
-    };
-    let mut names = HashMap::new();
-    let mut out = Vec::new();
-    for i in invites {
-        out.push(InviteInfo {
-            id: i.id,
-            name: i.username,
-            created_by: name_of(relay, &mut names, i.created_by).await,
-            expires_at: i.expires_at,
-            used_by: name_of(relay, &mut names, i.used_by).await,
-        });
-    }
-    AccountReply::Admin(AdminReply::Invites { invites: out })
-}
-
-async fn gate_reply(
-    relay: &Relay,
-    channel_id: u32,
-    gate: voipc_protocol::types::ChannelGate,
-) -> Result<AccountReply> {
-    let groups = relay
-        .store()
-        .roles()
-        .await?
-        .into_iter()
-        .map(|r| r.name)
-        .collect();
-    Ok(AccountReply::Admin(AdminReply::Gate {
-        channel_id,
-        gate,
-        groups,
-    }))
 }

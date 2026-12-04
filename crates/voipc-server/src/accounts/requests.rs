@@ -306,9 +306,7 @@ pub async fn handle_request(
         AccountRequest::LogMembers { conv } => log::members_of(&relay, user.id, &conv)
             .await
             .unwrap_or_else(|e| read_failed("LogMembers", e)),
-        AccountRequest::Admin { op, code } => {
-            admin::handle(state, &relay, session_id, &user, &ctx, op, code, ask).await?
-        }
+        AccountRequest::Admin { op, code } => admin::handle(&cx, op, code).await?,
         // Made `Admin` above
         AccountRequest::AdminAsk { .. } => refused("Admin", "Something went wrong."),
         AccountRequest::KeyChallenge if relay.accounts.hostkey(user.id).await?.is_none() => {
