@@ -4,7 +4,7 @@
 import { get } from "svelte/store";
 import { serverAddress, userId, username } from "./connection.js";
 import { groupStyles, channels, currentChannelId } from "./channels.js";
-import { activeDmUserId, activeTextChannelId } from "./chat.js";
+import { activeDmUserId, activeTextChannelId } from "./chat-state.js";
 import type { UserInfo } from "../types.js";
 import { exchangedKey, currentRosterOf, rosterAccount, textSeats } from "./rosters.js";
 import { users } from "./users.js";

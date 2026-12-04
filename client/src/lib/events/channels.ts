@@ -11,13 +11,9 @@ import {
   channelNameById,
 } from "../stores/channels.js";
 import { addNotification } from "../stores/notifications.js";
-import {
-  activeTextChannelId,
-  clearChannelUnread,
-  joinedTextChannelIds,
-  openTextChannel,
-  noteChannelLogNames,
-} from "../stores/chat.js";
+import { openTextChannel } from "../stores/chat.js";
+import { activeTextChannelId, joinedTextChannelIds } from "../stores/chat-state.js";
+import { clearChannelUnread, noteChannelLogNames } from "../stores/chat-unread.js";
 import type { ChannelInfo } from "../types.js";
 import { fromServer } from "../connect.js";
 import { channelRosters } from "../stores/rosters.js";

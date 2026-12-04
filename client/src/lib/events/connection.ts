@@ -4,7 +4,7 @@ import { get } from "svelte/store";
 import { connectionState, latency, viaTcp } from "../stores/connection.js";
 import { channels, voice, channelNameById } from "../stores/channels.js";
 import { addNotification } from "../stores/notifications.js";
-import { activeDmUserId, activeTextChannelId, joinedTextChannelIds } from "../stores/chat.js";
+import { activeDmUserId, activeTextChannelId, joinedTextChannelIds } from "../stores/chat-state.js";
 import { roomAtDrop } from "../rejoin-rules.js";
 import {
   disconnectServer,

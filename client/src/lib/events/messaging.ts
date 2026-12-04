@@ -15,18 +15,14 @@ import {
   addChannelLineAtTop,
   addDmMessage,
   detachDm,
-  peerName,
   applyChannelEvent,
   applyDmEvent,
   fileStoredChannelMessage,
-  activeDmUsername,
-  incrementChannelUnread,
-  noteChannelUnseen,
-  chatKey,
-  channelMessages,
   mergeChannelHistory,
-  receivedNow,
 } from "../stores/chat.js";
+import { peerName, activeDmUsername, chatKey, channelMessages } from "../stores/chat-state.js";
+import { receivedNow } from "../stores/chat-hides.js";
+import { incrementChannelUnread, noteChannelUnseen } from "../stores/chat-unread.js";
 import { fromServer } from "../connect.js";
 import { currentRosterOf, forgetUser, rosterAccount, textSeats, ownDisplayName } from "../stores/rosters.js";
 import { UNOPENED_LINE, clampedLine } from "../history-rules.js";

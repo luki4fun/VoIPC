@@ -28,20 +28,9 @@ import {
   userId,
 } from "./connection.js";
 import { scoped } from "./scoped.js";
-import {
-  activeDmUserId,
-  activeTextChannelId,
-  clearChannelUnread,
-  closeDm,
-  dmConversations,
-  joinedTextChannelIds,
-  openDm,
-  openTextChannel,
-  renameChannelChat,
-  channelLogNames,
-  noteChannelLogNames,
-  onArchiveRead,
-} from "./chat.js";
+import { closeDm, openDm, openTextChannel, renameChannelChat } from "./chat.js";
+import { activeDmUserId, activeTextChannelId, dmConversations, joinedTextChannelIds } from "./chat-state.js";
+import { clearChannelUnread, channelLogNames, noteChannelLogNames, onArchiveRead } from "./chat-unread.js";
 import { openServers } from "./servers.js";
 import { currentRosterOf, onlineById } from "./rosters.js";
 import { refreshList } from "./sweep.js";

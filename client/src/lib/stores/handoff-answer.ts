@@ -6,7 +6,7 @@ import { get } from "svelte/store";
 import { userId } from "./connection.js";
 import { channelNameById, channels, currentChannelId } from "./channels.js";
 import { shareRight } from "./account.js";
-import { chatKey, channelMessages, joinedTextChannelIds } from "./chat.js";
+import { chatKey, channelMessages, joinedTextChannelIds } from "./chat-state.js";
 import type { ChatMessage } from "../types.js";
 import { shareChannelHistory } from "./settings.js";
 import { goneFrom, currentRosterOf, onlineById, textSeats } from "./rosters.js";

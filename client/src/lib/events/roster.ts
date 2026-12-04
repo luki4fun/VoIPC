@@ -13,13 +13,9 @@ import {
 } from "../stores/channels.js";
 import { patchUser, users, speakingUsers } from "../stores/users.js";
 import { addNotification } from "../stores/notifications.js";
-import {
-  noteNeverOpened,
-  activeTextChannelId,
-  clearChannelUnread,
-  joinedTextChannelIds,
-  openTextChannel,
-} from "../stores/chat.js";
+import { openTextChannel } from "../stores/chat.js";
+import { activeTextChannelId, joinedTextChannelIds } from "../stores/chat-state.js";
+import { noteNeverOpened, clearChannelUnread } from "../stores/chat-unread.js";
 import type { ChannelInfo, LobbyCursor, UserInfo } from "../types.js";
 import { channelListArrived, fromServer } from "../connect.js";
 import { uiPrefs } from "../stores/ui-prefs.js";

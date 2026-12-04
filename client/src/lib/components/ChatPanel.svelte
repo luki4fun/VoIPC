@@ -45,28 +45,21 @@
   import { awayHint, liveIdOf, reach, writeToId } from "../dm-rules.js";
   import { prepare } from "../image-prep.js";
   import { sealedLen } from "../file-rules.js";
+  import { addDmMessage, applyDmEvent, attachDm, closeDm, ensureAwayDm } from "../stores/chat.js";
   import {
-    addDmMessage,
-    applyDmEvent,
-    attachDm,
     dmConversations,
     activeDmUserId,
     activeDmUsername,
-    closeDm,
-    forgetClearedBefore,
     joinedTextChannelIds,
     unreadPerChannel,
-    clearChannelChat,
-    clearDmChat,
     chatKey,
     dmKey,
-    forgetNewMessages,
-    newMessagesAt,
     channelMessages,
     dmMessages,
-    ensureAwayDm,
-    receivedNow,
-  } from "../stores/chat.js";
+  } from "../stores/chat-state.js";
+  import { receivedNow } from "../stores/chat-hides.js";
+  import { forgetNewMessages, newMessagesAt } from "../stores/chat-unread.js";
+  import { forgetClearedBefore, clearChannelChat, clearDmChat } from "../stores/chat-purge.js";
   import { historyPrefix, historyScopes, inScope } from "../stores/history-scope.js";
   import {
     channelMessageTtl,

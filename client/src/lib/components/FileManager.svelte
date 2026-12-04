@@ -5,7 +5,7 @@
   // fetched until that card is asked to.
   import { invoke } from "@tauri-apps/api/core";
   import { onDestroy, tick } from "svelte";
-  import { channelMessages, dmMessages } from "../stores/chat.js";
+  import { channelMessages, dmMessages } from "../stores/chat-state.js";
   import { historyScopes, inScope } from "../stores/history-scope.js";
   import { serverKey } from "../stores/connection.js";
   import { openServers, serverId, serverName } from "../stores/servers.js";

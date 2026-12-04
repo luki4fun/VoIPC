@@ -1,7 +1,7 @@
 // Profiles, badges and powers: who people are here and what they may do, as the backend reports them.
 
 import { groupStyles } from "../stores/channels.js";
-import { onPostsHidden } from "../stores/chat.js";
+import { onPostsHidden } from "../stores/chat-hides.js";
 import type { GroupStyle } from "../member-sections.js";
 import type { WireProfile } from "../profile-rules.js";
 import { myBadges, onChatMods, onMentionPower, onReportTakers } from "../stores/powers.js";

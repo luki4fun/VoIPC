@@ -35,7 +35,8 @@
     serverAddress,
     serverKey,
   } from "../../stores/connection.js";
-  import { clearAllHistory, joinedTextChannelIds } from "../../stores/chat.js";
+  import { joinedTextChannelIds } from "../../stores/chat-state.js";
+  import { clearAllHistory } from "../../stores/chat-purge.js";
   import { setQuietMode, setWholeHere } from "../../stores/quiet.js";
   import { marksChannel, type QuietMode } from "../../follow-rules.js";
   import { confirmAction } from "../../stores/confirm.js";

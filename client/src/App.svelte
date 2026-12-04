@@ -43,19 +43,17 @@
   import { silenceChanges } from "./lib/block-rules.js";
   import { addNotification } from "./lib/stores/notifications.js";
   import { initUpdates } from "./lib/stores/updates.js";
+  import { authorsHere, quietBlockedDms } from "./lib/stores/chat.js";
   import {
-    startExpirySweep,
     activeDmUserId,
     activeTextChannelId,
     dmConversations,
-    clearChannelUnread,
-    markRead,
     dmKey,
     chatUnlocked,
-    authorsHere,
-    flushChatSave,
-    quietBlockedDms,
-  } from "./lib/stores/chat.js";
+  } from "./lib/stores/chat-state.js";
+  import { flushChatSave } from "./lib/stores/chat-save.js";
+  import { startExpirySweep } from "./lib/stores/chat-expiry.js";
+  import { clearChannelUnread, markRead } from "./lib/stores/chat-unread.js";
   import ChatHistorySetup from "./lib/components/ChatHistorySetup.svelte";
   import AudioSetup from "./lib/components/AudioSetup.svelte";
   import { parseInviteFragment, parseJoinFragment } from "./lib/invite.js";

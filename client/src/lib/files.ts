@@ -8,7 +8,14 @@ import { get, writable } from "svelte/store";
 import { base64Chunks, loadKey, referencedHashes, refersTo } from "./file-rules";
 import type { FileBlob, FileConv } from "./types";
 import type { ChatPlace } from "./chat-rules";
-import { channelMessages, chatKey, chatUnlocked, dmConversations, dmKey, dmMessages } from "./stores/chat";
+import {
+  channelMessages,
+  chatKey,
+  chatUnlocked,
+  dmConversations,
+  dmKey,
+  dmMessages,
+} from "./stores/chat-state";
 import { channels } from "./stores/channels";
 import { chatHistoryDisabled } from "./stores/settings";
 import { users } from "./stores/users";

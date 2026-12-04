@@ -7,7 +7,7 @@ import { connectionState } from "../stores/connection.js";
 import { addNotification } from "../stores/notifications.js";
 import { availableUpdate } from "../stores/updates.js";
 import { updateToast, type UpdateInfo } from "../update-rules.js";
-import { flushChatSave } from "../stores/chat.js";
+import { flushChatSave } from "../stores/chat-save.js";
 import { olderRelay } from "../stores/relay.js";
 import { flushMarks } from "../stores/marks.js";
 

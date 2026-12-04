@@ -28,13 +28,10 @@ import {
   username,
 } from "./stores/connection.js";
 import { channels, voice, voiceServer } from "./stores/channels.js";
-import {
-  claimLegacyKeys,
-  clearServerUnread,
-  dmConversations,
-  unreadPerChannel,
-  releaseBrowserMarks,
-} from "./stores/chat.js";
+import { dmConversations, unreadPerChannel } from "./stores/chat-state.js";
+import { claimLegacyKeys } from "./stores/chat-legacy.js";
+import { releaseBrowserMarks } from "./stores/chat-save.js";
+import { clearServerUnread } from "./stores/chat-unread.js";
 import { loadGuestBlocks } from "./stores/blocks.js";
 import { pendingInvites } from "./stores/invites.js";
 import { parseHostPort } from "./invite.js";

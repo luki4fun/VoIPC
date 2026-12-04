@@ -32,7 +32,7 @@ import {
   dmKey,
   dmMessages,
   joinedTextChannelIds,
-} from "./chat.js";
+} from "./chat-state.js";
 import { historyScopes } from "./history-scope.js";
 import { isAdmin, serverAddress, userId, voiceIsAdmin } from "./connection.js";
 import { can } from "./powers.js";

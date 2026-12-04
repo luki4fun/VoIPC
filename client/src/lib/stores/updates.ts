@@ -5,7 +5,7 @@
 import { get, writable } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import { isWeb } from "./platform.js";
-import { flushChatSave } from "./chat.js";
+import { flushChatSave } from "./chat-save.js";
 import type { UpdateInfo } from "../update-rules.js";
 
 /** This build installs its own updates (else: the download page). */
