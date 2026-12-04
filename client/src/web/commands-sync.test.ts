@@ -12,7 +12,7 @@ const src = join(import.meta.dirname, "..");
 const read = (...p: string[]) => readFileSync(join(src, ...p), "utf8");
 
 const native = new Set(
-  [...read("..", "src-tauri", "src", "lib.rs").matchAll(/^\s+\w+::(\w+),$/gm)].map((m) => m[1]),
+  [...read("..", "src-tauri", "src", "lib.rs").matchAll(/^\s+(?:\w+::)+(\w+),$/gm)].map((m) => m[1]),
 );
 // The browser backend's table is split by area (web/backend/commands/*.ts), one map each
 const webNames = readdirSync(join(src, "web", "backend", "commands"))

@@ -16,6 +16,7 @@ const _: () = {
 
 mod account;
 mod app_state;
+mod chat_history;
 mod commands;
 mod config;
 mod crypto;
@@ -29,6 +30,7 @@ mod global_keys;
 mod import;
 mod media;
 mod mumblelink;
+mod native_confirm;
 mod network;
 mod screenshare;
 #[cfg(not(target_os = "android"))]
@@ -255,7 +257,7 @@ pub fn run() {
                 loop {
                     interval.tick().await;
                     let state = handle.state::<AppState>();
-                    commands::flush_chat_to_disk(&state).await;
+                    chat_history::flush_chat_to_disk(&state).await;
                 }
             });
 
@@ -426,27 +428,27 @@ pub fn run() {
             commands::disconnect_all,
             commands::join_channel,
             commands::leave_channel,
-            commands::join_text_channels,
-            commands::set_quiet,
-            commands::request_channel_page,
-            commands::request_lobby_page,
-            commands::lookup_users,
-            commands::watch_lobby,
+            crate::network::roster::join_text_channels,
+            crate::network::roster::set_quiet,
+            crate::network::roster::request_channel_page,
+            crate::network::roster::request_lobby_page,
+            crate::network::roster::lookup_users,
+            crate::network::roster::watch_lobby,
             commands::set_metered,
-            commands::key_job_answer,
-            commands::create_channel,
-            commands::set_channel_password,
-            commands::kick_user,
-            commands::request_channel_users,
-            commands::profiles_get,
-            commands::report_takers_get,
-            commands::profile_picture_get,
-            commands::send_invite,
-            commands::send_poke,
+            crate::network::e2e::key_job_answer,
+            crate::network::roster::create_channel,
+            crate::network::roster::set_channel_password,
+            network::moderation::kick_user,
+            crate::network::roster::request_channel_users,
+            crate::network::roster::profiles_get,
+            network::moderation::report_takers_get,
+            crate::network::roster::profile_picture_get,
+            crate::network::roster::send_invite,
+            network::messaging::send_poke,
             commands::accept_invite,
-            commands::decline_invite,
-            commands::send_channel_message,
-            commands::send_direct_message,
+            crate::network::roster::decline_invite,
+            network::messaging::send_channel_message,
+            network::messaging::send_direct_message,
             files::send_file,
             files::fetch_file,
             files::file_image,
@@ -480,9 +482,9 @@ pub fn run() {
             files::file_cache_remove,
             files::set_file_cache_mb,
             files::save_file,
-            commands::set_history_sharing,
+            crate::network::messaging::set_history_sharing,
             commands::set_help_hold_keys,
-            commands::request_channel_history,
+            network::messaging::request_channel_history,
             commands::start_transmit,
             commands::stop_transmit,
             commands::toggle_mute,
@@ -505,20 +507,20 @@ pub fn run() {
             commands::view_fallback,
             commands::set_mute_key,
             commands::set_deafen_key,
-            commands::set_chat_history_disabled,
+            chat_history::set_chat_history_disabled,
             commands::set_ui_prefs,
             // Chat history (encrypted file)
-            commands::get_chat_history_status,
-            commands::unlock_chat_history,
-            commands::create_chat_history,
-            commands::move_chat_history_aside,
-            commands::save_chat_messages,
-            commands::log_read_saved,
-            commands::clear_chat_history,
-            commands::delete_chat_history,
-            commands::browse_chat_history_directory,
-            commands::set_chat_history_path,
-            commands::check_path_status,
+            chat_history::get_chat_history_status,
+            chat_history::unlock_chat_history,
+            chat_history::create_chat_history,
+            chat_history::move_chat_history_aside,
+            chat_history::save_chat_messages,
+            chat_history::log_read_saved,
+            chat_history::clear_chat_history,
+            chat_history::delete_chat_history,
+            chat_history::browse_chat_history_directory,
+            chat_history::set_chat_history_path,
+            chat_history::check_path_status,
             // Screen share
             commands::get_platform,
             commands::enumerate_displays,
@@ -552,8 +554,8 @@ pub fn run() {
             commands::get_user_fx,
             commands::get_source_levels,
             commands::set_mic_fx,
-            commands::set_channel_proximity,
-            commands::set_channel_options,
+            crate::network::roster::set_channel_proximity,
+            crate::network::roster::set_channel_options,
             commands::set_user_position,
             commands::set_own_position,
             commands::set_position_sync,
@@ -561,21 +563,21 @@ pub fn run() {
             commands::set_spatial_setting,
             commands::start_spatial_test,
             commands::stop_spatial_test,
-            commands::get_sdk_status,
-            commands::set_sdk_config,
+            sdk::get_sdk_status,
+            sdk::set_sdk_config,
             // E2E Encryption
             commands::forget_server_pin,
-            commands::send_channel_history,
+            network::messaging::send_channel_history,
             // Moderation
-            commands::admin_login,
-            commands::admin_kick,
-            commands::admin_ban,
-            commands::admin_restrict,
-            commands::admin_unban,
-            commands::admin_ban_account,
-            commands::admin_list_bans,
-            commands::admin_load,
-            commands::admin_bans_page,
+            network::moderation::admin_login,
+            network::moderation::admin_kick,
+            network::moderation::admin_ban,
+            network::moderation::admin_restrict,
+            network::moderation::admin_unban,
+            network::moderation::admin_ban_account,
+            network::moderation::admin_list_bans,
+            network::moderation::admin_load,
+            network::moderation::admin_bans_page,
             // Persistent config
             commands::load_config,
             commands::save_connection_info,
@@ -612,7 +614,7 @@ pub fn run() {
                 // not written yet, or the last seconds of chat are lost (H4-09)
                 if let tauri::RunEvent::Exit = event {
                     let state = app.state::<AppState>();
-                    tauri::async_runtime::block_on(commands::flush_chat_to_disk(&state));
+                    tauri::async_runtime::block_on(crate::chat_history::flush_chat_to_disk(&state));
                 }
             })
         })

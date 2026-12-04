@@ -1,9 +1,16 @@
 //! Who is where, as the relay says it: channels made, changed and gone, who joined, left or
-//! changed, and our own seat (the browser's roster events, session.ts's roster arms).
+//! changed, and our own seat; and the page's commands about channels, the lobby, profiles and
+//! invites (the browser's commands/channels.ts).
 
 use super::*;
+use crate::app_state::{conn, AppState};
+use crate::network;
+use std::sync::PoisonError;
+use tauri::State;
+use voipc_protocol::messages::ClientMessage;
 use voipc_protocol::types::ChannelId;
 use voipc_protocol::types::ChannelInfo;
+use voipc_protocol::types::ProximityMode;
 use voipc_protocol::types::Restriction;
 use voipc_protocol::types::UserId;
 use voipc_protocol::types::UserInfo;
@@ -704,4 +711,355 @@ pub(super) async fn on_channel_updated(cx: &ConnCtx, channel: ChannelInfo) {
     );
     emit_server(app_handle, server, "channel-updated", &channel);
     crate::gk_net::channels_changed(gk).await;
+}
+
+/// Replace the cached channel list.
+pub(super) fn set_channels(
+    cache: &Arc<std::sync::Mutex<Vec<ChannelInfo>>>,
+    channels: Vec<ChannelInfo>,
+) {
+    if let Ok(mut list) = cache.lock() {
+        *list = channels;
+    }
+}
+
+/// Insert or replace one channel in the cache.
+pub(super) fn upsert_channel(
+    cache: &Arc<std::sync::Mutex<Vec<ChannelInfo>>>,
+    channel: ChannelInfo,
+) {
+    if let Ok(mut list) = cache.lock() {
+        match list.iter_mut().find(|c| c.channel_id == channel.channel_id) {
+            Some(existing) => *existing = channel,
+            None => list.push(channel),
+        }
+    }
+}
+
+/// Whether a channel id names a text channel, according to the list the
+/// server sent. Unknown ids read as "not text", which is the safe way round:
+/// the voice path is what every existing channel takes.
+pub(super) fn is_text_channel(
+    cache: &Arc<std::sync::Mutex<Vec<ChannelInfo>>>,
+    channel_id: u32,
+) -> bool {
+    cache
+        .lock()
+        .ok()
+        .map(|list| list.iter().any(|c| c.channel_id == channel_id && c.text))
+        .unwrap_or(false)
+}
+
+/// Create a new channel.
+#[tauri::command]
+pub async fn create_channel(
+    state: State<'_, AppState>,
+    server: String,
+    name: String,
+    password: Option<String>,
+    proximity: Option<String>,
+    anonymous: Option<bool>,
+    text: Option<bool>,
+) -> Result<(), String> {
+    if name.is_empty() || name.len() > 128 {
+        return Err("channel name must be 1-128 characters".into());
+    }
+    if let Some(ref pw) = password {
+        if pw.len() > 128 {
+            return Err("password too long".into());
+        }
+    }
+    let proximity = parse_proximity(proximity.as_deref())?;
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    let text = text.unwrap_or(false);
+    // The server seats the creator in a new voice channel
+    if !text {
+        network::ask_voice(&connection.voice_asked_at);
+    }
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::CreateChannel {
+            name,
+            password,
+            proximity,
+            anonymous: anonymous.unwrap_or(false),
+            text,
+        },
+    )
+    .await
+}
+
+/// Follow these text channels, whole or quiet, in one frame. It tells nobody, and a gate or
+/// a channel that is not there comes back in `TextJoined`'s `refused`, in the same words.
+#[tauri::command]
+pub async fn join_text_channels(
+    state: State<'_, AppState>,
+    server: String,
+    mut channels: Vec<u32>,
+    mut quiet: Vec<u32>,
+) -> Result<(), String> {
+    channels.sort_unstable();
+    channels.dedup();
+    quiet.sort_unstable();
+    quiet.dedup();
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    connection
+        .signal
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .channels
+        .live_set_quiet(&quiet, true);
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::JoinTextChannels { channels, quiet },
+    )
+    .await
+}
+
+/// Take followed channels whole or quiet: going quiet is no exit, and whole again is
+/// answered like a join.
+#[tauri::command]
+pub async fn set_quiet(
+    state: State<'_, AppState>,
+    server: String,
+    channels: Vec<u32>,
+    quiet: bool,
+) -> Result<(), String> {
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    connection
+        .signal
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .channels
+        .live_set_quiet(&channels, quiet);
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::SetQuiet { channels, quiet },
+    )
+    .await
+}
+
+/// A page of who is in a channel, from past `after`: `channel-page` answers.
+#[tauri::command]
+pub async fn request_channel_page(
+    state: State<'_, AppState>,
+    server: String,
+    channel_id: u32,
+    after: u32,
+) -> Result<(), String> {
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::RequestChannelPage { channel_id, after },
+    )
+    .await
+}
+
+/// A page of the lobby from past `after`, sections then A-Z, with names starting `prefix`
+/// if it is not empty (protocol 25): `lobby-page` answers.
+#[tauri::command]
+pub async fn request_lobby_page(
+    state: State<'_, AppState>,
+    server: String,
+    after: Option<voipc_protocol::types::LobbyCursor>,
+    prefix: String,
+) -> Result<(), String> {
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::RequestLobbyPage { after, prefix },
+    )
+    .await
+}
+
+/// Who these are, if online (protocol 25): `users` answers.
+#[tauri::command]
+pub async fn lookup_users(
+    state: State<'_, AppState>,
+    server: String,
+    ids: Vec<u32>,
+    names: Vec<String>,
+    accounts: Vec<[u8; 16]>,
+) -> Result<(), String> {
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::LookupUsers {
+            ids,
+            names,
+            accounts,
+        },
+    )
+    .await
+}
+
+/// The lobby's list is on screen, or not: while the lobby is small its joins come by name.
+#[tauri::command]
+pub async fn watch_lobby(
+    state: State<'_, AppState>,
+    server: String,
+    on: bool,
+) -> Result<(), String> {
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    network::send_tcp_message(&connection.tcp_tx, &ClientMessage::WatchLobby { on }).await
+}
+
+/// Change a channel's other options (creator, or an admin for a channel from
+/// channels.json). `None` leaves an option as it is.
+#[tauri::command]
+pub async fn set_channel_options(
+    state: State<'_, AppState>,
+    server: String,
+    channel_id: u32,
+    options: voipc_protocol::types::ChannelOptions,
+) -> Result<(), String> {
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::SetChannelOptions {
+            channel_id,
+            options,
+        },
+    )
+    .await
+}
+
+/// Parse the UI's proximity string. None keeps the channel non-positional.
+pub(crate) fn parse_proximity(mode: Option<&str>) -> Result<ProximityMode, String> {
+    match mode {
+        None | Some("off") => Ok(ProximityMode::Off),
+        Some("2d") => Ok(ProximityMode::TwoD),
+        Some("3d") => Ok(ProximityMode::ThreeD),
+        Some(other) => Err(format!("unknown proximity mode: {other}")),
+    }
+}
+
+/// Change a channel's proximity mode (creator, or an admin for a channel from
+/// channels.json).
+#[tauri::command]
+pub async fn set_channel_proximity(
+    state: State<'_, AppState>,
+    server: String,
+    channel_id: u32,
+    proximity: String,
+) -> Result<(), String> {
+    let proximity = parse_proximity(Some(&proximity))?;
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::SetChannelProximity {
+            channel_id,
+            proximity,
+        },
+    )
+    .await
+}
+
+/// Change a channel's password (creator only).
+#[tauri::command]
+pub async fn set_channel_password(
+    state: State<'_, AppState>,
+    server: String,
+    channel_id: u32,
+    password: Option<String>,
+) -> Result<(), String> {
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::SetChannelPassword {
+            channel_id,
+            password,
+        },
+    )
+    .await
+}
+
+/// Request the user list of a channel without joining it (preview).
+#[tauri::command]
+pub async fn request_channel_users(
+    state: State<'_, AppState>,
+    server: String,
+    channel_id: u32,
+) -> Result<(), String> {
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::RequestChannelUsers { channel_id },
+    )
+    .await
+}
+
+/// Display names and pictures of these accounts (`ServerMessage::Profiles`).
+#[tauri::command]
+pub async fn profiles_get(
+    state: State<'_, AppState>,
+    server: String,
+    accounts: Vec<[u8; 16]>,
+) -> Result<(), String> {
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    network::send_tcp_message(&connection.tcp_tx, &ClientMessage::ProfilesGet { accounts }).await
+}
+
+/// A profile picture's file (`ServerMessage::ProfilePicture`), for the sanitizer.
+#[tauri::command]
+pub async fn profile_picture_get(
+    state: State<'_, AppState>,
+    server: String,
+    hash: [u8; 32],
+) -> Result<(), String> {
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::ProfilePictureGet { hash },
+    )
+    .await
+}
+
+/// Invite a user to your channel, as its creator or on `voipc:channels` (the relay decides).
+#[tauri::command]
+pub async fn send_invite(
+    state: State<'_, AppState>,
+    server: String,
+    channel_id: u32,
+    target_user_id: u32,
+) -> Result<(), String> {
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::SendInvite {
+            channel_id,
+            target_user_id,
+        },
+    )
+    .await
+}
+
+/// Decline a channel invite.
+#[tauri::command]
+pub async fn decline_invite(
+    state: State<'_, AppState>,
+    server: String,
+    channel_id: u32,
+) -> Result<(), String> {
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::DeclineInvite { channel_id },
+    )
+    .await
 }
