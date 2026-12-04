@@ -2,6 +2,9 @@
 //! provider and taken back from it.
 
 use super::*;
+use crate::accounts::db::provider::{
+    kind_from, Outcome, Purpose, Stage, CALLBACK_PREFIX, CONFIRM_PATH, ENDED, FLOW_LIFE,
+};
 
 /// Wrong codes the page takes before it stops the sign-in. Typed, a slip is likelier than a
 /// tap's; a guess still lands three times in a million.

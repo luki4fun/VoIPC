@@ -25,6 +25,7 @@
 //! that person. It is not perfect (they can say which code to tap, or ask for that
 //! page's address), which is why a person who got this far has still opened nothing.
 
+use super::db::provider::Purpose;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,9 +55,6 @@ use super::{
     PINS_NS, RESET_KEY_LEN, SLOT_RESET, STEP_WAIT, VAULT_MAX_ITEMS, VAULT_NS, VAULT_TOTAL_BYTES,
 };
 use crate::state::ServerState;
-
-// The tables, by one glob while the parts below still reach them as `super::` (d8 splits them)
-use super::db::provider::*;
 
 pub(crate) mod back;
 pub(crate) mod linked;

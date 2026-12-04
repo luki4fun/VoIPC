@@ -1,6 +1,7 @@
 //! A signed-in account's providers: listing, linking and unlinking them.
 
 use super::*;
+use crate::accounts::db::provider::{kind_from, kind_of, Purpose};
 
 // ── A signed-in account's providers ───────────────────────────────────────
 

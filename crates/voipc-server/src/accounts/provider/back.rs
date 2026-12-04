@@ -3,6 +3,7 @@
 
 use super::pairing::pair;
 use super::*;
+use crate::accounts::db::provider::{Outcome, Stage, CHOICE_WAIT, ENDED, FLOW_LIFE, NOT_YET};
 
 const NO_ACCOUNT: &str =
     "No account here uses that sign-in. Make one with an invite, or sign in another way and link it in your account panel.";
