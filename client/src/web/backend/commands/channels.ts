@@ -32,7 +32,7 @@ export const channelsCommands: Record<string, Handler> = {
     // Subscribing to a text channel is not a move, so it costs no share and no
     // viewer: only a voice join does (session.ts onUserList tears down the rest).
     if (!s.isTextChannel(channel)) {
-      s.clearWatching();
+      s.watch.clearWatching();
       if (channel !== 0) s.askVoice();
       // Leaving the call: the microphone shuts here, not when the relay answers, and stays
       // shut until it does (dive 6 F10). The room's state still waits for the answer
@@ -124,7 +124,7 @@ export const channelsCommands: Record<string, Handler> = {
     }),
   accept_invite: ({ server, channelId }) => {
     const s = need(server);
-    s.clearWatching();
+    s.watch.clearWatching();
     s.askVoice();
     s.sendControl({ AcceptInvite: { channel_id: u32(channelId, "channelId") } });
   },

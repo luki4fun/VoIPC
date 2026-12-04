@@ -25,7 +25,8 @@ registerHooks({
     if (url.endsWith("/web/backend/wasm.ts")) {
       return { format: "module", source: "export const wasm = () => ({ buildEotPacket: () => new Uint8Array(1) });", shortCircuit: true };
     }
-    if (url.endsWith("/web/backend/audio.ts")) {
+    // Transform, not strip: these hold parameter properties (Capture's constructor)
+    if (/\/web\/backend\/(audio|capture)\.ts$/.test(url)) {
       const source = stripTypeScriptTypes(readFileSync(fileURLToPath(url), "utf8"), { mode: "transform" });
       return { format: "module", source, shortCircuit: true };
     }

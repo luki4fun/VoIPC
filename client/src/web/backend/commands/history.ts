@@ -29,10 +29,10 @@ onShareMoved((on) => {
 export const historyCommands: Record<string, Handler> = {
   send_channel_history: ({ server, channelId, targetUserId, messages, sealed }) => {
     if (!Array.isArray(messages)) fail("invalid messages");
-    need(server).sendChannelHistory(u32(channelId, "channelId"), u32(targetUserId, "targetUserId"), messages, sealed === true);
+    need(server).messaging.sendChannelHistory(u32(channelId, "channelId"), u32(targetUserId, "targetUserId"), messages, sealed === true);
   },
   request_channel_history: ({ server, channelId, targetUserIds }) =>
-    need(server).requestChannelHistory(u32(channelId, "channelId"), ids(targetUserIds, "targetUserIds")),
+    need(server).messaging.requestChannelHistory(u32(channelId, "channelId"), ids(targetUserIds, "targetUserIds")),
   set_history_sharing: ({ enabled }) => {
     moveShare(bool(enabled, "enabled"));
   },

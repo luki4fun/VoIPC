@@ -7,8 +7,8 @@ import { fail, u32, voice } from "./args";
 import type { Handler } from "./args";
 
 export const shareCommands: Record<string, Handler> = {
-  watch_screen_share: ({ sharerUserId }) => voice().watchScreenShare(u32(sharerUserId, "sharerUserId")),
-  stop_watching_screen_share: () => voice().stopWatchingScreenShare(),
+  watch_screen_share: ({ sharerUserId }) => voice().watch.watchScreenShare(u32(sharerUserId, "sharerUserId")),
+  stop_watching_screen_share: () => voice().watch.stopWatchingScreenShare(),
   get_screen_share_stats: () => {
     voice();
     // [frames_sent, bytes_sent] from our own share, the rest from the viewer

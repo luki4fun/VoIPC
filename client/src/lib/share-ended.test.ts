@@ -48,7 +48,7 @@ test("every code the relay sends has its words", () => {
 });
 
 test("the app's toast goes through the words", () => {
-  const app = readFileSync(join(import.meta.dirname, "../App.svelte"), "utf8");
+  const app = readFileSync(join(import.meta.dirname, "events/share.ts"), "utf8");
   const at = app.indexOf('"stopped-watching-screenshare"');
   assert.ok(at > 0);
   const handler = app.slice(at, at + 600);

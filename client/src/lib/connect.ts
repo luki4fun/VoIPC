@@ -17,7 +17,7 @@ import { account as signedInAccount, dropPrompts, takeLook } from "./stores/acco
 import { isWeb } from "./stores/platform.js";
 import { derived, get, writable, type Readable } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listen, type Event, type UnlistenFn } from "@tauri-apps/api/event";
 
 import {
   acceptSelfSigned,
@@ -110,6 +110,21 @@ export function listenServer<T>(
     if (!get(openServers).includes(server)) return;
     handler(server, data);
   });
+}
+
+/** An area's server events: each event's name and its handler (`lib/events/`). */
+export type ServerListeners = Record<string, (server: string, data: any) => void>;
+/** An area's app-wide events, which no connection sends: each event's name and its handler. */
+export type AppListeners = Record<string, (event: Event<any>) => void>;
+
+/** Listens to every event in a table, each through `listenServer`. */
+export function listenTable(table: ServerListeners): Promise<UnlistenFn>[] {
+  return Object.entries(table).map(([name, handler]) => listenServer(name, handler));
+}
+
+/** Listens to every app-wide event in a table. */
+export function listenAppTable(table: AppListeners): Promise<UnlistenFn>[] {
+  return Object.entries(table).map(([name, handler]) => listen(name, handler));
 }
 
 /** `"Name: "` for a server that is not on screen, so a toast from one in the
@@ -588,7 +603,7 @@ const openAtDrop = new Map<string, string>();
  */
 const relayRuns = new Map<string, string>();
 
-/** App.svelte's `relay-run` handler reports each connection's run here. */
+/** The `relay-run` handler (events/connection.ts) reports each connection's run here. */
 export function noteRelayRun(server: string, run: string): void {
   relayRuns.set(server, run);
 }
@@ -605,7 +620,7 @@ export function sayConnectionLost(server: string, reason: string): void {
   lostToasts.set(server, addNotification(`${fromServer(server)}${connectionLostLine(reason)}`, "error"));
 }
 
-/** App.svelte's `channel-list` handler reports every list here. */
+/** The `channel-list` handler (events/roster.ts) reports every list here. */
 export function channelListArrived(server: string, list: ChannelInfo[]): void {
   const open = openAtDrop.get(server);
   if (open !== undefined) {

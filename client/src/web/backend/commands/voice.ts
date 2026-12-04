@@ -85,7 +85,7 @@ export const voiceCommands: Record<string, Handler> = {
   },
   set_user_position: ({ userId, pos, range, volume, muffle, direct }) => {
     voice();
-    audio.setUserPosition(u32(userId, "userId"), position(pos, "pos"), {
+    audio.spatial.setUserPosition(u32(userId, "userId"), position(pos, "pos"), {
       range: range == null ? undefined : num(range, "range"),
       volume: volume == null ? undefined : num(volume, "volume"),
       muffle: muffle == null ? undefined : u32(muffle, "muffle"),
@@ -100,15 +100,15 @@ export const voiceCommands: Record<string, Handler> = {
       if (!Array.isArray(fwd) || fwd.length !== 2) fail("invalid fwd");
       facing = [num(fwd[0], "fwd"), num(fwd[1], "fwd")];
     }
-    audio.setOwnPosition(p, facing);
+    audio.spatial.setOwnPosition(p, facing);
   },
   set_position_sync: ({ enabled }) => {
     voice();
-    audio.setPositionSync(bool(enabled, "enabled"));
+    audio.spatial.setPositionSync(bool(enabled, "enabled"));
   },
   clear_positions: () => {
     voice();
-    audio.clearPositions();
+    audio.spatial.clearPositions();
   },
   // A browser page cannot host a socket, so the game SDK is desktop-only
   get_sdk_status: () => ({
@@ -131,7 +131,7 @@ export const voiceCommands: Record<string, Handler> = {
       if (name === "spatial_audio") c.spatial_audio = enabled;
       else c.screen_audio_spatial = enabled;
     });
-    audio.setSpatialSetting(name, enabled);
+    audio.spatial.setSpatialSetting(name, enabled);
   },
   get_user_volume: ({ userId }) => {
     voice();
@@ -206,10 +206,10 @@ export const voiceCommands: Record<string, Handler> = {
     });
     await audio.setOutputDevice(name);
   },
-  start_mic_test: ({ monitor }) => audio.startMicTest(monitor == null ? false : bool(monitor, "monitor")),
-  stop_mic_test: () => audio.stopMicTest(),
-  start_output_test: () => audio.startOutputTest(),
-  stop_output_test: () => audio.stopOutputTest(),
+  start_mic_test: ({ monitor }) => audio.tests.startMicTest(monitor == null ? false : bool(monitor, "monitor")),
+  stop_mic_test: () => audio.tests.stopMicTest(),
+  start_output_test: () => audio.tests.startOutputTest(),
+  stop_output_test: () => audio.tests.stopOutputTest(),
   // The browser gates the microphone, so unlike the desktop this really asks —
   // and unlike everywhere else in this file, it lets the refusal through.
   request_microphone: () => audio.requestMicrophone(),
@@ -224,9 +224,9 @@ export const voiceCommands: Record<string, Handler> = {
   start_spatial_test: ({ mode }) => {
     const m = proximityMode(mode);
     if (m === "off") fail("Pick 2d or 3d");
-    return audio.startSpatialTest(m);
+    return audio.spatial.startSpatialTest(m);
   },
-  stop_spatial_test: () => audio.stopSpatialTest(),
+  stop_spatial_test: () => audio.spatial.stopSpatialTest(),
   get_voice_stats: () => {
     voice();
     return audio.getVoiceStats();

@@ -14,14 +14,15 @@ registerHooks({
     if (url.endsWith("/web/backend/wasm.ts")) {
       return { format: "module", source: "export const wasm = () => ({});", shortCircuit: true };
     }
-    if (url.endsWith("/web/backend/audio.ts")) {
+    // Transform, not strip: these hold parameter properties (Capture's constructor)
+    if (/\/web\/backend\/(audio|capture)\.ts$/.test(url)) {
       const source = stripTypeScriptTypes(readFileSync(fileURLToPath(url), "utf8"), { mode: "transform" });
       return { format: "module", source, shortCircuit: true };
     }
     return next(url, context);
   },
 });
-const { rampGain } = await import("./audio.ts");
+const { rampGain } = await import("./capture.ts");
 
 /** An AudioParam that records what is scheduled on it. */
 function param(start: number) {

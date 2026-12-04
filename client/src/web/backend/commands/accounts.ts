@@ -126,7 +126,7 @@ export const accountsCommands: Record<string, Handler> = {
     }
   },
   send_kept_dm: ({ server, account, content, ttlSecs, replyTo, thread, file, fwd, event }) =>
-    need(server).sendKeptDm(
+    need(server).messaging.sendKeptDm(
       str(account, "account"),
       str(content, "content"),
       ttlSecs == null ? undefined : u32(ttlSecs, "ttlSecs"),
@@ -162,7 +162,7 @@ export const accountsCommands: Record<string, Handler> = {
     const { s, account } = needAccount(server);
     account.setBlocked(s, str(key, "key"), str(label, "label"), bool(on, "on"));
   },
-  safety_number: ({ server, userId }) => need(server).safetyNumber(u32(userId, "userId")),
+  safety_number: ({ server, userId }) => need(server).e2e.safetyNumber(u32(userId, "userId")),
   qr_svg: ({ text }) => {
     const t = str(text, "text");
     if (!t.startsWith("otpauth://") || t.length > 512) fail("not an authenticator link");

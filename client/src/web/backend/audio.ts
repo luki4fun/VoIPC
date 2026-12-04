@@ -11,26 +11,11 @@
 
 import { emit } from "./events";
 import { wasm } from "./wasm";
-import type { AudioApi, CallStats, SessionContext } from "./types";
+import { SCREEN_AUDIO_FLAG, type AudioApi, type CallStats, type SessionContext } from "./types";
 import { uplinkPercent } from "./uplink";
 import { callStatsOf, playbackUnderruns, type VoiceCounts } from "./call-stats";
 import { ContextWatch, inputComesBack, outputChange } from "./audio-lifecycle";
-import {
-  DEFAULT_RANGE,
-  FLAT,
-  MAX_LEVEL,
-  MAX_MUFFLE,
-  defaultListener,
-  defaultSource,
-  gains as spatialGains,
-  muffleLpA,
-  testSource,
-  testVoiceFrame,
-  type Gains,
-  type Listener,
-  type ProximityMode,
-  type Source as SpatialSource,
-} from "../../lib/spatial";
+import { MAX_LEVEL, MAX_MUFFLE, muffleLpA, type ProximityMode } from "../../lib/spatial";
 // One copy of the effect chain, shared with the mixer worklet. Importing it
 // here runs its module body on the main thread, which is what the three
 // `globalThis ??=` lines at the top of that file exist for.
@@ -42,12 +27,14 @@ import {
   newFxState,
   preset,
 } from "./worklets/mixer-worklet.js";
+import { Spatial } from "./spatial";
+import { DeviceTests } from "./device-tests";
+import { ScreenAudio } from "./screen-audio";
+import { SAMPLE_RATE, FRAME_US, type CaptureFrame, describeError, rampGain, Capture } from "./capture";
 
 /** One scalable effect's level, rounded and clamped to its scale. */
 const clamp10 = (v: number, max: number) => Math.min(Math.max(Math.round(v), 0), max);
 
-const SAMPLE_RATE = 48_000;
-const FRAME_US = 20_000;
 /** The loss the voice encoder's in-band FEC is tuned for, percent (native: encoder.rs
  *  FEC_EXPECTED_LOSS_PERC, chosen on libopus 1.6.1 by the voice bench). */
 const FEC_EXPECTED_LOSS_PERC = 5;
@@ -69,8 +56,6 @@ function fetchOpus(): Promise<ArrayBuffer | null> {
     });
   return opusBytes;
 }
-/** Set on the mixer key of screen-share audio sources (network.rs SCREEN_AUDIO_FLAG). */
-const SCREEN_AUDIO_FLAG = 0x8000_0000;
 /** Decoders with no packets for this long are dropped (mirrors the mixer). */
 const SOURCE_IDLE_PRUNE_MS = 60_000;
 const SPEAKING_TIMEOUT_MS = 500;
@@ -90,48 +75,13 @@ const KEY_MISSING_WARN_MS = 2_000;
 /** vad.rs: 300 ms hold / 20 ms frames. */
 const VAD_HOLD_FRAMES = 15;
 const CAPTURE_RESTART_MS = 1_000;
-const MIC_TEST_EMIT_MS = 45;
-/**
- * Mixer key of the settings panel's spatial test: above any session id and
- * clear of SCREEN_AUDIO_FLAG, so it collides with no real source.
- */
-const SPATIAL_TEST_KEY = 0x7fff_fffe;
-/** Mixer key of the mic test's self-monitoring, one below the spatial test. */
-const SIDETONE_KEY = 0x7fff_fffd;
-/** Frames kept queued ahead of the worklet (its jitter buffer wants 2 to start). */
-const SPATIAL_TEST_LEAD = 3;
-const SPATIAL_TEST_TICK_MS = 20;
-/** How long the output test spends in each ear (commands.rs OUTPUT_TEST_SIDE). */
-const OUTPUT_TEST_SIDE_MS = 1_200;
 
 /** How often we look at our position while syncing it (network.rs beacon). */
 const POSITION_TICK_MS = 100;
-/** Re-announce even an unmoved position this often, so late joiners converge. */
-const POSITION_KEEPALIVE_MS = 1_000;
 
 type VoiceMode = "ptt" | "vad" | "always_on";
 
-/** The settings panel's spatial test while it runs (app_state.rs SpatialTest). */
-interface SpatialTest {
-  mode: ProximityMode;
-  /** Wall clock the orbit started: what the gains and the panel's label use. */
-  startedMs: number;
-  /** Audio clock at the same moment: what frame scheduling uses. */
-  startedAt: number;
-  sample: number;
-  sequence: number;
-  posted: number;
-  timer: ReturnType<typeof setInterval>;
-}
 type AudioDeviceInfo = { name: string; is_default: boolean };
-
-interface CaptureFrame {
-  /** Transferred from the worklet, so always backed by a plain ArrayBuffer. */
-  pcm: Float32Array<ArrayBuffer>;
-  levelDb: number;
-  /** The graph time (AudioContext clock, s) of the frame's first sample. */
-  t?: number;
-}
 
 // Push-to-talk keeps the microphone open between presses (1.15, as the
 // desktop's network.rs) and sends by when each sample reached the graph:
@@ -163,33 +113,7 @@ interface Source {
   lastActivity: number;
 }
 
-/** A finite number in [lo, hi], or `fallback` (commands.rs does the same). */
-function finite(v: number | undefined, fallback: number, lo: number, hi: number): number {
-  const n = v == null || !Number.isFinite(v) ? fallback : v;
-  return Math.min(Math.max(n, lo), hi);
-}
-
-function describeError(e: unknown): string {
-  if (e instanceof DOMException) {
-    if (e.name === "NotAllowedError") return "Microphone access denied";
-    if (e.name === "NotFoundError") return "No microphone found";
-    if (e.name === "NotReadableError") return "Microphone is in use by another application";
-  }
-  return e instanceof Error ? e.message : String(e);
-}
-
 /** The microphone chosen by name is not listed (dive 6 F8). */
-/**
- * Move a gain to `value` over about 10 ms instead of stepping it (1.15 T2.6,
- * op F8): setting `.value` is an instant step since Chrome dropped
- * AudioParam dezippering, and a slider moved during speech clicked (a drag
- * buzzed). The time constant reaches 99 % in about 46 ms.
- */
-export function rampGain(param: AudioParam, value: number, now: number): void {
-  param.cancelScheduledValues(now);
-  param.setValueAtTime(param.value, now);
-  param.setTargetAtTime(value, now, 0.01);
-}
 
 class DeviceGone extends Error {}
 
@@ -197,115 +121,17 @@ function fallbackDeviceName(kind: MediaDeviceKind, index: number): string {
   return `${kind === "audioinput" ? "Microphone" : "Speaker"} ${index + 1}`;
 }
 
-/** Microphone -> gain -> capture worklet, delivering 20 ms mono frames. */
-class Capture {
-  onended: (() => void) | null = null;
-
-  private constructor(
-    private readonly stream: MediaStream,
-    private readonly source: MediaStreamAudioSourceNode,
-    private readonly gainNode: GainNode,
-    private readonly node: AudioWorkletNode,
-    /** Whether closing may stop the stream's tracks (false: it is borrowed). */
-    private readonly ownsStream = true,
-  ) {}
-
-  static async open(
-    ac: AudioContext,
-    deviceId: string | undefined,
-    noiseSuppression: boolean,
-    gain: number,
-    onFrame: (f: CaptureFrame) => void,
-  ): Promise<Capture> {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        deviceId: deviceId ? { exact: deviceId } : undefined,
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression,
-        autoGainControl: true,
-      },
-    });
-    const source = ac.createMediaStreamSource(stream);
-    const gainNode = ac.createGain();
-    gainNode.gain.value = gain;
-    const node = new AudioWorkletNode(ac, "voipc-capture", {
-      numberOfInputs: 1,
-      numberOfOutputs: 1,
-      channelCount: 1,
-      channelCountMode: "explicit",
-    });
-    source.connect(gainNode);
-    gainNode.connect(node);
-    // The worklet outputs silence; connecting it makes the graph pull it.
-    node.connect(ac.destination);
-    node.port.onmessage = (e: MessageEvent<CaptureFrame>) => onFrame(e.data);
-    const cap = new Capture(stream, source, gainNode, node);
-    for (const t of stream.getAudioTracks()) t.onended = () => cap.onended?.();
-    return cap;
-  }
-
-  /** The input's latency in seconds, as the browser reports it (null: it does not). */
-  latencyS(): number | null {
-    const track = this.stream.getAudioTracks()[0] as any;
-    const stats = track?.stats?.latency; // ms, Chromium 120+
-    if (typeof stats === "number" && stats >= 0 && stats < 1000) return stats / 1000;
-    const set = track?.getSettings?.().latency; // s
-    return typeof set === "number" && set >= 0 && set < 1 ? set : null;
-  }
-
-  /**
-   * Same 20 ms frames, but from a stream we already have: the desktop audio
-   * getDisplayMedia handed us while sharing. The stream belongs to the caller,
-   * so `close()` leaves its tracks running.
-   */
-  static fromStream(
-    ac: AudioContext,
-    stream: MediaStream,
-    onFrame: (f: CaptureFrame) => void,
-  ): Capture {
-    const source = ac.createMediaStreamSource(stream);
-    const gainNode = ac.createGain();
-    const node = new AudioWorkletNode(ac, "voipc-capture", {
-      numberOfInputs: 1,
-      numberOfOutputs: 1,
-      channelCount: 1,
-      channelCountMode: "explicit",
-    });
-    source.connect(gainNode);
-    gainNode.connect(node);
-    node.connect(ac.destination);
-    node.port.onmessage = (e: MessageEvent<CaptureFrame>) => onFrame(e.data);
-    const cap = new Capture(stream, source, gainNode, node, false);
-    for (const t of stream.getAudioTracks()) t.onended = () => cap.onended?.();
-    return cap;
-  }
-
-  setGain(gain: number): void {
-    rampGain(this.gainNode.gain, gain, this.gainNode.context.currentTime);
-  }
-
-  setNoiseSuppression(on: boolean): void {
-    for (const t of this.stream.getAudioTracks()) {
-      t.applyConstraints({ noiseSuppression: on }).catch(() => {});
-    }
-  }
-
-  close(): void {
-    this.onended = null;
-    this.node.port.onmessage = null;
-    this.source.disconnect();
-    this.gainNode.disconnect();
-    this.node.disconnect();
-    for (const t of this.stream.getTracks()) {
-      t.onended = null;
-      if (this.ownsStream) t.stop();
-    }
-  }
-}
-
 export class AudioEngine implements AudioApi {
-  private ctx: SessionContext | null = null;
+  /** Our own screen share's sound: captured, encoded and sent. */
+  readonly screenAudio = new ScreenAudio(this);
+
+  /** The settings panel's microphone and output tests. */
+  readonly tests = new DeviceTests(this);
+
+  /** Where people are in a proximity channel, and the gains that makes. */
+  readonly spatial = new Spatial(this);
+
+  ctx: SessionContext | null = null;
 
   // Persisted settings (applySettings / setters)
   private _muted = false;
@@ -313,15 +139,15 @@ export class AudioEngine implements AudioApi {
   private volume = 1;
   private inputGain = 1;
   private noiseSuppression = true;
-  private voiceMode: VoiceMode = "ptt";
+  voiceMode: VoiceMode = "ptt";
   private vadThresholdDb = -40;
   private inputDevice: string | null = null;
   private outputDevice: string | null = null;
 
   // Audio graph (created lazily; resumed from user-gesture paths)
-  private audioContext: AudioContext | null = null;
+  audioContext: AudioContext | null = null;
   private graphReady: Promise<void> | null = null;
-  private mixer: AudioWorkletNode | null = null;
+  mixer: AudioWorkletNode | null = null;
   private masterGain: GainNode | null = null;
   private gestureArmed = false;
   /** Resumes a stopped context, or asks for a click (1.15 T5.2; audio-lifecycle.ts). */
@@ -333,9 +159,9 @@ export class AudioEngine implements AudioApi {
   // Transmit
   /** The microphone is open for voice (push-to-talk: from the first press until mute,
    *  deafen, a mode's own stop or leave; it stays open between presses). */
-  private transmitting = false;
+  transmitting = false;
   /** Push-to-talk: the key is down. */
-  private pttHeld = false;
+  pttHeld = false;
   /** Push-to-talk: graph times the current press sends from and to (null: none / not yet). */
   private pttOpenAt: number | null = null;
   private pttCloseAt: number | null = null;
@@ -347,7 +173,6 @@ export class AudioEngine implements AudioApi {
    * An open whose generation has moved on closes itself instead.
    */
   private captureGen = 0;
-  private micTestGen = 0;
   private capture: Capture | null = null;
   /** `capture` opened on the microphone chosen by name, not on the default (dive 6 F8). */
   private captureChosen = false;
@@ -379,22 +204,8 @@ export class AudioEngine implements AudioApi {
   /** A browser without an Opus decoder is reported once, not per packet. */
   private noDecoderEmitted = false;
 
-  // Mic test
-  private micTestActive = false;
-  private sidetoneSequence = 0;
   /** Latest per-source RMS from the worklet, for the mixer's meters. */
   private sourceLevels: [number, number][] = [];
-  private micTest: Capture | null = null;
-  /** The output test, while it runs: its source, its panner, and its timer. */
-  private outputTest: {
-    source: AudioBufferSourceNode;
-    panner: StereoPannerNode;
-    timer: ReturnType<typeof setInterval>;
-    left: boolean;
-  } | null = null;
-  /** Set while the graph is coming up for the output test (start is async). */
-  private outputTestStarting = false;
-  private lastMicLevelEmit = 0;
 
   // Playback
   private sources = new Map<number, Source>();
@@ -410,13 +221,13 @@ export class AudioEngine implements AudioApi {
    * Our own microphone's lane: the same four controls an incoming one has, and
    * the state its filters and delay lines carry between frames.
    */
-  private senderFx = FX_NONE;
+  senderFx = FX_NONE;
   private senderFxState = newFxState();
   private senderRoom = new ReverbWater();
-  private senderMuffleA = 1;
+  senderMuffleA = 1;
   private senderMuffle = 0;
-  private senderReverb = 0;
-  private senderWater = 0;
+  senderReverb = 0;
+  senderWater = 0;
   /**
    * The mic test's own filters and delay lines, so it never fights the live
    * chain. Both halves: sharing `senderFxState` meant two capture streams
@@ -424,8 +235,8 @@ export class AudioEngine implements AudioApi {
    * every transmitted frame — and the squelch bookkeeping of one closing the
    * other's transmission.
    */
-  private sidetoneFxState = newFxState();
-  private sidetoneRoom = new ReverbWater();
+  sidetoneFxState = newFxState();
+  sidetoneRoom = new ReverbWater();
   private framesPlayed = 0;
   private framesLost = 0;
   /** The voice lanes' [frames, concealed, network-lost] for the connection bars, then
@@ -442,15 +253,7 @@ export class AudioEngine implements AudioApi {
   /** The mixer worklet decodes Opus itself: packets go to it undecoded. */
   private opusInWorklet = false;
   private screenAudioRecv = 0;
-  private screenAudioSent = 0;
-  /** Desktop-audio capture while sharing our screen (share.ts drives it). */
-  private screenCapture: Capture | null = null;
-  private screenEncoder: AudioEncoder | null = null;
-  /** Set while the audio graph is coming up for a share (start is async). */
-  private screenAudioStarting = false;
-  /** An encoder that failed is not rebuilt every 20 ms; reported once instead. */
-  private screenEncoderFailed = false;
-  private screenEncodeTimestampUs = 0;
+  screenAudioSent = 0;
   /** session_id -> last voice packet time (edge-triggered speaking indicator). */
   private speaking = new Map<number, number>();
   /**
@@ -461,21 +264,6 @@ export class AudioEngine implements AudioApi {
   /** Voice frames numbered so far: an end's repeats stop once this moves (a new phrase began). */
   private voiceNumbered = 0;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
-
-  // Proximity chat. Mirrors SpatialState in client/src-tauri/src/app_state.rs:
-  // positions are local, only "sync my position" puts ours on the wire.
-  private proximity: ProximityMode = "off";
-  private spatialEnabled = true;
-  private screenAudioSpatial = true;
-  private positionSync = false;
-  private listener: Listener = defaultListener();
-  private positions = new Map<number, SpatialSource>();
-  private positionSequence = 0;
-  private beaconTimer: ReturnType<typeof setInterval> | null = null;
-  /** Our position moved since the last beacon. */
-  private positionDirty = false;
-  private positionSentAt = 0;
-  private spatialTest: SpatialTest | null = null;
 
   get muted(): boolean {
     return this._muted;
@@ -508,15 +296,15 @@ export class AudioEngine implements AudioApi {
     // and the next one hands it to somebody else. The room is the listener's
     // and survives, like the spatial preferences.
     this.userFx.clear();
-    this.clearPositions();
-    this.positionSync = false;
-    this.proximity = "off";
+    this.spatial.clearPositions();
+    this.spatial.positionSync = false;
+    this.spatial.proximity = "off";
     this.mixer?.port.postMessage({ type: "reset" });
     if (!this.sweepTimer) {
       this.sweepTimer = setInterval(() => this.sweep(), SPEAKING_SWEEP_MS);
     }
-    if (!this.beaconTimer) {
-      this.beaconTimer = setInterval(() => this.sendPositionBeacon(), POSITION_TICK_MS);
+    if (!this.spatial.beaconTimer) {
+      this.spatial.beaconTimer = setInterval(() => this.spatial.sendPositionBeacon(), POSITION_TICK_MS);
     }
     this.ensureGraph().catch((e) => {
       emit("audio-device-error", { error: describeError(e) });
@@ -533,21 +321,21 @@ export class AudioEngine implements AudioApi {
     this.pttOpenAt = null;
     this.pttCloseAt = null;
     this.stopCapture();
-    this.stopScreenAudio();
+    this.screenAudio.stopScreenAudio();
     this.dropSources();
     this.mixer?.port.postMessage({ type: "clear" });
     this.speaking.clear();
     this.eotOrder.clear();
-    this.clearPositions();
-    this.positionSync = false;
-    this.proximity = "off";
+    this.spatial.clearPositions();
+    this.spatial.positionSync = false;
+    this.spatial.proximity = "off";
     if (this.sweepTimer) {
       clearInterval(this.sweepTimer);
       this.sweepTimer = null;
     }
-    if (this.beaconTimer) {
-      clearInterval(this.beaconTimer);
-      this.beaconTimer = null;
+    if (this.spatial.beaconTimer) {
+      clearInterval(this.spatial.beaconTimer);
+      this.spatial.beaconTimer = null;
     }
   }
 
@@ -560,26 +348,9 @@ export class AudioEngine implements AudioApi {
     this.leaving = false;
     this.dropSources();
     this.mixer?.port.postMessage({ type: "clear" });
-    this.positionSync = false;
-    this.clearPositions();
-    this.setProximityMode(proximity);
-  }
-
-  /**
-   * The current channel's proximity mode changed (an admin or the creator
-   * switched it). Turning it off drops every placement.
-   */
-  setProximityMode(proximity: ProximityMode): void {
-    if (proximity === this.proximity) return;
-    this.proximity = proximity;
-    if (proximity === "off") {
-      this.positionSync = false;
-      this.clearPositions();
-    }
-    this.pushSpatialGains();
-    // Same payload shape as network.rs, channel included
-    const c = this.ctx;
-    c?.emit("proximity-mode", { channel_id: c.channelId, mode: proximity });
+    this.spatial.positionSync = false;
+    this.spatial.clearPositions();
+    this.spatial.setProximityMode(proximity);
   }
 
   // ── Incoming media ───────────────────────────────────────────────────
@@ -764,7 +535,7 @@ export class AudioEngine implements AudioApi {
   // ── Audio graph ──────────────────────────────────────────────────────
 
   /** Creates the AudioContext, loads the worklets and builds the mixer once. */
-  private async ensureGraph(): Promise<AudioContext> {
+  async ensureGraph(): Promise<AudioContext> {
     if (!this.audioContext) {
       const fresh = new AudioContext({ sampleRate: SAMPLE_RATE });
       this.audioContext = fresh;
@@ -845,7 +616,7 @@ export class AudioEngine implements AudioApi {
           mixer.port.postMessage({ type: "user-fx", userId, fx, lpA, reverb, water });
         }
         this.mixer = mixer;
-        this.pushSpatialGains(mixer);
+        this.spatial.pushSpatialGains(mixer);
         this.masterGain = master;
         await this.applyOutputDevice();
       })().catch((e) => {
@@ -938,7 +709,7 @@ export class AudioEngine implements AudioApi {
     }
   }
 
-  private async openCapture(ac: AudioContext, onFrame: (f: CaptureFrame) => void): Promise<Capture> {
+  async openCapture(ac: AudioContext, onFrame: (f: CaptureFrame) => void): Promise<Capture> {
     const deviceId = await this.findDeviceId("audioinput", this.inputDevice);
     return this.openDevice(ac, deviceId, onFrame);
   }
@@ -1061,7 +832,7 @@ export class AudioEngine implements AudioApi {
   /** Push-to-talk keeps the microphone open between presses, unless muted, deafened, leaving
    *  or lent to the mic test (owner decision for 1.15: "muted" means "microphone off"). */
   private keepMicOpen(): boolean {
-    return this.voiceMode === "ptt" && !this._muted && !this._deafened && !this.leaving && !this.micTestActive;
+    return this.voiceMode === "ptt" && !this._muted && !this._deafened && !this.leaving && !this.tests.micTestActive;
   }
 
   /** The graph's clock now: every sample before it has reached the capture worklet. */
@@ -1070,7 +841,7 @@ export class AudioEngine implements AudioApi {
   }
 
   /** Close the voice microphone and its encoder, and end the phrase. */
-  private closeMic(c: SessionContext): void {
+  closeMic(c: SessionContext): void {
     this.transmitting = false;
     this.pttHeld = false;
     this.pttOpenAt = null;
@@ -1366,14 +1137,14 @@ export class AudioEngine implements AudioApi {
   async toggleNoiseSuppression(): Promise<boolean> {
     this.noiseSuppression = !this.noiseSuppression;
     this.capture?.setNoiseSuppression(this.noiseSuppression);
-    this.micTest?.setNoiseSuppression(this.noiseSuppression);
+    this.tests.micTest?.setNoiseSuppression(this.noiseSuppression);
     return this.noiseSuppression;
   }
 
   setInputGain(gain: number): void {
     this.inputGain = Math.min(Math.max(gain, 0), 4);
     this.capture?.setGain(this.inputGain);
-    this.micTest?.setGain(this.inputGain);
+    this.tests.micTest?.setGain(this.inputGain);
   }
 
   setVolume(volume: number): void {
@@ -1432,219 +1203,12 @@ export class AudioEngine implements AudioApi {
 
   // ── Proximity chat ───────────────────────────────────────────────────
 
-  /** Place another user, or remove their placement when `pos` is null. */
-  setUserPosition(
-    userId: number,
-    pos: [number, number, number] | null,
-    opts?: { range?: number; volume?: number; muffle?: number; direct?: boolean },
-  ): void {
-    if (!pos) {
-      this.positions.delete(userId);
-    } else {
-      // A NaN would make every gain NaN and, through the worklet's filter
-      // state, silence that source for good (commands.rs rejects it too)
-      if (!pos.every(Number.isFinite)) return;
-      this.positions.set(userId, {
-        pos,
-        range: finite(opts?.range, DEFAULT_RANGE, 0.01, Number.MAX_VALUE),
-        volume: finite(opts?.volume, 1, 0, 2),
-        muffle: Math.min(Math.max(opts?.muffle ?? 0, 0), MAX_MUFFLE),
-        direct: opts?.direct ?? false,
-      });
-    }
-    this.pushSpatialGains();
-  }
-
-  /** Move ourselves, and share the position when syncing is on. */
-  setOwnPosition(pos: [number, number, number], fwd?: [number, number]): void {
-    if (!pos.every(Number.isFinite)) return;
-    const f = fwd ?? [0, 1];
-    const len = Math.hypot(f[0], f[1]);
-    this.listener = {
-      pos,
-      fwd: Number.isFinite(len) && len > 1e-6 ? [f[0] / len, f[1] / len] : [0, 1],
-    };
-    this.pushSpatialGains();
-    // The beacon tick sends it within 100 ms. Sending here would put one
-    // datagram on the wire per pointer event, ten times what the server relays.
-    this.positionDirty = true;
-  }
-
-  /** Start or stop sharing our own position with the channel. */
-  setPositionSync(enabled: boolean): void {
-    this.positionSync = enabled;
-    if (enabled) {
-      // Everyone else's placement was our local guess until now
-      this.positions.clear();
-      this.pushSpatialGains();
-      this.positionDirty = true;
-    }
-  }
-
-  /**
-   * Forget every placement (room reset, or a game disconnecting). Goes
-   * through the normal push, which sends an empty list — a `spatial-clear`
-   * would also drop the settings panel's test for a frame.
-   */
-  clearPositions(): void {
-    this.positions.clear();
-    this.listener = defaultListener();
-    this.pushSpatialGains();
-  }
-
-  setSpatialSetting(key: string, value: boolean): void {
-    if (key === "spatial_audio") this.spatialEnabled = value;
-    else if (key === "screen_audio_spatial") this.screenAudioSpatial = value;
-    this.pushSpatialGains();
-  }
-
-  /** A peer shared their position (encrypted position beacon, type 0x06). */
-  onPositionPacket(bytes: Uint8Array): void {
-    const c = this.ctx;
-    if (!c?.mediaKeys.hasChannel(c.channelId)) return;
-    // While we are not syncing, our own layout of the room is authoritative
-    if (!this.positionSync) return;
-    let info;
-    try {
-      info = wasm().decryptPositionPacket(c.mediaKeys, c.channelId, bytes);
-    } catch {
-      return;
-    }
-    const existing = this.positions.get(info.session_id);
-    const pos: [number, number, number] = [info.x, info.y, info.z];
-    this.positions.set(info.session_id, existing ? { ...existing, pos } : defaultSource(pos));
-    this.pushSpatialGains();
-    c.emit("user-position", { user_id: info.session_id, x: info.x, y: info.y, z: info.z });
-  }
-
   /** Drop a user's placement (they left the channel). */
   onUserLeft(userId: number): void {
-    if (this.positions.delete(userId)) this.pushSpatialGains();
-  }
-
-  private sendPositionBeacon(): void {
-    // Unreliable datagrams, and members who join later missed every earlier
-    // one — the keepalive is what makes the room converge.
-    if (!this.positionSync || this.proximity === "off") return;
-    const now = performance.now();
-    if (!this.positionDirty && now - this.positionSentAt < POSITION_KEEPALIVE_MS) return;
-    this.positionDirty = false;
-    this.positionSentAt = now;
-    this.sendPosition(this.listener.pos);
-  }
-
-  private sendPosition(pos: [number, number, number]): void {
-    const c = this.ctx;
-    if (!c?.mediaKeys.hasChannel(c.channelId)) return;
-    try {
-      const packet = wasm().buildPositionPacket(
-        c.mediaKeys,
-        c.sessionId,
-        this.positionSequence++,
-        pos[0],
-        pos[1],
-        pos[2],
-      );
-      c.sendDatagram(packet);
-    } catch (e) {
-      console.error("failed to send position:", e);
-    }
-  }
-
-  /**
-   * Recompute every source's stereo gains and hand them to the worklet. An
-   * empty list clears the worklet's map, so this is also how placements are
-   * dropped — the settings panel's test keeps its own gains through that.
-   */
-  private pushSpatialGains(mixer: AudioWorkletNode | null = this.mixer): void {
-    if (!mixer) return;
-    const entries: [number, number, number, number][] = [];
-    const push = (key: number, g: Gains) => entries.push([key, g.l, g.r, g.lpA]);
-    if (this.proximity !== "off" && this.spatialEnabled) {
-      for (const [userId, src] of this.positions) {
-        const g = spatialGains(this.proximity, this.listener, src);
-        push(userId, g);
-        // A share's audio follows its sharer, unless the viewer turned that off
-        push((userId | SCREEN_AUDIO_FLAG) >>> 0, this.screenAudioSpatial ? g : FLAT);
-      }
-    }
-    // The test has its own mode and runs in any channel, the lobby included
-    const test = this.spatialTest;
-    if (test) {
-      const t = (performance.now() - test.startedMs) / 1000;
-      push(
-        SPATIAL_TEST_KEY,
-        this.spatialEnabled
-          ? spatialGains(test.mode, defaultListener(), testSource(test.mode, t))
-          : FLAT,
-      );
-    }
-    mixer.port.postMessage({ type: "spatial", gains: entries });
+    if (this.spatial.positions.delete(userId)) this.spatial.pushSpatialGains();
   }
 
   // ── The settings panel's spatial test ────────────────────────────────
-
-  /**
-   * A synthetic voice orbits the listener through the real worklet, so what
-   * the user hears is what proximity chat does. No session needed: the audio
-   * graph stands on its own, like the mic test.
-   */
-  async startSpatialTest(mode: ProximityMode): Promise<void> {
-    if (mode === "off") throw new Error("Pick 2d or 3d");
-    const ac = await this.ensureGraph();
-    const previous = this.spatialTest;
-    if (previous) clearInterval(previous.timer);
-    // Switching modes keeps the generator phase and the sequence: no click
-    this.spatialTest = {
-      mode,
-      startedMs: performance.now(),
-      startedAt: ac.currentTime,
-      sample: previous?.sample ?? 0,
-      sequence: previous?.sequence ?? 0,
-      posted: 0,
-      timer: setInterval(() => this.spatialTestTick(), SPATIAL_TEST_TICK_MS),
-    };
-    this.spatialTestTick();
-  }
-
-  private spatialTestTick(): void {
-    const test = this.spatialTest;
-    const ac = this.audioContext;
-    if (!test || !this.mixer || !ac) return;
-    // Scheduled against the audio clock, not the timer: a throttled or late
-    // timer posts the backlog at once instead of drifting, and a suspended
-    // context (autoplay policy) does not pile frames up at all.
-    const due = Math.floor((ac.currentTime - test.startedAt) * 50) + SPATIAL_TEST_LEAD;
-    while (test.posted < due) {
-      const pcm = testVoiceFrame(test.sample);
-      test.sample += pcm.length;
-      test.posted++;
-      this.mixer.port.postMessage(
-        { type: "frame", source: SPATIAL_TEST_KEY, sequence: test.sequence++, pcm },
-        [pcm.buffer],
-      );
-    }
-    this.pushSpatialGains(); // the orbit moved
-  }
-
-  stopSpatialTest(): void {
-    const test = this.spatialTest;
-    if (!test) return;
-    clearInterval(test.timer);
-    this.spatialTest = null;
-    if (this.mixer) {
-      // One frame faded to silence: cutting mid-syllable would click
-      const pcm = testVoiceFrame(test.sample);
-      for (let i = 0; i < pcm.length; i++) pcm[i] *= 1 - i / pcm.length;
-      this.mixer.port.postMessage(
-        { type: "frame", source: SPATIAL_TEST_KEY, sequence: test.sequence, pcm },
-        [pcm.buffer],
-      );
-      this.mixer.port.postMessage({ type: "eot", source: SPATIAL_TEST_KEY });
-    }
-    // No gain push: the worklet keeps the last gains for the buffered tail,
-    // and the next push (any placement change) drops the key.
-  }
 
   async setVoiceMode(mode: string): Promise<void> {
     this.voiceMode = mode === "vad" || mode === "always_on" ? mode : "ptt";
@@ -1690,10 +1254,10 @@ export class AudioEngine implements AudioApi {
     this.inputDevice = s.input_device;
     this.outputDevice = s.output_device;
     // The persisted spatial preferences, like network.rs seeds SpatialState
-    this.spatialEnabled = s.spatial_audio ?? true;
-    this.screenAudioSpatial = s.screen_audio_spatial ?? true;
+    this.spatial.spatialEnabled = s.spatial_audio ?? true;
+    this.spatial.screenAudioSpatial = s.screen_audio_spatial ?? true;
     this.setMicFx(s.mic_effect ?? "none", s.mic_muffle ?? 0, s.mic_reverb ?? 0, s.mic_water ?? 0);
-    this.pushSpatialGains();
+    this.spatial.pushSpatialGains();
     if (this.mixer) void this.applyOutputDevice();
   }
 
@@ -1759,134 +1323,7 @@ export class AudioEngine implements AudioApi {
 
   // ── Mic test ─────────────────────────────────────────────────────────
 
-  async startMicTest(monitor = false): Promise<void> {
-    // A push-to-talk microphone open between presses lends the device to the test
-    if (this.transmitting && this.ctx && this.voiceMode === "ptt" && !this.pttHeld) this.closeMic(this.ctx);
-    if (this.transmitting) throw new Error("Cannot test microphone while transmitting");
-    if (this.micTestActive) return;
-    this.micTestActive = true;
-    const gen = ++this.micTestGen;
-    // The sequence deliberately carries on from the last test rather than
-    // restarting at 0: the worklet keeps a source for SOURCE_IDLE_PRUNE (60 s)
-    // and discards frames that arrive before the one it is waiting for, so a
-    // second test inside a minute used to spend MAX_LATE_DISCARDS frames
-    // (~500 ms of silence) re-syncing. A fresh source adopts whatever number
-    // arrives first, so nothing needs the counter to start at zero.
-    try {
-      const ac = await this.ensureGraph();
-      const cap = await this.openCapture(ac, ({ pcm, levelDb }) => {
-        const now = performance.now();
-        if (now - this.lastMicLevelEmit >= MIC_TEST_EMIT_MS) {
-          this.lastMicLevelEmit = now;
-          emit("mic-test-level", { db: levelDb });
-        }
-        // Self-monitoring: our own voice, through our own lane, into the mixer
-        // that is already up. The same message a real source uses, so deafen
-        // and the master volume apply as they should — and the whole lane, so
-        // "hear myself" is what everybody else hears.
-        if (monitor && this.mixer) {
-          const frame = new Float32Array(pcm);
-          applySenderFx(
-            frame,
-            this.senderFx,
-            this.sidetoneFxState,
-            true,
-            this.senderMuffleA,
-            this.sidetoneRoom,
-            this.senderWater,
-            this.senderReverb,
-          );
-          this.mixer.port.postMessage(
-            { type: "frame", source: SIDETONE_KEY, sequence: this.sidetoneSequence++, pcm: frame },
-            [frame.buffer],
-          );
-        }
-      });
-      if (!this.micTestActive || gen !== this.micTestGen) {
-        cap.close();
-        return;
-      }
-      this.micTest = cap;
-    } catch (e) {
-      if (gen !== this.micTestGen) return;
-      this.micTestActive = false;
-      emit("mic-test-error", { error: describeError(e) });
-    }
-  }
-
-  stopMicTest(): void {
-    this.micTestActive = false;
-    this.micTestGen++;
-    this.micTest?.close();
-    this.micTest = null;
-  }
-
   // ── Output test ──────────────────────────────────────────────────────
-
-  /**
-   * The synthetic voice, hard left then hard right, until stopped.
-   *
-   * Answers the one question the spatial test cannot: *is my left ear my left
-   * ear?* It plays through the graph rather than a bare `Audio` element so
-   * `setSinkId` applies and the chosen output device is really the one being
-   * tested. Emits `output-test-side` on every swap, because an answer the user
-   * has to guess the sides of is not an answer.
-   */
-  async startOutputTest(): Promise<void> {
-    if (this.outputTest || this.outputTestStarting) return;
-    // Claimed before the first await: building the graph can take a moment on
-    // the first run — which is exactly when this is used, in the setup, before
-    // anybody has connected — and two clicks would otherwise start two looping
-    // voices, of which Stop could only ever reach one.
-    this.outputTestStarting = true;
-    let ac: AudioContext;
-    try {
-      ac = await this.ensureGraph();
-    } catch (e) {
-      // Or the flag stays up and no later click can start the test again
-      this.outputTestStarting = false;
-      throw e;
-    }
-    if (!this.outputTestStarting) return; // stopped while the graph came up
-    this.outputTestStarting = false;
-    // One second of the voice, looped: it is periodic per second by design,
-    // so the loop is seamless and there is nothing to schedule.
-    const buffer = ac.createBuffer(1, SAMPLE_RATE, SAMPLE_RATE);
-    buffer.copyToChannel(testVoiceFrame(0, SAMPLE_RATE), 0);
-    const source = ac.createBufferSource();
-    source.buffer = buffer;
-    source.loop = true;
-    const panner = ac.createStereoPanner();
-    panner.pan.value = -1;
-    source.connect(panner).connect(ac.destination);
-    source.start();
-    emit("output-test-side", { side: "left" });
-    const timer = setInterval(() => {
-      const test = this.outputTest;
-      if (!test) return;
-      test.left = !test.left;
-      test.panner.pan.value = test.left ? -1 : 1;
-      emit("output-test-side", { side: test.left ? "left" : "right" });
-    }, OUTPUT_TEST_SIDE_MS);
-    this.outputTest = { source, panner, timer, left: true };
-  }
-
-  stopOutputTest(): void {
-    // Also cancels one that is still coming up, so a Stop during the graph's
-    // first build is not lost.
-    this.outputTestStarting = false;
-    const test = this.outputTest;
-    if (!test) return;
-    this.outputTest = null;
-    clearInterval(test.timer);
-    try {
-      test.source.stop();
-    } catch {
-      // already stopped
-    }
-    test.source.disconnect();
-    test.panner.disconnect();
-  }
 
   /**
    * Can this browser send audio to a device the user picks?
@@ -1919,131 +1356,6 @@ export class AudioEngine implements AudioApi {
   }
 
   // ── Screen-share audio (send side) ───────────────────────────────────
-
-  /**
-   * Send the desktop audio of a share we are hosting. `stream` is the
-   * getDisplayMedia stream; its audio track (when the browser gave one) is
-   * encoded like voice but sent as screen audio (0x15). Chromium offers a
-   * track for tab and system audio, Firefox on Linux offers none.
-   */
-  startScreenAudio(stream: MediaStream): void {
-    // The flag is set before the first await so two quick calls (share start
-    // and an audio toggle) cannot build two captures on the same stream.
-    if (this.screenCapture || this.screenAudioStarting) return;
-    if (stream.getAudioTracks().length === 0) return;
-    this.screenAudioStarting = true;
-    void this.ensureGraph()
-      .then((ac) => {
-        // Sharing may have stopped while the graph was coming up
-        if (!this.screenAudioStarting || stream.getAudioTracks().length === 0) return;
-        this.screenEncodeTimestampUs = 0;
-        this.screenEncoderFailed = false;
-        this.screenCapture = Capture.fromStream(ac, stream, (f) => this.onScreenAudioFrame(f));
-        this.screenCapture.onended = () => this.stopScreenAudio();
-      })
-      .catch((e) => console.warn("screen audio capture failed:", e))
-      .finally(() => {
-        this.screenAudioStarting = false;
-      });
-  }
-
-  stopScreenAudio(): void {
-    this.screenAudioStarting = false;
-    this.screenCapture?.close();
-    this.screenCapture = null;
-    const enc = this.screenEncoder;
-    this.screenEncoder = null;
-    if (enc && enc.state !== "closed") {
-      try {
-        enc.close();
-      } catch {
-        // already closed
-      }
-    }
-  }
-
-  private onScreenAudioFrame({ pcm }: CaptureFrame): void {
-    const ctx = this.ctx;
-    if (!ctx || !this.screenCapture) return;
-    const enc = this.ensureScreenEncoder();
-    if (!enc) return;
-    const data = new AudioData({
-      format: "f32",
-      sampleRate: SAMPLE_RATE,
-      numberOfFrames: pcm.length,
-      numberOfChannels: 1,
-      timestamp: this.screenEncodeTimestampUs,
-      data: pcm,
-    });
-    this.screenEncodeTimestampUs += FRAME_US;
-    try {
-      enc.encode(data);
-    } catch (e) {
-      console.warn("screen audio encode failed:", e);
-    } finally {
-      data.close();
-    }
-  }
-
-  private ensureScreenEncoder(): AudioEncoder | null {
-    if (this.screenEncoder && this.screenEncoder.state === "configured") return this.screenEncoder;
-    if (this.screenEncoderFailed || typeof AudioEncoder === "undefined") return null;
-    const enc = new AudioEncoder({
-      output: (chunk) => this.onScreenAudioChunk(chunk),
-      error: (e) => this.onScreenEncoderError(e.message),
-    });
-    try {
-      // 64 kbps mono, the native sharer's SCREEN_AUDIO_BITRATE (screenshare/mod.rs)
-      enc.configure({
-        codec: "opus",
-        sampleRate: SAMPLE_RATE,
-        numberOfChannels: 1,
-        bitrate: 64_000,
-        opus: { application: "audio", frameDuration: FRAME_US } as OpusEncoderConfig,
-      });
-    } catch (e) {
-      this.onScreenEncoderError(e instanceof Error ? e.message : String(e));
-      return null;
-    }
-    this.screenEncoder = enc;
-    return enc;
-  }
-
-  /**
-   * A browser without an Opus encoder would otherwise rebuild one (and warn)
-   * for every 20 ms frame of the whole share. Report once and send video only.
-   */
-  private onScreenEncoderError(message: string): void {
-    this.screenEncoder = null;
-    if (this.screenEncoderFailed) return;
-    this.screenEncoderFailed = true;
-    console.warn("screen audio encoder failed, sharing video only:", message);
-    this.ctx?.emit("screenshare-error", { reason: `Screen audio is not being sent: ${message}` });
-  }
-
-  private onScreenAudioChunk(chunk: EncodedAudioChunk): void {
-    const ctx = this.ctx;
-    if (!ctx || !this.screenCapture) return;
-    if (!ctx.mediaKeys.hasChannel(ctx.channelId)) return; // never send plaintext
-    // The sequence never restarts within a connection (AES-GCM nonce)
-    const sequence = ctx.nextScreenAudioSequence();
-    const opus = new Uint8Array(chunk.byteLength);
-    chunk.copyTo(opus);
-    try {
-      ctx.sendDatagram(
-        wasm().buildScreenAudioPacket(
-          ctx.mediaKeys,
-          ctx.sessionId,
-          sequence,
-          Math.round(chunk.timestamp / 1000),
-          opus,
-        ),
-      );
-      this.screenAudioSent++;
-    } catch (e) {
-      console.warn(`screen audio encryption failed (seq ${sequence}):`, e);
-    }
-  }
 
   // ── Stats ────────────────────────────────────────────────────────────
 

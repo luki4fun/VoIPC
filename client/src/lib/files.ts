@@ -41,7 +41,7 @@ export const fileProgress = writable<Map<string, FileProgress>>(new Map());
  *  after the end brings no bar back. */
 const live = new Set<string>();
 
-/** `file-progress` in, from App.svelte. */
+/** `file-progress` in, from events/files.ts. */
 export function noteProgress(p: FileProgress): void {
   if (live.has(p.op)) fileProgress.update((m) => new Map(m).set(p.op, p));
 }

@@ -244,7 +244,7 @@ export class ShareSender implements ShareApi {
     // system audio; Firefox is not even asked — see display-capture.ts — and
     // the UI shows "no signal").
     const audioTrack = stream.getAudioTracks()[0];
-    if (audioTrack && this.audioEnabled) audio.startScreenAudio(stream);
+    if (audioTrack && this.audioEnabled) audio.screenAudio.startScreenAudio(stream);
   }
 
   stop(): void {
@@ -255,7 +255,7 @@ export class ShareSender implements ShareApi {
     this.announced = false;
     this.audioEnabled = true;
     this.stopEncoding();
-    audio.stopScreenAudio();
+    audio.screenAudio.stopScreenAudio();
     if (this.stream) stopStream(this.stream);
     this.stream = null;
     this.ctx?.sendControl("StopScreenShare");
@@ -351,8 +351,8 @@ export class ShareSender implements ShareApi {
   toggleAudio(): boolean {
     this.audioEnabled = !this.audioEnabled;
     const track = this.stream?.getAudioTracks()[0];
-    if (this.audioEnabled && track && this._sharing) audio.startScreenAudio(this.stream!);
-    else audio.stopScreenAudio();
+    if (this.audioEnabled && track && this._sharing) audio.screenAudio.startScreenAudio(this.stream!);
+    else audio.screenAudio.stopScreenAudio();
     return this.audioEnabled;
   }
 

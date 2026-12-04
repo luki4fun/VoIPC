@@ -125,7 +125,53 @@ export interface SessionContext {
 
 /** audio.ts — implemented by class AudioEngine. */
 
+/** Set on the mixer key of screen-share audio sources (network.rs SCREEN_AUDIO_FLAG). */
+export const SCREEN_AUDIO_FLAG = 0x8000_0000;
+
+/** Where people are in a proximity channel: what the session and the commands tell spatial.ts. */
+export interface SpatialApi {
+  /** The current channel's proximity mode changed under us. */
+  setProximityMode(proximity: ProximityMode): void;
+  /** Raw 0x06 encrypted position beacon from a member sharing their position. */
+  onPositionPacket(bytes: Uint8Array): void;
+  setUserPosition(
+    userId: number,
+    pos: [number, number, number] | null,
+    opts?: { range?: number; volume?: number; muffle?: number; direct?: boolean },
+  ): void;
+  setOwnPosition(pos: [number, number, number], fwd?: [number, number]): void;
+  setPositionSync(enabled: boolean): void;
+  clearPositions(): void;
+  setSpatialSetting(key: string, value: boolean): void;
+  /** Settings-panel spatial test (start_spatial_test / stop_spatial_test). */
+  startSpatialTest(mode: ProximityMode): Promise<void>;
+  stopSpatialTest(): void;
+}
+
+/** The settings panel's device tests (device-tests.ts). */
+export interface DeviceTestsApi {
+  /** `monitor` plays the microphone back through the sender effect. */
+  startMicTest(monitor?: boolean): Promise<void>;
+  stopMicTest(): void;
+  /** The synthetic voice, hard left then hard right, until stopped. */
+  startOutputTest(): Promise<void>;
+  stopOutputTest(): void;
+}
+
+/** Our own share's sound (screen-audio.ts). */
+export interface ScreenAudioApi {
+  /** Send the desktop audio of a share we host (share.ts); no-op without an audio track. */
+  startScreenAudio(stream: MediaStream): void;
+  stopScreenAudio(): void;
+}
+
 export interface AudioApi {
+  /** Our own share's sound (screen-audio.ts). */
+  readonly screenAudio: ScreenAudioApi;
+  /** The settings panel's microphone and output tests (device-tests.ts). */
+  readonly tests: DeviceTestsApi;
+  /** Where people are in a proximity channel (spatial.ts). */
+  readonly spatial: SpatialApi;
   /** Bind to the voice session (session.ts, once a server confirms a voice channel). */
   attach(ctx: SessionContext): void;
   /** Voice ended or moved to another server: stop capture, drop all playback sources, emit nothing. */
@@ -135,8 +181,6 @@ export interface AudioApi {
    * and take on the new channel's proximity mode.
    */
   onChannelChanged(proximity?: ProximityMode): void;
-  /** The current channel's proximity mode changed under us. */
-  setProximityMode(proximity: ProximityMode): void;
   /** A leave of ours is out and not answered yet: the microphone stays shut for it. */
   readonly leavePending: boolean;
   /** Raw 0x05 packet from the server (decrypt with ctx.mediaKeys inside). */
@@ -145,8 +189,6 @@ export interface AudioApi {
   onEotPacket(bytes: Uint8Array): void;
   /** Raw 0x15 encrypted screen-share audio packet. */
   onScreenAudioPacket(bytes: Uint8Array): void;
-  /** Raw 0x06 encrypted position beacon from a member sharing their position. */
-  onPositionPacket(bytes: Uint8Array): void;
   /** A user left the channel: forget where they stood. */
   onUserLeft(userId: number): void;
 
@@ -177,18 +219,6 @@ export interface AudioApi {
   getSourceLevels(): Record<number, number>;
   /** Our own microphone's lane — the same four controls, and everyone hears it. */
   setMicFx(effect: string, muffle: number, reverb: number, water: number): void;
-  setUserPosition(
-    userId: number,
-    pos: [number, number, number] | null,
-    opts?: { range?: number; volume?: number; muffle?: number; direct?: boolean },
-  ): void;
-  setOwnPosition(pos: [number, number, number], fwd?: [number, number]): void;
-  setPositionSync(enabled: boolean): void;
-  clearPositions(): void;
-  setSpatialSetting(key: string, value: boolean): void;
-  /** Settings-panel spatial test (start_spatial_test / stop_spatial_test). */
-  startSpatialTest(mode: ProximityMode): Promise<void>;
-  stopSpatialTest(): void;
   setVoiceMode(mode: string): Promise<void>;
   setVadThreshold(thresholdDb: number): void;
   getAudioLevel(): number;
@@ -196,12 +226,6 @@ export interface AudioApi {
   getOutputDevices(): Promise<{ name: string; is_default: boolean }[]>;
   setInputDevice(name: string): Promise<void>;
   setOutputDevice(name: string): Promise<void>;
-  /** `monitor` plays the microphone back through the sender effect. */
-  startMicTest(monitor?: boolean): Promise<void>;
-  stopMicTest(): void;
-  /** The synthetic voice, hard left then hard right, until stopped. */
-  startOutputTest(): Promise<void>;
-  stopOutputTest(): void;
   /** Whether this browser can send audio to a device the user picks. */
   canPickOutput(): boolean;
   /** Ask for the microphone, and throw the refusal rather than swallow it. */
@@ -218,9 +242,6 @@ export interface AudioApi {
   onVoiceLossSummary(uplinkPermille: number, listeners?: number, lossyListeners?: number): void;
   /** [send_count, recv_count] cumulative screen-audio packets, for get_screen_audio_status. */
   getScreenAudioStatus(): [number, number];
-  /** Send the desktop audio of a share we host (share.ts); no-op without an audio track. */
-  startScreenAudio(stream: MediaStream): void;
-  stopScreenAudio(): void;
   /** Restore persisted state at startup / after load_config. */
   applySettings(s: {
     muted: boolean;
