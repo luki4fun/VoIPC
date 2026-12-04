@@ -9,9 +9,7 @@ import { getConfig } from "./config";
 import { wasm, type GkOut, type LiveOut, type MediaKeys, type SignalClient } from "./wasm";
 import { AccountDriver, frameGoesOn, type AccountHost } from "./account";
 import type { Transport } from "./transport";
-import { entryAsksHistory, gkVoiceRoom, roomAsksBundles, seatNeedsAsk, type SessionContext } from "./types";
-import type { ChannelInfo } from "../../lib/types";
-import type { ProximityMode } from "../../lib/spatial";
+import { gkVoiceRoom, type SessionContext } from "./types";
 import { audio } from "./audio";
 import { video } from "./video";
 import { share } from "./share";
@@ -20,27 +18,18 @@ import { Emotes, emoteLimitsOf } from "./emotes";
 import { motionOf } from "./media";
 import { passthrough } from "./passthrough";
 import { traceVoice } from "./share-trace";
-import {
-  asksBundles,
-  ChannelListParts,
-  GkPump,
-  gkPathAfter,
-  gkPosts,
-  gkRuns,
-  LivePump,
-  yieldTask,
-  type GkPath,
-} from "./live";
+import { GkPump, gkPathAfter, gkPosts, gkRuns, LivePump, yieldTask, type GkPath } from "./live";
 import { mirrorOf, saveMirror } from "./gk-mirror";
 import { E2e } from "./e2e";
 import { Messaging } from "./messaging";
 import { ShareWatch } from "./share-watch";
 import { handlers } from "./dispatch";
 import { sessions } from "./sessions";
-import { voiceOwner, detachVoice, takeVoice } from "./call";
+import { voiceOwner, detachVoice } from "./call";
 import { keptSessions, keptPins, keptGk } from "./kept";
 import { uploadClock, metered, pageVisible, gkPageState } from "./page";
 import { heard, said, told, barriers } from "./taps";
+import { Roster } from "./roster";
 
 /** Bound for the authentication response (network.rs CONNECT_TIMEOUT). */
 export const AUTH_TIMEOUT_MS = 10_000;
@@ -74,6 +63,9 @@ const nowU32 = () => Date.now() >>> 0;
 const VOICE_ASK_TTL_MS = 10_000;
 
 export class Session implements SessionContext, AccountHost {
+  /** Who is where: the channel list, who joined, left or changed, and our own seat. */
+  readonly roster = new Roster(this);
+
   /** Keying: pairwise sessions, sender keys, the media key, and what waits for a session. */
   readonly e2e = new E2e(this);
   /** Chat: posts, direct messages, pokes and channel history, sent and received. */
@@ -91,10 +83,6 @@ export class Session implements SessionContext, AccountHost {
   /** Whether a guest's switch counts here. An account's session keeps its own. */
   private guestMayShare = false;
   transport: Transport | null = null;
-  /** The channel list as last received — the source of each channel's proximity mode. */
-  channels: ChannelInfo[] = [];
-  /** A list too long for one frame, until its last. */
-  private readonly channelParts = new ChannelListParts<ChannelInfo>();
   /** Frames that wait for the pages of pins (`voipc_crypto::waits_for_pins`), in order. */
   private pinHeld: { msg: unknown; payload: Uint8Array }[] = [];
 
@@ -133,7 +121,7 @@ export class Session implements SessionContext, AccountHost {
   /** Whether this relay uses the group key, as far as it said (live.ts `gkPathAfter`). */
   gkPath: GkPath = "none";
   /** Text channels we follow (`TextJoined`), and the channels the group key tracks. */
-  private readonly gkFollowed = new Set<number>();
+  readonly gkFollowed = new Set<number>();
   private readonly gkTracked = new Set<number>();
   /** We are an admin here: names in a room that hides its members are shown to us. */
   private isAdmin = false;
@@ -214,19 +202,6 @@ export class Session implements SessionContext, AccountHost {
       if (told.length > 500) told.splice(0, told.length - 500);
     }
     emitEvent(name, { server: this.server, data });
-  }
-
-  /** A channel's proximity mode, "off" for one we have never seen. */
-  proximityOf(channelId: number): ProximityMode {
-    return this.channels.find((c) => c.channel_id === channelId)?.proximity ?? "off";
-  }
-
-  /** Never mutates in place: the array must not be shared with anything emitted. */
-  private upsertChannel(channel: ChannelInfo): void {
-    const known = this.channels.some((c) => c.channel_id === channel.channel_id);
-    this.channels = known
-      ? this.channels.map((c) => (c.channel_id === channel.channel_id ? channel : c))
-      : [...this.channels, channel];
   }
 
   // ── SessionContext ──
@@ -466,7 +441,7 @@ export class Session implements SessionContext, AccountHost {
     this.mediaKeys.free();
     // Posts that waited showed as sent. By name: the page has forgotten this connection's ids
     for (const { channel_id, expired } of this.signal.liveEnd()) {
-      const name = this.channels.find((c) => c.channel_id === channel_id)?.name;
+      const name = this.roster.channels.find((c) => c.channel_id === channel_id)?.name;
       this.emit("channel-undelivered", { channel_id, expired, name });
     }
     // An account's sessions, for its next connection to this server (network.rs
@@ -736,96 +711,6 @@ export class Session implements SessionContext, AccountHost {
     this.emit("report-takers", { takers: b.takers });
   }
 
-  handleChannelList(b: Body): void {
-    // Our own copy: the emitted array ends up in the UI's store
-    this.channels = [...b.channels];
-    this.emit("channel-list", b.channels);
-    this.gkTrackAll();
-  }
-
-  // A list too long for one frame. The front end hears it at its end, whole, so a reader
-  // of `channel-list` needs to know of no frames.
-  handleChannelListMore(b: Body): void {
-    const whole = this.channelParts.take(b.channels as ChannelInfo[], b.more);
-    if (whole) {
-      this.channels = [...whole];
-      this.emit("channel-list", whole);
-      this.gkTrackAll();
-    }
-  }
-
-  handleUserList(b: Body): void {
-    this.noteRows(b.users);
-    // In a channel with a log: keep it (with cloud copies on), and read
-    // what it kept since last time.
-    const log = this.channels.find((c) => c.channel_id === b.channel_id)?.log;
-    if (log) this.account?.enter(this, log);
-    this.onUserList(b.channel_id, b.users);
-  }
-
-  handleUserJoined(b: Body): void {
-    this.noteRows([b.user]);
-    // Somebody joined the room we stand in: a key dance to do. A text channel's key
-    // goes to who a check named, never because a relay said someone joined.
-    if (b.user.user_id !== this.userId && asksBundles(b.user.channel_id, this.channelId)) {
-      if (roomAsksBundles(true, this.gkRoom(b.user.channel_id))) this.e2e.requestPrekeyBundlesForUsers([b.user]);
-      this.signal.addMember(b.user.channel_id, b.user.user_id);
-      if (this.e2e.establishedSessions.has(b.user.user_id)) {
-        this.e2e.distributeSenderKeyToUser(b.user.channel_id, b.user.user_id);
-      }
-    }
-    this.emit("user-joined", b.user);
-  }
-
-  handleUserUpdated(b: Body): void {
-    this.noteRows([b.user]);
-    this.emit("user-updated", b.user);
-  }
-
-  handleUserLeft(b: Body): void {
-    const uid: number = b.user_id;
-    this.signal.gkUserLeft(uid, b.channel_id);
-    // Leaving a text channel is not leaving the server: the person is
-    // still online and still someone we DM. Only that channel's keys go.
-    if (this.isTextChannel(b.channel_id)) {
-      this.signal.dropMember(b.channel_id, uid);
-      if (uid === this.userId) {
-        // Our own chain there goes with the subscription: leaving it
-        // behind is what let a re-join write on the key every former
-        // member still had.
-        this.signal.forgetChannel(this.userId, b.channel_id);
-        // Out of the channel's log too: the relay took us out of it
-        // (1.0, D10), and a rejoin keeps it again
-        const log = this.channels.find((c) => c.channel_id === b.channel_id)?.log;
-        if (log) this.account?.leave(this, log, false);
-        this.gkFollowed.delete(b.channel_id);
-        this.gkTrackAll();
-      }
-      this.emit("user-left", { user_id: uid, channel_id: b.channel_id });
-      return;
-    }
-    // The pairwise session stays: it is per person and per connection, not
-    // per room. They are still someone we DM and may still be in text
-    // channels with us. Dropping it made their next appearance anywhere
-    // run X3DH a second time — two session states for one person — and
-    // made us skip handing them our sender key next door.
-    // Only the channel they left: walking out of a voice room says nothing
-    // about the text channels we still share with them, and forgetting
-    // those keys leaves both sides unreadable with nothing left to re-key.
-    this.signal.dropMember(b.channel_id, uid);
-    // Channel 0 has no key to rotate: nobody there is in voice
-    if (uid !== this.userId && b.channel_id === this.channelId && b.channel_id !== 0) {
-      this.signal.noteStale(b.channel_id);
-      // Their copy of the room's media key stops working from the next
-      // generation on, if we are the one elected to mint it.
-      this.e2e.rotateMediaKeyIfMinter(b.channel_id);
-    }
-    // Only the voice session's ids are the mixer's: another server's user
-    // with the same number is somebody else.
-    if (this.carriesVoice()) audio.onUserLeft(uid);
-    this.emit("user-left", { user_id: uid, channel_id: b.channel_id });
-  }
-
   handlePong(b: Body): void {
     // Displayed latency comes from the UDP keepalive RTT (see network.rs)
     if (__SELFTEST__) {
@@ -843,61 +728,6 @@ export class Session implements SessionContext, AccountHost {
       gkPageState();
     }
     this.emit("connection-lost", { reason: `Server shutdown: ${b.reason}` });
-  }
-
-  handleChannelCreated(b: Body): void {
-    this.upsertChannel(b.channel);
-    this.emit("channel-created", b.channel);
-  }
-
-  handleChannelDeleted(b: Body): void {
-    this.channels = this.channels.filter((c) => c.channel_id !== b.channel_id);
-    this.signal.forgetChannel(this.userId, b.channel_id);
-    this.gkFollowed.delete(b.channel_id);
-    this.gkTrackAll();
-    this.emit("channel-deleted", { channel_id: b.channel_id });
-  }
-
-  handleChannelError(b: Body): void {
-    // A leave the relay refused (its join budget, 2 a second) still seats us while the
-    // microphone stays shut for it (dive 6 F10): asked again once a token is back, until
-    // it is taken (review R2)
-    if (this.carriesVoice() && audio.leavePending) {
-      setTimeout(() => {
-        if (this.carriesVoice() && audio.leavePending) {
-          this.sendControl({ JoinChannel: { channel_id: 0, password: null } });
-        }
-      }, 800);
-    }
-    this.emit("channel-error", { reason: b.reason });
-  }
-
-  handleChannelUpdated(b: Body): void {
-    this.upsertChannel(b.channel);
-    // The mode of the channel we are in may have just changed. Only for
-    // the voice session: a background server would switch off the spatial
-    // audio of the call we are actually in.
-    if (this.carriesVoice()) audio.spatial.setProximityMode(this.proximityOf(this.channelId));
-    this.gkTrackAll();
-    this.emit("channel-updated", b.channel);
-  }
-
-  handleChannelUsers(b: Body): void {
-    // Who is which account, also of people in rooms we are not in: a
-    // direct message to them is kept only if we know.
-    this.noteRows(b.users);
-    this.emit("channel-users", { channel_id: b.channel_id, users: b.users });
-  }
-
-  // The lobby on a big relay (protocol 25): counts (passthrough.ts), pages and lookups, never whole
-  handleLobbyPage(b: Body): void {
-    this.noteRows(b.rows);
-    this.emit("lobby-page", { rows: b.rows, next: b.next ?? null, total: b.total, sections: b.sections, prefix: b.prefix });
-  }
-
-  handleUsers(b: Body): void {
-    this.noteRows(b.rows);
-    this.emit("users", { rows: b.rows, gone: b.gone });
   }
 
   // The share and the viewer below are the voice session's; anything
@@ -931,7 +761,7 @@ export class Session implements SessionContext, AccountHost {
 
   handleMemberGone(b: Body, payload: Uint8Array): void {
     // Our chain there ends at our next post, whatever the relay says after this.
-    const log = this.channels.find((c) => c.channel_id === b.channel_id)?.log;
+    const log = this.roster.channels.find((c) => c.channel_id === b.channel_id)?.log;
     if (log) this.account?.memberGone(log, b.user_id);
     this.liveFrame(payload);
   }
@@ -944,27 +774,11 @@ export class Session implements SessionContext, AccountHost {
     }
   }
 
-  /** The rows of a list: who is which account, for the pins, and a bare id in `KeysOwed`
-   *  goes by these. A first sight is checked against the pins. */
-  private noteRows(users: unknown[]): void {
-    this.account?.noteRoster(this, users);
-    try {
-      for (const row of this.signal.liveNoteRows(users)) {
-        if (row.identity) this.account?.checkIdentity(this, row.user_id, row.identity);
-      }
-      // A keyholder line told before any list named its holders (after a relay restart) is
-      // told again, named (A-1)
-      for (const { name, payload } of this.signal.gkAgain()) this.emit(name, payload);
-    } catch (e) {
-      console.warn("could not read a list's rows:", e);
-    }
-  }
-
   /** One frame of the live path, through `ChannelKeying`, and whatever it says to do. */
   liveFrame(payload: Uint8Array): void {
     const out = this.signal.liveFrame(this.channelId, payload);
     // Channels newly followed: keep their logs, all in one frame, and read what they kept.
-    const logOf = (channelId: number) => this.channels.find((c) => c.channel_id === channelId)?.log;
+    const logOf = (channelId: number) => this.roster.channels.find((c) => c.channel_id === channelId)?.log;
     for (const channelId of out.gated) {
       const log = logOf(channelId);
       if (log) this.account?.noteGatedLog(log);
@@ -1088,16 +902,16 @@ export class Session implements SessionContext, AccountHost {
 
   /** The channels the group key tracks: the text channels we follow and the room we stand
    *  in, each as the list last said. The same channel again keeps its keys. */
-  private gkTrackAll(): void {
+  gkTrackAll(): void {
     if (!gkRuns(this.gkPath)) return;
     const want = new Set(this.gkFollowed);
     if (this.channelId !== 0) want.add(this.channelId);
     for (const channelId of [...this.gkTracked]) {
-      if (want.has(channelId) && this.channels.some((c) => c.channel_id === channelId)) continue;
+      if (want.has(channelId) && this.roster.channels.some((c) => c.channel_id === channelId)) continue;
       this.gkTracked.delete(channelId);
       this.gkRun(() => this.signal.gkUntrack(channelId));
     }
-    for (const c of this.channels) {
+    for (const c of this.roster.channels) {
       if (!want.has(c.channel_id)) continue;
       this.gkTracked.add(c.channel_id);
       this.gkRun(() => this.signal.gkTrack(c.channel_id, c.text, c.log ?? "", c.anonymous, c.hide_members, this.isAdmin));
@@ -1107,7 +921,7 @@ export class Session implements SessionContext, AccountHost {
   /** A voice room whose keys come from the group key: none of the old key paths runs for it,
    *  out or in (types.ts `gkVoiceRoom`). */
   gkRoom(channelId: number): boolean {
-    return gkVoiceRoom(gkPosts(this.gkPath), this.isTextChannel(channelId));
+    return gkVoiceRoom(gkPosts(this.gkPath), this.roster.isTextChannel(channelId));
   }
 
   /** What the account's own calls said for the group key. */
@@ -1125,108 +939,6 @@ export class Session implements SessionContext, AccountHost {
     if (gkRuns(this.gkPath)) this.gkRun(() => this.signal.gkSetVolunteer(on));
   }
 
-  /** Whether a channel id names a text channel, per the list the server sent. */
-  isTextChannel(channelId: number): boolean {
-    return this.channels.some((c) => c.channel_id === channelId && c.text);
-  }
-
-  private onUserList(channelId: number, users: { user_id: number; shares_history?: boolean }[]): void {
-    // A text channel is a subscription, not a move: nothing below applies —
-    // no media key, no room, no share, and we stay where we stand. No key work
-    // starts from a list either: only who it names, and only so it can be drawn.
-    if (this.isTextChannel(channelId)) {
-      this.emit("user-list", { channel_id: channelId, users });
-      return;
-    }
-
-    // A voice seat we did not ask this server for is refused, before anything
-    // here changes: taking voice ends the call on whichever server had it and
-    // opens the microphone into a room whose members, and so whose media key,
-    // this server chooses. A move to another room by the server that carries the
-    // call is refused the same way (dive 6 F7, types.ts `seatNeedsAsk`), and the
-    // microphone closes at once rather than at the server's answer to the leave.
-    if (seatNeedsAsk(channelId, voiceOwner === this, this.channelId) && !this.takeVoiceAsk()) {
-      console.warn(`${this.server} seated us in voice channel ${channelId} unasked; leaving it`);
-      if (voiceOwner === this) void audio.closeForLeave();
-      this.sendControl({ JoinChannel: { channel_id: 0, password: null } });
-      this.emit("channel-error", {
-        reason: "The server put you in a voice channel you did not join — you were taken out of it again",
-      });
-      return;
-    }
-
-    // Moves we asked for (a join, a room we made, an invite we took) and kicks land here
-    const oldChannel = this.channelId;
-    this.channelId = channelId;
-    // Before the move below, so what it does to the media lands on this
-    // session's freshly attached modules.
-    const tookVoice = channelId !== 0 && voiceOwner !== this;
-    if (tookVoice) takeVoice(this);
-    // The room we left is not ours to key any more; the one we joined is
-    // The room we left is not ours to key any more: roster, the record of who
-    // holds our chain there, and the chain itself — the same as walking out of
-    // a text channel.
-    if (oldChannel !== channelId) this.signal.forgetChannel(this.userId, oldChannel);
-    this.signal.setMembers(channelId, Uint32Array.from(users.map((u) => u.user_id)));
-    if (oldChannel !== channelId) {
-      // The new channel's key comes from an existing member over Signal,
-      // or we generate one if alone (below, once the user list is known)
-      this.mediaKeys.clear();
-      this.signal.resetChannel(this.userId, channelId);
-      const anonymous = this.channels.find((c) => c.channel_id === channelId)?.anonymous;
-      const sources = anonymous ? new Uint32Array() : this.messaging.historySources(users);
-      // The old path asks each sharer once its sender key arrives; under the group key none
-      // does, so the ask goes now, the DM way (`askHistory`)
-      if (entryAsksHistory(this.gkRoom(channelId), channelId)) this.messaging.askHistory(channelId, [...sources]);
-      else this.signal.wantHistoryFrom(channelId, sources);
-      if (this.watch.watchingUserId !== 0) {
-        this.watch.watchingUserId = 0;
-        this.watch.closeEdge();
-        this.sendControl("StopWatchingScreenShare");
-        this.emit("screen-share-force-stopped");
-        if (this === voiceOwner) video.stopWatching();
-      }
-      // Our own share belonged to the old channel's members and its media key
-      if (this === voiceOwner && share.sharing) share.stop();
-    }
-    // A fresh attach starts flat, so the room's mode is set even when the
-    // channel id itself did not change.
-    if (this === voiceOwner && (tookVoice || oldChannel !== channelId)) {
-      audio.onChannelChanged(this.proximityOf(channelId));
-    }
-    // Out of voice, a kick included: close the mic. VAD and always-on would
-    // otherwise keep capturing in a channel that carries no media.
-    if (channelId === 0 && this === voiceOwner) {
-      void audio.stopTransmit();
-      detachVoice();
-      gkPageState();
-    }
-    // The room's group key from the confirmed change on, whoever started it (plan part 5)
-    this.gkTrackAll();
-
-    // Only a room has a key dance to do; General's list costs nothing, and anyone in it
-    // gets a session when there is something to say to them.
-    if (roomAsksBundles(asksBundles(channelId, channelId), this.gkRoom(channelId))) this.e2e.requestPrekeyBundlesForUsers(users);
-
-    // Media keys never touch the server: the first member generates one,
-    // everyone else receives it from a member over a pairwise Signal session
-    // Which member mints it is the same election that picks who re-keys after
-    // somebody leaves: the lowest user id in the roster. "Whoever is alone
-    // here" was the old rule, but two people arriving in the same instant each
-    // see the other in their first roster, so neither is alone and the channel
-    // ends up with no key at all. Ids only increase, so a newcomer never mints
-    // over a key that already exists.
-    if (
-      channelId !== 0 &&
-      !this.mediaKeys.hasChannel(channelId) &&
-      this.signal.mediaKeyMinter(channelId) === this.userId
-    ) {
-      this.e2e.mintMediaKey(channelId, 0);
-    }
-
-    this.emit("user-list", { channel_id: channelId, users });
-  }
-
   // ── E2E helpers (network.rs request_prekey_bundles_for_users .. drain_pending_channel_messages) ──
 
   // ── commands that need the Signal state (commands.rs) ──
@@ -1239,25 +951,10 @@ export class Session implements SessionContext, AccountHost {
   }
 
   /** Whether the seat just given was asked for lately; one ask pays for one seat. */
-  private takeVoiceAsk(): boolean {
+  takeVoiceAsk(): boolean {
     const now = Date.now();
     this.voiceAsks = this.voiceAsks.filter((at) => now - at < VOICE_ASK_TTL_MS);
     return this.voiceAsks.shift() !== undefined;
-  }
-
-  /** Follow these text channels, whole or quiet, in one frame. It tells nobody, and a gate or
-   *  a channel that is not there comes back in `TextJoined`'s `refused`, in the same words. */
-  joinTextChannels(channels: number[], quiet: number[]): void {
-    const sorted = (ids: number[]) => [...new Set(ids)].sort((a, b) => a - b);
-    this.signal.liveSetQuiet(Uint32Array.from(quiet), true);
-    this.sendControl({ JoinTextChannels: { channels: sorted(channels), quiet: sorted(quiet) } });
-  }
-
-  /** Take followed channels whole or quiet: going quiet is no exit, and whole again is
-   *  answered like a join. */
-  setQuiet(channels: number[], quiet: boolean): void {
-    this.signal.liveSetQuiet(Uint32Array.from(channels), quiet);
-    this.sendControl({ SetQuiet: { channels, quiet } });
   }
 
   /** A person's answer to `key-job-ask`: go on with it, or drop what waits behind it. */

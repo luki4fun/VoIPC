@@ -307,7 +307,7 @@ export class Messaging {
   sendChannelMessage(content: string, channelId = this.s.channelId, ttlSecs?: number, refs?: MessageRefs): void {
     if (channelId === 0) throw new Error("Chat is not available in the lobby");
     // Under the group key a text channel's posts and a voice room's chat both go through it
-    const text = this.s.isTextChannel(channelId);
+    const text = this.s.roster.isTextChannel(channelId);
     const gk = gkPosts(this.s.gkPath) && (text || channelId === this.s.channelId);
 
     // The id travels inside the ciphertext, so our own echo and every
@@ -341,7 +341,7 @@ export class Messaging {
     // A channel with a log keeps it for its members too (cloud copies on),
     // whether or not anybody is here to read it now. Under the group key a text channel's
     // copy goes once the post does, under its epoch; a voice room's log keeps its own path.
-    const log = this.s.channels.find((c) => c.channel_id === channelId)?.log;
+    const log = this.s.roster.channels.find((c) => c.channel_id === channelId)?.log;
     if (log && !(gk && text)) this.s.account?.outgoingChannel(this.s, log, envelope, ttlSecs);
     // Shown as sent: what the group key cannot send it says (`gk-state`, `gk-post-dropped`)
     if (gk) {
@@ -395,7 +395,7 @@ export class Messaging {
    * by accident or because somebody who was away is here now. Who was asked.
    */
   requestChannelHistory(channelId: number, targetUserIds: number[]): number[] {
-    if (this.s.channels.find((c) => c.channel_id === channelId)?.anonymous) throw new Error("an anonymous channel shares no history");
+    if (this.s.roster.channels.find((c) => c.channel_id === channelId)?.anonymous) throw new Error("an anonymous channel shares no history");
     const asked = this.askHistory(channelId, targetUserIds);
     if (asked.length === 0) throw new Error("nobody here can share that history yet");
     return asked;
@@ -403,7 +403,7 @@ export class Messaging {
 
   /** Ask a few of `targetUserIds` for a channel's recent chat. Who was asked. */
   askHistory(channelId: number, targetUserIds: number[]): number[] {
-    const text = this.s.isTextChannel(channelId);
+    const text = this.s.roster.isTextChannel(channelId);
     // Sealed: the relay sees "R wrote to S", not for which channel. It goes when a session
     // both ends hold is up, opened for it if need be. Under the new-member wait a direct
     // message is refused, so there the plain frames below ask whoever already has a session.

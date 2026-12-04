@@ -31,8 +31,8 @@ export const channelsCommands: Record<string, Handler> = {
     const s = need(server);
     const channel = u32(channelId, "channelId");
     // Subscribing to a text channel is not a move, so it costs no share and no
-    // viewer: only a voice join does (session.ts onUserList tears down the rest).
-    if (!s.isTextChannel(channel)) {
+    // viewer: only a voice join does (roster.ts onUserList tears down the rest).
+    if (!s.roster.isTextChannel(channel)) {
       s.watch.clearWatching();
       if (channel !== 0) s.askVoice();
       // Leaving the call: the microphone shuts here, not when the relay answers, and stays
@@ -44,8 +44,8 @@ export const channelsCommands: Record<string, Handler> = {
   leave_channel: ({ server, channelId }) =>
     need(server).sendControl({ LeaveChannel: { channel_id: u32(channelId, "channelId") } }),
   join_text_channels: ({ server, channels, quiet }) =>
-    need(server).joinTextChannels(ids(channels, "channels"), ids(quiet, "quiet")),
-  set_quiet: ({ server, channels, quiet }) => need(server).setQuiet(ids(channels, "channels"), bool(quiet, "quiet")),
+    need(server).roster.joinTextChannels(ids(channels, "channels"), ids(quiet, "quiet")),
+  set_quiet: ({ server, channels, quiet }) => need(server).roster.setQuiet(ids(channels, "channels"), bool(quiet, "quiet")),
   request_channel_page: ({ server, channelId, after }) =>
     need(server).sendControl({ RequestChannelPage: { channel_id: u32(channelId, "channelId"), after: u32(after, "after") } }),
   request_lobby_page: ({ server, after, prefix }) =>
