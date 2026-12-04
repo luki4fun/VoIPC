@@ -385,3 +385,6 @@ pub(in super::super) async fn wishes_page(
         more,
     }))
 }
+
+#[cfg(test)]
+mod tests;

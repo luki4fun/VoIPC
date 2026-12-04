@@ -195,3 +195,6 @@ pub(in super::super) async fn search(
         scanned,
     })
 }
+
+#[cfg(test)]
+mod tests;

@@ -426,3 +426,6 @@ pub(in super::super) async fn messages(
         skipped,
     }))
 }
+
+#[cfg(test)]
+mod tests;
