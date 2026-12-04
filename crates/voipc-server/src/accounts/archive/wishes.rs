@@ -2,6 +2,7 @@
 //! operator deletes by author, and the pages of them.
 
 use super::*;
+use crate::accounts::db::archive::counted;
 
 const LINK_FIRST: &str =
     "Link your Discord account first: that is how this server knows which posts are yours.";
@@ -290,19 +291,6 @@ pub(in super::super) async fn delete_target(
             ))
         }
     }
-}
-
-/// In thousands, as a person reads a count in the log.
-pub(in super::super) fn counted(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, d) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(d);
-    }
-    out
 }
 
 pub(super) fn imported_posts(n: u64) -> String {

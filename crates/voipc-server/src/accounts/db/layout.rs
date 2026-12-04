@@ -7,9 +7,9 @@ use l4f_accounts::model::{AccountId, Role};
 use l4f_accounts::store::Store;
 use voipc_protocol::types::{ChannelCategory, ChannelGate, GroupStyle};
 
-use super::super::Relay;
 use super::import::{KIND_CATEGORY, KIND_CHANNEL};
-use crate::channels::ChannelEntry;
+use super::Relay;
+use serde::Serialize;
 
 type Row = (String, Option<String>, i64, Option<i64>);
 type Rows = (Vec<Row>, Vec<(i64, String)>, Option<Vec<u8>>);
@@ -211,10 +211,10 @@ impl Relay {
     }
 
     /// A channel's row, its entry (`None`: only placed) and place.
-    pub async fn layout_put(
+    pub async fn layout_put<E: Serialize>(
         &self,
         conv: &str,
-        entry: Option<&ChannelEntry>,
+        entry: Option<&E>,
         position: i64,
         category: Option<u32>,
     ) -> Result<()> {
@@ -237,9 +237,9 @@ impl Relay {
     /// Rows placed and categories ordered, in one transaction: a new order is one commit, not
     /// one per row under the layout's lock that every connect waits for (W2-14), and all of
     /// it or none.
-    pub async fn layout_write(
+    pub async fn layout_write<E: Serialize>(
         &self,
-        rows: &[(String, Option<ChannelEntry>, i64, Option<u32>)],
+        rows: &[(String, Option<E>, i64, Option<u32>)],
         categories: &[(ChannelCategory, i64)],
     ) -> Result<()> {
         if rows.is_empty() && categories.is_empty() {
@@ -314,7 +314,7 @@ impl Relay {
             }
             sqlx::query("INSERT INTO voipc_purging (conv, at) VALUES ($1, $2) ON CONFLICT DO NOTHING")
                 .bind(conv)
-                .bind(crate::accounts::log::now_ms())
+                .bind(super::log::now_ms())
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
@@ -501,17 +501,17 @@ impl Relay {
     /// half made is left for the next run to trip over, nor a channel with no gate on it.
     /// `archive_private` goes one way: an import never clears it.
     #[allow(clippy::too_many_arguments)]
-    pub async fn import_channel_put(
+    pub async fn import_channel_put<E: Serialize>(
         &self,
         run: i64,
         dc_id: u64,
-        entry: &ChannelEntry,
+        conv: String,
+        entry: &E,
         gate: &ChannelGate,
         position: i64,
         category: Option<u32>,
         private: bool,
     ) -> Result<()> {
-        let conv = entry.log_conv();
         let text = serde_json::to_string(entry)?;
         let (join, speak) = (gate.groups.join(" "), gate.speakers.join(" "));
         db!(self.store(), pool => {

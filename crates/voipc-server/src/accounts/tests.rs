@@ -1,4 +1,6 @@
+use super::db::bootstrap::{master_key, redact};
 use super::*;
+use crate::config::{AccountsConfig, AccountsMode};
 
 /// C4 `RowMakers`: a seat's makers a page at a time, in one order whatever the database
 /// gave, each once, from the `next` of the page before.

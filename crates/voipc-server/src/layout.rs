@@ -154,7 +154,7 @@ pub async fn load(state: &ServerState, kept: KeptRows, apps: &[String]) {
         );
     }
     if let Some(relay) = &state.accounts {
-        if let Err(e) = relay.layout_write(&rows, &[]).await {
+        if let Err(e) = relay.layout_write::<ChannelEntry>(&rows, &[]).await {
             warn!("placing the channels from the file: {e:#}");
         }
     }
@@ -805,7 +805,16 @@ async fn import_channel(
     let position = next_position(state).await;
     let private = row.see != ImportGate::Open;
     if let Err(e) = relay
-        .import_channel_put(run, row.dc_id, &entry, &gate, position, category, private)
+        .import_channel_put(
+            run,
+            row.dc_id,
+            entry.log_conv(),
+            &entry,
+            &gate,
+            position,
+            category,
+            private,
+        )
         .await
     {
         state.channels.write().await.remove(&channel_id);

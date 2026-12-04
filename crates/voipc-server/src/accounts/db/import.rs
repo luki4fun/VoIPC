@@ -1,8 +1,9 @@
 //! An import's rows: its runs, items and cursors, what an undo would take, the report, and the
 //! copy of the database taken before a run.
 
-use super::super::db::modlog::clip;
-use super::super::{refused, sqlite_backup, Relay};
+use super::bootstrap::sqlite_backup;
+use super::modlog::clip;
+use super::{refused, Relay};
 use anyhow::Result;
 use l4f_accounts::store::Store;
 use l4f_accounts::util;

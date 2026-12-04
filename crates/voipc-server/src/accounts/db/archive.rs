@@ -1,8 +1,8 @@
 //! What came from Discord, as kept: its statements, the wishes on it (hide, erase) and their verdict,
 //! the archive's flags, and a row as it reads.
 
-use super::super::placeholder::id_ok;
-use super::super::Relay;
+use super::placeholder::id_ok;
+use super::Relay;
 use anyhow::Result;
 use l4f_accounts::model::AccountId;
 use l4f_accounts::oauth::Kind;
@@ -313,4 +313,17 @@ pub(in super::super) async fn discord_ids(relay: &Relay, user: AccountId) -> Res
 /// nor a search hit. What a search matched in it would say what was taken back.
 pub(in super::super) fn taken_back(row: &ArchiveRow) -> bool {
     row.thread_name == THREAD_TAKEN_BACK && row.body.is_empty() && row.author.is_empty()
+}
+
+/// In thousands, as a person reads a count in the log.
+pub(crate) fn counted(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
 }

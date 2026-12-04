@@ -98,7 +98,7 @@ pub(in super::super::super) async fn roles(
         match ledger.twin.get(&r.dc_id).and_then(|id| held.get(&id.0)) {
             Some(twin) => {
                 // Discord never says Share history: an admin added it, and it is no change
-                if super::super::super::without_share(&twin.scopes) != scopes {
+                if super::super::scopes::without_share(&twin.scopes) != scopes {
                     power_changed.push(twin.name.clone());
                 }
             }
@@ -198,7 +198,7 @@ pub(in super::super::super) async fn members(
         .roles()
         .await?
         .into_iter()
-        .filter(|r| super::super::super::no_power_over_anyone(&r.scopes))
+        .filter(|r| super::super::scopes::no_power_over_anyone(&r.scopes))
         .map(|r| r.id.0)
         .collect();
     ledger.plain.retain(|_, role| no_power.contains(&role.0));

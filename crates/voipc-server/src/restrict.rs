@@ -18,6 +18,7 @@ use voipc_protocol::codec::encode_server_msg;
 use voipc_protocol::messages::ServerMessage;
 use voipc_protocol::types::{Restriction, SessionId, UserId};
 
+pub use crate::accounts::db::restrict::Held;
 use crate::accounts::{holds_power, modlog, without_share, Powers};
 use crate::bans::{addr_key, now_secs, Key};
 use crate::session::{admin_error, ban_reason, banned_by, handle_stop_screen_share};
@@ -49,24 +50,6 @@ pub const CLOCKS_MAX: usize = 100_000;
 pub struct GuestClock {
     pub(crate) first: i64,
     pub(crate) last: i64,
-}
-
-/// A moderator's restriction, as kept.
-#[derive(Clone, Debug)]
-pub struct Held {
-    pub voice: bool,
-    pub text: bool,
-    /// An account's name or "admin token".
-    pub by: String,
-    pub reason: String,
-    /// Unix seconds; None: until lifted.
-    pub expires_at: Option<i64>,
-}
-
-impl Held {
-    fn active(&self, now: i64) -> bool {
-        self.expires_at.is_none_or(|t| t > now)
-    }
 }
 
 /// What holds a member now. Its own field and not `listen_only`, which every

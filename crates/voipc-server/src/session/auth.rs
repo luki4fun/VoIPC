@@ -3,29 +3,6 @@
 
 use super::*;
 
-/// The ASCII name `name` would pass for: each character outside ASCII
-/// replaced by its look-alike (UTS #39 confusables), or `None` when `name` is
-/// ASCII already or holds a character with no ASCII look-alike (`ü` stays
-/// `ü`, so "Jürgen" passes for nobody's account).
-pub(crate) fn ascii_look_alike(name: &str) -> Option<String> {
-    if name.is_ascii() {
-        return None;
-    }
-    let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
-        if c.is_ascii() {
-            out.push(c);
-            continue;
-        }
-        let like: String = unicode_security::skeleton(c.encode_utf8(&mut [0; 4])).collect();
-        if !like.is_ascii() {
-            return None;
-        }
-        out.push_str(&like);
-    }
-    Some(out)
-}
-
 /// Perform the authentication handshake: one `Authenticate` for a guest, and
 /// for an account the steps in `accounts::sign_in` after it.
 #[allow(clippy::too_many_arguments)]

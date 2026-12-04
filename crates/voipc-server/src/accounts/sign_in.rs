@@ -10,9 +10,6 @@ pub(super) const SECRET_LEN: usize = 32;
 /// code or two, not a guessing loop (l4f limits wrong codes per account too).
 pub(super) const MAX_CONTINUES: u32 = 6;
 
-/// A step the client answers by itself.
-pub(super) const STEP_WAIT: Duration = Duration::from_secs(30);
-
 /// A person typing a code from their phone.
 pub(super) const TOTP_WAIT: Duration = Duration::from_secs(120);
 

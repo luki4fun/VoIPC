@@ -40,7 +40,6 @@ mod self_state;
 mod share;
 mod wire;
 pub(crate) use self::admin::{admin_error, ban_reason, banned_by, eject, force_disconnect};
-pub(crate) use self::auth::ascii_look_alike;
 use self::auth::authenticate;
 use self::channel_admin::{channel_error, start_channel_delete_timer};
 pub(crate) use self::channel_admin::{channel_updated, evict};
@@ -69,6 +68,7 @@ use self::self_state::may_change_state;
 pub(crate) use self::share::{cleanup_and_notify_screen_shares, handle_stop_screen_share};
 use self::wire::{legacy_protocol_version, refuse, refuse_version};
 pub(crate) use self::wire::{read_frame, write_msg, NoFrame};
+pub(crate) use crate::accounts::db::profile::ascii_look_alike;
 
 /// Handle a single control connection carrying the native wire format.
 ///

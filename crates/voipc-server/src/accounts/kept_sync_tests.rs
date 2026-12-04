@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
+use crate::config::{AccountsConfig, AccountsMode};
 use l4f_accounts::model::NewUser;
 use voipc_crypto::account::{SignedIn, Vault};
 use voipc_crypto::envelope::{envelope, open_envelope};

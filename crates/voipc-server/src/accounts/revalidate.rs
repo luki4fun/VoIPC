@@ -8,18 +8,6 @@ use super::*;
 /// (a separate process) reaches a live connection within this.
 pub const REVALIDATE_MINUTES: u64 = 5;
 
-/// The groups of `roles` that count: those whose scopes `scopes` (the account's effective
-/// ones) cover. A group a missing second factor withholds counts for nothing, a gate included.
-pub(crate) fn counted<'a>(
-    roles: &'a [l4f_accounts::model::Role],
-    scopes: &[String],
-) -> Vec<&'a l4f_accounts::model::Role> {
-    roles
-        .iter()
-        .filter(|r| scope::covers(scopes, &r.scopes))
-        .collect()
-}
-
 /// An account reply to whichever session `account` has here, if any.
 pub(super) async fn tell(state: &ServerState, account: &[u8; 16], r: AccountReply) {
     let tx = state

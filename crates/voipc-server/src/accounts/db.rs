@@ -6,6 +6,7 @@
 pub mod at_connect;
 pub mod bans;
 pub(super) mod bootstrap;
+pub(crate) mod config;
 pub mod gates;
 pub mod layout;
 pub mod links;

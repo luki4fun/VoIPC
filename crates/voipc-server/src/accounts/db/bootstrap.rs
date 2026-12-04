@@ -1,7 +1,21 @@
 //! Opening the accounts database: its configuration and key file, migrations, file
 //! permissions, the relay's id, backups, and the moderator group a new database starts with.
 
-use super::super::*;
+use anyhow::{anyhow, bail, Context, Result};
+use l4f_accounts::keys::Keys;
+use l4f_accounts::service::Config;
+use l4f_accounts::store::{Store, StoreConn};
+use l4f_accounts::IpMode;
+use tracing::{info, warn};
+
+use super::config::{AccountsConfig, RegistrationMode};
+use super::scopes::{
+    HIDE, MODERATE_BECAME, MODERATE_WAS, MODERATOR, MODERATOR_SAID, MODERATOR_SAYS, MODLOG,
+    REPORTS, RESTRICT, SHARE_HISTORY,
+};
+
+use std::io::Write;
+use std::path::Path;
 
 /// A copy of a SQLite accounts database at `path`, a new file private from
 /// the start; safe while the relay runs (`VACUUM INTO`). Postgres has pg_dump.
@@ -10,8 +24,7 @@ pub async fn sqlite_backup(store: &Store, path: &std::path::Path) -> Result<()> 
         bail!("this is Postgres: back it up with pg_dump");
     };
     // Made empty and private first: SQLite copies into an empty file
-    crate::fsutil::create_private(path, &[])
-        .with_context(|| format!("creating {}", path.display()))?;
+    create_private(path, &[]).with_context(|| format!("creating {}", path.display()))?;
     let to = path.to_string_lossy();
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "VACUUM INTO '{}'",
@@ -20,8 +33,7 @@ pub async fn sqlite_backup(store: &Store, path: &std::path::Path) -> Result<()> 
     .execute(&b.0)
     .await
     .with_context(|| format!("backing up to {to}"))?;
-    crate::fsutil::owner_only(path)
-        .with_context(|| format!("making {to} readable by this user only"))
+    owner_only(path).with_context(|| format!("making {to} readable by this user only"))
 }
 
 /// The relay's own tables, under l4f's boot lock and in its own bookkeeping
@@ -87,7 +99,7 @@ pub(in super::super) fn owner_only_sqlite(url: &str) {
         return;
     };
     let path = path.split('?').next().unwrap_or(path);
-    if let Err(e) = crate::fsutil::owner_only(std::path::Path::new(path)) {
+    if let Err(e) = owner_only(std::path::Path::new(path)) {
         warn!("could not make {path} readable by this user only: {e}");
     }
 }
@@ -270,5 +282,32 @@ pub(in super::super) fn redact(url: &str) -> String {
     match (base.split_once("://"), base.rfind('@')) {
         (Some((scheme, _)), Some(at)) => format!("{scheme}://…{}{query}", &base[at..]),
         _ => format!("{base}{query}"),
+    }
+}
+
+/// A new file (never one already there) holding `bytes`, mode 0600 from the
+/// start: a copy made with the umask and narrowed afterwards is readable by
+/// others for a moment (1.0 audit H1-17). The relay's `fsutil.rs` has the same for its own files.
+fn create_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Readable and writable by this user only (a no-op off Unix).
+fn owner_only(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
     }
 }

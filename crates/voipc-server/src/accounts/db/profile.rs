@@ -1,13 +1,13 @@
 //! `voipc_profiles` (1.9): how a member chooses to be shown, the server's own profile in `voipc_meta`,
 //! and the display-name rule the writes check.
 
-use super::super::Relay;
-use crate::session::{ascii_look_alike, bad_name_char};
+use super::Relay;
 use anyhow::Result;
 use l4f_accounts::model::{AccountId, User};
 use l4f_accounts::scope;
 use l4f_accounts::store::Store;
 use sha2::{Digest, Sha256};
+use voipc_protocol::names::bad_name_char;
 use voipc_protocol::names::draws_nothing;
 use voipc_protocol::types::{ProfileInfo, MAX_DISPLAY_NAME_CHARS};
 
@@ -179,8 +179,8 @@ impl Relay {
         let like = ascii_look_alike(bare);
         for shape in [Some(bare), like.as_deref()].into_iter().flatten() {
             let someone_else = !shape.eq_ignore_ascii_case(&user.username);
-            if someone_else && super::super::placeholder::kept_for_the_move(shape) {
-                return Err(super::super::placeholder::KEPT_FOR_THE_MOVE.into());
+            if someone_else && super::placeholder::kept_for_the_move(shape) {
+                return Err(super::placeholder::KEPT_FOR_THE_MOVE.into());
             }
             if someone_else && self.is_account_name(shape).await.unwrap_or(true) {
                 return Err("That is another account's name.".into());
@@ -203,4 +203,27 @@ fn has_tag_tail(name: &str) -> bool {
     tail.len() == 5
         && matches!(tail[4], '#' | '\u{ff03}' | '\u{fe5f}')
         && tail[..4].iter().all(|c| c.is_numeric())
+}
+
+/// The ASCII name `name` would pass for: each character outside ASCII
+/// replaced by its look-alike (UTS #39 confusables), or `None` when `name` is
+/// ASCII already or holds a character with no ASCII look-alike (`ü` stays
+/// `ü`, so "Jürgen" passes for nobody's account).
+pub(crate) fn ascii_look_alike(name: &str) -> Option<String> {
+    if name.is_ascii() {
+        return None;
+    }
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_ascii() {
+            out.push(c);
+            continue;
+        }
+        let like: String = unicode_security::skeleton(c.encode_utf8(&mut [0; 4])).collect();
+        if !like.is_ascii() {
+            return None;
+        }
+        out.push_str(&like);
+    }
+    Some(out)
 }

@@ -1,7 +1,7 @@
 //! `voipc_modlog` (1.10): its rows, kept and read, and the sweep of those past their time.
 
-use super::super::archive::wishes::counted;
-use super::super::Relay;
+use super::archive::counted;
+use super::Relay;
 use anyhow::Result;
 use l4f_accounts::store::Store;
 use l4f_accounts::util;

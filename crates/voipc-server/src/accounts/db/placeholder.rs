@@ -32,8 +32,9 @@ use voipc_protocol::types::{
     MoveState, PowerRow, VaultBlob, IMPORT_FRAME_ROWS,
 };
 
-use super::super::db::modlog::{clip, Entry};
-use super::super::{log, refused, Relay, SLOT_LEN};
+use super::modlog::{clip, Entry};
+use super::relay::SLOT_LEN;
+use super::{log, refused, Relay};
 
 pub(crate) mod dashboard;
 pub(crate) mod frames;
@@ -787,9 +788,9 @@ impl Relay {
             return Ok(());
         }
         let mut held: Vec<Role> = self.store().user_roles(id).await?;
-        held.retain(|r| !super::super::no_power_over_anyone(&r.scopes) && r.name != "user");
+        held.retain(|r| !super::scopes::no_power_over_anyone(&r.scopes) && r.name != "user");
         // `*` first: a last-admin refusal then comes before anything has changed
-        held.sort_by_key(|r| !super::super::is_star(&r.scopes));
+        held.sort_by_key(|r| !super::scopes::is_star(&r.scopes));
         for role in held {
             // Revoked first: a crash loses a hold, and never leaves power on
             match self.store().revoke_role(id, role.id).await {

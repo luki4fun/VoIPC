@@ -1,8 +1,7 @@
 //! Sign-in with a provider (1.8): the flow table, one flow per browser sign-in, its limits by site
 //! and block, and the providers this relay offers.
 
-use super::super::Relay;
-use super::super::*;
+use super::Relay;
 use dashmap::DashMap;
 use l4f_accounts::model::User;
 use l4f_accounts::oauth::{Kind, Provider};

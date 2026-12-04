@@ -3,9 +3,26 @@
 use anyhow::Result;
 use l4f_accounts::store::Store;
 
-use super::super::Relay;
-use crate::bans::Key;
-use crate::restrict::Held;
+/// A moderator's restriction, as kept.
+#[derive(Clone, Debug)]
+pub struct Held {
+    pub voice: bool,
+    pub text: bool,
+    /// An account's name or "admin token".
+    pub by: String,
+    pub reason: String,
+    /// Unix seconds; None: until lifted.
+    pub expires_at: Option<i64>,
+}
+
+impl Held {
+    pub(crate) fn active(&self, now: i64) -> bool {
+        self.expires_at.is_none_or(|t| t > now)
+    }
+}
+
+use super::bans::Key;
+use super::Relay;
 
 type Row = (
     Option<Vec<u8>>,

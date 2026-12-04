@@ -1,7 +1,13 @@
 //! Pairing's own state: a pairing in progress (`PairLink`), what the other device sends, and the
 //! relay's side (the asks it allows, the waiting devices it holds).
 
-use super::super::super::*;
+use l4f_accounts::model::{AccountId, User};
+use l4f_accounts::store::Store;
+use tracing::info;
+
+use super::super::relay::{GK_NS, PINS_NS, VAULT_NS};
+use super::super::Relay;
+
 use l4f_accounts::service::OAuth;
 use tokio::sync::mpsc;
 use voipc_relay_rate::RateLimiter;
@@ -65,7 +71,7 @@ impl Relay {
             }
         });
         // Whoever held the old key is out at each writer's next post, the same as a leaver
-        super::super::super::log::walk(self.store(), &user.id.0)
+        super::super::log::walk(self.store(), &user.id.0)
             .await
             .map_err(|e| e.to_string())?;
         // Its seat keys and what they made go too; its seats exit at the claim that opens it

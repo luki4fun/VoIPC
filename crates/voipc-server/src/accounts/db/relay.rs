@@ -1,7 +1,34 @@
 //! The account relay: l4f-accounts' store and host for this server, the account's vault,
 //! pins and group-key pages, and the slots that hold sign-ins still in progress.
 
-use super::super::*;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use dashmap::DashMap;
+use l4f_accounts::keys::Keys;
+use l4f_accounts::model::{AccountId, User};
+use l4f_accounts::service::{Accounts, Config, Ctx, Host};
+use l4f_accounts::store::{PutBlob, PutLimited, Store, StoreConn};
+use l4f_accounts::{scope, util};
+use tokio::sync::Semaphore;
+use tracing::warn;
+use voipc_protocol::messages::AccountReply;
+use voipc_protocol::types::{AccountInfo, Registration, RelayAccounts, VaultBlob, PIN_PAGES};
+
+use super::bootstrap::{
+    check_key, ensure_moderator, l4f_config, master_key, migrate_relay, owner_only_sqlite, redact,
+    relay_id,
+};
+use super::config::{AccountsConfig, AccountsMode, RegistrationMode};
+use super::scopes::{counted, Standing, APP_SCOPES};
+use super::{at_connect, log, placeholder, refused};
+use crate::gk::group::cause as gk_cause;
+
+/// A step the client answers by itself.
+pub(crate) const STEP_WAIT: Duration = Duration::from_secs(30);
+
 use crate::gk::tables;
 
 /// The vault's blobs, in l4f's storage under this namespace.

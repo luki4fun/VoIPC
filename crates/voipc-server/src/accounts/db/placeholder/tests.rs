@@ -1569,7 +1569,7 @@ async fn the_archives_statements_run_on_both_backends() {
             channel(TOP + 2, "closed", ImportGate::Closed, None),
         ];
         // One has a place already, as a channel from a file can: its row stays one row
-        r.layout_put(&format!("c:dc-{}", TOP + 2), None, 0, None)
+        r.layout_put::<crate::channels::ChannelEntry>(&format!("c:dc-{}", TOP + 2), None, 0, None)
             .await
             .unwrap();
         let left = crate::layout::import_channels(&state, r, run, &rows)
@@ -1606,7 +1606,7 @@ async fn the_archives_statements_run_on_both_backends() {
             id: 1,
             name: "first".into(),
         };
-        r.layout_write(
+        r.layout_write::<crate::channels::ChannelEntry>(
             &[(format!("c:dc-{}", TOP + 2), None, -5, Some(1))],
             &[(one.clone(), 7)],
         )

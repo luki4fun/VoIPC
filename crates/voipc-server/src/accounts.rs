@@ -16,18 +16,13 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::Result;
 use bytes::BytesMut;
-use dashmap::DashMap;
-use l4f_accounts::keys::Keys;
 use l4f_accounts::model::{AccountId, SessionInfo, User};
-use l4f_accounts::service::{
-    Accounts, Config, Ctx, Host, InviteForm, LoginStep, NewSession, RegisterForm,
-};
-use l4f_accounts::store::{PutBlob, PutLimited, Store, StoreConn};
-use l4f_accounts::{pow, scope, util, IpMode};
+use l4f_accounts::service::{Ctx, Host, InviteForm, LoginStep, NewSession, RegisterForm};
+use l4f_accounts::store::{PutBlob, Store};
+use l4f_accounts::{pow, scope, util};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Semaphore;
 use tracing::{info, warn};
 use voipc_crypto::bind::Binding;
 use voipc_protocol::codec::{decode_client_msg, encode_server_msg};
@@ -36,11 +31,10 @@ use voipc_protocol::messages::{
     AccountReply, AccountRequest, AuthContinue, AuthStep, ClientMessage, ServerMessage,
 };
 use voipc_protocol::types::{
-    AccountInfo, AccountStart, ChatMod, PowChallenge, PreKeyBundleData, Registration,
-    RelayAccounts, ReportTaker, VaultBlob, PIN_PAGES,
+    AccountInfo, AccountStart, ChatMod, PowChallenge, PreKeyBundleData, ReportTaker, VaultBlob,
 };
 
-use crate::config::{AccountsConfig, AccountsMode, RegistrationMode};
+use crate::config::RegistrationMode;
 use crate::gk::group::cause as gk_cause;
 use crate::state::ServerState;
 use voipc_relay_control::ControlTx;
@@ -66,8 +60,8 @@ mod admin;
 pub mod archive;
 pub(crate) mod db;
 use db::refused;
-pub use db::{at_connect, layout, links, log, placeholder, scopes};
 use db::{bootstrap, relay};
+pub use db::{layout, links, log, placeholder, scopes};
 #[cfg(test)]
 mod gk_tables_tests;
 pub mod import;
@@ -87,10 +81,9 @@ mod revalidate;
 mod seats;
 mod secrets;
 mod sign_in;
-use self::bootstrap::{
-    check_key, ensure_moderator, master_key, migrate_relay, owner_only_sqlite, redact, relay_id,
-};
-pub(crate) use self::bootstrap::{l4f_config, sqlite_backup};
+#[cfg(test)]
+pub(crate) use self::bootstrap::l4f_config;
+pub(crate) use self::bootstrap::sqlite_backup;
 use self::log_membership::kept_post_ok;
 pub(crate) use self::log_membership::{
     gated_out_of_log, locked_log, locked_logs_at_boot, out_of_log,
@@ -101,6 +94,7 @@ pub(crate) use self::moderators::{
     chat_mods_at_connect, holds_hide, holds_mention_power, holds_share_history,
     mention_power_at_connect, refresh_chat_mods, takers_away,
 };
+use self::relay::STEP_WAIT;
 use self::relay::{
     vault_item_ok, NOT_THIS_KEY, RESET_KEY_LEN, SLOT_LEN, SLOT_RESET, VAULT_MAX_ITEMS, VAULT_NS,
     VAULT_TOTAL_BYTES,
@@ -109,7 +103,7 @@ pub(crate) use self::relay::{Relay, GK_NS, PINS_NS};
 use self::revalidate::tell;
 #[cfg(test)]
 pub(crate) use self::revalidate::{apply_scopes, scope_read};
-pub(crate) use self::revalidate::{counted, refresh, revalidate, REVALIDATE_MINUTES};
+pub(crate) use self::revalidate::{refresh, revalidate, REVALIDATE_MINUTES};
 #[cfg(test)]
 use self::seats::{makers_page, ROW_MAKERS_PAGE};
 use self::seats::{row_makers, seat_keys_publish};
@@ -119,7 +113,6 @@ use self::secrets::{
 };
 use self::sign_in::{
     gk_device_at_connect, next, second_factor, secret_text, step, unexpected, DEVKEY_KIND,
-    STEP_WAIT,
 };
 pub(crate) use self::sign_in::{replace_pass_slot, sign_in, SignedIn, BUSY, NOT_THIS_CONNECTION};
 

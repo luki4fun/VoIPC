@@ -158,3 +158,15 @@ pub(crate) fn without_share(scopes: &[String]) -> Vec<String> {
 pub(crate) fn no_power_over_anyone(scopes: &[String]) -> bool {
     scopes.iter().all(|s| s == SHARE_HISTORY)
 }
+
+/// The groups of `roles` that count: those whose scopes `scopes` (the account's effective
+/// ones) cover. A group a missing second factor withholds counts for nothing, a gate included.
+pub(crate) fn counted<'a>(
+    roles: &'a [l4f_accounts::model::Role],
+    scopes: &[String],
+) -> Vec<&'a l4f_accounts::model::Role> {
+    roles
+        .iter()
+        .filter(|r| scope::covers(scopes, &r.scopes))
+        .collect()
+}
