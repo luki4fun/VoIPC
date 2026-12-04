@@ -642,7 +642,7 @@ async fn serve(
                             TxStep::Act => {
                                 last_tx = Some(now);
                                 holding_tx = on;
-                                let _ = crate::commands::sdk_set_transmit(
+                                let _ = crate::network::capture::sdk_set_transmit(
                                     &app.state::<AppState>(),
                                     app.clone(),
                                     on,
@@ -860,7 +860,8 @@ fn transmit_allowed(app: &tauri::AppHandle) -> bool {
 
 /// Let go of the microphone on this socket's behalf, if it was holding it.
 async fn release_transmit(app: &tauri::AppHandle) {
-    let _ = crate::commands::sdk_set_transmit(&app.state::<AppState>(), app.clone(), false).await;
+    let _ = crate::network::capture::sdk_set_transmit(&app.state::<AppState>(), app.clone(), false)
+        .await;
 }
 
 /// Answer a `hello`: report who and where we are, and join the named channel.

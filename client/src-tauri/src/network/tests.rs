@@ -155,14 +155,19 @@ fn a_quit_closes_every_microphone_takes_every_connection_and_loses_none() {
     // network/ joins this list, or `connection-lost` could be told past emit_lost unseen)
     let code: String = [
         include_str!("../network.rs"),
+        include_str!("capture.rs"),
         include_str!("compat.rs"),
         include_str!("control.rs"),
         include_str!("e2e.rs"),
         include_str!("lifecycle.rs"),
         include_str!("live.rs"),
         include_str!("messaging.rs"),
+        include_str!("mixer.rs"),
         include_str!("moderation.rs"),
+        include_str!("receive.rs"),
         include_str!("roster.rs"),
+        include_str!("seat.rs"),
+        include_str!("send.rs"),
         include_str!("share.rs"),
     ]
     .concat();
@@ -1087,10 +1092,10 @@ fn the_call_stats_split_every_lost_frame_once() {
     ev.dred();
     ev.rebuffer();
     q.jitter_frames.store(3, Ordering::Relaxed);
-    let stats = crate::commands::CallStats::of(&q, 1_000);
+    let stats = crate::network::mixer::CallStats::of(&q, 1_000);
     assert_eq!(
         stats,
-        crate::commands::CallStats {
+        crate::network::mixer::CallStats {
             frames: 15,
             network_lost: 4,
             fec: 1,
@@ -1119,13 +1124,13 @@ fn the_call_stats_split_every_lost_frame_once() {
         },
         2_000,
     );
-    let stats = crate::commands::CallStats::of(&q, 2_500);
+    let stats = crate::network::mixer::CallStats::of(&q, 2_500);
     assert_eq!(
         (stats.uplink_percent, stats.listeners, stats.lossy_listeners),
         (Some(2), Some(4), Some(1))
     );
     // The listener counts go with the uplink figure, after 3 s of no summary
-    let stats = crate::commands::CallStats::of(&q, 2_000 + UPLINK_FIGURE_MS);
+    let stats = crate::network::mixer::CallStats::of(&q, 2_000 + UPLINK_FIGURE_MS);
     assert_eq!((stats.uplink_percent, stats.listeners), (None, None));
 }
 
@@ -1533,4 +1538,133 @@ async fn under_the_group_key_a_share_is_watched_under_its_sharers_own_key() {
         2,
         "the outsider's frame never came together"
     );
+}
+
+// ── Transmit, mute and the push-to-talk microphone (network/capture.rs) ──
+
+use super::capture::*;
+
+/// set_mute sets, never toggles: twice muted stays muted, and a user's
+/// own tap that lands before it cannot leave it unmuted (one atomic
+/// step: a tap is wholly before or after it). The phone-call hook's old
+/// read-then-toggle did unmute in that interleaving (the control).
+#[test]
+fn set_mute_sets_and_a_racing_toggle_cannot_unmute_it() {
+    use std::sync::atomic::AtomicBool;
+    let f = AtomicBool::new(false);
+    assert!(set_flag(&f, true));
+    assert!(!set_flag(&f, true), "the second call changes nothing");
+    assert!(f.load(Ordering::Relaxed));
+
+    // The interleaving the hook lost: read unmuted, the user mutes, then
+    // the hook acts. A set leaves it muted, a toggle unmuted.
+    let f = AtomicBool::new(false);
+    let read = f.load(Ordering::Relaxed);
+    f.fetch_xor(true, Ordering::Relaxed); // the user's tap
+    assert!(!read);
+    set_flag(&f, true);
+    assert!(f.load(Ordering::Relaxed), "set_mute(true) after a tap");
+    let g = AtomicBool::new(false);
+    let read = g.load(Ordering::Relaxed);
+    g.fetch_xor(true, Ordering::Relaxed);
+    if !read {
+        g.fetch_xor(true, Ordering::Relaxed); // the old hook's toggle
+    }
+    assert!(!g.load(Ordering::Relaxed), "control: the old hook unmuted");
+}
+
+/// Mic privacy (1.15, warm push-to-talk): muted closes the microphone
+/// whatever the key does, so nothing runs while muted (the capture task
+/// that holds the device ends, and with it the stream's callbacks);
+/// unmuted opens it again, which is the cold start an unmute pays.
+/// Deafen and the mic test close it between presses; voice activation
+/// and always-on keep 1.14's rules, and so does a host without capture
+/// timestamps (Android).
+#[test]
+fn muted_means_the_microphone_is_off() {
+    use crate::app_state::VoiceMode::{AlwaysOn, Ptt, Vad};
+    for held in [false, true] {
+        assert_eq!(
+            ptt_mic_plan(true, Ptt, true, false, false, held),
+            MicPlan::Close
+        );
+        assert_eq!(
+            ptt_mic_plan(true, Ptt, true, true, true, held),
+            MicPlan::Close
+        );
+    }
+    assert_eq!(
+        ptt_mic_plan(true, Ptt, false, false, false, false),
+        MicPlan::Open
+    );
+    assert_eq!(
+        ptt_mic_plan(true, Ptt, false, false, false, true),
+        MicPlan::Open
+    );
+    // deafened, or lent to the mic test: closed between presses, a held
+    // press keeps it until its release
+    for (deaf, test) in [(true, false), (false, true)] {
+        assert_eq!(
+            ptt_mic_plan(true, Ptt, false, deaf, test, false),
+            MicPlan::Close
+        );
+        assert_eq!(
+            ptt_mic_plan(true, Ptt, false, deaf, test, true),
+            MicPlan::Leave
+        );
+    }
+    for mode in [Vad, AlwaysOn] {
+        for muted in [false, true] {
+            assert_eq!(
+                ptt_mic_plan(true, mode, muted, false, false, false),
+                MicPlan::Leave
+            );
+        }
+    }
+    assert_eq!(
+        ptt_mic_plan(false, Ptt, false, false, false, false),
+        MicPlan::Leave
+    );
+    assert_eq!(
+        ptt_mic_plan(false, Ptt, true, false, false, false),
+        MicPlan::Leave
+    );
+}
+
+/// Mic privacy (w3-warm review F1): a press whose microphone did not
+/// open leaves no key down, since the UI sends no release for it; a
+/// game's hold stays the game's to release.
+#[test]
+fn a_press_that_failed_to_open_holds_nothing() {
+    use std::sync::atomic::AtomicBool;
+    let keys = l4f_audio::voice_send::KeyLog::new();
+    let (user, game) = (AtomicBool::new(true), AtomicBool::new(false));
+    keys.set(true);
+    forget_failed_press(&user, &game, &keys);
+    assert!(!keys.held() && !user.load(Ordering::Relaxed));
+
+    let (user, game) = (AtomicBool::new(true), AtomicBool::new(true));
+    keys.set(true);
+    forget_failed_press(&user, &game, &keys);
+    assert!(keys.held() && !user.load(Ordering::Relaxed));
+}
+
+/// F1's wiring (w3-warm review), as the source says it: the microphone
+/// opened for the call is opened as the call's (its gate starts closed),
+/// a failed press is forgotten, and the presses open as presses.
+#[test]
+fn the_calls_microphone_and_a_failed_press_are_wired() {
+    // The microphone's wiring lives in network/capture.rs (it has no tests of its own in it)
+    let code = include_str!("capture.rs");
+    let body = |from: &str| -> &str {
+        let at = code.find(from).expect(from);
+        let body = &code[at..];
+        &body[..body.find("\n}\n").expect("the end of the fn")]
+    };
+    let settle = body("pub(crate) async fn settle_ptt_mic(");
+    assert!(settle.contains("MicOpener::Call") && !settle.contains("MicOpener::Press"));
+    let press = body("pub(crate) async fn do_start_transmit(");
+    assert!(press.contains("MicOpener::Press") && press.contains("forget_failed_press("));
+    let game = body("pub(crate) async fn sdk_set_transmit(");
+    assert!(game.contains("MicOpener::Press") && !game.contains("MicOpener::Call"));
 }

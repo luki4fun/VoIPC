@@ -1,4 +1,5 @@
-//! Global keyboard listener for PTT — works even when the window is unfocused.
+//! Global keyboard listener for PTT — works even when the window is unfocused — and the page's
+//! commands that set its keys (push-to-talk, mute, deafen, hold mode).
 //!
 //! - **Linux**: Tries `evdev` first (reads `/dev/input/event*` directly — works on X11 + Wayland,
 //!   requires user in `input` group). Falls back to `rdev` (X11 XRecord — no special permissions).
@@ -20,7 +21,8 @@ pub fn spawn_listener(
 #[cfg(not(target_os = "android"))]
 use std::collections::HashSet;
 #[cfg(not(target_os = "android"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 #[cfg(not(target_os = "android"))]
 use std::sync::Arc;
 #[cfg(not(target_os = "android"))]
@@ -28,11 +30,12 @@ use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "android"))]
 use tauri::{Emitter, Manager};
+// The key-binding commands below exist on Android too (the listener does not)
+use tauri::State;
 
+use crate::app_state::AppState;
 #[cfg(not(target_os = "android"))]
-use crate::app_state::{AppState, PttBinding, VoiceMode};
-#[cfg(not(target_os = "android"))]
-use crate::commands;
+use crate::app_state::{PttBinding, VoiceMode};
 
 /// Why global keys fail on Linux, as the player is told it.
 #[cfg(not(target_os = "android"))]
@@ -210,13 +213,15 @@ fn spawn_ptt_worker(handle: tauri::AppHandle) -> tokio::sync::mpsc::UnboundedSen
             let mode = VoiceMode::from_u8(state.voice_mode.load(Ordering::Relaxed));
             match key_edge(pressed, mode, state.voice_id().is_some()) {
                 KeyEdge::Skip => {}
-                KeyEdge::Open => match commands::do_start_transmit(&state, handle.clone()).await {
-                    Ok(()) => {
-                        let _ = handle.emit("ptt-global-pressed", ());
+                KeyEdge::Open => {
+                    match crate::network::capture::do_start_transmit(&state, handle.clone()).await {
+                        Ok(()) => {
+                            let _ = handle.emit("ptt-global-pressed", ());
+                        }
+                        Err(e) => tracing::warn!("Global PTT start failed: {e}"),
                     }
-                    Err(e) => tracing::warn!("Global PTT start failed: {e}"),
-                },
-                KeyEdge::Close => match commands::do_stop_transmit(&state).await {
+                }
+                KeyEdge::Close => match crate::network::capture::do_stop_transmit(&state).await {
                     Ok(()) => {
                         let _ = handle.emit("ptt-global-released", ());
                     }
@@ -378,7 +383,7 @@ pub fn window_lost_focus(handle: &tauri::AppHandle) {
     let handle = handle.clone();
     tauri::async_runtime::spawn(async move {
         let state = handle.state::<AppState>();
-        match commands::do_stop_transmit(&state).await {
+        match crate::network::capture::do_stop_transmit(&state).await {
             // The window's key handler, and the UI's "Talking", go by this
             Ok(()) => {
                 let _ = handle.emit("ptt-global-released", ());
@@ -1170,4 +1175,213 @@ mod tests {
         let held: HashSet<Key> = [Key::KEY_SPACE].into();
         assert!(!evdev_binding_held(&held, &b));
     }
+}
+
+/// "Help hold keys for text channels" switched: every open connection offers to hold
+/// keys, or stops (`GroupKeying::set_volunteer`). The setting itself is saved by
+/// `set_config_bool`; the next connection reads it from there.
+#[tauri::command]
+pub async fn set_help_hold_keys(
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    let links: Vec<crate::gk_net::GkLink> = state
+        .connections
+        .read()
+        .await
+        .iter()
+        .map(|(server, c)| crate::gk_net::GkLink::of(&app_handle, server, c))
+        .collect();
+    for link in &links {
+        crate::gk_net::set_volunteer(link, enabled).await;
+    }
+    Ok(())
+}
+
+/// Check if a JS KeyboardEvent.code string is a recognized key code.
+fn is_valid_key_code(code: &str) -> bool {
+    matches!(
+        code,
+        "Space"
+            | "Tab"
+            | "Escape"
+            | "CapsLock"
+            | "KeyA"
+            | "KeyB"
+            | "KeyC"
+            | "KeyD"
+            | "KeyE"
+            | "KeyF"
+            | "KeyG"
+            | "KeyH"
+            | "KeyI"
+            | "KeyJ"
+            | "KeyK"
+            | "KeyL"
+            | "KeyM"
+            | "KeyN"
+            | "KeyO"
+            | "KeyP"
+            | "KeyQ"
+            | "KeyR"
+            | "KeyS"
+            | "KeyT"
+            | "KeyU"
+            | "KeyV"
+            | "KeyW"
+            | "KeyX"
+            | "KeyY"
+            | "KeyZ"
+            | "Digit0"
+            | "Digit1"
+            | "Digit2"
+            | "Digit3"
+            | "Digit4"
+            | "Digit5"
+            | "Digit6"
+            | "Digit7"
+            | "Digit8"
+            | "Digit9"
+            | "F1"
+            | "F2"
+            | "F3"
+            | "F4"
+            | "F5"
+            | "F6"
+            | "F7"
+            | "F8"
+            | "F9"
+            | "F10"
+            | "F11"
+            | "F12"
+            | "ShiftLeft"
+            | "ShiftRight"
+            | "ControlLeft"
+            | "ControlRight"
+            | "AltLeft"
+            | "AltRight"
+            | "Backquote"
+            | "Minus"
+            | "Equal"
+            | "BracketLeft"
+            | "BracketRight"
+            | "Backslash"
+            | "Semicolon"
+            | "Quote"
+            | "Comma"
+            | "Period"
+            | "Slash"
+    )
+}
+
+/// Parse a PTT binding string like "Ctrl+Space" or "ControlLeft" into a PttBinding.
+pub(crate) fn parse_ptt_binding(binding_str: &str) -> Option<crate::app_state::PttBinding> {
+    let parts: Vec<&str> = binding_str.split('+').collect();
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut key_code = "";
+
+    for part in &parts {
+        match *part {
+            "Ctrl" => ctrl = true,
+            "Alt" => alt = true,
+            "Shift" => shift = true,
+            code => key_code = code,
+        }
+    }
+
+    if !is_valid_key_code(key_code) {
+        return None;
+    }
+
+    Some(crate::app_state::PttBinding {
+        ctrl,
+        alt,
+        shift,
+        code: key_code.to_string(),
+    })
+}
+
+/// Change the PTT key binding. Updates both settings and the shared binding for the global key listener.
+#[tauri::command]
+pub async fn set_ptt_key(state: State<'_, AppState>, key_code: String) -> Result<(), String> {
+    // Parse and validate the binding
+    let binding = parse_ptt_binding(&key_code)
+        .ok_or_else(|| format!("Unsupported key binding: {key_code}"))?;
+
+    // Update the shared PttBinding for the global key listener
+    {
+        let mut ptt = state.ptt_binding.write().unwrap();
+        *ptt = binding;
+    }
+
+    // Persist to config
+    {
+        let mut config = state.config();
+        config.ptt_key = key_code.clone();
+        if let Err(e) = crate::config::save_config(&config) {
+            tracing::warn!("Failed to save config: {e}");
+        }
+    }
+
+    tracing::info!("PTT key changed to: {key_code}");
+    Ok(())
+}
+
+/// Shared logic for the optional global toggle hotkeys (empty string = unbind).
+fn set_toggle_key(
+    binding_slot: &std::sync::RwLock<Option<crate::app_state::PttBinding>>,
+    key_code: &str,
+) -> Result<Option<String>, String> {
+    if key_code.is_empty() {
+        *binding_slot.write().unwrap() = None;
+        return Ok(None);
+    }
+    let binding = parse_ptt_binding(key_code)
+        .ok_or_else(|| format!("Unsupported key binding: {key_code}"))?;
+    *binding_slot.write().unwrap() = Some(binding);
+    Ok(Some(key_code.to_string()))
+}
+
+/// Set (or clear, with an empty string) the global mute-toggle hotkey.
+#[tauri::command]
+pub fn set_mute_key(state: State<'_, AppState>, key_code: String) -> Result<(), String> {
+    let stored = set_toggle_key(&state.mute_binding, &key_code)?;
+    let mut config = state.config();
+    config.mute_key = stored;
+    if let Err(e) = crate::config::save_config(&config) {
+        tracing::warn!("Failed to save config: {e}");
+    }
+    Ok(())
+}
+
+/// Set (or clear, with an empty string) the global deafen-toggle hotkey.
+#[tauri::command]
+pub fn set_deafen_key(state: State<'_, AppState>, key_code: String) -> Result<(), String> {
+    let stored = set_toggle_key(&state.deafen_binding, &key_code)?;
+    let mut config = state.config();
+    config.deafen_key = stored;
+    if let Err(e) = crate::config::save_config(&config) {
+        tracing::warn!("Failed to save config: {e}");
+    }
+    Ok(())
+}
+
+/// Set PTT hold mode. When true, for combo bindings (e.g. Ctrl+Space), holding the modifier
+/// keeps PTT active after releasing the trigger key. When false, releasing the trigger key
+/// immediately stops PTT.
+#[tauri::command]
+pub async fn set_ptt_hold_mode(state: State<'_, AppState>, hold_mode: bool) -> Result<(), String> {
+    state.ptt_hold_mode.store(hold_mode, Ordering::Relaxed);
+    {
+        let mut config = state.config();
+        config.ptt_hold_mode = hold_mode;
+        if let Err(e) = crate::config::save_config(&config) {
+            tracing::warn!("Failed to save config: {e}");
+        }
+    }
+    tracing::info!("PTT hold mode set to: {hold_mode}");
+    Ok(())
 }

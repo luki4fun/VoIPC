@@ -1,7 +1,14 @@
-//! Screen sharing on this connection: the share we watch (whose, from where) and what viewers say
-//! of ours (keyframes asked for, losses).
+//! Screen sharing on this connection: the share we watch (whose, from where, and the page's
+//! commands to watch, stop, pop out or change its decoder) and what viewers say of ours
+//! (keyframes asked for, losses). Our own share's commands are screenshare/control.rs.
 
 use super::*;
+use crate::app_state::{voice, voice_mut, AppState};
+use crate::network;
+use crate::screenshare;
+use std::sync::atomic::Ordering;
+use tauri::State;
+use voipc_protocol::messages::ClientMessage;
 use voipc_protocol::types::EdgeView;
 use voipc_protocol::types::UserId;
 use voipc_protocol::types::VideoCodec;
@@ -150,4 +157,132 @@ pub(super) fn on_video_loss_summary(cx: &ConnCtx, reporters: u32, viewers: u32) 
     if loss_summary_steps_down(reporters, viewers, share_loss_ms, screenshare::epoch_ms()) {
         info!(reporters, viewers, "most viewers report frame loss");
     }
+}
+
+/// The WebView's side of the `share view:` line (view_timing.rs): every 2 s while it draws
+/// a watched share.
+#[tauri::command]
+pub async fn report_view_timing(
+    state: State<'_, AppState>,
+    report: crate::view_timing::ViewReport,
+) -> Result<(), String> {
+    // A WebView that decodes the share itself knows its size; the stats show it
+    if report.resolution != 0 {
+        let conns = state.connections.read().await;
+        if let Ok(c) = voice(&state, &conns) {
+            c.screen_video_resolution
+                .store(report.resolution, Ordering::Relaxed);
+        }
+    }
+    crate::view_timing::view(report);
+    Ok(())
+}
+
+/// The share codecs this WebView decodes itself (1.13, Android): a watch of one of them
+/// comes to it over `voipcframe` (view_queue.rs) instead of the native decoder.
+#[tauri::command]
+pub async fn set_view_decoder(codecs: Vec<String>) {
+    crate::view_queue::set_codecs(&codecs);
+}
+
+/// The WebView cannot show the share it was handed: the native decoder takes it over from
+/// its next keyframe.
+#[tauri::command]
+pub async fn view_fallback() {
+    crate::view_queue::native();
+}
+
+/// Start watching another user's screen share.
+#[tauri::command]
+pub async fn watch_screen_share(
+    state: State<'_, AppState>,
+    sharer_user_id: u32,
+) -> Result<(), String> {
+    let mut conns = state.connections.write().await;
+    let connection = voice_mut(&state, &mut conns)?;
+
+    network::send_tcp_message(
+        &connection.tcp_tx,
+        &ClientMessage::WatchScreenShare { sharer_user_id },
+    )
+    .await?;
+
+    connection.watching_user_id = Some(sharer_user_id);
+    connection
+        .watching_user_id_shared
+        .store(sharer_user_id, Ordering::Relaxed);
+
+    // Reset receiver stats for this new viewing session
+    connection
+        .screen_video_frames_received
+        .store(0, Ordering::Relaxed);
+    connection
+        .screen_video_frames_dropped
+        .store(0, Ordering::Relaxed);
+    connection
+        .screen_video_bytes_received
+        .store(0, Ordering::Relaxed);
+    connection
+        .screen_video_resolution
+        .store(0, Ordering::Relaxed);
+
+    Ok(())
+}
+
+/// Open the share viewer in its own window, or bring it to the front.
+///
+/// Made here rather than by the page: a webview allowed to create windows can
+/// open one on any URL, with VoIPC's own frame around it (H4-16).
+///
+/// Async, and it must stay so: a synchronous command runs on the main thread,
+/// and building a webview window there deadlocks on Windows (Tauri's own
+/// warning on `WebviewWindowBuilder::build`). As a plain `fn` it did, from
+/// 1.0.0: a blank window, and every command after it hung, mute and Stop
+/// watching and Quit included, until the process was killed.
+#[tauri::command]
+pub async fn open_share_popout(app: tauri::AppHandle, sharer_name: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, sharer_name);
+        Err("A second window is not available on Android".into())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri::Manager;
+        const LABEL: &str = crate::screenshare::POPOUT_LABEL;
+        if let Some(win) = app.get_webview_window(LABEL) {
+            return win.set_focus().map_err(|e| e.to_string());
+        }
+        let mut url = tauri::Url::parse("app://localhost/index.html").map_err(|e| e.to_string())?;
+        url.query_pairs_mut()
+            .append_pair("popout", "screenshare")
+            .append_pair("sharer_name", &sharer_name);
+        let path = format!("index.html?{}", url.query().unwrap_or_default());
+        tauri::WebviewWindowBuilder::new(&app, LABEL, tauri::WebviewUrl::App(path.into()))
+            .title(format!("{sharer_name}'s screen - VoIPC"))
+            .inner_size(800.0, 600.0)
+            .center()
+            .build()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Stop watching the current screen share.
+#[tauri::command]
+pub async fn stop_watching_screen_share(state: State<'_, AppState>) -> Result<(), String> {
+    let mut conns = state.connections.write().await;
+    let connection = voice_mut(&state, &mut conns)?;
+
+    if connection.watching_user_id.is_none() {
+        return Ok(()); // Already not watching
+    }
+
+    network::send_tcp_message(&connection.tcp_tx, &ClientMessage::StopWatchingScreenShare).await?;
+    crate::view_queue::native();
+    connection.watching_user_id = None;
+    connection
+        .watching_user_id_shared
+        .store(0, Ordering::Relaxed);
+    Ok(())
 }

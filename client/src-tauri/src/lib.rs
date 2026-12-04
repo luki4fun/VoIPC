@@ -20,6 +20,7 @@ mod chat_history;
 mod commands;
 mod config;
 mod crypto;
+mod device_tests;
 mod edge_view;
 mod emote_sources;
 mod emotes;
@@ -230,14 +231,14 @@ pub fn run() {
                 *state.mute_binding.write().unwrap() = cfg
                     .mute_key
                     .as_deref()
-                    .and_then(commands::parse_ptt_binding);
+                    .and_then(crate::global_keys::parse_ptt_binding);
                 *state.deafen_binding.write().unwrap() = cfg
                     .deafen_key
                     .as_deref()
-                    .and_then(commands::parse_ptt_binding);
+                    .and_then(crate::global_keys::parse_ptt_binding);
 
                 // Apply PTT binding
-                if let Some(binding) = commands::parse_ptt_binding(&cfg.ptt_key) {
+                if let Some(binding) = crate::global_keys::parse_ptt_binding(&cfg.ptt_key) {
                     *state.ptt_binding.write().unwrap() = binding;
                 }
                 state
@@ -483,30 +484,30 @@ pub fn run() {
             files::set_file_cache_mb,
             files::save_file,
             crate::network::messaging::set_history_sharing,
-            commands::set_help_hold_keys,
+            global_keys::set_help_hold_keys,
             network::messaging::request_channel_history,
-            commands::start_transmit,
-            commands::stop_transmit,
-            commands::toggle_mute,
-            commands::set_mute,
-            commands::toggle_deafen,
+            network::capture::start_transmit,
+            network::capture::stop_transmit,
+            network::capture::toggle_mute,
+            network::capture::set_mute,
+            network::capture::toggle_deafen,
             commands::ping,
             commands::get_input_devices,
             commands::get_output_devices,
             commands::set_input_device,
             commands::set_output_device,
             commands::set_volume,
-            commands::set_input_gain,
-            commands::get_voice_stats,
-            commands::get_call_stats,
-            commands::report_view_timing,
-            commands::set_view_decoder,
-            commands::share_again_known,
-            commands::source_preview,
-            commands::forget_share_again,
-            commands::view_fallback,
-            commands::set_mute_key,
-            commands::set_deafen_key,
+            network::capture::set_input_gain,
+            network::mixer::get_voice_stats,
+            network::mixer::get_call_stats,
+            network::share::report_view_timing,
+            network::share::set_view_decoder,
+            screenshare::control::share_again_known,
+            screenshare::control::source_preview,
+            screenshare::control::forget_share_again,
+            network::share::view_fallback,
+            global_keys::set_mute_key,
+            global_keys::set_deafen_key,
             chat_history::set_chat_history_disabled,
             commands::set_ui_prefs,
             // Chat history (encrypted file)
@@ -523,46 +524,46 @@ pub fn run() {
             chat_history::check_path_status,
             // Screen share
             commands::get_platform,
-            commands::enumerate_displays,
-            commands::enumerate_windows,
-            commands::start_screen_share,
-            commands::stop_screen_share,
-            commands::switch_screen_share_source,
-            commands::watch_screen_share,
-            commands::stop_watching_screen_share,
-            commands::start_screen_capture,
-            commands::stop_screen_capture,
-            commands::set_share_preview,
-            commands::set_screen_share_codec,
-            commands::toggle_screen_audio,
-            commands::get_screen_audio_status,
-            commands::get_screen_share_stats,
+            screenshare::control::enumerate_displays,
+            screenshare::control::enumerate_windows,
+            screenshare::control::start_screen_share,
+            screenshare::control::stop_screen_share,
+            screenshare::control::switch_screen_share_source,
+            network::share::watch_screen_share,
+            network::share::stop_watching_screen_share,
+            screenshare::control::start_screen_capture,
+            screenshare::control::stop_screen_capture,
+            screenshare::control::set_share_preview,
+            screenshare::control::set_screen_share_codec,
+            screenshare::control::toggle_screen_audio,
+            screenshare::control::get_screen_audio_status,
+            screenshare::control::get_screen_share_stats,
             // Global PTT key binding
-            commands::set_ptt_key,
-            commands::set_ptt_hold_mode,
+            global_keys::set_ptt_key,
+            global_keys::set_ptt_hold_mode,
             // Voice activation
-            commands::set_voice_mode,
-            commands::set_vad_threshold,
-            commands::get_audio_level,
+            network::capture::set_voice_mode,
+            network::capture::set_vad_threshold,
+            network::capture::get_audio_level,
             // Noise suppression
-            commands::toggle_noise_suppression,
+            network::capture::toggle_noise_suppression,
             // Per-user volume
-            commands::set_user_volume,
-            commands::get_user_volume,
+            network::mixer::set_user_volume,
+            network::mixer::get_user_volume,
             // Audio effects
-            commands::set_user_fx,
-            commands::get_user_fx,
-            commands::get_source_levels,
-            commands::set_mic_fx,
+            network::mixer::set_user_fx,
+            network::mixer::get_user_fx,
+            network::mixer::get_source_levels,
+            network::mixer::set_mic_fx,
             crate::network::roster::set_channel_proximity,
             crate::network::roster::set_channel_options,
-            commands::set_user_position,
-            commands::set_own_position,
-            commands::set_position_sync,
-            commands::clear_positions,
-            commands::set_spatial_setting,
-            commands::start_spatial_test,
-            commands::stop_spatial_test,
+            network::spatial::set_user_position,
+            network::spatial::set_own_position,
+            network::spatial::set_position_sync,
+            network::spatial::clear_positions,
+            network::spatial::set_spatial_setting,
+            network::spatial::start_spatial_test,
+            network::spatial::stop_spatial_test,
             commands::get_sdk_status,
             commands::set_sdk_config,
             // E2E Encryption
@@ -584,11 +585,11 @@ pub fn run() {
             commands::save_server,
             commands::remove_server,
             commands::save_open_servers,
-            commands::start_mic_test,
-            commands::stop_mic_test,
-            commands::start_output_test,
-            commands::stop_output_test,
-            commands::request_microphone,
+            device_tests::start_mic_test,
+            device_tests::stop_mic_test,
+            device_tests::start_output_test,
+            device_tests::stop_output_test,
+            network::capture::request_microphone,
             commands::set_audio_setup_version,
             commands::reset_config,
             commands::set_config_bool,
@@ -599,7 +600,7 @@ pub fn run() {
             commands::set_sound_settings,
             commands::preview_sound,
             commands::quit_app,
-            commands::open_share_popout,
+            network::share::open_share_popout,
             updater::updates_supported,
             updater::pending_update,
             updater::check_for_update,

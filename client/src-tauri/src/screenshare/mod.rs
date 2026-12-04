@@ -1,5 +1,7 @@
 #[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+// What the page asks of our share (its Tauri commands)
+pub(crate) mod control;
 #[cfg(not(target_os = "android"))]
 use std::sync::{Arc, PoisonError};
 #[cfg(not(target_os = "android"))]
