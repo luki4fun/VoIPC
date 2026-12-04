@@ -1,7 +1,9 @@
 //! The group key's client messages (plan 2a): `handle` takes every new `ClientMessage`
-//! but `EpochPost`, whose post rules are session.rs's (R2's post helper calls
-//! `Groups::post_check`). Nothing here waits on another session.
+//! but `EpochPost`, whose post rules are the relay's session.rs's (R2's post helper calls
+//! `Groups::post_check`). Nothing here waits on another session. What it needs to know of a
+//! session and its account, the relay answers through `Sessions`.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use tokio::sync::oneshot;
@@ -19,7 +21,6 @@ use voipc_protocol::types::UserId;
 use super::group::Fetch;
 use super::holders::Volunteer;
 use super::{answer_seated, lane_refused, push, used, Groups, Msg, SMALL};
-use crate::state::ServerState;
 use voipc_relay_control::ControlTx;
 
 /// A session's identity key, raw (the 0x05 type byte dropped).
@@ -39,10 +40,32 @@ fn conn_pair(p: &EndorsedPair, sid: UserId) -> Option<Pair> {
     wire::pair(p, GkMember::Conn(sid)).ok()
 }
 
+/// A session's account, and its identity key as it signed in.
+pub type SessionKeys = (Option<[u8; 16]>, Option<Vec<u8>>);
+
+/// What the group key asks the relay about a session and its account: facts the relay keeps,
+/// read when a message needs them.
+pub trait Sessions: Send + Sync {
+    /// A session's account and identity key as it signed in, while it is here.
+    fn session(&self, sid: UserId) -> Option<SessionKeys>;
+    /// The account's identity key as the accounts database has it now: none without accounts,
+    /// or when it cannot be read.
+    fn identity_now(&self, account: [u8; 16]) -> impl Future<Output = Option<Vec<u8>>> + Send;
+}
+
+impl<T: Sessions + ?Sized> Sessions for Arc<T> {
+    fn session(&self, sid: UserId) -> Option<SessionKeys> {
+        (**self).session(sid)
+    }
+    fn identity_now(&self, account: [u8; 16]) -> impl Future<Output = Option<Vec<u8>>> + Send {
+        (**self).identity_now(account)
+    }
+}
+
 /// The session's account and identity key.
-fn who(state: &ServerState, sid: UserId) -> (Option<[u8; 16]>, Option<[u8; 32]>) {
-    state.sessions.get(&sid).map_or((None, None), |s| {
-        (s.account_id(), ik_of(s.identity_key.as_deref()))
+fn who(state: &impl Sessions, sid: UserId) -> (Option<[u8; 16]>, Option<[u8; 32]>) {
+    state.session(sid).map_or((None, None), |(account, key)| {
+        (account, ik_of(key.as_deref()))
     })
 }
 
@@ -108,7 +131,7 @@ impl Groups {
     /// Every group-key `ClientMessage` but `EpochPost`.
     pub async fn handle(
         &self,
-        state: &Arc<ServerState>,
+        state: &impl Sessions,
         sid: UserId,
         msg: ClientMessage,
         tx: &ControlTx,
@@ -347,7 +370,7 @@ impl Groups {
     /// fetch: nobody is queued or seated by it.
     async fn past(
         &self,
-        state: &ServerState,
+        state: &impl Sessions,
         sid: UserId,
         group: &str,
         have: Option<&FloorRef>,
@@ -396,7 +419,7 @@ impl Groups {
     /// that connection pair. The endorsement is the keyholder's to check (JoinRefused).
     async fn volunteer(
         &self,
-        state: &ServerState,
+        state: &impl Sessions,
         sid: UserId,
         platform: u8,
         pair: Option<&EndorsedPair>,
@@ -406,9 +429,8 @@ impl Groups {
         let p = pair?;
         // A session from before its account's identity reset holds an identity the account
         // has no more (plan 2g)
-        if let (Some(a), Some(relay)) = (account, &state.accounts) {
-            let now = relay.identity(l4f_accounts::model::AccountId(a)).await;
-            if let Ok(Some(now)) = now {
+        if let Some(a) = account {
+            if let Some(now) = state.identity_now(a).await {
                 if super::store::ik_raw(&now) != Some(ik) {
                     return None;
                 }

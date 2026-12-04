@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use tracing::warn;
 use voipc_protocol::types::InviteLinkInfo;
 
-use super::Relay;
+use super::super::Relay;
 use crate::config::RegistrationMode;
 
 /// 32 bytes as unpadded base64url. l4f's own codes are 22.
@@ -337,7 +337,7 @@ pub async fn register(
         // Holding nothing, this use too: it may have been given power since
         let empty = matches!(
             relay.store().role_by_name(&group).await,
-            Ok(Some(r)) if super::no_power_over_anyone(&r.scopes)
+            Ok(Some(r)) if super::super::no_power_over_anyone(&r.scopes)
         );
         if empty {
             if let Err(e) = relay.accounts.grant_role_as_host(ctx, new, &group).await {

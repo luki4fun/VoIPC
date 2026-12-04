@@ -28,7 +28,7 @@ use voipc_protocol::messages::{AccountReply, AccountRequest, ClientMessage, Serv
 use voipc_protocol::types::{ChannelId, UserId, VaultBlob};
 
 use super::gk_e2e_tests::{account_session, drop_db, scratch_db, show, tracing_on, Holder};
-use crate::accounts::gk as db;
+use crate::gk::tables as db;
 use crate::state::ServerState;
 use voipc_relay_control::{ControlRx, ControlTx};
 use voipc_relay_rate::RateLimiter;
@@ -1912,7 +1912,7 @@ impl World {
     }
 
     /// The relay stops and starts again on its database, as `main.rs` `gk_switch` starts it
-    /// (`accounts::gk::gk_start`, then `Groups::attach`): after nothing else (`Same`: the
+    /// (`crate::gk::tables::gk_start`, then `Groups::attach`): after nothing else (`Same`: the
     /// incarnation stays), after the operator's `db new-incarnation` (`Restored`, §5.7), or
     /// after a run with `group_key = false` in between (`SwitchedBackOn`, §5.14).
     async fn started_again(&mut self, how: Again) {

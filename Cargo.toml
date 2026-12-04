@@ -7,6 +7,7 @@ members = [
     "crates/voipc-import",
     "crates/voipc-relay-control",
     "crates/voipc-relay-files",
+    "crates/voipc-relay-gk",
     "crates/voipc-relay-rate",
     "crates/voipc-server",
     "client/src-tauri",
@@ -33,12 +34,21 @@ voipc-game = { path = "crates/voipc-game" }
 voipc-crypto = { path = "crates/voipc-crypto" }
 voipc-relay-control = { path = "crates/voipc-relay-control" }
 voipc-relay-files = { path = "crates/voipc-relay-files" }
+voipc-relay-gk = { path = "crates/voipc-relay-gk" }
 voipc-relay-rate = { path = "crates/voipc-relay-rate" }
 # Our libraries in their own repositories; a bump is a new tag here (and in fuzz/,
 # crates/voipc-media-wasm), with the CHANGELOG naming it.
 l4f-audio = { git = "https://github.com/luki4fun/l4f-audio.git", tag = "v0.1.0" }
 l4f-media = { git = "https://github.com/luki4fun/l4f-media.git", tag = "v0.1.0" }
 l4f-video = { git = "https://github.com/luki4fun/l4f-video.git", tag = "v0.1.0" }
+# The relay's accounts. To build against a checkout of l4f-accounts next to this repo, add
+#   [patch."https://github.com/luki4fun/l4f-accounts.git"]
+#   l4f-accounts = { path = "../l4f-accounts" }
+# to this file while you need it; commit neither that nor the Cargo.lock it changes.
+l4f-accounts = { git = "https://github.com/luki4fun/l4f-accounts.git", tag = "v0.15.0", features = ["postgres", "sqlite", "oauth"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "sqlite", "migrate", "macros"] }
+dashmap = "6"
+rand = "0.10"
 
 serde = { version = "1.0", features = ["derive"] }
 postcard = { version = "1.1", features = ["alloc"] }

@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 use tracing::warn;
 use voipc_protocol::types::ChannelGate;
 
-use super::{is_star, Relay};
+use super::super::{is_star, Relay};
 use crate::gk::group::cause::GATE;
 
 /// Accounts a gate pass decides at once: reads side by side, on SQLite's WAL as on Postgres.
@@ -89,7 +89,7 @@ impl Relay {
         // `standing`'s groups, without the badges it also reads (W2-1)
         let roles = self.store().user_roles(user.id).await?;
         Ok(Held::Groups(
-            super::counted(&roles, &scopes)
+            super::super::counted(&roles, &scopes)
                 .into_iter()
                 .map(|r| r.name.clone())
                 .collect(),
@@ -137,7 +137,7 @@ impl Relay {
             .filter_map(|a| <[u8; 16]>::try_from(a.as_slice()).ok())
             .collect();
         if self.gk().is_some() {
-            held.extend(super::gk::seated_accounts(self.store(), conv).await?);
+            held.extend(crate::gk::tables::seated_accounts(self.store(), conv).await?);
         }
         Ok(held)
     }
@@ -150,7 +150,7 @@ impl Relay {
         let asked = self.gk_ask_exit(conv, accounts, GATE).await;
         let mut done = Ok(());
         for a in accounts {
-            if let Err(e) = super::log::unseat(self.store(), conv, a).await {
+            if let Err(e) = super::super::log::unseat(self.store(), conv, a).await {
                 done = done.and(Err(e));
             }
         }
@@ -204,7 +204,7 @@ impl Relay {
                 .await?
         });
         if self.gk().is_some() {
-            let groups = super::gk::seats_of_account(self.store(), account).await?;
+            let groups = crate::gk::tables::seats_of_account(self.store(), account).await?;
             seats.extend(groups.into_iter().map(|(grp, _, _)| grp));
             seats.sort_unstable();
             seats.dedup();

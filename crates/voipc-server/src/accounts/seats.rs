@@ -1,6 +1,7 @@
 //! An account's seat in the group key: publishing its seat keys, and paging who made its rows.
 
 use super::*;
+use crate::gk::tables;
 
 /// `RowMakers` a page holds at most, about 80 B each, under the 64 KiB frame.
 pub(super) const ROW_MAKERS_PAGE: usize = 256;
@@ -14,7 +15,7 @@ pub(super) async fn seat_keys_publish(
     state: &ServerState,
     relay: &Relay,
     user: AccountId,
-    keys: gk::SeatKeys,
+    keys: tables::SeatKeys,
 ) -> Result<AccountReply> {
     let wire = voipc_protocol::gk::EndorsedPair {
         origin: voipc_protocol::gk::origin::VAULT_SEAT,
@@ -43,12 +44,12 @@ pub(super) async fn seat_keys_publish(
         ));
     }
     let n = keys.n;
-    match gk::put_seat_keys_or(relay.store(), &user.0, &keys).await? {
-        gk::SeatKeysPut::Stored => {}
-        gk::SeatKeysPut::Behind(top) => {
+    match tables::put_seat_keys_or(relay.store(), &user.0, &keys).await? {
+        tables::SeatKeysPut::Stored => {}
+        tables::SeatKeysPut::Behind(top) => {
             // A signature is new each time (its nonce): the same keys are the same counter,
             // keys and time
-            let held = gk::seat_keys(relay.store(), &user.0).await?;
+            let held = tables::seat_keys(relay.store(), &user.0).await?;
             return Ok(match held {
                 Some(k) if (k.n, &k.kem, &k.dh, k.made) == (n, &keys.kem, &keys.dh, keys.made) => {
                     AccountReply::SeatKeysStored { n }
@@ -74,12 +75,12 @@ pub(super) async fn seat_keys_publish(
                 ),
             });
         }
-        gk::SeatKeysPut::Skips(top) => {
+        tables::SeatKeysPut::Skips(top) => {
             return Ok(refused(
                 "SeatKeysPublish",
                 &format!(
                     "Those seat keys skip too far past this account's counter ({top}): at most {} above it.",
-                    gk::SEAT_KEYS_STEP
+                    tables::SEAT_KEYS_STEP
                 ),
             ));
         }

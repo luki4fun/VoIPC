@@ -1,7 +1,7 @@
 //! Opening the accounts database: its configuration and key file, migrations, file
 //! permissions, the relay's id, backups, and the moderator group a new database starts with.
 
-use super::*;
+use super::super::*;
 
 /// A copy of a SQLite accounts database at `path`, a new file private from
 /// the start; safe while the relay runs (`VACUUM INTO`). Postgres has pg_dump.
@@ -26,7 +26,7 @@ pub async fn sqlite_backup(store: &Store, path: &std::path::Path) -> Result<()> 
 
 /// The relay's own tables, under l4f's boot lock and in its own bookkeeping
 /// table, so two boots never interleave and l4f's checksums never see ours.
-pub(super) async fn migrate_relay(store: &Store) -> Result<()> {
+pub(in super::super) async fn migrate_relay(store: &Store) -> Result<()> {
     fn ours(mut m: sqlx::migrate::Migrator) -> sqlx::migrate::Migrator {
         m.dangerous_set_table_name("voipc_migrations");
         m.set_locking(false);
@@ -55,7 +55,7 @@ pub(super) async fn migrate_relay(store: &Store) -> Result<()> {
 }
 
 /// The relay's migrations this database has, none before its first start.
-pub(super) async fn relay_migrations(store: &Store) -> Result<Vec<i64>> {
+pub(in super::super) async fn relay_migrations(store: &Store) -> Result<Vec<i64>> {
     Ok(db!(store, pool => {
         sqlx::query_scalar("SELECT version FROM voipc_migrations").fetch_all(pool).await?
     }))
@@ -65,7 +65,7 @@ pub(super) async fn relay_migrations(store: &Store) -> Result<Vec<i64>> {
 /// from it sits in `voipc_meta`, so a relay started with another key (another
 /// key file, another working directory) stops instead of leaving every
 /// two-factor secret, which that key seals, unreadable.
-pub(super) async fn check_key(store: &Store, keys: &Keys) -> Result<()> {
+pub(in super::super) async fn check_key(store: &Store, keys: &Keys) -> Result<()> {
     let check = keys.subkey("voipc-key-check")[..16].to_vec();
     let v: Vec<u8> = db!(store, pool => {
         sqlx::query("INSERT INTO voipc_meta (k, v) VALUES ('key_check', $1) ON CONFLICT DO NOTHING").bind(&check[..]).execute(pool).await?;
@@ -79,7 +79,7 @@ pub(super) async fn check_key(store: &Store, keys: &Keys) -> Result<()> {
 
 /// A SQLite database file readable by this user only: it holds the secret
 /// hashes, the sealed two-factor secrets and the audit log.
-pub(super) fn owner_only_sqlite(url: &str) {
+pub(in super::super) fn owner_only_sqlite(url: &str) {
     let Some(path) = url
         .strip_prefix("sqlite://")
         .or_else(|| url.strip_prefix("sqlite:"))
@@ -93,7 +93,7 @@ pub(super) fn owner_only_sqlite(url: &str) {
 }
 
 /// Made once with the database; a relay keeps it when it moves.
-pub(super) async fn relay_id(store: &Store) -> Result<[u8; 16]> {
+pub(in super::super) async fn relay_id(store: &Store) -> Result<[u8; 16]> {
     let fresh: [u8; 16] = rand::random();
     let v: Vec<u8> = db!(store, pool => {
         sqlx::query("INSERT INTO voipc_meta (k, v) VALUES ('relay_id', $1) ON CONFLICT DO NOTHING").bind(&fresh[..]).execute(pool).await?;
@@ -103,7 +103,7 @@ pub(super) async fn relay_id(store: &Store) -> Result<[u8; 16]> {
         .map_err(|_| anyhow!("voipc_meta.relay_id is not 16 bytes"))
 }
 
-pub(super) async fn ensure_moderator(store: &Store) -> Result<()> {
+pub(in super::super) async fn ensure_moderator(store: &Store) -> Result<()> {
     // Every boot: a role given `voipc:moderate` before 1.7 keeps what it
     // granted, under the scopes that replaced it. Writes nothing once done.
     for role in store.roles().await? {
@@ -222,7 +222,7 @@ pub(crate) fn l4f_config(cfg: &AccountsConfig, relay_id: [u8; 16]) -> Config {
 /// `VOIPC_ACCOUNTS_KEY`, else the key file, else — only for a database not
 /// made with a key yet — a new key file (readable by this user only) and a
 /// log line saying to back it up.
-pub(super) fn master_key(path: &str, made_with_key: bool) -> Result<Vec<u8>> {
+pub(in super::super) fn master_key(path: &str, made_with_key: bool) -> Result<Vec<u8>> {
     if let Ok(k) = std::env::var("VOIPC_ACCOUNTS_KEY") {
         if k.len() < l4f_accounts::keys::MIN_MASTER_LEN {
             bail!(
@@ -262,7 +262,7 @@ pub(super) fn master_key(path: &str, made_with_key: bool) -> Result<Vec<u8>> {
 
 /// A database URL for the log, without its password (in the user part or in
 /// the query).
-pub(super) fn redact(url: &str) -> String {
+pub(in super::super) fn redact(url: &str) -> String {
     let (base, query) = match url.split_once('?') {
         Some((base, _)) => (base, "?…"),
         None => (url, ""),

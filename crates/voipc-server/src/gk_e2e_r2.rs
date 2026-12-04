@@ -802,7 +802,7 @@ async fn hiding_members_moves_a_text_channels_group_and_its_followers_with_it() 
         "test-admin-token".into(),
     );
     state.accounts = Some(Arc::new(relay));
-    let inc = crate::accounts::gk::gk_start(&store, true)
+    let inc = crate::gk::tables::gk_start(&store, true)
         .await
         .unwrap()
         .unwrap();

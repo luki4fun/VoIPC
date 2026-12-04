@@ -36,8 +36,8 @@ use voipc_protocol::messages::{AccountReply, AccountRequest, ClientMessage, Serv
 use voipc_protocol::types::{ChannelId, UserId, VaultBlob};
 
 use super::gk_e2e_tests::{account_session, drop_db, scratch_db, show, tracing_on, Holder};
-use crate::accounts::gk as db;
 use crate::config::{AccountsConfig, AccountsMode, ServerConfig};
+use crate::gk::tables as db;
 use crate::settings::ServerSettings;
 use crate::state::ServerState;
 use voipc_relay_control::{ControlRx, ControlTx};

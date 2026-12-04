@@ -101,10 +101,10 @@ impl Account {
             &public,
         )
         .unwrap();
-        crate::accounts::gk::put_seat_keys(
+        crate::gk::tables::put_seat_keys(
             db,
             &id.0,
-            &crate::accounts::gk::SeatKeys {
+            &crate::gk::tables::SeatKeys {
                 n: keys.n,
                 kem: public.kem_bytes().into(),
                 dh: public.dh_bytes().into(),
@@ -409,7 +409,7 @@ impl Drop for World {
 
 /// A relay with the group key on over `db`.
 pub(super) async fn relay(db: &Store) -> Arc<ServerState> {
-    let inc = crate::accounts::gk::gk_start(db, true)
+    let inc = crate::gk::tables::gk_start(db, true)
         .await
         .unwrap()
         .unwrap();

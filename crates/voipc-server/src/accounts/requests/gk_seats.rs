@@ -1,6 +1,7 @@
 //! An account's place in the group key: its seat keys, self rows and epoch chains.
 
 use super::*;
+use crate::gk::tables;
 use voipc_protocol::gk::SelfRowIn;
 
 /// `AccountRequest::SeatKeysPublish`.
@@ -16,7 +17,7 @@ pub(super) async fn on_seat_keys_publish(
         state, relay, user, ..
     } = *cx;
     Ok({
-        let keys = gk::SeatKeys {
+        let keys = tables::SeatKeys {
             n,
             kem,
             dh,
@@ -39,7 +40,7 @@ pub(super) async fn on_self_row_put(
             refused("SelfRowPut", "too many rows at once")
         } else {
             AccountReply::SelfRowsStored {
-                count: gk::put_self_rows(relay.store(), &user.id.0, &rows).await?,
+                count: tables::put_self_rows(relay.store(), &user.id.0, &rows).await?,
             }
         }
     })

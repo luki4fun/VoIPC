@@ -108,7 +108,7 @@ async fn a_1_14_accounts_database_opens_signs_in_and_serves_what_the_group_key_k
     assert_eq!(count(&relay, back).await, 1);
     let owed = "SELECT CAST(COALESCE(SUM(gk_rows), 0) AS BIGINT) FROM voipc_pending";
     assert!(count(&relay, owed).await >= 0);
-    let inc = crate::accounts::gk::gk_start(&store, true)
+    let inc = crate::gk::tables::gk_start(&store, true)
         .await
         .unwrap()
         .unwrap();

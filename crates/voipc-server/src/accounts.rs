@@ -65,29 +65,26 @@ macro_rules! db {
 mod admin;
 pub mod archive;
 pub mod at_connect;
-pub mod bans;
-pub mod gates;
-pub mod gk;
+mod db;
+pub use db::{links, scopes};
+use db::{bootstrap, relay};
+#[cfg(test)]
+mod gk_tables_tests;
 pub mod import;
 #[cfg(test)]
 mod kept_sync_tests;
 pub mod layout;
-pub mod links;
 pub mod log;
 pub mod modlog;
 pub mod placeholder;
 pub mod profile;
 pub mod provider;
-pub mod restrict;
-pub mod scopes;
 pub use scopes::*;
 mod requests;
 pub use self::requests::handle_request;
 
-mod bootstrap;
 mod log_membership;
 mod moderators;
-mod relay;
 mod revalidate;
 mod seats;
 mod secrets;

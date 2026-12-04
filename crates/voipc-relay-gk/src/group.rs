@@ -270,7 +270,7 @@ pub struct GroupState {
     pub last_opening: u64,
     pub next_refresh: Option<u64>,
     /// Tests: no refresh is due while set (`Groups::hold_refresh_for_test`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub refresh_held: bool,
     pub no_keyholder_since: Option<u64>,
     /// When this relay process started (`restarted`, one value for the run): the warning of
@@ -366,7 +366,7 @@ impl GroupState {
             blobs: HashMap::new(),
             last_opening: 0,
             next_refresh: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             refresh_held: false,
             no_keyholder_since: None,
             run_start: 0,
@@ -1338,7 +1338,7 @@ impl GroupState {
     /// (`EPOCH_MIN_GAP_MS`, as every opening). `None` with a keyholder online, or no head.
     /// When the next refresh is due; none while a test holds refreshes.
     fn refresh_at(&self) -> Option<u64> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if self.refresh_held {
             return None;
         }

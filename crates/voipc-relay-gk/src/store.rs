@@ -1,6 +1,6 @@
 //! Where a group's material lives (plan 2a, 2g, 2h): `Memory` for `r:` groups and relays
 //! without accounts (nothing reaches the database, a restart is a new generation), `Db`
-//! over `accounts::gk` for stored `c:` groups. The actor stores a checked commit here
+//! over `tables` for stored `c:` groups. The actor stores a checked commit here
 //! before anything is pushed; answers read seat keying, the keyring and `KRK` welcomes.
 
 use std::collections::{HashMap, HashSet};
@@ -26,7 +26,7 @@ use super::due::{Exits, Leaving};
 use super::group::{GroupState, Head, Out, Seat, Taken};
 use super::names::{starts_names, Kept};
 use super::snapshot::{header_in, link, Ver};
-use crate::accounts::gk as db;
+use crate::tables as db;
 
 /// Dispatch over the two backends, as accounts.rs's `db!` (which this module cannot see).
 macro_rules! on {
@@ -97,7 +97,7 @@ pub struct Mem {
     /// seats, kept for one offline through a roll until its answer took it, §5.6).
     seed: HashMap<SeatRef, gk::SeedWelcomeIn>,
     /// How long a commit takes to store, as Postgres can under load.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     commit_ms: u64,
 }
 
@@ -178,7 +178,7 @@ impl Store {
     pub async fn commit(&self, g: &GroupState, t: &Taken, now: u64) -> Result<(), Fail> {
         match self {
             Store::Memory(_) => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 {
                     let ms = self.mem().map_or(0, |m| m.commit_ms);
                     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
@@ -329,14 +329,14 @@ impl Store {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn slow_commits(&self, ms: u64) {
         if let Some(mut m) = self.mem() {
             m.commit_ms = ms;
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn seed_kept(&self) -> usize {
         self.mem().map_or(0, |m| m.seed.len())
     }
@@ -1401,7 +1401,7 @@ async fn owed_seats(store: &Db, grp: &str, gen: &[u8; 16], s: u32) -> Result<Vec
 }
 
 /// Groups whose next head move answers with an error after the database applied it.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub static LOSE_ANSWER: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -1651,7 +1651,7 @@ async fn commit_db(d: &DbStore, g: &GroupState, t: &Taken, now: u64) -> Result<(
         },
     )
     .await?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if LOSE_ANSWER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1845,7 +1845,7 @@ async fn put_holders(store: &Db, g: &GroupState, now: u64) -> Result<()> {
 
 // ── Seat keys of accounts ─────────────────────────────────────────────────
 
-pub(crate) fn ik_raw(k: &[u8]) -> Option<[u8; 32]> {
+pub fn ik_raw(k: &[u8]) -> Option<[u8; 32]> {
     match k {
         [0x05, rest @ ..] if rest.len() == 32 => rest.try_into().ok(),
         k if k.len() == 32 => k.try_into().ok(),
@@ -2472,7 +2472,7 @@ pub async fn rows_of(
 
 // ── Sweeps (plan 2e, C4 retention) ────────────────────────────────────────
 
-/// Header kinds by their code in `voipc_gk_headers.kind` (accounts::gk's postcard order).
+/// Header kinds by their code in `voipc_gk_headers.kind` (the tables' postcard order).
 const KINDS: [Kind; 7] = [
     Kind::Genesis,
     Kind::Regenesis,
@@ -2613,7 +2613,7 @@ pub async fn sweep_material_from(
 /// welcomes of epochs before the last of that generation to write one up to it (the head's
 /// keyholder header's), and both of every generation but the head's as each statement reads
 /// it (safe beside a head move).
-pub(crate) async fn sweep_keyrings(store: &Db, grp: &str, gen: &[u8], epoch: u32) -> Result<u64> {
+pub async fn sweep_keyrings(store: &Db, grp: &str, gen: &[u8], epoch: u32) -> Result<u64> {
     let epoch = i64::from(epoch);
     // A `KRK` welcome is read at the epoch of the head's keyholder header (mod.rs
     // `Msg::Keyring`): only a set change writes one (at its own epoch), an opening that set
@@ -2642,7 +2642,7 @@ pub(crate) async fn sweep_keyrings(store: &Db, grp: &str, gen: &[u8], epoch: u32
 /// Seats no read returns any more (of a generation not the head's, or of the head's in a
 /// bucket with no current version), and other generations' version ids and exits; a
 /// pending commit's are spared; the head's generation is read by each statement.
-pub(crate) async fn sweep_stale(store: &Db, grp: &str) -> Result<u64> {
+pub async fn sweep_stale(store: &Db, grp: &str) -> Result<u64> {
     let seats = format!(
         "DELETE FROM voipc_gk_seats WHERE (grp, gen, seat) IN
          (SELECT s.grp, s.gen, s.seat FROM voipc_gk_seats s WHERE s.grp = $1 AND s.next_commit IS NULL

@@ -21,7 +21,7 @@ async fn gk_relay_state(quota_mb: Option<u32>) -> (Arc<ServerState>, TempDb) {
     let relay = crate::accounts::Relay::open_with(&config.accounts, store.clone(), &[9u8; 32])
         .await
         .unwrap();
-    let inc = crate::accounts::gk::gk_start(&store, true)
+    let inc = crate::gk::tables::gk_start(&store, true)
         .await
         .unwrap()
         .unwrap();
@@ -135,7 +135,7 @@ async fn seat_keys_are_held_at_a_higher_counter_and_the_same_keys_again_are_held
         }
     }
     let relay = state.accounts.clone().unwrap();
-    let now = crate::accounts::gk::seat_keys(relay.store(), &info.id)
+    let now = crate::gk::tables::seat_keys(relay.store(), &info.id)
         .await
         .unwrap()
         .unwrap();
@@ -165,7 +165,7 @@ async fn seat_keys_cannot_jump_the_counter_past_the_next_steps() {
     let (mut c, info) = register(&state, "kim").await;
     let ik = real_identity(&state, info.id).await;
     let [a, b, t, d] = [(); 4].map(|_| SeatPair::generate().public());
-    let step = crate::accounts::gk::SEAT_KEYS_STEP;
+    let step = crate::gk::tables::SEAT_KEYS_STEP;
     let skips = |out: &AccountReply| {
         matches!(out, AccountReply::Error { request, reason }
             if request == "SeatKeysPublish" && reason.contains("skip"))
@@ -183,7 +183,7 @@ async fn seat_keys_cannot_jump_the_counter_past_the_next_steps() {
         assert!(skips(&out), "{n}: {out:?}");
     }
     let relay = state.accounts.clone().unwrap();
-    let held = crate::accounts::gk::seat_keys(relay.store(), &info.id)
+    let held = crate::gk::tables::seat_keys(relay.store(), &info.id)
         .await
         .unwrap()
         .unwrap();
@@ -231,7 +231,7 @@ async fn seat_keys_another_identity_endorsed_are_refused_whatever_their_counter(
         );
     }
     let relay = state.accounts.clone().unwrap();
-    assert!(crate::accounts::gk::seat_keys(relay.store(), &info.id)
+    assert!(crate::gk::tables::seat_keys(relay.store(), &info.id)
         .await
         .unwrap()
         .is_none());

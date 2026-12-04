@@ -362,9 +362,9 @@ pub(super) async fn gk_switch(
     store: &l4f_accounts::store::Store,
     on: bool,
 ) -> Result<()> {
-    let incarnation = match accounts::gk::gk_start(store, on).await? {
+    let incarnation = match crate::gk::tables::gk_start(store, on).await? {
         Some(incarnation) => Some(incarnation),
-        None => accounts::gk::gk_incarnation(store).await?,
+        None => crate::gk::tables::gk_incarnation(store).await?,
     };
     if let Some(incarnation) = incarnation {
         state.gk.attach(store.clone(), incarnation);

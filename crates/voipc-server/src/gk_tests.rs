@@ -1366,7 +1366,7 @@ async fn stored_genesis(
     u64,
 ) {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -1672,7 +1672,7 @@ fn join_on_kh(
 #[tokio::test]
 async fn a_run_over_memory_groups_with_guests_leaves_every_gk_table_empty() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -1792,7 +1792,7 @@ async fn a_run_over_memory_groups_with_guests_leaves_every_gk_table_empty() {
 #[tokio::test]
 async fn the_account_hooks_seat_an_account_eagerly_and_exit_its_seat_at_a_rotation() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -1830,10 +1830,10 @@ async fn the_account_hooks_seat_an_account_eagerly_and_exit_its_seat_at_a_rotati
         (pair, e)
     };
     let (seat1, e1) = publish(1);
-    crate::accounts::gk::put_seat_keys(
+    crate::gk::tables::put_seat_keys(
         &db,
         &a.0,
-        &crate::accounts::gk::SeatKeys {
+        &crate::gk::tables::SeatKeys {
             n: 1,
             kem: seat1.public().kem_bytes().into(),
             dh: seat1.public().dh_bytes().into(),
@@ -1856,12 +1856,12 @@ async fn the_account_hooks_seat_an_account_eagerly_and_exit_its_seat_at_a_rotati
     net.groups.on_log_join("lounge", a.0, raw(&ann)).await;
     let old = seat1.public().seat(MemberId::Account(a.0));
     // The eager seat is asked in the store before the actor hears of it (dive 4 F7)
-    let ask = crate::accounts::gk::EagerAsk {
+    let ask = crate::gk::tables::EagerAsk {
         account: a.0,
         seat: seat_record(&old),
     };
     assert_eq!(
-        crate::accounts::gk::eager_asks(&db, &id).await.unwrap(),
+        crate::gk::tables::eager_asks(&db, &id).await.unwrap(),
         vec![ask]
     );
     let (due, piece) = due_within(&mut net, k.sid, 5_000)
@@ -1912,7 +1912,7 @@ async fn the_account_hooks_seat_an_account_eagerly_and_exit_its_seat_at_a_rotati
     // Seated: asked no more
     let mut left = vec![ask];
     for _ in 0..100 {
-        left = crate::accounts::gk::eager_asks(&db, &id).await.unwrap();
+        left = crate::gk::tables::eager_asks(&db, &id).await.unwrap();
         if left.is_empty() {
             break;
         }
@@ -1928,8 +1928,8 @@ async fn the_account_hooks_seat_an_account_eagerly_and_exit_its_seat_at_a_rotati
     net.groups.on_seat_keys(a.0, pair, raw(&ann)).await;
     let new = seat2.public().seat(MemberId::Account(a.0));
     assert_eq!(
-        crate::accounts::gk::eager_asks(&db, &id).await.unwrap(),
-        vec![crate::accounts::gk::EagerAsk {
+        crate::gk::tables::eager_asks(&db, &id).await.unwrap(),
+        vec![crate::gk::tables::EagerAsk {
             account: a.0,
             seat: seat_record(&new),
         }],
@@ -1987,7 +1987,7 @@ async fn an_account_seated_in_a_stored_group() -> (
     SeatPair,
 ) {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -2011,10 +2011,10 @@ async fn an_account_seated_in_a_stored_group() -> (
     let ann = voipc_crypto::generate_identity_key_pair();
     let seat1 = SeatPair::generate();
     let e1 = vault_seat(&ann, a.0, 1, &seat1);
-    crate::accounts::gk::put_seat_keys(
+    crate::gk::tables::put_seat_keys(
         &db,
         &a.0,
-        &crate::accounts::gk::SeatKeys {
+        &crate::gk::tables::SeatKeys {
             n: 1,
             kem: seat1.public().kem_bytes().into(),
             dh: seat1.public().dh_bytes().into(),
@@ -2428,14 +2428,14 @@ async fn a_reload_drops_kept_exits_of_seats_no_longer_seated() {
     let gen = g.gen().unwrap();
     // A seat a Regenesis left behind, then the keyholder's own
     let gone = Person::guest(9).seat();
-    let exit = |seq: u64, seat: &SeatRef| crate::accounts::gk::Exit {
+    let exit = |seq: u64, seat: &SeatRef| crate::gk::tables::Exit {
         seq,
         gen,
         seat: seat_record(seat),
         cause: cause::LEAVE,
         at: 0,
     };
-    crate::accounts::gk::add_exits(&db, id, &[exit(1, &gone), exit(2, &k.seat())])
+    crate::gk::tables::add_exits(&db, id, &[exit(1, &gone), exit(2, &k.seat())])
         .await
         .unwrap();
     let mut again = GroupState::new(
@@ -3081,7 +3081,7 @@ async fn a_stored_group_loads_its_names_lists_and_answers_gone_before_its_step()
     let (db, file, store, g, _, _) = stored_genesis(id).await;
     let gen = g.gen().unwrap();
     let list =
-        |epoch: u32, j: u32, kind: u8, hash: [u8; 32], list: Vec<u8>| crate::accounts::gk::Names {
+        |epoch: u32, j: u32, kind: u8, hash: [u8; 32], list: Vec<u8>| crate::gk::tables::Names {
             gen,
             epoch,
             j,
@@ -3091,7 +3091,7 @@ async fn a_stored_group_loads_its_names_lists_and_answers_gone_before_its_step()
             list,
         };
     let empty = postcard::to_allocvec(&Vec::<voipc_crypto::group_key::AddedSeat>::new()).unwrap();
-    crate::accounts::gk::put_names(
+    crate::gk::tables::put_names(
         &db,
         id,
         &[
@@ -3314,7 +3314,7 @@ fn a_names_sweep_counts_a_removal_among_the_steps() {
 #[tokio::test]
 async fn a_rotation_is_told_to_the_accounts_sessions_as_its_groups_seat_the_new_seat() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -3403,7 +3403,7 @@ async fn kept_seats_0_is_no_limit_and_a_new_start_queues_every_member_eagerly() 
 
 async fn new_start_eagerly(kept_seats: u32) {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -3438,10 +3438,10 @@ async fn new_start_eagerly(kept_seats: u32) {
         &seat.public(),
     )
     .unwrap();
-    crate::accounts::gk::put_seat_keys(
+    crate::gk::tables::put_seat_keys(
         &db,
         &a.0,
-        &crate::accounts::gk::SeatKeys {
+        &crate::gk::tables::SeatKeys {
             n: 1,
             kem: seat.public().kem_bytes().into(),
             dh: seat.public().dh_bytes().into(),
@@ -3552,10 +3552,10 @@ async fn log_member(
         &seat.public(),
     )
     .unwrap();
-    assert!(crate::accounts::gk::put_seat_keys(
+    assert!(crate::gk::tables::put_seat_keys(
         db,
         &a.0,
-        &crate::accounts::gk::SeatKeys {
+        &crate::gk::tables::SeatKeys {
             n: 1,
             kem: seat.public().kem_bytes().into(),
             dh: seat.public().dh_bytes().into(),
@@ -3597,7 +3597,7 @@ async fn log_member(
 #[tokio::test]
 async fn a_new_start_does_not_seat_again_an_account_gone_longer_than_the_seat_expiry() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -4060,10 +4060,10 @@ async fn db_account(db: &l4f_accounts::store::Store, sid: UserId, conv: Option<&
     .await
     .unwrap();
     let p = Person::account(sid, a.0);
-    crate::accounts::gk::put_seat_keys(
+    crate::gk::tables::put_seat_keys(
         db,
         &a.0,
-        &crate::accounts::gk::SeatKeys {
+        &crate::gk::tables::SeatKeys {
             n: 1,
             kem: p.pair.public().kem_bytes().into(),
             dh: p.pair.public().dh_bytes().into(),
@@ -4100,7 +4100,7 @@ async fn db_account(db: &l4f_accounts::store::Store, sid: UserId, conv: Option<&
 #[tokio::test]
 async fn an_accounts_rows_page_through_every_group_once() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -4170,7 +4170,7 @@ async fn keyholder_pairs_ranks_and_devices_outlive_a_restart() {
         again.holders.stats[&kx].away_since.is_some(),
         "offline since it was last seen"
     );
-    let rows = crate::accounts::gk::holders(&db, id).await.unwrap();
+    let rows = crate::gk::tables::holders(&db, id).await.unwrap();
     assert_eq!(rows.len(), 1, "accounts::gk still reads the row");
     drop_db(&file);
 }
@@ -4186,7 +4186,7 @@ async fn stored_two_epochs(
     u64,
 ) {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -4439,7 +4439,7 @@ async fn a_seat_unused_ninety_days_exits_unless_a_session_holds_it() {
 #[tokio::test]
 async fn a_used_seat_has_its_last_use_written_by_the_daily_sweep_and_load_shows_db_bytes() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -4477,7 +4477,7 @@ async fn a_used_seat_has_its_last_use_written_by_the_daily_sweep_and_load_shows_
 #[tokio::test]
 async fn an_accounts_first_seat_keys_seat_it_eagerly_in_its_conversations_stored_groups() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -4513,7 +4513,7 @@ async fn an_accounts_first_seat_keys_seat_it_eagerly_in_its_conversations_stored
 #[tokio::test]
 async fn with_the_switch_off_the_account_hooks_start_no_group_and_write_no_gk_table() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -4714,7 +4714,7 @@ async fn an_online_keyholders_last_online_is_written_by_the_sweep_so_a_restart_c
 async fn a_sweep_begun_before_a_new_generation_took_the_head_keeps_all_of_that_generation() {
     let id = "c:den-g";
     let (db, file, store, mut g, k, now) = stored_genesis(id).await;
-    let row = crate::accounts::gk::group(&db, id).await.unwrap().unwrap();
+    let row = crate::gk::tables::group(&db, id).await.unwrap().unwrap();
     let old = g.gen().unwrap();
     g.new_gen = true;
     let p = Person::guest(3);
@@ -5264,7 +5264,7 @@ async fn owed_after_load(store: &Store, id: &str) -> std::collections::HashSet<S
 async fn a_loaded_stored_group_owes_a_seed_welcome_to_each_account_seat_whose_secret_is_nowhere() {
     let id = "c:lounge-p3";
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -5327,7 +5327,7 @@ async fn a_loaded_stored_group_owes_a_seed_welcome_to_each_account_seat_whose_se
         kind: gk::self_row::SELF_ROW,
         sealed: vec![7; gk::SELF_ROW_BYTES],
     };
-    let kept = crate::accounts::gk::put_self_rows(&db, &[3; 16], &[row])
+    let kept = crate::gk::tables::put_self_rows(&db, &[3; 16], &[row])
         .await
         .unwrap();
     assert_eq!(kept, 1);
@@ -5602,7 +5602,7 @@ async fn a_replace_of_the_accounts_entry_out_at_its_reset_goes() {
 #[tokio::test]
 async fn a_ban_reset_or_deletion_reaches_each_group_the_account_holds_keys_of() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -6751,7 +6751,7 @@ async fn reopen(file: &std::path::Path) -> l4f_accounts::store::Store {
 #[tokio::test]
 async fn a_shutdown_drains_what_the_stored_groups_had_queued_before_the_pool_closes() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -6769,11 +6769,7 @@ async fn a_shutdown_drains_what_the_stored_groups_had_queued_before_the_pool_clo
     let mut moved = false;
     for _ in 0..100 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        if crate::accounts::gk::group(&db, &id)
-            .await
-            .unwrap()
-            .is_some()
-        {
+        if crate::gk::tables::group(&db, &id).await.unwrap().is_some() {
             moved = true;
             break;
         }
@@ -6785,7 +6781,7 @@ async fn a_shutdown_drains_what_the_stored_groups_had_queued_before_the_pool_clo
     net.groups.drain(std::time::Duration::from_secs(3)).await;
     db.close().await;
     let db = reopen(&file).await;
-    let rows = crate::accounts::gk::exits(&db, &id).await.unwrap();
+    let rows = crate::gk::tables::exits(&db, &id).await.unwrap();
     assert!(
         rows.iter().any(|e| e.seat == seat),
         "the exit queued before the shutdown was written before the pool closed: {rows:?}"
@@ -6802,7 +6798,7 @@ async fn a_shutdown_drains_what_the_stored_groups_had_queued_before_the_pool_clo
 #[tokio::test]
 async fn a_new_starts_eager_pages_cut_off_by_a_stop_are_asked_at_the_next_start() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -6810,7 +6806,7 @@ async fn a_new_starts_eager_pages_cut_off_by_a_stop_are_asked_at_the_next_start(
     net.groups.attach(db.clone(), inc);
     let id = net.groups.id_for(7, Some("c:pages"));
     let (ann, ann_seat) = log_member(&db, &id, "ann", now_ms()).await;
-    let ask = crate::accounts::gk::EagerAsk {
+    let ask = crate::gk::tables::EagerAsk {
         account: ann,
         seat: seat_record(&ann_seat.public().seat(MemberId::Account(ann))),
     };
@@ -6826,18 +6822,14 @@ async fn a_new_starts_eager_pages_cut_off_by_a_stop_are_asked_at_the_next_start(
     let mut stored = false;
     for _ in 0..100 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        if crate::accounts::gk::group(&db, &id)
-            .await
-            .unwrap()
-            .is_some()
-        {
+        if crate::gk::tables::group(&db, &id).await.unwrap().is_some() {
             stored = true;
             break;
         }
     }
     assert!(stored, "the Genesis is stored");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let cut = crate::accounts::gk::eager_asks(&db, &id).await.unwrap();
+    let cut = crate::gk::tables::eager_asks(&db, &id).await.unwrap();
     assert!(
         cut.is_empty(),
         "the stop came before ann was asked: {cut:?}"
@@ -6851,7 +6843,7 @@ async fn a_new_starts_eager_pages_cut_off_by_a_stop_are_asked_at_the_next_start(
     let mut asks = vec![];
     for _ in 0..100 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        asks = crate::accounts::gk::eager_asks(&db, &id).await.unwrap();
+        asks = crate::gk::tables::eager_asks(&db, &id).await.unwrap();
         if !asks.is_empty() {
             break;
         }
@@ -6859,7 +6851,7 @@ async fn a_new_starts_eager_pages_cut_off_by_a_stop_are_asked_at_the_next_start(
     let gen = b.header.header().gen;
     let mut left = Some(None);
     for _ in 0..100 {
-        left = crate::accounts::gk::eager_after(&db, &id, &gen)
+        left = crate::gk::tables::eager_after(&db, &id, &gen)
             .await
             .unwrap();
         if left.is_none() {
@@ -6910,7 +6902,7 @@ async fn until<T, F: std::future::Future<Output = T>>(
 #[tokio::test]
 async fn an_exit_asked_while_its_seat_is_being_seated_is_kept_until_the_exit_is_written() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -6955,13 +6947,13 @@ async fn an_exit_asked_while_its_seat_is_being_seated_is_kept_until_the_exit_is_
     // Out of the log while the Join is out
     net.groups.on_log_leave("lounge", a, cause::LEAVE).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let kept = crate::accounts::gk::exit_asks(&db, &id).await.unwrap();
+    let kept = crate::gk::tables::exit_asks(&db, &id).await.unwrap();
     let b = join_on(&k, &id, &head, &mut h, &piece, true, net.groups.now());
     net.commit(k.sid, &id, due, &b).await;
     let rec = seat_record(&seat1.public().seat(MemberId::Account(a)));
     let written = until(
         || async {
-            crate::accounts::gk::exits(&db, &id)
+            crate::gk::tables::exits(&db, &id)
                 .await
                 .unwrap()
                 .iter()
@@ -6971,7 +6963,7 @@ async fn an_exit_asked_while_its_seat_is_being_seated_is_kept_until_the_exit_is_
     )
     .await;
     let left = until(
-        || async { crate::accounts::gk::exit_asks(&db, &id).await.unwrap() },
+        || async { crate::gk::tables::exit_asks(&db, &id).await.unwrap() },
         |l| l.is_empty(),
     )
     .await;
@@ -6998,7 +6990,7 @@ async fn a_failed_exit_write_is_written_again_and_its_ask_kept_until_then() {
     .await;
     net.groups.on_log_leave("lounge", a, cause::LEAVE).await;
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let kept = crate::accounts::gk::exit_asks(&db, id).await.unwrap();
+    let kept = crate::gk::tables::exit_asks(&db, id).await.unwrap();
     exec(
         &db,
         "ALTER TABLE voipc_gk_exits_away RENAME TO voipc_gk_exits".into(),
@@ -7007,7 +6999,7 @@ async fn a_failed_exit_write_is_written_again_and_its_ask_kept_until_then() {
     let rec = seat_record(&seat1.public().seat(MemberId::Account(a)));
     let written = until(
         || async {
-            crate::accounts::gk::exits(&db, id)
+            crate::gk::tables::exits(&db, id)
                 .await
                 .unwrap()
                 .iter()
@@ -7017,7 +7009,7 @@ async fn a_failed_exit_write_is_written_again_and_its_ask_kept_until_then() {
     )
     .await;
     let left = until(
-        || async { crate::accounts::gk::exit_asks(&db, id).await.unwrap() },
+        || async { crate::gk::tables::exit_asks(&db, id).await.unwrap() },
         |l| l.is_empty(),
     )
     .await;
@@ -7036,20 +7028,20 @@ async fn a_failed_exit_write_is_written_again_and_its_ask_kept_until_then() {
 #[tokio::test]
 async fn a_device_removal_marks_its_entries_in_the_store_before_the_groups_hear() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
     let net = Net::new();
     net.groups.attach(db.clone(), inc);
     let a = [0x5a; 16];
-    let entry = |kx: u8, device: &[u8]| crate::accounts::gk::Holder {
+    let entry = |kx: u8, device: &[u8]| crate::gk::tables::Holder {
         kx: [kx; 32],
         m: MemberId::Account(a).seat_id(),
         device: Some(device.to_vec()),
         rank: 0,
         last_online: 5,
-        missed: crate::accounts::gk::Misses::default(),
+        missed: crate::gk::tables::Misses::default(),
         pair: None,
     };
     for (grp, h) in [
@@ -7057,7 +7049,7 @@ async fn a_device_removal_marks_its_entries_in_the_store_before_the_groups_hear(
         ("c:dev2", entry(8, b"laptop")),
         ("c:dev2", entry(9, b"phone")),
     ] {
-        crate::accounts::gk::put_holder(&db, grp, &h).await.unwrap();
+        crate::gk::tables::put_holder(&db, grp, &h).await.unwrap();
     }
     net.groups.on_device_removed(a, b"laptop").await;
     let marked = blobs(
@@ -7086,7 +7078,7 @@ async fn a_device_removal_marks_its_entries_in_the_store_before_the_groups_hear(
 async fn a_stored_group_moved_back_to_starts_anew_with_its_actor_running_and_after_a_restart() {
     let (db, file, mut net, _a, _ann, _seat1) = an_account_seated_in_a_stored_group().await;
     let id = "c:lounge";
-    let gen = crate::accounts::gk::group(&db, id)
+    let gen = crate::gk::tables::group(&db, id)
         .await
         .unwrap()
         .unwrap()
@@ -7110,16 +7102,12 @@ async fn a_stored_group_moved_back_to_starts_anew_with_its_actor_running_and_aft
         .await
         .map(|(_, p)| p.kind);
     let marked = until(
-        || async {
-            crate::accounts::gk::moved_back(&db, id, &gen)
-                .await
-                .unwrap()
-        },
+        || async { crate::gk::tables::moved_back(&db, id, &gen).await.unwrap() },
         |m| *m,
     )
     .await;
     // A restart: the group loads anew
-    let inc = crate::accounts::gk::gk_incarnation(&db)
+    let inc = crate::gk::tables::gk_incarnation(&db)
         .await
         .unwrap()
         .unwrap();
@@ -7148,7 +7136,7 @@ async fn a_stored_group_moved_back_to_starts_anew_with_its_actor_running_and_aft
 async fn a_stored_group_moved_back_to_while_nobody_follows_starts_anew_after_a_restart() {
     let (db, file, net, _a, _ann, _seat1) = an_account_seated_in_a_stored_group().await;
     let id = "c:lounge";
-    let gen = crate::accounts::gk::group(&db, id)
+    let gen = crate::gk::tables::group(&db, id)
         .await
         .unwrap()
         .unwrap()
@@ -7159,11 +7147,7 @@ async fn a_stored_group_moved_back_to_while_nobody_follows_starts_anew_after_a_r
     assert!(net.groups.get(id).is_none(), "the stored group stopped");
     net.groups.on_group_moved(7, &away, id);
     let marked = until(
-        || async {
-            crate::accounts::gk::moved_back(&db, id, &gen)
-                .await
-                .unwrap()
-        },
+        || async { crate::gk::tables::moved_back(&db, id, &gen).await.unwrap() },
         |m| *m,
     )
     .await;

@@ -43,9 +43,9 @@ use voipc_protocol::messages::{AccountReply, AccountRequest, ClientMessage, Serv
 use voipc_protocol::types::{ChannelId, GroupLoad, UserId, VaultBlob};
 
 use super::gk_e2e_tests::{account_session, drop_db, scratch_db, show, tracing_on, Holder};
-use crate::accounts::gk as db;
 use crate::channels::ChannelEntry;
 use crate::config::{AccountsConfig, AccountsMode, ServerConfig};
+use crate::gk::tables as db;
 use crate::gk_e2e_r2::Conn;
 use crate::settings::ServerSettings;
 use crate::state::ServerState;

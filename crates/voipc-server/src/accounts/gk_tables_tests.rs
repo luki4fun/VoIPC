@@ -1,7 +1,13 @@
-use super::*;
+//! The group key's tables (`voipc_relay_gk::tables`) against the relay's own accounts
+//! database, as `Relay::open` makes it.
+
 use crate::accounts::Relay;
 use crate::config::{AccountsConfig, AccountsMode};
+use crate::gk::tables::*;
 use l4f_accounts::model::{AccountId, NewUser};
+use l4f_accounts::store::Store;
+use voipc_crypto::group_key::{seat_record, GroupKind, Kind, MemberId, Pool, SeatRef, SeedRolls};
+use voipc_protocol::gk::SelfRowIn;
 
 /// New databases: a SQLite file, and with `VOIPC_TEST_POSTGRES` also one on that server, a
 /// throwaway (`postgres://user@host:port/postgres`).

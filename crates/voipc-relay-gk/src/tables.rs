@@ -18,8 +18,6 @@ use serde::{Deserialize, Serialize};
 use voipc_crypto::group_key::{seat_record, GroupKind, Kind, MemberId, Pool, SeatRef, SeedRolls};
 use voipc_protocol::gk::SelfRowIn;
 
-use super::log::now_ms;
-
 /// Rows one transaction writes or deletes at most (Round C: the writer is soon free again).
 pub const STORE_BATCH: usize = 1000;
 /// Rows in one INSERT, far under either database's limit on bound values.
@@ -451,7 +449,7 @@ pub async fn gk_incarnation(store: &Store) -> Result<Option<[u8; 16]>> {
 }
 
 /// The switch at the last start.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn gk_switch(store: &Store) -> Result<Option<bool>> {
     Ok(meta(store, "gk_switch").await?.map(|v| v == [1]))
 }
@@ -1059,13 +1057,13 @@ pub async fn put_krk(store: &Store, grp: &str, c: CommitId, gen: &Gen, krk: &[Kr
 }
 
 /// `move_head`: the commit's lists become current, its seats seated, its version ids used.
-const LISTS_LAND: &str = "UPDATE voipc_gk_lists SET current = TRUE WHERE (grp, gen, b, v) IN
+pub const LISTS_LAND: &str = "UPDATE voipc_gk_lists SET current = TRUE WHERE (grp, gen, b, v) IN
      (SELECT grp, gen, b, v FROM voipc_gk_lists WHERE grp = $1 AND commit_id = $2)";
 /// Seats a head move deletes in one statement (bind parameters stay far under both stores' caps).
 const REMOVED_PER_STATEMENT: usize = 400;
-const SEATS_LAND: &str = "UPDATE voipc_gk_seats SET b = next_b, next_b = NULL, next_commit = NULL
+pub const SEATS_LAND: &str = "UPDATE voipc_gk_seats SET b = next_b, next_b = NULL, next_commit = NULL
      WHERE (grp, gen, seat) IN (SELECT grp, gen, seat FROM voipc_gk_seats WHERE grp = $1 AND next_commit = $2)";
-const VIDS_LAND: &str = "UPDATE voipc_gk_vids SET commit_id = NULL WHERE (grp, gen, v) IN
+pub const VIDS_LAND: &str = "UPDATE voipc_gk_vids SET commit_id = NULL WHERE (grp, gen, v) IN
      (SELECT grp, gen, v FROM voipc_gk_vids WHERE grp = $1 AND commit_id = $2)";
 
 /// The one small transaction that makes commit `c` the head: the group's row, its headers and
@@ -1525,7 +1523,7 @@ pub async fn epoch_last(store: &Store, grp: &str, gen: &Gen, epoch: u32) -> Resu
     row.map(header_of).transpose()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn set_keep(store: &Store, grp: &str, d: &Digest, keep: u32) -> Result<bool> {
     Ok(db!(store, pool => {
         sqlx::query("UPDATE voipc_gk_headers SET keep = $1 WHERE grp = $2 AND d = $3")
@@ -1540,7 +1538,7 @@ pub async fn set_keep(store: &Store, grp: &str, d: &Digest, keep: u32) -> Result
 }
 
 /// Headers with no reason left to stay; the count taken.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn sweep_headers(store: &Store, grp: &str) -> Result<u64> {
     Ok(in_batches!(
         store,
@@ -1582,7 +1580,7 @@ pub async fn seats(store: &Store, grp: &str, gen: &Gen) -> Result<Vec<Seat>> {
     rows.into_iter().map(seat_of).collect()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn seat(store: &Store, grp: &str, gen: &Gen, seat: &SeatRec) -> Result<Option<Seat>> {
     let row: Option<SeatTuple> = db!(store, pool => {
         sqlx::query_as(
@@ -1751,8 +1749,8 @@ pub async fn list(store: &Store, grp: &str, gen: &Gen, b: u64, v: u64) -> Result
 /// `lists_at`: the current lists (`voipc_gk_lists_current`), then those that ended after the
 /// epoch (`voipc_gk_lists_until`), each found by key in its index first, never every list the
 /// generation kept. A pending list is neither current nor ended.
-#[cfg(test)]
-const LISTS_AT: &str =
+#[cfg(any(test, feature = "test-support"))]
+pub const LISTS_AT: &str =
     "SELECT b, v, pool, via, base_v, epoch_made, epoch_until, seats, digest, current
      FROM voipc_gk_lists WHERE (grp, gen, b, v) IN
        (SELECT grp, gen, b, v FROM voipc_gk_lists WHERE grp = $1 AND gen = $2 AND current = TRUE)
@@ -1764,7 +1762,7 @@ const LISTS_AT: &str =
         AND epoch_until IS NOT NULL AND epoch_until > $3 AND epoch_made <= $3)";
 
 /// The lists that were current at some point of `epoch`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn lists_at(store: &Store, grp: &str, gen: &Gen, epoch: u32) -> Result<Vec<List>> {
     let rows: Vec<ListTuple> = db!(store, pool => {
         sqlx::query_as(LISTS_AT)
@@ -1857,7 +1855,7 @@ const ROWS_READ_BY_VERSION: &str = "SELECT r.b, r.v, r.seat, r.s, r.maker, r.byt
        ON l.grp = r.grp AND l.gen = r.gen AND l.b = r.b AND l.v = r.v AND l.commit_id = r.commit_id
      WHERE r.grp = $1 AND r.gen = $2 AND r.b = $3 AND r.v = $4 AND r.seat = $5
      AND NOT EXISTS (SELECT 1 FROM voipc_gk_pending p WHERE p.grp = r.grp AND p.commit_id = r.commit_id)";
-const ROWS_READ_BY_SEAT: &str = "SELECT r.b, r.v, r.seat, r.s, r.maker, r.bytes, r.epoch_made
+pub const ROWS_READ_BY_SEAT: &str = "SELECT r.b, r.v, r.seat, r.s, r.maker, r.bytes, r.epoch_made
      FROM voipc_gk_rows r JOIN voipc_gk_lists l
        ON l.grp = r.grp AND l.gen = r.gen AND l.b = r.b AND l.v = r.v AND l.commit_id = r.commit_id
      WHERE (r.grp, r.gen, r.b, r.v, r.seat) IN
@@ -2027,7 +2025,7 @@ pub async fn krk(
     row.map(krk_of).transpose()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn krks(store: &Store, grp: &str, gen: &Gen, epoch: u32) -> Result<Vec<Krk>> {
     let rows: Vec<KrkTuple> = db!(store, pool => {
         sqlx::query_as(
@@ -2085,7 +2083,7 @@ pub async fn add_exits(store: &Store, grp: &str, exits: &[Exit]) -> Result<()> {
 }
 
 /// Exits that no longer stand (the seat came back before its batch closed).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn drop_exits(store: &Store, grp: &str, seqs: &[u64]) -> Result<()> {
     for batch in seqs.chunks(STORE_BATCH) {
         write_tx!(store, tx => {
@@ -2228,7 +2226,7 @@ pub async fn eager_upto(
 }
 
 /// The eager seats asked in `grp`, by account.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn eager_asks(store: &Store, grp: &str) -> Result<Vec<EagerAsk>> {
     let rows: Vec<(Vec<u8>, Vec<u8>)> = db!(store, pool => {
         sqlx::query_as("SELECT account, seat FROM voipc_gk_eager WHERE grp = $1 ORDER BY account")
@@ -2366,7 +2364,7 @@ pub async fn exit_asks_page(
 }
 
 /// The exit asks of `grp`, by account.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn exit_asks(store: &Store, grp: &str) -> Result<Vec<ExitAsk>> {
     exit_asks_page(store, grp, None, u32::MAX >> 1).await
 }
@@ -2435,7 +2433,7 @@ fn holder_of(t: HolderTuple) -> Result<Holder> {
 }
 
 /// A keyholder entry, written whole.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn put_holder(store: &Store, grp: &str, h: &Holder) -> Result<()> {
     let missed = postcard::to_allocvec(&h.missed)?;
     let pair = h.pair.as_ref().map(postcard::to_allocvec).transpose()?;
@@ -2461,7 +2459,7 @@ pub async fn put_holder(store: &Store, grp: &str, h: &Holder) -> Result<()> {
 }
 
 /// When it was last online and what it missed, on its own.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn set_holder_seen(
     store: &Store,
     grp: &str,
@@ -2677,7 +2675,7 @@ pub enum SeatKeysPut {
 
 /// New seat keys, current from now on. `false`: their counter is not above every earlier one
 /// of the account, or too far above it (`put_seat_keys_or`), so they are refused.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn put_seat_keys(store: &Store, account: &[u8; 16], k: &SeatKeys) -> Result<bool> {
     Ok(put_seat_keys_or(store, account, k).await? == SeatKeysPut::Stored)
 }
@@ -2745,7 +2743,7 @@ pub async fn seat_keys(store: &Store, account: &[u8; 16]) -> Result<Option<SeatK
     row.map(seat_keys_of).transpose()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn seat_keys_at(store: &Store, account: &[u8; 16], n: u32) -> Result<Option<SeatKeys>> {
     let row: Option<SeatKeysTuple> = db!(store, pool => {
         sqlx::query_as("SELECT n, kem, dh, made, sig, published FROM voipc_gk_seatkeys WHERE account = $1 AND n = $2")
@@ -2757,7 +2755,7 @@ pub async fn seat_keys_at(store: &Store, account: &[u8; 16], n: u32) -> Result<O
     row.map(seat_keys_of).transpose()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn drop_seat_keys(store: &Store, account: &[u8; 16]) -> Result<u64> {
     Ok(db!(store, pool => {
         sqlx::query("DELETE FROM voipc_gk_seatkeys WHERE account = $1")
@@ -2768,12 +2766,12 @@ pub async fn drop_seat_keys(store: &Store, account: &[u8; 16]) -> Result<u64> {
     }))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 type MemberKeysTuple = (Vec<u8>, i64, Vec<u8>, Vec<u8>, i64, Vec<u8>, i64);
 
 /// A page of the accounts keeping `conv`'s log that have current seat keys, after `after`, by
 /// account id: the eager seats of a new generation (plan 2d).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn members_with_seat_keys(
     store: &Store,
     conv: &str,
@@ -2922,5 +2920,10 @@ pub async fn stored_bytes(store: &Store, grp: &str) -> Result<u64> {
     u64_of(total, "stored bytes")
 }
 
-#[cfg(test)]
-mod tests;
+/// Milliseconds since the Unix epoch: the relay's clock for rows (accounts/log.rs has the same).
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}

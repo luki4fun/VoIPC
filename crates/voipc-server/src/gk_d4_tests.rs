@@ -38,11 +38,11 @@ use voipc_protocol::messages::ServerMessage;
 use voipc_protocol::types::UserId;
 use zeroize::Zeroizing;
 
-use crate::accounts::gk as db;
 use crate::gk::group::{cause, Fetch, Fetched, GroupState, OpenCaps, Out};
 use crate::gk::holders::Volunteer;
 use crate::gk::push;
 use crate::gk::store::{DbStore, Store};
+use crate::gk::tables as db;
 use crate::gk_e2e_tests::{drop_db, scratch_db};
 
 fn now_ms() -> u64 {
@@ -2008,8 +2008,8 @@ mod real {
     use voipc_protocol::messages::ClientMessage;
     use voipc_protocol::types::UserId;
 
-    use crate::accounts::gk as db;
     use crate::gk::group::cause;
+    use crate::gk::tables as db;
     use crate::gk_e2e_j8h::{handle, relay, Account, World, CHAN, CONV};
     use crate::gk_e2e_tests::{account_session, show, tracing_on};
     use crate::state::ServerState;
@@ -2100,7 +2100,7 @@ mod real {
         events: Vec<GkEvent>,
         /// The self-rows its app hands its host to keep with the account. The host sends
         /// them as `SelfRowPut` on the account's session; here they go into the relay's
-        /// table by the function that message ends in (`accounts::gk::put_self_rows`).
+        /// table by the function that message ends in (`crate::gk::tables::put_self_rows`).
         /// Without them an app that starts again cannot open a seat keyed by a row.
         store: Db,
         rows: Vec<voipc_protocol::gk::SelfRowIn>,

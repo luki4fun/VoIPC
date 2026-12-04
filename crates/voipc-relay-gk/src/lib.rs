@@ -11,6 +11,23 @@
 //! `row_makers` (K2), `stats`, `warnings` (R2's Load). Sweeps run on a task of their own
 //! from `attach`.
 
+/// Dispatch over the two backends the relay is built with, as the relay's `accounts.rs` has it:
+/// the statement text is the same (`$N` binds by number on both), the pool types are not.
+macro_rules! db {
+    ($store:expr, $pool:ident => $body:block) => {
+        match $store {
+            Store::Pg(b) => {
+                let $pool = &b.0;
+                $body
+            }
+            Store::Lite(b) => {
+                let $pool = &b.0;
+                $body
+            }
+        }
+    };
+}
+
 pub mod due;
 pub mod group;
 pub mod holders;
@@ -19,7 +36,10 @@ pub mod push;
 pub mod session;
 pub mod snapshot;
 pub mod store;
+pub mod tables;
 pub mod voice;
+
+pub use session::{SessionKeys, Sessions};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,7 +80,9 @@ pub struct Clock {
 }
 
 impl Clock {
-    pub(crate) fn new() -> Clock {
+    // It reads the wall clock: no `Default` would say that
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Clock {
         Clock {
             unix0: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -354,7 +376,7 @@ fn send_live(
     let mut msg = msg;
     for _ in 0..SEND_TRIES {
         let h = start(shared, id, kind, channel);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         shared.stop_between(&h);
         match queue(shared, &h, (msg, 0)) {
             Ok(()) => return true,
@@ -496,32 +518,32 @@ pub struct Shared {
     /// (their store keeps it too, written a moment later, for a start after a restart).
     gone: DashSet<String>,
     /// Tests: how long an actor idles before it stops (`ACTOR_IDLE_MS` else).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     idle_ms: std::sync::atomic::AtomicU64,
     /// Tests: a gate the next idle stop waits at: told when it is reached, then let go.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     idle_gate: Mutex<Option<IdleGate>>,
     /// Tests: the next hook's post lets the gated actor stop between its lookup and its
     /// send, with this `go`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     stop_between: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Tests: the work under way (`Busy`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     work: Arc<AtomicUsize>,
     /// Tests: the next commit's store write takes this long in real time first.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     stall: Mutex<Option<(u64, Stalled)>>,
     /// Tests: the next new start's eager pages stop before the first is read.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     eager_cut: std::sync::atomic::AtomicBool,
     /// Tests: no group asks a refresh while set (`hold_refresh_for_test`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     refresh_held: std::sync::atomic::AtomicBool,
 }
 
 /// Tests: what a stalled store write saw (`stall_next_commit_for_test`): the relay's clock
 /// at its start and at its end, and the real time it took.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub type Stalled = Arc<Mutex<Option<(u64, u64, Duration)>>>;
 
 /// One piece of the relay's work under way: an actor's turn (with the message it takes) or
@@ -529,32 +551,32 @@ pub type Stalled = Arc<Mutex<Option<(u64, u64, Duration)>>>;
 /// one that pauses tokio's clock moves it only at real time while any is under way
 /// (gk_e2e_j8h.rs `World::settle`), as a relay's clock moves while its database works.
 /// Nothing outside tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 struct Busy(Arc<AtomicUsize>);
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 struct Busy;
 
 impl Busy {
     /// Work starting now.
     fn start(shared: &Shared) -> Busy {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         shared.work.fetch_add(1, Ordering::Relaxed);
         Busy::taken(shared)
     }
 
     /// The work a queued message was counted as (`queue`), from its turn on.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn taken(shared: &Shared) -> Busy {
         Busy(shared.work.clone())
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     fn taken(_: &Shared) -> Busy {
         Busy
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for Busy {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
@@ -563,17 +585,17 @@ impl Drop for Busy {
 
 /// Queues `m` in `h`'s inbox: work under way until the turn that takes it ends (`Busy`).
 /// The inbox's own send, the message given back by a closed one (`stop_idle`).
-#[cfg_attr(not(test), allow(unused_variables))]
+#[cfg_attr(not(any(test, feature = "test-support")), allow(unused_variables))]
 #[allow(clippy::result_large_err)]
 fn queue(
     shared: &Shared,
     h: &Handle,
     m: (Msg, usize),
 ) -> Result<(), mpsc::error::SendError<(Msg, usize)>> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     shared.work.fetch_add(1, Ordering::Relaxed);
     let sent = h.tx.send(m);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if sent.is_err() {
         shared.work.fetch_sub(1, Ordering::Relaxed);
     }
@@ -581,7 +603,7 @@ fn queue(
 }
 
 /// Tests: an ended actor's inbox, what was queued in it dropped with its work (`Busy`).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn drop_inbox(shared: &Shared, rx: &mut Inbox) {
     rx.close();
     while rx.try_recv().is_ok() {
@@ -590,7 +612,7 @@ fn drop_inbox(shared: &Shared, rx: &mut Inbox) {
 }
 
 /// Tests: `(reached, go)` of an idle stop's gate.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 type IdleGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 /// A rotation's progress: counter `n`, the new seat, the groups still to seat it.
@@ -631,12 +653,12 @@ impl Shared {
 
 impl Shared {
     /// How long an actor idles before it stops.
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     fn idle_ms(&self) -> u64 {
         ACTOR_IDLE_MS
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn idle_ms(&self) -> u64 {
         self.idle_ms.load(Ordering::Relaxed)
     }
@@ -706,19 +728,19 @@ impl Groups {
                 db_bytes: DashMap::new(),
                 gated: DashSet::new(),
                 gone: DashSet::new(),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 idle_ms: std::sync::atomic::AtomicU64::new(ACTOR_IDLE_MS),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 idle_gate: Mutex::default(),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 stop_between: Mutex::default(),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 work: Arc::default(),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 stall: Mutex::default(),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 eager_cut: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 refresh_held: std::sync::atomic::AtomicBool::new(false),
             }),
             by_channel: DashMap::new(),
@@ -824,7 +846,7 @@ impl Groups {
         }
     }
 
-    pub(crate) fn get(&self, id: &str) -> Option<Arc<Handle>> {
+    pub fn get(&self, id: &str) -> Option<Arc<Handle>> {
         self.shared.map.get(id).map(|h| h.clone())
     }
 
@@ -1034,7 +1056,7 @@ impl Groups {
             let (db, grp) = (db.clone(), id.to_string());
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
-                    if let Err(e) = crate::accounts::gk::set_moved_back(&db.db, &grp).await {
+                    if let Err(e) = crate::tables::set_moved_back(&db.db, &grp).await {
                         warn!(group = %grp, "keeping that the channel went failed: {e}");
                     }
                 });
@@ -1084,7 +1106,7 @@ impl Groups {
     /// Every seat of `account` in a stored conversation's group exits (its membership went:
     /// `ask_exit`, then `exit_from_log`). The relay's own paths ask before the membership row
     /// goes and post after (`log::leave`, `leave_log`, `log_keep_only`); tests take both at once.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn on_log_leave(&self, conv: &str, account: [u8; 16], cause: u8) {
         let at = self.ask_exit(conv, &[account], cause).await;
         self.exit_from_log(conv, vec![account], cause, at);
@@ -1102,7 +1124,7 @@ impl Groups {
             .get()
             .filter(|_| self.on && !accounts.is_empty())?;
         let (grp, at) = (stored_id(conv), self.now());
-        match crate::accounts::gk::put_exit_asks(&db.db, &grp, accounts, cause, at).await {
+        match crate::tables::put_exit_asks(&db.db, &grp, accounts, cause, at).await {
             Ok(()) => Some(at),
             Err(e) => {
                 warn!(group = %grp, "keeping exits asked failed: {e}");
@@ -1162,11 +1184,11 @@ impl Groups {
         }
         let mut ids: HashSet<String> = self.shared.map.iter().map(|h| h.key().clone()).collect();
         if let Some(db) = self.shared.db.get() {
-            if let Ok(seats) = crate::accounts::gk::seats_of_account(&db.db, &account).await {
+            if let Ok(seats) = crate::tables::seats_of_account(&db.db, &account).await {
                 ids.extend(seats.into_iter().map(|(grp, _, _)| grp));
             }
             let m = voipc_crypto::group_key::MemberId::Account(account).seat_id();
-            if let Ok(rows) = crate::accounts::gk::holders_of(&db.db, &m, None).await {
+            if let Ok(rows) = crate::tables::holders_of(&db.db, &m, None).await {
                 ids.extend(rows.into_iter().map(|(grp, _)| grp));
             }
         }
@@ -1187,7 +1209,7 @@ impl Groups {
         let Some(db) = self.shared.db.get().filter(|_| self.on) else {
             return;
         };
-        let Ok(seats) = crate::accounts::gk::seats_of_account(&db.db, &account).await else {
+        let Ok(seats) = crate::tables::seats_of_account(&db.db, &account).await else {
             return;
         };
         let new = pair
@@ -1263,7 +1285,7 @@ impl Groups {
         let since = self.now();
         let mut kh: HashSet<String> = self.shared.map.iter().map(|h| h.key().clone()).collect();
         let m = voipc_crypto::group_key::MemberId::Account(account).seat_id();
-        if let Ok(rows) = crate::accounts::gk::holders_of(&db.db, &m, None).await {
+        if let Ok(rows) = crate::tables::holders_of(&db.db, &m, None).await {
             kh.extend(rows.into_iter().map(|(grp, _)| grp));
         }
         for id in kh {
@@ -1292,7 +1314,7 @@ impl Groups {
                     continue;
                 }
                 let stored = self.get(&id).is_some()
-                    || crate::accounts::gk::group(&db.db, &id)
+                    || crate::tables::group(&db.db, &id)
                         .await
                         .is_ok_and(|g| g.is_some());
                 if !stored {
@@ -1326,10 +1348,10 @@ impl Groups {
             let m = voipc_crypto::group_key::MemberId::Account(account).seat_id();
             // Marked in the store first (dive 4 F6): a stop before a group's actor takes the
             // message still proposes the removal at its next start
-            if let Err(e) = crate::accounts::gk::force_device_holders(&db.db, &m, device).await {
+            if let Err(e) = crate::tables::force_device_holders(&db.db, &m, device).await {
                 warn!("marking a removed device's keyholder entries failed: {e}");
             }
-            if let Ok(rows) = crate::accounts::gk::holders_of(&db.db, &m, Some(device)).await {
+            if let Ok(rows) = crate::tables::holders_of(&db.db, &m, Some(device)).await {
                 ids.extend(rows.into_iter().map(|(grp, _)| grp));
             }
         }
@@ -1366,9 +1388,7 @@ impl Groups {
     /// An account's published seat keys (origin 0x01), as a pair.
     pub async fn account_pair(&self, account: [u8; 16]) -> Option<Pair> {
         let db = self.shared.db.get()?;
-        let k = crate::accounts::gk::seat_keys(&db.db, &account)
-            .await
-            .ok()??;
+        let k = crate::tables::seat_keys(&db.db, &account).await.ok()??;
         let wire = voipc_protocol::gk::EndorsedPair {
             origin: voipc_protocol::gk::origin::VAULT_SEAT,
             u: 0,
@@ -1389,7 +1409,7 @@ impl Groups {
         let Some(db) = self.shared.db.get() else {
             return vec![];
         };
-        let rows = crate::accounts::gk::rows_of_seat(&db.db, group, gen, &seat_record(seat))
+        let rows = crate::tables::rows_of_seat(&db.db, group, gen, &seat_record(seat))
             .await
             .unwrap_or_default();
         rows.into_iter()
@@ -1721,7 +1741,7 @@ async fn answer(
 /// The group as the store holds it. A read that failed is no reason for a new generation
 /// (§5.7 names those): the load is tried again from the state the group started with, with
 /// a growing wait, while what comes in waits in the inbox (dive 4 F4). `None`: stopped.
-pub(crate) async fn load_retrying(
+pub async fn load_retrying(
     store: &Store,
     g: GroupState,
     clock: Clock,
@@ -1761,7 +1781,7 @@ async fn actor(
 ) {
     let clock = shared.clock;
     let Some(loaded) = load_retrying(&h.store, g, clock, &h.stop).await else {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         drop_inbox(&shared, &mut rx);
         return;
     };
@@ -1793,7 +1813,7 @@ async fn actor(
     let mut was = g.head.as_ref().map(|x| x.sh.d());
     let mut ticked = 0;
     loop {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             g.refresh_held = shared.refresh_held.load(Ordering::Relaxed);
         }
@@ -1802,7 +1822,7 @@ async fn actor(
         let next = [wake, idle_at].into_iter().flatten().min();
         let msg = tokio::select! {
             _ = h.stop.notified() => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 drop_inbox(&shared, &mut rx);
                 return;
             }
@@ -1913,10 +1933,10 @@ async fn actor(
             let since = *idle_since.get_or_insert(now);
             // What is queued is read first: the stop takes only what came in meanwhile
             if now >= since + shared.idle_ms() && rx.is_empty() {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 shared.at_idle_gate().await;
                 let Some((next, next_rx)) = stop_idle(&shared, &h, &mut rx) else {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     drop_inbox(&shared, &mut rx);
                     return;
                 };
@@ -2092,7 +2112,7 @@ async fn ask_eager(db: &DbStore, grp: &str, seats: &[SeatRef], now: u64) -> bool
     if asks.is_empty() {
         return true;
     }
-    if let Err(e) = crate::accounts::gk::put_eager(&db.db, grp, &asks, now).await {
+    if let Err(e) = crate::tables::put_eager(&db.db, grp, &asks, now).await {
         warn!(group = grp, "keeping eager seats asked failed: {e}");
         return false;
     }
@@ -2126,12 +2146,12 @@ fn eager_all(
         .now()
         .saturating_sub((SEAT_EXPIRY_SECS + SEAT_KEYS_ROTATE_SECS) * 1000);
     let busy = Busy::start(shared);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let cut = shared.eager_cut.swap(false, Ordering::Relaxed);
     let (db, shared, conv) = (db.clone(), Arc::downgrade(shared), h.id.clone());
     tokio::spawn(async move {
         let _busy = busy;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if cut {
             return;
         }
@@ -2163,7 +2183,7 @@ fn eager_all(
             let more = full && queued < kept_seats;
             if kept {
                 let upto = if more { after.as_ref() } else { None };
-                if let Err(e) = crate::accounts::gk::eager_upto(&db.db, &conv, &gen, upto).await {
+                if let Err(e) = crate::tables::eager_upto(&db.db, &conv, &gen, upto).await {
                     warn!(group = %conv, "keeping where the eager seats are failed: {e}");
                     kept = false;
                 }
@@ -2181,7 +2201,7 @@ fn eager_all(
 /// of the seat's last session is an exit (§5.4): the live relay does not seat it, so neither
 /// may the next start. A disconnect, or a seat another session holds, keeps the join, and the
 /// ask with it.
-pub(crate) fn leave(
+pub fn leave(
     g: &mut GroupState,
     sid: UserId,
     cause: u8,
@@ -2283,7 +2303,7 @@ async fn handle_msg(
             let Some(t) = g.commit_part(sid, due, part, last, piece, bytes, now, out) else {
                 return;
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             shared.stall_commit().await;
             match h.store.commit(g, &t, now).await {
                 Ok(()) => {
@@ -2481,15 +2501,13 @@ async fn sweep(shared: &Arc<Shared>, now: u64, daily: bool) {
                 by_gen.entry(gen).or_default().push(rec);
             }
             for (gen, recs) in by_gen {
-                if let Err(e) =
-                    crate::accounts::gk::touch_seats(&db.db, &id, &gen, &recs, now).await
-                {
+                if let Err(e) = crate::tables::touch_seats(&db.db, &id, &gen, &recs, now).await {
                     warn!(group = %id, "writing seats' last use failed: {e}");
                 }
             }
         }
     }
-    let grps = match crate::accounts::gk::groups(&db.db).await {
+    let grps = match crate::tables::groups(&db.db).await {
         Ok(g) => g,
         Err(e) => {
             warn!("listing the stored groups failed: {e}");
@@ -2500,7 +2518,7 @@ async fn sweep(shared: &Arc<Shared>, now: u64, daily: bool) {
         if let Err(e) = store::sweep_material(&db.db, &grp, now).await {
             warn!(group = %grp, "sweeping epoch material failed: {e}");
         }
-        if let Ok(n) = crate::accounts::gk::stored_bytes(&db.db, &grp).await {
+        if let Ok(n) = crate::tables::stored_bytes(&db.db, &grp).await {
             shared.db_bytes.insert(grp.clone(), n);
         }
         if daily {
@@ -2516,7 +2534,7 @@ async fn sweep(shared: &Arc<Shared>, now: u64, daily: bool) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Shared {
     /// A store write that takes real time first (`stall_next_commit_for_test`): off the
     /// runtime's thread, as a database's round trips are.
@@ -2561,7 +2579,7 @@ impl Shared {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Groups {
     /// Actors stop after `ms` idle.
     pub fn idle_ms_for_test(&self, ms: u64) {
@@ -2615,7 +2633,7 @@ impl Groups {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Handle {
     pub fn inbox_full_for_test(&self) {
         self.inbox.store(INBOX_MAX_BYTES, Ordering::Relaxed);
@@ -2637,7 +2655,7 @@ impl Handle {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Groups {
     pub fn deliver_for_test(&self, id: &str, out: Vec<Out>) {
         let h = self.get(id).expect("live");

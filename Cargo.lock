@@ -8049,6 +8049,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "voipc-relay-gk"
+version = "1.15.0-rc.1"
+dependencies = [
+ "anyhow",
+ "dashmap",
+ "l4f-accounts",
+ "postcard",
+ "rand 0.10.4",
+ "serde",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "voipc-crypto",
+ "voipc-protocol",
+ "voipc-relay-control",
+]
+
+[[package]]
 name = "voipc-relay-rate"
 version = "1.15.0-rc.1"
 
@@ -8092,6 +8110,7 @@ dependencies = [
  "voipc-protocol",
  "voipc-relay-control",
  "voipc-relay-files",
+ "voipc-relay-gk",
  "voipc-relay-rate",
  "webpki-roots",
  "wtransport",

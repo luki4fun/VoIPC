@@ -3,7 +3,7 @@
 use anyhow::Result;
 use l4f_accounts::store::Store;
 
-use super::Relay;
+use super::super::Relay;
 use crate::bans::Key;
 use crate::restrict::Held;
 

@@ -448,7 +448,7 @@ pub(super) async fn run_command(config: &ServerConfig, command: Command) -> Resu
             );
         }
         Command::Db(DbCommand::NewIncarnation) => {
-            accounts::gk::new_incarnation(store).await?;
+            crate::gk::tables::new_incarnation(store).await?;
             println!("every group with a key starts anew at its next start");
         }
     }
