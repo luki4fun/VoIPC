@@ -45,7 +45,7 @@ export class Roster {
     // Our own copy: the emitted array ends up in the UI's store
     this.channels = [...b.channels];
     this.s.emit("channel-list", b.channels);
-    this.s.gkTrackAll();
+    this.s.gk.trackAll();
   }
 
   // A list too long for one frame. The front end hears it at its end, whole, so a reader
@@ -55,7 +55,7 @@ export class Roster {
     if (whole) {
       this.channels = [...whole];
       this.s.emit("channel-list", whole);
-      this.s.gkTrackAll();
+      this.s.gk.trackAll();
     }
   }
 
@@ -73,7 +73,7 @@ export class Roster {
     // Somebody joined the room we stand in: a key dance to do. A text channel's key
     // goes to who a check named, never because a relay said someone joined.
     if (b.user.user_id !== this.s.userId && asksBundles(b.user.channel_id, this.s.channelId)) {
-      if (roomAsksBundles(true, this.s.gkRoom(b.user.channel_id))) this.s.e2e.requestPrekeyBundlesForUsers([b.user]);
+      if (roomAsksBundles(true, this.s.gk.room(b.user.channel_id))) this.s.e2e.requestPrekeyBundlesForUsers([b.user]);
       this.s.signal.addMember(b.user.channel_id, b.user.user_id);
       if (this.s.e2e.establishedSessions.has(b.user.user_id)) {
         this.s.e2e.distributeSenderKeyToUser(b.user.channel_id, b.user.user_id);
@@ -103,8 +103,8 @@ export class Roster {
         // (1.0, D10), and a rejoin keeps it again
         const log = this.channels.find((c) => c.channel_id === b.channel_id)?.log;
         if (log) this.s.account?.leave(this.s, log, false);
-        this.s.gkFollowed.delete(b.channel_id);
-        this.s.gkTrackAll();
+        this.s.gk.followed.delete(b.channel_id);
+        this.s.gk.trackAll();
       }
       this.s.emit("user-left", { user_id: uid, channel_id: b.channel_id });
       return;
@@ -139,8 +139,8 @@ export class Roster {
   handleChannelDeleted(b: Body): void {
     this.channels = this.channels.filter((c) => c.channel_id !== b.channel_id);
     this.s.signal.forgetChannel(this.s.userId, b.channel_id);
-    this.s.gkFollowed.delete(b.channel_id);
-    this.s.gkTrackAll();
+    this.s.gk.followed.delete(b.channel_id);
+    this.s.gk.trackAll();
     this.s.emit("channel-deleted", { channel_id: b.channel_id });
   }
 
@@ -164,7 +164,7 @@ export class Roster {
     // the voice session: a background server would switch off the spatial
     // audio of the call we are actually in.
     if (this.s.carriesVoice()) audio.spatial.setProximityMode(this.proximityOf(this.s.channelId));
-    this.s.gkTrackAll();
+    this.s.gk.trackAll();
     this.s.emit("channel-updated", b.channel);
   }
 
@@ -254,7 +254,7 @@ export class Roster {
       const sources = anonymous ? new Uint32Array() : this.s.messaging.historySources(users);
       // The old path asks each sharer once its sender key arrives; under the group key none
       // does, so the ask goes now, the DM way (`askHistory`)
-      if (entryAsksHistory(this.s.gkRoom(channelId), channelId)) this.s.messaging.askHistory(channelId, [...sources]);
+      if (entryAsksHistory(this.s.gk.room(channelId), channelId)) this.s.messaging.askHistory(channelId, [...sources]);
       else this.s.signal.wantHistoryFrom(channelId, sources);
       if (this.s.watch.watchingUserId !== 0) {
         this.s.watch.watchingUserId = 0;
@@ -279,11 +279,11 @@ export class Roster {
       gkPageState();
     }
     // The room's group key from the confirmed change on, whoever started it (plan part 5)
-    this.s.gkTrackAll();
+    this.s.gk.trackAll();
 
     // Only a room has a key dance to do; General's list costs nothing, and anyone in it
     // gets a session when there is something to say to them.
-    if (roomAsksBundles(asksBundles(channelId, channelId), this.s.gkRoom(channelId))) this.s.e2e.requestPrekeyBundlesForUsers(users);
+    if (roomAsksBundles(asksBundles(channelId, channelId), this.s.gk.room(channelId))) this.s.e2e.requestPrekeyBundlesForUsers(users);
 
     // Media keys never touch the server: the first member generates one,
     // everyone else receives it from a member over a pairwise Signal session

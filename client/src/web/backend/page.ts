@@ -9,7 +9,7 @@ const GK_UPLOAD_LOOK_MS = 5;
 // The page going (a reload, a closed tab) or hidden: each account's counters that moved go to
 // this browser's store now, not at a timer the page may not live to see (dive 1 F1)
 function gkMirrorsNow(): void {
-  for (const s of sessions.values()) s.gkMirrorSave();
+  for (const s of sessions.values()) s.gk.mirrorSave();
 }
 globalThis.addEventListener?.("pagehide", gkMirrorsNow);
 globalThis.document?.addEventListener("visibilitychange", () => {
@@ -41,6 +41,6 @@ export function pageVisible(): boolean {
 /** The page shown or hidden, a call begun or ended: every connection's offer to hold text
  *  keys follows (plan 3g, choice 31). */
 export function gkPageState(): void {
-  for (const s of sessions.values()) s.gkPageState();
+  for (const s of sessions.values()) s.gk.pageState();
 }
 globalThis.document?.addEventListener("visibilitychange", gkPageState);

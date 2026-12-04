@@ -1,15 +1,15 @@
 // One connection to a relay in the browser: its transport and control stream, signing in, and
-// the parts it holds (e2e.ts, messaging.ts, share-watch.ts; dispatch.ts routes to them). Which
-// connections are open is sessions.ts; opening and closing them, connecting.ts. It ports the
-// connection of client/src-tauri/src/network.rs; media packets go to audio.ts and video.ts, which
-// see it only through the SessionContext interface.
+// the parts it holds (roster.ts, gk.ts, e2e.ts, messaging.ts, share-watch.ts; dispatch.ts routes
+// to them). Which connections are open is sessions.ts; opening and closing them, connecting.ts.
+// It ports the connection of client/src-tauri/src/network.rs; media packets go to audio.ts and
+// video.ts, which see it only through the SessionContext interface.
 
 import { emit as emitEvent } from "./events";
 import { getConfig } from "./config";
-import { wasm, type GkOut, type LiveOut, type MediaKeys, type SignalClient } from "./wasm";
+import { wasm, type LiveOut, type MediaKeys, type SignalClient } from "./wasm";
 import { AccountDriver, frameGoesOn, type AccountHost } from "./account";
 import type { Transport } from "./transport";
-import { gkVoiceRoom, type SessionContext } from "./types";
+import type { SessionContext } from "./types";
 import { audio } from "./audio";
 import { video } from "./video";
 import { share } from "./share";
@@ -18,18 +18,18 @@ import { Emotes, emoteLimitsOf } from "./emotes";
 import { motionOf } from "./media";
 import { passthrough } from "./passthrough";
 import { traceVoice } from "./share-trace";
-import { GkPump, gkPathAfter, gkPosts, gkRuns, LivePump, yieldTask, type GkPath } from "./live";
-import { mirrorOf, saveMirror } from "./gk-mirror";
+import { gkPathAfter, gkPosts, gkRuns, LivePump } from "./live";
 import { E2e } from "./e2e";
 import { Messaging } from "./messaging";
 import { ShareWatch } from "./share-watch";
 import { handlers } from "./dispatch";
 import { sessions } from "./sessions";
 import { voiceOwner, detachVoice } from "./call";
-import { keptSessions, keptPins, keptGk } from "./kept";
-import { uploadClock, metered, pageVisible, gkPageState } from "./page";
+import { keptSessions, keptPins } from "./kept";
+import { metered, gkPageState } from "./page";
 import { heard, said, told, barriers } from "./taps";
 import { Roster } from "./roster";
+import { Gk } from "./gk";
 
 /** Bound for the authentication response (network.rs CONNECT_TIMEOUT). */
 export const AUTH_TIMEOUT_MS = 10_000;
@@ -37,14 +37,6 @@ export const AUTH_TIMEOUT_MS = 10_000;
 const KEEPALIVE_MS = 10_000;
 /** The live path's clock (`ChannelKeying::live_tick`). */
 const LIVE_TICK_MS = 1_000;
-/** A keyholder's build runs in steps this long, shorter in a call: the page thread
- *  paints and feeds the mic (plan 3b). Hidden too, where it holds text keys only as the
- *  fallback (choice 31). */
-const GK_STEP_MS = 8;
-const GK_STEP_CALL_MS = 2;
-/** An account's group-key counters go to this browser's store this long after they moved
- *  (gk-mirror.ts): one write for a burst of frames. Sooner when the page goes or hides. */
-const GK_MIRROR_MS = 1_000;
 /** voipc_protocol::voice::VOICE_HEADER_SIZE */
 const VOICE_HEADER_SIZE = 9;
 
@@ -63,6 +55,9 @@ const nowU32 = () => Date.now() >>> 0;
 const VOICE_ASK_TTL_MS = 10_000;
 
 export class Session implements SessionContext, AccountHost {
+  /** The group key on this connection (plan 3i). */
+  readonly gk = new Gk(this);
+
   /** Who is where: the channel list, who joined, left or changed, and our own seat. */
   readonly roster = new Roster(this);
 
@@ -99,7 +94,7 @@ export class Session implements SessionContext, AccountHost {
   private screenAudioSequence = 0;
   auth: { resolve(): void; reject(e: Error): void; wait(ms: number): void } | null = null;
   /** Authenticated came and was taken: until then only the sign-in's frames count (`frameGoesOn`). */
-  private signedIn = false;
+  signedIn = false;
   /** The account this connection signs in to; null for a guest. */
   account: AccountDriver | null = null;
   /** This connection's file transfers, from Authenticated on (files.ts). */
@@ -118,26 +113,8 @@ export class Session implements SessionContext, AccountHost {
     checked: () => this.e2e.checkSeen(),
     over: () => this.ended,
   });
-  /** Whether this relay uses the group key, as far as it said (live.ts `gkPathAfter`). */
-  gkPath: GkPath = "none";
-  /** Text channels we follow (`TextJoined`), and the channels the group key tracks. */
-  readonly gkFollowed = new Set<number>();
-  private readonly gkTracked = new Set<number>();
   /** We are an admin here: names in a room that hides its members are shown to us. */
-  private isAdmin = false;
-  private gkBuilding = false;
-  /** A signed-in connection's row in this browser's store of group-key counters
-   *  (gk-mirror.ts), and the timer of its next write. */
-  private gkMirrorKey: string | null = null;
-  private gkMirrorTimer: ReturnType<typeof setTimeout> | undefined;
-  /** A keyholder's uploads (live.ts). */
-  private readonly gkPump = new GkPump({
-    nextFrame: (inCall) => this.signal.gkNextFrame(inCall),
-    send: (frame) => this.sendRaw(frame),
-    writable: () => uploadClock.until(() => this.controlWritten()),
-    inCall: () => this.inCall(),
-    over: () => this.ended,
-  });
+  isAdmin = false;
   /** The new-member wait holds our direct messages, so a sealed ask would be refused:
    *  history is asked by the plain frames meanwhile. */
   directHeld = false;
@@ -151,7 +128,7 @@ export class Session implements SessionContext, AccountHost {
   private controlTokens = this.controlRate;
   private controlLast = Date.now();
   private controlTimer: ReturnType<typeof setTimeout> | undefined;
-  private ended = false;
+  ended = false;
   /**
    * When we asked this server for a voice seat lately (Date.now()): a join, a
    * voice channel's creation, an accepted invite. Only such an ask lets this
@@ -274,7 +251,7 @@ export class Session implements SessionContext, AccountHost {
   /** Whether the control queue is out and written, past what voice still goes behind (the
    *  transport's `controlBacklog`), or never will be. Looked at on the upload clock, which
    *  lets the pacer out too: its own timer is clamped in a hidden tab. */
-  private controlWritten(): boolean {
+  controlWritten(): boolean {
     if (this.ended || !this.transport) return true;
     this.drainControl();
     return this.controlQueue.length === 0 && this.transport.controlBacklog() === 0;
@@ -432,12 +409,7 @@ export class Session implements SessionContext, AccountHost {
     this.controlTimer = undefined;
     this.controlQueue.length = 0;
     if (this.transport) await this.transport.close();
-    // Held posts are given up, and the floors stay for the next connection to this relay
-    if (gkRuns(this.gkPath)) this.gkRun(() => this.signal.gkEnd());
-    const floors = this.signedIn ? this.signal.gkKeep() : undefined;
-    if (floors) keptGk.put(this.server, this.account?.accountHex() ?? "", floors);
-    this.gkMirrorSave();
-    this.gkMirrorKey = null;
+    this.gk.end();
     this.mediaKeys.free();
     // Posts that waited showed as sent. By name: the page has forgotten this connection's ids
     for (const { channel_id, expired } of this.signal.liveEnd()) {
@@ -477,8 +449,8 @@ export class Session implements SessionContext, AccountHost {
   onControl(payload: Uint8Array): void {
     this.account?.onPayload(this, payload);
     // The group key's frames go to it undecoded: a part of 56 KiB is never a JS array
-    if (this.signedIn && gkRuns(this.gkPath) && wasm().isGkFrame(payload)) {
-      this.gkRun(() => this.signal.gkFrame(payload));
+    if (this.signedIn && gkRuns(this.gk.path) && wasm().isGkFrame(payload)) {
+      this.gk.run(() => this.signal.gkFrame(payload));
       return;
     }
     let msg: unknown;
@@ -577,7 +549,7 @@ export class Session implements SessionContext, AccountHost {
       if (entries.length !== 1) return;
       [tag, b] = entries[0];
     }
-    this.gkPath = gkPathAfter(this.gkPath, tag, b.on);
+    this.gk.path = gkPathAfter(this.gk.path, tag, b.on);
 
     // Taken as they are: the event and what of the message it carries (passthrough.ts)
     // Own keys only, as the switch was: `constructor` names no message
@@ -644,24 +616,6 @@ export class Session implements SessionContext, AccountHost {
     this.auth?.resolve();
   }
 
-  handleGroupKeys(b: Body): void {
-    // The relay's run, for the front end's reconnect: a room is the same room only on the
-    // same run (dive 6 F6, lib/rejoin-rules.ts `rejoinsVoice`). Said whatever the key does
-    this.emit("relay-run", { run: Array.from(b.run as number[], (x) => x.toString(16).padStart(2, "0")).join("") });
-    // Right after Authenticated: whether this relay uses the group key (plan 3i)
-    if (!gkRuns(this.gkPath)) return;
-    const kept = keptGk.take(this.server, this.account?.accountHex() ?? "");
-    const help = getConfig().help_hold_keys ?? true;
-    // What this browser kept of the account's counters past its pages, read before the
-    // sign-in (account.ts): a relay that withholds the vault's pages does not take them
-    this.gkMirrorKey = this.account?.mirrorKey() ?? null;
-    const mirror = this.gkMirrorKey ? mirrorOf(this.gkMirrorKey) : undefined;
-    this.gkRun(() =>
-      this.signal.gkStart(b.on, Uint8Array.from(b.run), Number(b.clock), help, pageVisible(), this.inCall(), kept, mirror),
-    );
-    this.gkTrackAll();
-  }
-
   handleAuthStep(b: Body): void {
     // The account sign-in reads these from the raw payload (onControl);
     // a guest only ever gets this one. connect.ts looks for the words.
@@ -672,7 +626,7 @@ export class Session implements SessionContext, AccountHost {
 
   handleAccount(b: Body): void {
     this.account?.onReply(this, b);
-    this.gkNews();
+    this.gk.news();
     // The pages of pins came in: the key jobs that waited for them, then the rest
     if (this.account?.takePinsIn()) {
       this.runLive(this.signal.livePinsIn(this.channelId));
@@ -749,14 +703,14 @@ export class Session implements SessionContext, AccountHost {
   // `PreKeysLow` waits for its end: a refill per 50 hellos is a fifth on top of its upload.
   handleTextJoined(b: Body, payload: Uint8Array): void {
     // The text channels we follow: the group key tracks them
-    for (const [channelId] of b.joined as [number, ...unknown[]][]) this.gkFollowed.add(channelId);
+    for (const [channelId] of b.joined as [number, ...unknown[]][]) this.gk.followed.add(channelId);
     for (const channelId of b.refused as number[]) {
-      this.gkFollowed.delete(channelId);
+      this.gk.followed.delete(channelId);
       // Posts that waited for it to be tracked are dropped, told why
-      if (gkPosts(this.gkPath)) this.gkRun(() => this.signal.gkJoinRefused(channelId));
+      if (gkPosts(this.gk.path)) this.gk.run(() => this.signal.gkJoinRefused(channelId));
     }
     this.liveFrame(payload);
-    this.gkTrackAll();
+    this.gk.trackAll();
   }
 
   handleMemberGone(b: Body, payload: Uint8Array): void {
@@ -770,7 +724,7 @@ export class Session implements SessionContext, AccountHost {
     this.emit("admin-status", { user_id: b.user_id, is_admin: b.is_admin, own: b.user_id === this.userId });
     if (b.user_id === this.userId && b.is_admin !== this.isAdmin) {
       this.isAdmin = b.is_admin;
-      this.gkTrackAll();
+      this.gk.trackAll();
     }
   }
 
@@ -812,131 +766,7 @@ export class Session implements SessionContext, AccountHost {
     } catch (e) {
       console.warn("the live path's tick failed:", e);
     }
-    if (gkRuns(this.gkPath)) this.gkRun(() => this.signal.gkTick());
-  }
-
-  // ── The group epoch key (plan 3i): `voipc_crypto::group_state` through gk.rs ──
-
-  /** What a call of the group key asked for (network.rs `run_gk_frame`): its frames and
-   *  events, the voice keys into this connection's ring, a keyholder's build and uploads. */
-  gkRun(call: () => GkOut | undefined): void {
-    let out: GkOut | undefined;
-    try {
-      out = call();
-    } catch (e) {
-      console.warn("the group key:", e);
-      return;
-    }
-    if (!out) return;
-    // Who posted, against the pins first (`runLive`)
-    for (const s of out.seen) this.account?.notePerson(this, s.user_id, s.account, s.name);
-    for (const frame of out.send) this.sendRaw(frame);
-    for (const { name, payload } of out.emit) this.emit(name, payload);
-    // A kept read's stored messages and the read cursors go through the account's own run,
-    // which marks a replay and writes the cursors: any call of it carries them (account.rs
-    // `out`), and an empty roster is the one that says nothing else
-    if (out.held) this.account?.noteRoster(this, []);
-    // The room's keys, from its epoch key: `media-key-installed` as for a key a member handed
-    // over, so the UI's "waiting for the key" line goes
-    if (out.voice && this.signal.gkVoiceInto(this.mediaKeys, this.channelId)) {
-      this.emit("media-key-installed", { channel_id: this.channelId, key_id: this.mediaKeys.keyId ?? 0 });
-    }
-    if (out.build) void this.gkBuild();
-    if (out.kept) this.gkMirrorSoon();
-    this.gkPump.wake();
-  }
-
-  /** The account's counters moved: to this browser's store in a moment (`GK_MIRROR_MS`). */
-  private gkMirrorSoon(): void {
-    if (this.gkMirrorTimer !== undefined || !this.gkMirrorKey || this.ended) return;
-    this.gkMirrorTimer = setTimeout(() => this.gkMirrorSave(), GK_MIRROR_MS);
-  }
-
-  /** The account's counters to this browser's store now, where they moved since the last
-   *  (`gkMirror`): sealing and writing them run after this returns, and hold up no frame. */
-  gkMirrorSave(): void {
-    clearTimeout(this.gkMirrorTimer);
-    this.gkMirrorTimer = undefined;
-    const key = this.gkMirrorKey;
-    if (!key) return;
-    let bytes: Uint8Array | undefined;
-    try {
-      bytes = this.signal.gkMirror();
-    } catch (e) {
-      console.warn("the group key's counters:", e);
-      return;
-    }
-    if (bytes) void saveMirror(key, bytes, (stored, ours) => wasm().gkMirrorMerge(stored, ours));
-  }
-
-  /** This connection is `name`'s and its device is forgotten: its counters go to this
-   *  browser's store no more (a write already asked still lands, and `forgetMirror` waits for
-   *  it). The row it wrote them under, or null when it is another's or keeps none. */
-  gkMirrorForget(name: string): string | null {
-    const key = this.gkMirrorKey;
-    // The row is `relay|name`, and a relay's id is hex: what follows the first "|" is the name
-    if (!key || key.slice(key.indexOf("|") + 1) !== name) return null;
-    clearTimeout(this.gkMirrorTimer);
-    this.gkMirrorTimer = undefined;
-    this.gkMirrorKey = null;
-    return key;
-  }
-
-  /** A keyholder's build, in steps with the page yielded between them (plan 3b). */
-  private async gkBuild(): Promise<void> {
-    if (this.gkBuilding) return;
-    this.gkBuilding = true;
-    try {
-      while (!this.ended) {
-        const out = this.signal.gkBuildStep(this.inCall() || !pageVisible() ? GK_STEP_CALL_MS : GK_STEP_MS);
-        if (!out) return;
-        this.gkRun(() => out);
-        await yieldTask();
-      }
-    } catch (e) {
-      console.warn("a keyholder's build stopped:", e);
-    } finally {
-      this.gkBuilding = false;
-    }
-  }
-
-  /** The channels the group key tracks: the text channels we follow and the room we stand
-   *  in, each as the list last said. The same channel again keeps its keys. */
-  gkTrackAll(): void {
-    if (!gkRuns(this.gkPath)) return;
-    const want = new Set(this.gkFollowed);
-    if (this.channelId !== 0) want.add(this.channelId);
-    for (const channelId of [...this.gkTracked]) {
-      if (want.has(channelId) && this.roster.channels.some((c) => c.channel_id === channelId)) continue;
-      this.gkTracked.delete(channelId);
-      this.gkRun(() => this.signal.gkUntrack(channelId));
-    }
-    for (const c of this.roster.channels) {
-      if (!want.has(c.channel_id)) continue;
-      this.gkTracked.add(c.channel_id);
-      this.gkRun(() => this.signal.gkTrack(c.channel_id, c.text, c.log ?? "", c.anonymous, c.hide_members, this.isAdmin));
-    }
-  }
-
-  /** A voice room whose keys come from the group key: none of the old key paths runs for it,
-   *  out or in (types.ts `gkVoiceRoom`). */
-  gkRoom(channelId: number): boolean {
-    return gkVoiceRoom(gkPosts(this.gkPath), this.roster.isTextChannel(channelId));
-  }
-
-  /** What the account's own calls said for the group key. */
-  private gkNews(): void {
-    if (this.account && gkRuns(this.gkPath)) this.gkRun(() => this.signal.gkNews());
-  }
-
-  /** The page shown or hidden, a call begun or ended (plan 3g). */
-  gkPageState(): void {
-    if (gkRuns(this.gkPath)) this.gkRun(() => this.signal.gkVisibility(pageVisible(), this.inCall()));
-  }
-
-  /** "Help hold keys", switched while connected. */
-  gkSetVolunteer(on: boolean): void {
-    if (gkRuns(this.gkPath)) this.gkRun(() => this.signal.gkSetVolunteer(on));
+    if (gkRuns(this.gk.path)) this.gk.run(() => this.signal.gkTick());
   }
 
   // ── E2E helpers (network.rs request_prekey_bundles_for_users .. drain_pending_channel_messages) ──

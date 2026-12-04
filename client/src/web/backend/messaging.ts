@@ -308,7 +308,7 @@ export class Messaging {
     if (channelId === 0) throw new Error("Chat is not available in the lobby");
     // Under the group key a text channel's posts and a voice room's chat both go through it
     const text = this.s.roster.isTextChannel(channelId);
-    const gk = gkPosts(this.s.gkPath) && (text || channelId === this.s.channelId);
+    const gk = gkPosts(this.s.gk.path) && (text || channelId === this.s.channelId);
 
     // The id travels inside the ciphertext, so our own echo and every
     // receiver's copy file the message under the same one.
@@ -345,7 +345,7 @@ export class Messaging {
     if (log && !(gk && text)) this.s.account?.outgoingChannel(this.s, log, envelope, ttlSecs);
     // Shown as sent: what the group key cannot send it says (`gk-state`, `gk-post-dropped`)
     if (gk) {
-      this.s.gkRun(() => this.s.signal.gkPost(channelId, messageId, envelope, text ? (log ?? "") : "", ttlSecs ?? null));
+      this.s.gk.run(() => this.s.signal.gkPost(channelId, messageId, envelope, text ? (log ?? "") : "", ttlSecs ?? null));
       this.s.emit("channel-chat-message", { ...event, encrypted: true });
       return;
     }
@@ -407,7 +407,7 @@ export class Messaging {
     // Sealed: the relay sees "R wrote to S", not for which channel. It goes when a session
     // both ends hold is up, opened for it if need be. Under the new-member wait a direct
     // message is refused, so there the plain frames below ask whoever already has a session.
-    if (historyAskSealed(text, this.s.gkRoom(channelId), this.s.directHeld)) {
+    if (historyAskSealed(text, this.s.gk.room(channelId), this.s.directHeld)) {
       const asked = this.s.signal.liveAskHistory(channelId, Uint32Array.from(targetUserIds));
       if (asked.length > 0) this.s.live.wake();
       return [...asked];

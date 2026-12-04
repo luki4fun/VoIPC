@@ -13,7 +13,7 @@ type Handler = (s: Session, b: Body, payload: Uint8Array, tag: string) => void;
 /** Each message's handler, by its tag. */
 export const handlers: Record<string, Handler> = {
   Authenticated: (s, b) => s.handleAuthenticated(b),
-  GroupKeys: (s, b) => s.handleGroupKeys(b),
+  GroupKeys: (s, b) => s.gk.handleGroupKeys(b),
   AuthStep: (s, b) => s.handleAuthStep(b),
   Account: (s, b) => s.handleAccount(b),
   AuthError: (s, b) => s.auth?.reject(new Error(`Authentication failed: ${b.reason}`)),

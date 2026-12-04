@@ -22,5 +22,5 @@ export function forgetKept(server: string): void {
  *  `name` keeps no more of its group-key counters in this browser, and says under which row
  *  it kept them (gk-mirror.ts), which a sign-in with no device record has too. */
 export function forgetMirrorOf(server: string, name: string): string | null {
-  return sessionOrSigningIn(server)?.gkMirrorForget(name) ?? null;
+  return sessionOrSigningIn(server)?.gk.mirrorForget(name) ?? null;
 }

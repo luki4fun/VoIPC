@@ -131,7 +131,7 @@ export class E2e {
   }
 
   distributeSenderKeyToUser(channelId: number, targetUserId: number): void {
-    if (this.s.gkRoom(channelId)) return;
+    if (this.s.gk.room(channelId)) return;
     // The server relays a distribution only between two members of the channel
     // it names and drops the rest; recording one of those as distributed makes
     // reciprocation skip a member who never received anything.
@@ -159,7 +159,7 @@ export class E2e {
   /** Send our media key for `channelId` over the pairwise session, if we hold one. */
   private distributeMediaKeyToUser(channelId: number, targetUserId: number): void {
     // Under the group key the ring's key is our own, from the room's epoch key: never handed over
-    if (this.s.gkRoom(channelId) || !this.s.mediaKeys.hasChannel(channelId)) return;
+    if (this.s.gk.room(channelId) || !this.s.mediaKeys.hasChannel(channelId)) return;
     const bytes = this.s.mediaKeys.toBytes();
     if (!bytes) return;
     try {
@@ -179,7 +179,7 @@ export class E2e {
 
   /** Mint a generation of our own and tell the UI, if it superseded. */
   mintMediaKey(channelId: number, keyId: number): boolean {
-    if (this.s.gkRoom(channelId)) return false;
+    if (this.s.gk.room(channelId)) return false;
     try {
       if (!this.s.mediaKeys.generate(channelId, keyId, this.s.userId)) return false;
     } catch (e) {
@@ -215,7 +215,7 @@ export class E2e {
 
   /** Install a member's media key if it supersedes what we hold for the channel we are in. */
   onMediaKeyReceived(channelId: number, fromUserId: number, ciphertext: Uint8Array, messageType: number): void {
-    if (this.s.gkRoom(channelId)) return;
+    if (this.s.gk.room(channelId)) return;
     // The same check the sender key makes, and for a bigger prize: this is the
     // key our microphone encrypts under. The server relays a media key only
     // between two members of the channel it names — but the server is the
@@ -250,7 +250,7 @@ export class E2e {
 
   /** Decrypt pairwise, process the distribution, reciprocate, drain queued channel messages. */
   onSenderKeyReceived(channelId: number, fromUserId: number, ciphertext: Uint8Array, messageType: number): void {
-    if (this.s.gkRoom(channelId)) return;
+    if (this.s.gk.room(channelId)) return;
     // The mirror of the check distributeSenderKeyToUser makes outbound. The
     // server relays a distribution only between two members — but the server
     // is the adversary here, and without this a stranger with a colluding
