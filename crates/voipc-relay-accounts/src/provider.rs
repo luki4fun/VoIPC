@@ -1,5 +1,5 @@
-//! Sign-in with a provider (1.8): the flow table, one flow per browser sign-in, its limits by site
-//! and block, and the providers this relay offers.
+//! Sign-in with a provider (1.8): the flow table, one flow per browser sign-in and the steps it
+//! goes through, its limits by site and block, and the providers this relay offers.
 
 use super::Relay;
 use dashmap::DashMap;
@@ -44,6 +44,9 @@ pub const CHOICE_WAIT: Duration = Duration::from_secs(300);
 /// What the app takes for "not yet" (`AuthStep::ProviderPending` says it first).
 pub const NOT_YET: &str = "Not finished in the browser yet.";
 pub const ENDED: &str = "That sign-in has ended. Start again in the app.";
+/// Wrong codes the page takes before it stops the sign-in. Typed, a slip is likelier than a
+/// tap's; a guess still lands three times in a million.
+pub const TRIES: u8 = 3;
 
 pub fn kind_of(k: ProviderKind) -> Kind {
     match k {
@@ -150,18 +153,59 @@ pub struct Flow {
 /// The flows in progress.
 #[derive(Default)]
 pub struct Flows {
-    pub by_ticket: DashMap<[u8; 32], Flow>,
-    pub by_state: DashMap<String, [u8; 32]>,
+    by_ticket: DashMap<[u8; 32], Flow>,
+    by_state: DashMap<String, [u8; 32]>,
     /// Flows per address (`ConnLimits` key): each asks a provider nothing yet,
     /// but holds memory for ten minutes.
-    pub starts: DashMap<IpAddr, RateLimiter>,
+    starts: DashMap<IpAddr, RateLimiter>,
     /// The same per /48 and per /32. Maps of their own: a /48's key is also the /64
     /// key of its subnet 0.
-    pub site_starts: DashMap<IpAddr, RateLimiter>,
-    pub block_starts: DashMap<IpAddr, RateLimiter>,
+    site_starts: DashMap<IpAddr, RateLimiter>,
+    block_starts: DashMap<IpAddr, RateLimiter>,
     /// When, in seconds, the limiters were last pruned and a full table last logged.
-    pub pruned: AtomicU64,
-    pub full_said: AtomicU64,
+    pruned: AtomicU64,
+    full_said: AtomicU64,
+}
+
+/// Where a flow is, for the app asking after it (`Flows::progress`).
+pub struct Progress {
+    /// Younger than `FLOW_LIFE`.
+    pub live: bool,
+    /// The browser is through with it (`Stage::Done`).
+    pub done: bool,
+}
+
+/// What the provider sending the browser back did to its flow (`Flows::back`).
+pub enum Returned {
+    /// Back with the provider's code: the page asks for the app's, and holds this key.
+    AskCode { state: String, page_key: String },
+    /// Said no at the provider.
+    Cancelled,
+    /// No such flow, another provider's, too old, or at a step this does not follow.
+    Ended,
+}
+
+/// What the page's form did to its flow (`Flows::typed`).
+pub enum Typed {
+    /// No such flow, not back from the provider, or not the page's key.
+    Ended,
+    /// Cancelled on the page.
+    Cancelled,
+    /// Not the app's code; `left` tries remain.
+    Wrong { state: String, left: u8 },
+    /// The last try was not it either: the flow is done, failed.
+    Stopped,
+    /// The app's code: the flow is asking the provider, with this.
+    Asking { ticket: [u8; 32], ask: Ask },
+}
+
+/// What asking the provider takes from a flow.
+pub struct Ask {
+    pub kind: Kind,
+    pub cookie: String,
+    pub state: String,
+    pub provider_code: String,
+    pub purpose: Purpose,
 }
 
 impl Flows {
@@ -169,6 +213,120 @@ impl Flows {
         let (_, flow) = self.by_ticket.remove(ticket)?;
         self.by_state.remove(&flow.state);
         Some(flow)
+    }
+
+    fn ticket_of(&self, oauth_state: &str) -> Option<[u8; 32]> {
+        self.by_state.get(oauth_state).map(|t| *t)
+    }
+
+    /// Where the flow under `ticket` is, if there is one.
+    pub fn progress(&self, ticket: &[u8; 32]) -> Option<Progress> {
+        self.by_ticket.get(ticket).map(|f| Progress {
+            live: f.started.elapsed() <= FLOW_LIFE,
+            done: matches!(f.stage, Stage::Done(_)),
+        })
+    }
+
+    /// The provider sent the browser back to `slug`'s address, with its `code` or with none:
+    /// the person said no there. Asks the provider nothing yet: that waits for the person to
+    /// type the app's code. The page's key goes only to a request bringing the provider's code.
+    pub fn back(&self, oauth_state: &str, slug: &str, code: Option<String>) -> Returned {
+        let Some(ticket) = self.ticket_of(oauth_state) else {
+            return Returned::Ended;
+        };
+        let Some(mut flow) = self.by_ticket.get_mut(&ticket) else {
+            return Returned::Ended;
+        };
+        if slug != flow.kind.slug() || flow.started.elapsed() > FLOW_LIFE {
+            return Returned::Ended;
+        }
+        match code {
+            // A reload, or one more fetch of the same address: the same page, key and all
+            Some(code)
+                if matches!(&flow.stage, Stage::Back { provider_code, .. }
+                    if util::ct_eq(provider_code, &code)) => {}
+            // Back from the provider, or back again after approving once more. The key
+            // goes with this code and no other, so holding `state` never gets the key to
+            // a code somebody else brought.
+            Some(code) if matches!(flow.stage, Stage::Open | Stage::Back { .. }) => {
+                flow.stage = Stage::Back {
+                    provider_code: code,
+                    page_key: util::b64u(&rand::random::<[u8; 32]>()),
+                };
+            }
+            // Said no at the provider
+            None if matches!(flow.stage, Stage::Open) => {
+                flow.stage = Stage::Done(Outcome::Failed("Cancelled at the provider.".into()));
+                return Returned::Cancelled;
+            }
+            _ => return Returned::Ended,
+        }
+        let Stage::Back { page_key, .. } = &flow.stage else {
+            return Returned::Ended;
+        };
+        Returned::AskCode {
+            state: flow.state.clone(),
+            page_key: page_key.clone(),
+        }
+    }
+
+    /// The person typed `typed` on the page that holds `key`, or `cancelled` there.
+    pub fn typed(&self, oauth_state: &str, key: &str, typed: &str, cancelled: bool) -> Typed {
+        let Some(ticket) = self.ticket_of(oauth_state) else {
+            return Typed::Ended;
+        };
+        let Some(mut flow) = self.by_ticket.get_mut(&ticket) else {
+            return Typed::Ended;
+        };
+        let Stage::Back {
+            provider_code,
+            page_key,
+        } = &flow.stage
+        else {
+            return Typed::Ended;
+        };
+        // Whoever started this holds the state and the code, and may not be the person
+        // at the provider. Changes nothing, and reads like a flow not back yet.
+        if !util::ct_eq(page_key, key) {
+            return Typed::Ended;
+        }
+        let provider_code = provider_code.clone();
+        if cancelled {
+            flow.stage = Stage::Done(Outcome::Failed("Cancelled on the sign-in page.".into()));
+            return Typed::Cancelled;
+        }
+        if !util::ct_eq(&flow.code, typed) {
+            flow.tries += 1;
+            if flow.tries < TRIES {
+                return Typed::Wrong {
+                    state: flow.state.clone(),
+                    left: TRIES - flow.tries,
+                };
+            }
+            // A person reads the code off their app; three wrong ones are someone without it
+            flow.stage = Stage::Done(Outcome::Failed(
+                "The code typed on the page was not the one this app showed.".into(),
+            ));
+            return Typed::Stopped;
+        }
+        flow.stage = Stage::Asking;
+        Typed::Asking {
+            ticket,
+            ask: Ask {
+                kind: flow.kind,
+                cookie: flow.cookie.clone(),
+                state: flow.state.clone(),
+                provider_code,
+                purpose: flow.purpose,
+            },
+        }
+    }
+
+    /// What the provider's code came to, if the flow is still there.
+    pub fn done(&self, ticket: &[u8; 32], outcome: Outcome) {
+        if let Some(mut flow) = self.by_ticket.get_mut(ticket) {
+            flow.stage = Stage::Done(outcome);
+        }
     }
 
     /// Drops what timed out, and makes room in a full table.

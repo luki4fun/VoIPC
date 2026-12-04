@@ -144,3 +144,31 @@ fn a_table_with_room_drops_only_what_timed_out() {
     assert!(flows.by_ticket.contains_key(&young));
     assert!(!flows.by_ticket.contains_key(&timed_out));
 }
+
+/// Back with no code: the person said no at the provider. That ends a flow still at the
+/// provider and nothing further on; a flow past `FLOW_LIFE` is not taken back at all.
+#[test]
+fn no_code_back_ends_only_a_flow_still_at_the_provider() {
+    let flows = Flows::default();
+    let open = put_flow(&flows, 1, 0, Stage::Open);
+    let said_no = flows.back(&util::b64u(&open), "discord", None);
+    assert!(matches!(said_no, Returned::Cancelled));
+    let flow = flows.remove(&open).unwrap();
+    assert!(matches!(&flow.stage,
+        Stage::Done(Outcome::Failed(why)) if why == "Cancelled at the provider."));
+
+    let back = put_flow(&flows, 1, 0, Stage::Open);
+    let state = util::b64u(&back);
+    let code = flows.back(&state, "discord", Some("abc".into()));
+    assert!(matches!(code, Returned::AskCode { .. }));
+    assert!(matches!(
+        flows.back(&state, "discord", None),
+        Returned::Ended
+    ));
+    assert!(!flows.progress(&back).unwrap().done);
+
+    let old = put_flow(&flows, 1, 700, Stage::Open);
+    let late = flows.back(&util::b64u(&old), "discord", Some("abc".into()));
+    assert!(matches!(late, Returned::Ended));
+    assert!(matches!(flows.remove(&old).unwrap().stage, Stage::Open));
+}

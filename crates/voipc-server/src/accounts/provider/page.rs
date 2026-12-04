@@ -3,12 +3,8 @@
 
 use super::*;
 use crate::accounts::db::provider::{
-    kind_from, Outcome, Purpose, Stage, CALLBACK_PREFIX, CONFIRM_PATH, ENDED, FLOW_LIFE,
+    kind_from, Ask, Outcome, Purpose, Returned, Typed, CALLBACK_PREFIX, CONFIRM_PATH, ENDED,
 };
-
-/// Wrong codes the page takes before it stops the sign-in. Typed, a slip is likelier than a
-/// tap's; a guess still lands three times in a million.
-const TRIES: u8 = 3;
 
 // ── The web page ──────────────────────────────────────────────────────────
 
@@ -98,48 +94,20 @@ pub fn callback(state: &ServerState, path: &str, query: &str) -> Response<Full<B
     let Some(oauth_state) = query_param(query, "state").map(percent_decode) else {
         return ended_page();
     };
-    let Some(ticket) = relay.providers.by_state.get(&oauth_state).map(|t| *t) else {
-        return ended_page();
-    };
-    let Some(mut flow) = relay.providers.by_ticket.get_mut(&ticket) else {
-        return ended_page();
-    };
     let slug = path
         .strip_prefix(CALLBACK_PREFIX)
         .and_then(|p| p.strip_suffix("/cb"))
         .unwrap_or_default();
-    if slug != flow.kind.slug() || flow.started.elapsed() > FLOW_LIFE {
-        return ended_page();
+    let code = query_param(query, "code").map(percent_decode);
+    match relay.providers.back(&oauth_state, slug, code) {
+        Returned::AskCode { state, page_key } => code_page(relay, &state, &page_key, None),
+        Returned::Cancelled => page(
+            StatusCode::OK,
+            "Sign-in cancelled",
+            "<p>Nothing happened. You can close this page.</p>",
+        ),
+        Returned::Ended => ended_page(),
     }
-    match query_param(query, "code").map(percent_decode) {
-        // A reload, or one more fetch of the same address: the same page, key and all
-        Some(code)
-            if matches!(&flow.stage, Stage::Back { provider_code, .. }
-                if util::ct_eq(provider_code, &code)) => {}
-        // Back from the provider, or back again after approving once more. The key
-        // goes with this code and no other, so holding `state` never gets the key to
-        // a code somebody else brought.
-        Some(code) if matches!(flow.stage, Stage::Open | Stage::Back { .. }) => {
-            flow.stage = Stage::Back {
-                provider_code: code,
-                page_key: util::b64u(&rand::random::<[u8; 32]>()),
-            };
-        }
-        // Said no at the provider
-        None if matches!(flow.stage, Stage::Open) => {
-            flow.stage = Stage::Done(Outcome::Failed("Cancelled at the provider.".into()));
-            return page(
-                StatusCode::OK,
-                "Sign-in cancelled",
-                "<p>Nothing happened. You can close this page.</p>",
-            );
-        }
-        _ => return ended_page(),
-    }
-    let Stage::Back { page_key, .. } = &flow.stage else {
-        return ended_page();
-    };
-    code_page(relay, &flow.state, page_key, None)
 }
 
 /// The page that asks for the code the app shows: typed, so a person who does not see it in
@@ -216,64 +184,29 @@ pub async fn confirm(state: &Arc<ServerState>, body: &[u8], ip: IpAddr) -> Respo
         .collect();
     let cancelled = query_param(&form, "none").is_some();
     let key = query_param(&form, "key").unwrap_or_default();
-    let Some(ticket) = relay.providers.by_state.get(oauth_state).map(|t| *t) else {
-        return ended_page();
-    };
-    let taken = {
-        let Some(mut flow) = relay.providers.by_ticket.get_mut(&ticket) else {
-            return ended_page();
-        };
-        let Stage::Back {
-            provider_code,
-            page_key,
-        } = &flow.stage
-        else {
-            return ended_page();
-        };
-        // Whoever started this holds the state and the code, and may not be the person
-        // at the provider. Changes nothing, and reads like a flow not back yet.
-        if !util::ct_eq(page_key, key) {
-            return ended_page();
-        }
-        let provider_code = provider_code.clone();
-        if cancelled {
-            flow.stage = Stage::Done(Outcome::Failed("Cancelled on the sign-in page.".into()));
-            return page(
-                StatusCode::OK,
-                "Sign-in cancelled",
-                "<p>Nothing happened. You can close this page.</p>",
-            );
-        }
-        if !util::ct_eq(&flow.code, &typed) {
-            flow.tries += 1;
-            if flow.tries < TRIES {
-                let (oauth_state, left) = (flow.state.clone(), TRIES - flow.tries);
-                return code_page(&relay, &oauth_state, key, Some(left));
+    let (ticket, ask) =
+        match relay.providers.typed(oauth_state, key, &typed, cancelled) {
+            Typed::Asking { ticket, ask } => (ticket, ask),
+            Typed::Wrong { state, left } => return code_page(&relay, &state, key, Some(left)),
+            Typed::Cancelled => {
+                return page(
+                    StatusCode::OK,
+                    "Sign-in cancelled",
+                    "<p>Nothing happened. You can close this page.</p>",
+                )
             }
-            // A person reads the code off their app; three wrong ones are someone without it
-            flow.stage = Stage::Done(Outcome::Failed(
-                "The code typed on the page was not the one this app showed.".into(),
-            ));
-            return page(
+            Typed::Stopped => return page(
                 StatusCode::FORBIDDEN,
                 "That was not the code",
                 "<p>This sign-in has been stopped. If you started it, start again in the app. If \
                  you did not, someone may be trying to sign in as you.</p>",
-            );
-        }
-        flow.stage = Stage::Asking;
-        (
-            flow.kind,
-            flow.cookie.clone(),
-            flow.state.clone(),
-            provider_code,
-            flow.purpose,
-        )
-    };
+            ),
+            Typed::Ended => return ended_page(),
+        };
     // In its own task: a browser that goes away mid-way (a closed tab, a phone off its
     // network) drops this request, and with it the flow stayed Asking until it expired (W2-19)
     let state = state.clone();
-    tokio::spawn(async move { exchange(&state, &relay, ticket, taken, ip).await })
+    tokio::spawn(async move { exchange(&state, &relay, ticket, ask, ip).await })
         .await
         .unwrap_or_else(|_| ended_page())
 }
@@ -283,10 +216,16 @@ async fn exchange(
     state: &Arc<ServerState>,
     relay: &Arc<Relay>,
     ticket: [u8; 32],
-    taken: (Kind, String, String, String, Purpose),
+    ask: Ask,
     ip: IpAddr,
 ) -> Response<Full<Bytes>> {
-    let (kind, cookie, oauth_state, provider_code, purpose) = taken;
+    let Ask {
+        kind,
+        cookie,
+        state: oauth_state,
+        provider_code,
+        purpose,
+    } = ask;
     let ctx = relay.ctx(ip, "web");
     match purpose {
         Purpose::SignIn => {
@@ -310,9 +249,7 @@ async fn exchange(
                 Outcome::Failed(reason) => Some(reason.clone()),
                 _ => None,
             };
-            if let Some(mut flow) = relay.providers.by_ticket.get_mut(&ticket) {
-                flow.stage = Stage::Done(outcome);
-            }
+            relay.providers.done(&ticket, outcome);
             match failed {
                 Some(reason) => did_not_work(&reason),
                 None => back_to_the_app(),

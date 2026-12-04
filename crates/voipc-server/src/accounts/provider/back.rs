@@ -15,10 +15,9 @@ pub(in super::super) fn ready(relay: &Relay, ticket: &[u8]) -> Result<bool, Stri
     let ticket: [u8; 32] = ticket.try_into().map_err(|_| ENDED.to_string())?;
     relay
         .providers
-        .by_ticket
-        .get(&ticket)
-        .filter(|f| f.started.elapsed() <= FLOW_LIFE)
-        .map(|f| matches!(f.stage, Stage::Done(_)))
+        .progress(&ticket)
+        .filter(|p| p.live)
+        .map(|p| p.done)
         .ok_or_else(|| ENDED.to_string())
 }
 
@@ -37,11 +36,7 @@ pub(in super::super) async fn resume<S: AsyncRead + AsyncWrite + Unpin>(
     binding: Option<[u8; voipc_crypto::bind::BIND_LEN]>,
 ) -> Result<SignedIn, String> {
     let ticket: [u8; 32] = ticket.try_into().map_err(|_| ENDED.to_string())?;
-    let not_yet = relay
-        .providers
-        .by_ticket
-        .get(&ticket)
-        .map(|f| f.started.elapsed() <= FLOW_LIFE && !matches!(f.stage, Stage::Done(_)));
+    let not_yet = relay.providers.progress(&ticket).map(|p| p.live && !p.done);
     match not_yet {
         None => return Err(ENDED.into()),
         Some(true) => {
