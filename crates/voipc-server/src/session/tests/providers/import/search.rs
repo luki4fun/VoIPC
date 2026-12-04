@@ -181,9 +181,8 @@ async fn search_never_finds_a_hidden_or_erased_row_and_an_author_finds_their_own
 /// said finds the rest and nothing twice.
 #[tokio::test]
 async fn search_stops_at_its_budget_and_carries_on() {
-    use crate::accounts::archive::{
-        reading::Viewer, search::scan, search::Budget, search::SearchAt,
-    };
+    use crate::accounts::db::archive::reading::Viewer;
+    use crate::accounts::db::archive::search::{scan, Budget, SearchAt};
     use std::time::{Duration, Instant};
     let (state, _db, _) = relay(RegistrationMode::Open).await;
     let (_ann, _, _) = filing(&state).await;

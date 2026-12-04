@@ -164,7 +164,7 @@ async fn measure_archive_tidy() {
         2 * w,
         filled.elapsed()
     );
-    for q in crate::accounts::archive::PLANNED {
+    for q in crate::accounts::db::archive::PLANNED {
         let plan: Vec<(i64, i64, i64, String)> =
             sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {q}")))
                 .bind(1i64)

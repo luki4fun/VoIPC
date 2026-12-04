@@ -538,7 +538,9 @@ async fn the_moves_statements_run_on_both_backends() {
 /// database a relay can run on.
 #[tokio::test]
 async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
-    use crate::accounts::archive::{self, reading::Viewer, search::Budget, search::SearchAt};
+    use crate::accounts::archive;
+    use crate::accounts::db::archive::reading::Viewer;
+    use crate::accounts::db::archive::search::{Budget, SearchAt};
     use crate::accounts::db::archive::Wish;
     use crate::accounts::import;
     use crate::settings::ServerSettings;
@@ -649,7 +651,7 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
         };
         let (ca, cb) = (a as i64, b as i64);
         let (top, thread) = (TOP + 100, TOP + 50);
-        archive::filing::archive_threads(
+        crate::accounts::db::archive::filing::archive_threads(
             r,
             run,
             &[ImportThread {
@@ -666,11 +668,18 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
             row(top, 1001, "Caf\u{E9} needle", true),
             row(top + 1, 1002, "hay", false),
         ];
-        archive::filing::archive_put(r, run, ca, 0, &flow, (ca, top as i64 + 1))
-            .await
-            .unwrap();
+        crate::accounts::db::archive::filing::archive_put(
+            r,
+            run,
+            ca,
+            0,
+            &flow,
+            (ca, top as i64 + 1),
+        )
+        .await
+        .unwrap();
         let replies = [row(top + 2, 1002, "needle in a thread", true)];
-        archive::filing::archive_put(
+        crate::accounts::db::archive::filing::archive_put(
             r,
             run,
             ca,
@@ -681,16 +690,23 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
         .await
         .unwrap();
         let other = [row(top + 3, 1001, "in the other channel", false)];
-        archive::filing::archive_put(r, run, cb, 0, &other, (cb, top as i64 + 3))
-            .await
-            .unwrap();
+        crate::accounts::db::archive::filing::archive_put(
+            r,
+            run,
+            cb,
+            0,
+            &other,
+            (cb, top as i64 + 3),
+        )
+        .await
+        .unwrap();
 
         // Reading, in each of its shapes
         let ids_of = |rows: &[crate::accounts::db::archive::ReadRow]| {
             rows.iter().map(|r| r.1).collect::<Vec<_>>()
         };
         let t = top as i64;
-        let page = archive::reading::read_page(r, ca, 0, i64::MAX, false)
+        let page = crate::accounts::db::archive::reading::read_page(r, ca, 0, i64::MAX, false)
             .await
             .unwrap();
         assert_eq!(ids_of(&page), [t + 1, t, thread as i64]);
@@ -699,15 +715,16 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
         assert!(page[1].9);
         assert_eq!(page[2].7.as_deref(), Some("Talk"));
         assert_eq!(page[2].8, 1);
-        let page = archive::reading::read_page(r, ca, thread as i64, i64::MAX, false)
-            .await
-            .unwrap();
+        let page =
+            crate::accounts::db::archive::reading::read_page(r, ca, thread as i64, i64::MAX, false)
+                .await
+                .unwrap();
         assert_eq!(ids_of(&page), [t + 2]);
-        let page = archive::reading::read_page(r, ca, 0, i64::MAX, true)
+        let page = crate::accounts::db::archive::reading::read_page(r, ca, 0, i64::MAX, true)
             .await
             .unwrap();
         assert_eq!(ids_of(&page), [t + 2, t], "pins, across threads");
-        let page = archive::reading::read_page(r, ca, 0, t, false)
+        let page = crate::accounts::db::archive::reading::read_page(r, ca, 0, t, false)
             .await
             .unwrap();
         assert_eq!(ids_of(&page), [thread as i64]);
@@ -723,10 +740,16 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
             until: Instant::now() + Duration::from_secs(60),
         };
         let words = vec!["needle".to_string()];
-        let (hits, next, scanned) =
-            archive::search::scan(r, ca, &words, &viewer, SearchAt::Flow(i64::MAX), budget())
-                .await
-                .unwrap();
+        let (hits, next, scanned) = crate::accounts::db::archive::search::scan(
+            r,
+            ca,
+            &words,
+            &viewer,
+            SearchAt::Flow(i64::MAX),
+            budget(),
+        )
+        .await
+        .unwrap();
         assert_eq!(next, None);
         assert_eq!(scanned, 4);
         assert_eq!(hits.len(), 2);
@@ -735,7 +758,7 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
         assert_eq!(hits[0].reactions[0].emoji, ":wave:");
         assert!(!hits[0].mine && hits[1].mine);
         assert_eq!(hits[1].thread, thread.to_string());
-        let (hits, _, _) = archive::search::scan(
+        let (hits, _, _) = crate::accounts::db::archive::search::scan(
             r,
             ca,
             &words,
@@ -759,22 +782,36 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
             erase: false,
         };
         assert_eq!(
-            archive::wishes::rows_under(r, Some(1001), &hide)
+            crate::accounts::db::archive::wishes::rows_under(r, Some(1001), &hide)
                 .await
                 .unwrap(),
             1
         );
         assert_eq!(
-            archive::wishes::rows_under(r, None, &hide).await.unwrap(),
+            crate::accounts::db::archive::wishes::rows_under(r, None, &hide)
+                .await
+                .unwrap(),
             1
         );
-        archive::wishes::wish_put(r, &[1001], &hide).await.unwrap();
-        assert_eq!(archive::wishes::wishes_of(r, 1001).await.unwrap(), 1);
-        archive::wishes::hides_drop(r, &[1001], &hide)
+        crate::accounts::db::archive::wishes::wish_put(r, &[1001], &hide)
             .await
             .unwrap();
-        assert_eq!(archive::wishes::wishes_of(r, 1001).await.unwrap(), 0);
-        archive::wishes::wish_put(
+        assert_eq!(
+            crate::accounts::db::archive::wishes::wishes_of(r, 1001)
+                .await
+                .unwrap(),
+            1
+        );
+        crate::accounts::db::archive::wishes::hides_drop(r, &[1001], &hide)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::accounts::db::archive::wishes::wishes_of(r, 1001)
+                .await
+                .unwrap(),
+            0
+        );
+        crate::accounts::db::archive::wishes::wish_put(
             r,
             &[1001],
             &Wish {
@@ -784,19 +821,23 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
         )
         .await
         .unwrap();
-        archive::wishes::wish_put(r, &[1001], &hide).await.unwrap();
-        archive::wishes::hides_drop(r, &[1001], &hide)
+        crate::accounts::db::archive::wishes::wish_put(r, &[1001], &hide)
+            .await
+            .unwrap();
+        crate::accounts::db::archive::wishes::hides_drop(r, &[1001], &hide)
             .await
             .unwrap();
         assert_eq!(
-            archive::wishes::wishes_of(r, 1001).await.unwrap(),
+            crate::accounts::db::archive::wishes::wishes_of(r, 1001)
+                .await
+                .unwrap(),
             1,
             "an erase stays"
         );
         crate::accounts::db::archive::load(r).await.unwrap();
         assert_eq!(archive::worker::tidy(&state, r).await.unwrap(), 1);
         assert_eq!(
-            archive::wishes::rows_under(r, Some(1001), &hide)
+            crate::accounts::db::archive::wishes::rows_under(r, Some(1001), &hide)
                 .await
                 .unwrap(),
             0
@@ -809,10 +850,12 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
             high: t + 1,
             erase: true,
         };
-        archive::wishes::wish_put(r, &[0], &one).await.unwrap();
+        crate::accounts::db::archive::wishes::wish_put(r, &[0], &one)
+            .await
+            .unwrap();
         crate::accounts::db::archive::load(r).await.unwrap();
         assert_eq!(archive::worker::tidy(&state, r).await.unwrap(), 1);
-        let flow_left = archive::reading::read_page(r, ca, 0, i64::MAX, false)
+        let flow_left = crate::accounts::db::archive::reading::read_page(r, ca, 0, i64::MAX, false)
             .await
             .unwrap();
         assert_eq!(ids_of(&flow_left), [thread as i64]);
@@ -828,21 +871,35 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
             .unwrap();
         let old = discord::snowflake_floor(1_500_000_000_000) as u64;
         let frame = [row(old, 1002, "from long ago", false)];
-        archive::filing::archive_put(r, run, cb, 0, &frame, (cb, old as i64))
+        crate::accounts::db::archive::filing::archive_put(r, run, cb, 0, &frame, (cb, old as i64))
             .await
             .unwrap();
         let frame = [row(old + 5, 1002, "in nothing", false)];
-        archive::filing::archive_put(r, run, 42, 0, &frame, (42, old as i64 + 5))
-            .await
-            .unwrap();
+        crate::accounts::db::archive::filing::archive_put(
+            r,
+            run,
+            42,
+            0,
+            &frame,
+            (42, old as i64 + 5),
+        )
+        .await
+        .unwrap();
         let young = discord::snowflake_floor(log::now_ms()) as u64;
         let frame = [row(young, 1002, "from today", false)];
-        archive::filing::archive_put(r, run, cb, 0, &frame, (cb, young as i64))
-            .await
-            .unwrap();
+        crate::accounts::db::archive::filing::archive_put(
+            r,
+            run,
+            cb,
+            0,
+            &frame,
+            (cb, young as i64),
+        )
+        .await
+        .unwrap();
         // The root and its reply, the other channel's old two, and the one in nothing
         assert_eq!(archive::worker::tidy(&state, &aged).await.unwrap(), 5);
-        let today = archive::reading::read_page(r, cb, 0, i64::MAX, false)
+        let today = crate::accounts::db::archive::reading::read_page(r, cb, 0, i64::MAX, false)
             .await
             .unwrap();
         assert_eq!(ids_of(&today), [young as i64]);
@@ -887,7 +944,9 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
         exclude(&state, r, 0, 2222, false, false).await.unwrap();
         assert_eq!(r.excluded_own(2222).await.unwrap(), None);
         assert_eq!(
-            archive::wishes::wishes_of(r, 2222).await.unwrap(),
+            crate::accounts::db::archive::wishes::wishes_of(r, 2222)
+                .await
+                .unwrap(),
             1,
             "what went stays gone"
         );
@@ -1052,14 +1111,14 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
             row(top + 10, 7, "kept", false),
             row(top + 11, 7, "kept too", false),
         ];
-        archive::filing::archive_put(r, run2, ca, 0, &frame, (ca, t + 11))
+        crate::accounts::db::archive::filing::archive_put(r, run2, ca, 0, &frame, (ca, t + 11))
             .await
             .unwrap();
         let frame = [row(top + 12, 7, "taken", false)];
-        archive::filing::archive_put(r, run3, ca, 0, &frame, (ca, t + 12))
+        crate::accounts::db::archive::filing::archive_put(r, run3, ca, 0, &frame, (ca, t + 12))
             .await
             .unwrap();
-        archive::filing::archive_put(r, run3, ca, 9, &frame, (9, t + 12))
+        crate::accounts::db::archive::filing::archive_put(r, run3, ca, 9, &frame, (9, t + 12))
             .await
             .unwrap();
         db!(store, pool => {
@@ -1072,7 +1131,7 @@ async fn the_archives_reads_the_dashboard_and_an_undo_run_on_both_backends() {
         });
         assert_eq!(archive::worker::tidy(&state, r).await.unwrap(), 2);
         assert_eq!(r.runs_with_rows_to_go().await.unwrap(), Vec::<i64>::new());
-        let page = archive::reading::read_page(r, ca, 0, i64::MAX, false)
+        let page = crate::accounts::db::archive::reading::read_page(r, ca, 0, i64::MAX, false)
             .await
             .unwrap();
         assert_eq!(ids_of(&page), [t + 11, t + 10]);
@@ -1282,15 +1341,22 @@ async fn the_review_fixes_statements_run_on_both_backends() {
             reactions: vec![],
             attachments: vec![],
         };
-        archive::filing::archive_put(r, run, c, 0, std::slice::from_ref(&row), (c, c + 3))
-            .await
-            .unwrap();
+        crate::accounts::db::archive::filing::archive_put(
+            r,
+            run,
+            c,
+            0,
+            std::slice::from_ref(&row),
+            (c, c + 3),
+        )
+        .await
+        .unwrap();
         let threads = [
             thread(TOP + 1, Some(55), "by the owner"),
             thread(TOP + 2, None, "nobody's"),
             thread(TOP + 3, Some(66), "on someone's row"),
         ];
-        archive::filing::archive_threads(r, run, &threads)
+        crate::accounts::db::archive::filing::archive_threads(r, run, &threads)
             .await
             .unwrap();
         let got = |id: u64| archive::archived_row(r, c, 0, id as i64);
@@ -1308,7 +1374,7 @@ async fn the_review_fixes_statements_run_on_both_backends() {
             high: i64::MAX,
             erase: true,
         };
-        archive::wishes::wish_put(r, &[55], &everything)
+        crate::accounts::db::archive::wishes::wish_put(r, &[55], &everything)
             .await
             .unwrap();
         let one = crate::accounts::db::archive::Wish {
@@ -1317,20 +1383,28 @@ async fn the_review_fixes_statements_run_on_both_backends() {
             high: c + 2,
             erase: true,
         };
-        archive::wishes::wish_put(r, &[0], &one).await.unwrap();
+        crate::accounts::db::archive::wishes::wish_put(r, &[0], &one)
+            .await
+            .unwrap();
         let hide = crate::accounts::db::archive::Wish {
             channel: c,
             low: 1,
             high: 2,
             erase: false,
         };
-        archive::wishes::wish_put(r, &[77], &hide).await.unwrap();
+        crate::accounts::db::archive::wishes::wish_put(r, &[77], &hide)
+            .await
+            .unwrap();
         assert_eq!(
-            archive::wishes::hides_drop(r, &[77], &hide).await.unwrap(),
+            crate::accounts::db::archive::wishes::hides_drop(r, &[77], &hide)
+                .await
+                .unwrap(),
             1
         );
         assert_eq!(
-            archive::wishes::hides_drop(r, &[77], &hide).await.unwrap(),
+            crate::accounts::db::archive::wishes::hides_drop(r, &[77], &hide)
+                .await
+                .unwrap(),
             0
         );
         crate::accounts::db::archive::load(r).await.unwrap();
@@ -1338,14 +1412,14 @@ async fn the_review_fixes_statements_run_on_both_backends() {
             id: TOP + 4,
             ..row.clone()
         };
-        archive::wishes::wish_put(r, &[88], &everything)
+        crate::accounts::db::archive::wishes::wish_put(r, &[88], &everything)
             .await
             .unwrap();
         let by_88 = ImportMessage {
             author: Some(88),
             ..plain
         };
-        archive::filing::archive_put(r, run, c, 0, &[by_88], (c, c + 4))
+        crate::accounts::db::archive::filing::archive_put(r, run, c, 0, &[by_88], (c, c + 4))
             .await
             .unwrap();
         crate::accounts::db::archive::load(r).await.unwrap();
@@ -1390,7 +1464,7 @@ async fn the_review_fixes_statements_run_on_both_backends() {
             replies: 9,
             ..thread(TOP + 1, Some(66), "back again")
         };
-        archive::filing::archive_threads(r, run, &[again])
+        crate::accounts::db::archive::filing::archive_threads(r, run, &[again])
             .await
             .unwrap();
         neutral(got(TOP + 1).await.unwrap().unwrap(), 9);
@@ -1400,48 +1474,62 @@ async fn the_review_fixes_statements_run_on_both_backends() {
             author: None,
             ..row.clone()
         };
-        archive::filing::archive_put(r, run, c, 0, &[no_id], (c, c + 5))
+        crate::accounts::db::archive::filing::archive_put(r, run, c, 0, &[no_id], (c, c + 5))
             .await
             .unwrap();
-        archive::filing::archive_threads(r, run, &[thread(TOP + 5, Some(66), "a title")])
-            .await
-            .unwrap();
+        crate::accounts::db::archive::filing::archive_threads(
+            r,
+            run,
+            &[thread(TOP + 5, Some(66), "a title")],
+        )
+        .await
+        .unwrap();
         let got_row = got(TOP + 5).await.unwrap().unwrap();
         assert_eq!((got_row.author, got_row.body.as_str()), (None, "y"));
         assert_eq!(got_row.thread_name.as_deref(), Some("a title"));
         // A root with no words, filed neutral, is that from then on
-        archive::filing::archive_threads(r, run, &[thread(TOP + 6, Some(66), "a title")])
-            .await
-            .unwrap();
+        crate::accounts::db::archive::filing::archive_threads(
+            r,
+            run,
+            &[thread(TOP + 6, Some(66), "a title")],
+        )
+        .await
+        .unwrap();
         assert_eq!(got(TOP + 6).await.unwrap().unwrap().author, Some(66));
         let taken = [
             thread(TOP + 6, None, THREAD_TAKEN_BACK),
             thread(TOP + 6, Some(66), "a title"),
         ];
-        archive::filing::archive_threads(r, run, &taken[..1])
+        crate::accounts::db::archive::filing::archive_threads(r, run, &taken[..1])
             .await
             .unwrap();
-        archive::filing::archive_threads(r, run, &taken[1..])
+        crate::accounts::db::archive::filing::archive_threads(r, run, &taken[1..])
             .await
             .unwrap();
         neutral(got(TOP + 6).await.unwrap().unwrap(), 2);
         // A frame's dropped row takes the thread's name with it
-        archive::filing::archive_threads(r, run, &[thread(TOP + 7, Some(66), "his words")])
-            .await
-            .unwrap();
+        crate::accounts::db::archive::filing::archive_threads(
+            r,
+            run,
+            &[thread(TOP + 7, Some(66), "his words")],
+        )
+        .await
+        .unwrap();
         let dropped = ImportMessage {
             id: TOP + 7,
             author: Some(88),
             ..row.clone()
         };
-        archive::filing::archive_put(r, run, c, 0, &[dropped], (c, c + 7))
+        crate::accounts::db::archive::filing::archive_put(r, run, c, 0, &[dropped], (c, c + 7))
             .await
             .unwrap();
         neutral(got(TOP + 7).await.unwrap().unwrap(), 2);
 
         // The wishes, a page at a time, on the whole key
         let AccountReply::Admin(AdminReply::ArchiveWishes { rows, more }) =
-            archive::wishes::wishes_page(r, None).await.unwrap()
+            crate::accounts::db::archive::wishes::wishes_page(r, None)
+                .await
+                .unwrap()
         else {
             panic!()
         };
@@ -1455,7 +1543,7 @@ async fn the_review_fixes_statements_run_on_both_backends() {
         };
         assert_eq!(rows, [all_of(55), all_of(88)], "not whoever-wrote-it's");
         let AccountReply::Admin(AdminReply::ArchiveWishes { rows, .. }) =
-            archive::wishes::wishes_page(r, Some(all_of(55)))
+            crate::accounts::db::archive::wishes::wishes_page(r, Some(all_of(55)))
                 .await
                 .unwrap()
         else {
@@ -1687,9 +1775,16 @@ async fn the_archives_statements_run_on_both_backends() {
             }],
         };
         let high = top + 10;
-        let got = archive::filing::archive_put(r, run, top, 0, &[longest], (top, high))
-            .await
-            .unwrap();
+        let got = crate::accounts::db::archive::filing::archive_put(
+            r,
+            run,
+            top,
+            0,
+            &[longest],
+            (top, high),
+        )
+        .await
+        .unwrap();
         assert_eq!(got, (1, 0));
         let row = archive::archived_row(r, top, 0, high)
             .await
@@ -1724,7 +1819,7 @@ async fn the_archives_statements_run_on_both_backends() {
                 replies: 0,
             },
         ];
-        archive::filing::archive_threads(r, run, &threads)
+        crate::accounts::db::archive::filing::archive_threads(r, run, &threads)
             .await
             .unwrap();
         let root = archive::archived_row(r, top, 0, high)
@@ -1750,7 +1845,7 @@ async fn the_archives_statements_run_on_both_backends() {
             id: TOP + 12,
             ..plain.clone()
         };
-        let got = archive::filing::archive_put(
+        let got = crate::accounts::db::archive::filing::archive_put(
             r,
             run,
             top,
@@ -1817,9 +1912,16 @@ async fn the_archives_statements_run_on_both_backends() {
             by(TOP + 22, 77),
             by(TOP + 23, 88),
         ];
-        let got = archive::filing::archive_put(r, run, top, 0, &frame, (top, top + 23))
-            .await
-            .unwrap();
+        let got = crate::accounts::db::archive::filing::archive_put(
+            r,
+            run,
+            top,
+            0,
+            &frame,
+            (top, top + 23),
+        )
+        .await
+        .unwrap();
         assert_eq!(got, (2, 2), "the one held stays");
 
         // An emote, and how far everything is

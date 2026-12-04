@@ -56,8 +56,6 @@ wtransport = { version = "0.7", features = ["quinn"] }
 # is reproducible (the server never reads last_modified).
 rust-embed = { version = "8", features = ["debug-embed", "mime-guess", "deterministic-timestamps"] }
 hex = { workspace = true }
-# The archive's search folds accents as the device's own search does. Already in the lock.
-unicode-normalization = "0.1"
 
 # Opt-in relay accounts (`[accounts]` in the config). SQLite for a small relay,
 # Postgres for a big one, chosen by the database URL; SQLite is bundled, so the

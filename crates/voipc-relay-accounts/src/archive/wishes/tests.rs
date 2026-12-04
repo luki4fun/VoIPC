@@ -1,7 +1,7 @@
 //! Counts as a person writes them, and when a wider hide still covers a narrow show.
 
 use super::*;
-use crate::accounts::archive::tests::wish;
+use crate::archive::tests::wish;
 
 #[test]
 fn a_count_reads_as_a_person_writes_it() {

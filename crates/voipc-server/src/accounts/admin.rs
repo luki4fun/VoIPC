@@ -1007,7 +1007,7 @@ pub(super) async fn handle(
                 return Ok(refused("Admin", NOT_STAR));
             }
             Ok(answered(
-                super::archive::wishes::wishes_page(relay, after).await,
+                crate::accounts::db::archive::wishes::wishes_page(relay, after).await,
             ))
         }
     }

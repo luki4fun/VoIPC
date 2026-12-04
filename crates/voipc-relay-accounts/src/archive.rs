@@ -117,6 +117,19 @@ pub const ERASE_OLD: &str = "DELETE FROM voipc_archive WHERE (channel, thread, d
       AND NOT (a.thread = 0 AND a.thread_name IS NOT NULL AND EXISTS (SELECT 1 FROM voipc_archive r \
         WHERE r.channel = $1 AND r.thread = a.dc_id AND r.dc_id >= $2)) LIMIT $3)";
 
+/// The statements a tidy pass repeats, for the Round C measurement's query plans.
+#[cfg(any(test, feature = "test-support"))]
+pub const PLANNED: [&str; 8] = [
+    ERASE_BY,
+    ERASE_ANYONE,
+    ERASE_ANYONE_ALL,
+    ROOT_BY,
+    ROOT_ANYONE,
+    ROOT_ANYONE_ALL,
+    ROOT_OLD,
+    ERASE_OLD,
+];
+
 /// What someone said about some rows. `channel` 0: every channel. `low..=high`: Discord ids,
 /// so one message, a time span or everything. Without `erase`, hidden from all but its author.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,3 +337,28 @@ pub fn counted(n: u64) -> String {
     }
     out
 }
+
+/// What a reader may get of a row, in one order. Never `attachments`: those are names for a
+/// later backfill. A macro so that each statement stays one `&'static str`.
+macro_rules! reading {
+    ($rest:literal) => {
+        concat!(
+            "SELECT thread, dc_id, author_dc_id, author_name, body, reply_to, reactions, \
+             thread_name, replies, pinned FROM voipc_archive ",
+            $rest
+        )
+    };
+}
+
+pub mod filing;
+
+pub mod reading;
+
+pub mod search;
+
+pub mod wishes;
+
+pub mod worker;
+
+#[cfg(test)]
+mod tests;

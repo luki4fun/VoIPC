@@ -10,6 +10,7 @@
 //! already decided. Who opens what, and what they search for, is new knowledge for the relay:
 //! it goes in no log, no counter and no row.
 
+use super::db::archive::dc_channel;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,60 +18,25 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use l4f_accounts::model::AccountId;
 use l4f_accounts::store::Store;
-use l4f_accounts::util;
-use serde::Serialize;
 use tracing::warn;
-use unicode_normalization::char::is_combining_mark;
-use unicode_normalization::UnicodeNormalization;
-use voipc_protocol::discord::{snowflake_floor, snowflake_ms};
+use voipc_protocol::discord::snowflake_floor;
 use voipc_protocol::messages::{AccountReply, AdminReply};
 use voipc_protocol::types::{
-    ArchiveAction, ArchiveReaction, ArchiveRow, ArchiveScope, ArchiveTarget, ArchiveWish,
-    ChannelId, ImportAttachment, ImportMessage, ImportReaction, ImportThread, SessionId,
-    IMPORT_BODY_BYTES, IMPORT_FRAME_ROWS, IMPORT_MESSAGE_ROWS, THREAD_TAKEN_BACK,
+    ArchiveAction, ArchiveScope, ArchiveTarget, ChannelId, ImportMessage, ImportThread, SessionId,
+    IMPORT_FRAME_ROWS, THREAD_TAKEN_BACK,
 };
 
-use super::db::import::{no_frame, CURSOR_UP, KIND_THREAD_MADE};
-use super::db::modlog::clip;
+use super::db::import::no_frame;
 use super::modlog;
 use super::placeholder::id_ok;
 use super::{is_star, log, refused, Relay};
-use crate::session::bad_name_char;
 use crate::state::ServerState;
-
-// The tables, by one glob while the parts below still reach them as `super::` (d8 splits them)
-use super::db::archive::*;
-
-/// What a reader may get of a row, in one order. Never `attachments`: those are names for a
-/// later backfill. A macro so that each statement stays one `&'static str`.
-macro_rules! reading {
-    ($rest:literal) => {
-        concat!(
-            "SELECT thread, dc_id, author_dc_id, author_name, body, reply_to, reactions, \
-             thread_name, replies, pinned FROM voipc_archive ",
-            $rest
-        )
-    };
-}
 
 pub(crate) mod filing;
 pub(crate) mod reading;
 pub(crate) mod search;
 pub(crate) mod wishes;
 pub(crate) mod worker;
-
-/// The statements a tidy pass repeats, for the Round C measurement's query plans.
-#[cfg(test)]
-pub(crate) const PLANNED: [&str; 8] = [
-    ERASE_BY,
-    ERASE_ANYONE,
-    ERASE_ANYONE_ALL,
-    ROOT_BY,
-    ROOT_ANYONE,
-    ROOT_ANYONE_ALL,
-    ROOT_OLD,
-    ERASE_OLD,
-];
 
 /// Whether this session may read a channel's archive: it stands in it now. Not
 /// `voipc_members`: that list is opt-in and capped by `kept_seats`, and reading an archive must not
@@ -168,6 +134,3 @@ pub(crate) async fn archived_row(
         },
     ))
 }
-
-#[cfg(test)]
-mod tests;
