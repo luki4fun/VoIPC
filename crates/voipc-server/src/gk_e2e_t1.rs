@@ -345,7 +345,7 @@ async fn hall(db: &Store, on: bool) -> Arc<ServerState> {
     state.accounts = Some(Arc::new(relay));
     let state = Arc::new(state);
     // main.rs's start: the switch noted, the database attached (read-only when off)
-    crate::gk_switch(&state, db, on).await.unwrap();
+    crate::startup::gk_switch(&state, db, on).await.unwrap();
     crate::state::test_support::put_in_channel(&state, CHAN, &[]).await;
     {
         let mut channels = state.channels.write().await;

@@ -877,9 +877,9 @@ async fn a_shell_ban_and_unban_write_a_row_as_the_server_shell() {
     let (mut ann, _, _) = admin_account(&state, "ann").await;
     let (_ivy, _) = register(&state, "ivy").await;
 
-    crate::run_ban(
+    crate::cli::run_ban(
         &config,
-        crate::BanCommand::Add {
+        crate::cli::BanCommand::Add {
             account: Some("ivy".into()),
             ip: None,
             reason: "from afar".into(),
@@ -888,9 +888,9 @@ async fn a_shell_ban_and_unban_write_a_row_as_the_server_shell() {
     )
     .await
     .unwrap();
-    crate::run_ban(
+    crate::cli::run_ban(
         &config,
-        crate::BanCommand::Add {
+        crate::cli::BanCommand::Add {
             account: None,
             ip: Some("203.0.113.9".parse().unwrap()),
             reason: String::new(),
@@ -902,10 +902,10 @@ async fn a_shell_ban_and_unban_write_a_row_as_the_server_shell() {
     crate::bans::load(&state).await.unwrap();
     let ids: Vec<u64> = crate::bans::list(&state).iter().map(|b| b.id).collect();
     assert_eq!(ids.len(), 2, "control: both are banned");
-    crate::run_ban(&config, crate::BanCommand::Remove { id: ids[0] })
+    crate::cli::run_ban(&config, crate::cli::BanCommand::Remove { id: ids[0] })
         .await
         .unwrap();
-    crate::run_ban(&config, crate::BanCommand::Remove { id: 9_999 })
+    crate::cli::run_ban(&config, crate::cli::BanCommand::Remove { id: 9_999 })
         .await
         .unwrap_err();
 

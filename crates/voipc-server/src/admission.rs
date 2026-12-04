@@ -400,3 +400,6 @@ pub(super) fn decrement(map: &DashMap<IpAddr, u32>, key: IpAddr) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

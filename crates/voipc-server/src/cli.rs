@@ -454,3 +454,23 @@ pub(super) async fn run_command(config: &ServerConfig, command: Command) -> Resu
     }
     Ok(())
 }
+
+/// `health`, a shortcut: a TCP connect proves the listener is up, not that a whole
+/// request is served; a TLS h2 request if a hung server ever passes it
+pub(super) async fn health(config: &ServerConfig) -> Result<()> {
+    let port = config.tcp_port;
+    let host = if config.host == "::" || config.host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        config.host.as_str()
+    };
+    let up = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await;
+    if !matches!(up, Ok(Ok(_))) {
+        anyhow::bail!("nothing answers on TCP port {port}");
+    }
+    Ok(())
+}

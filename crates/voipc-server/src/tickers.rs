@@ -1,13 +1,14 @@
-//! The relay's clocks: the tasks `main` starts that tick for as long as the relay runs. Each
-//! group starts where `main` started it, after what it needs is loaded.
+//! The relay's clocks: the tasks a start sets going that tick for as long as the relay runs.
+//! Each group starts where the start (`startup`, `listen`) started it, after what it needs is
+//! loaded.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::state::ServerState;
-use crate::{accounts, bans, files, gates, lobby, restrict, session, voice_loss};
+use crate::{accounts, bans, files, gates, lobby, restrict, session, voice_loss, web};
 
 /// The file store's sweep, for as long as the relay runs: what is past its time goes.
 pub(crate) fn files_sweep(state: &Arc<ServerState>) {
@@ -126,4 +127,78 @@ pub(crate) fn upkeep(state: &Arc<ServerState>) {
             }
         });
     }
+}
+
+/// Expired sessions, invites, old audit rows and unused device keys.
+pub(crate) fn accounts_sweep(relay: &Arc<accounts::Relay>) {
+    let sweeper = relay.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            every.tick().await;
+            if let Err(e) = sweeper.accounts.sweep(l4f_accounts::util::now()).await {
+                warn!("accounts sweep: {e}");
+            }
+            match accounts::log::sweep::sweep(&sweeper).await {
+                Ok(n) if n > 0 => info!(dropped = n, "stored messages past their time"),
+                Ok(_) => {}
+                Err(e) => warn!("stored-message sweep: {e}"),
+            }
+            match accounts::modlog::sweep(&sweeper).await {
+                Ok(n) if n > 0 => info!(dropped = n, "moderation log rows past their time"),
+                Ok(_) => {}
+                Err(e) => warn!("moderation log sweep: {e}"),
+            }
+            match accounts::placeholder::sweep(&sweeper).await {
+                Ok(n) if n > 0 => info!(dropped = n, "accounts nobody opened in time"),
+                Ok(_) => {}
+                Err(e) => warn!("unopened accounts sweep: {e}"),
+            }
+        }
+    });
+}
+
+/// A minute's refusals, failed setups, ended sessions and dropped datagrams, in one
+/// line and only when there is any: one per connect would flood a big relay's log
+pub(crate) fn last_minute(state: &Arc<ServerState>, udp_port: u16) {
+    let counted = state.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(60));
+        let mut drops_before = web::udp_drops(udp_port).unwrap_or(0);
+        loop {
+            every.tick().await;
+            let drops = web::udp_drops(udp_port).unwrap_or(drops_before);
+            let counts = counted.limits.take_counts();
+            // The Load view's, kept whether or not anything happened
+            let mut lines: Vec<String> = counts
+                .iter()
+                .map(|((kind, why), n)| format!("{kind}: {why} {n}"))
+                .collect();
+            if drops > drops_before {
+                lines.push(format!("UDP datagrams dropped {}", drops - drops_before));
+            }
+            counted.limits.set_last_minute(lines);
+            if counts.is_empty() && drops == drops_before {
+                continue;
+            }
+            let mut line = format!("last minute: {} online", counted.sessions.len());
+            let mut kind_before = "";
+            for ((kind, why), n) in counts {
+                if kind == kind_before {
+                    line.push_str(&format!(", {why} {n}"));
+                } else {
+                    line.push_str(&format!("; {kind}: {why} {n}"));
+                }
+                kind_before = kind;
+            }
+            if drops > drops_before {
+                line.push_str(&format!(
+                    "; UDP datagrams dropped {} (buffer full, see OPERATING.md 10a)",
+                    drops - drops_before
+                ));
+            }
+            drops_before = drops;
+            info!("{line}");
+        }
+    });
 }

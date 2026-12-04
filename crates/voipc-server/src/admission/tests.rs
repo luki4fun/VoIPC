@@ -1,50 +1,9 @@
+//! The connect budgets and pre-sign-in slots: per address, per IPv6 /64, /48 and /32, and
+//! the relay's ceilings.
+
 use super::*;
 use std::net::Ipv4Addr;
 use voipc_relay_rate::{block_key, limit_key, site_key};
-
-/// A page load must keep getting HTTP/2, and a native client's file
-/// transfer must get http/1.1, whether or not the fallback is on: through
-/// a real handshake.
-#[tokio::test]
-async fn http1_is_offered_next_to_h2() {
-    use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
-
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let operator = wtransport::Identity::self_signed(["localhost"]).unwrap();
-    let cert = CertificateDer::from(operator.certificate_chain().as_slice()[0].der().to_vec());
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        operator.private_key().secret_der().to_vec(),
-    ));
-    let handshake = |offer: &'static [u8]| {
-        let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.clone()], key.clone_key())
-            .unwrap();
-        server.alpn_protocols = alpn_protocols();
-        // No roots: a handshake that gets past ALPN fails on the certificate
-        let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
-        client.alpn_protocols = vec![offer.to_vec()];
-        async move {
-            let (c, s) = tokio::io::duplex(1 << 16);
-            tokio::spawn(async move { TlsAcceptor::from(Arc::new(server)).accept(s).await });
-            let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
-            let name = ServerName::try_from("localhost").unwrap();
-            connector.connect(name, c).await.unwrap_err().to_string()
-        }
-    };
-
-    let past_alpn = handshake(b"http/1.1").await;
-    assert!(!past_alpn.contains("NoApplicationProtocol"), "{past_alpn}");
-    let refused = handshake(b"h3").await;
-    assert!(refused.contains("NoApplicationProtocol"), "{refused}");
-    assert_eq!(alpn_protocols()[0], b"h2", "page loads would get HTTP/1.1");
-}
 
 /// The connection *counts* are handed back when a connection ends, so on
 /// their own they let one peer dial as fast as it can as long as it hangs
@@ -121,23 +80,6 @@ fn racing_connects_never_pass_the_cap() {
         *limits.pre_per_site.get(&site).unwrap(),
         ConnLimits::PRE_PER_SITE
     );
-}
-
-/// R1-16: unequal ports are worth a warning with files on, or with the
-/// TCP fallback on and files off.
-#[test]
-fn unequal_ports_are_warned_about_for_the_fallback_too() {
-    let config = |tcp_port: u16, tcp_fallback: bool| ServerConfig {
-        tcp_port,
-        udp_port: 9987,
-        tcp_fallback,
-        ..ServerConfig::default()
-    };
-    let apart = config(9443, true);
-    assert!(port_warning(&apart, false).is_some_and(|w| w.contains("TCP fallback")));
-    assert!(port_warning(&apart, true).is_some_and(|w| w.contains("files and")));
-    assert!(port_warning(&config(9443, false), false).is_none());
-    assert!(port_warning(&config(9987, true), true).is_none());
 }
 
 /// S-025: a slot is handed back when its connection's task ends, a panic

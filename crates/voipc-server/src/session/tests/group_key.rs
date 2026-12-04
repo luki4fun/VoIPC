@@ -713,11 +713,15 @@ async fn with_the_key_off_a_relay_that_had_it_on_still_attaches_its_database_for
         )
     };
     // Never on: no incarnation, nothing kept to read, nothing attached
-    crate::gk_switch(&state, store, false).await.unwrap();
+    crate::startup::gk_switch(&state, store, false)
+        .await
+        .unwrap();
     assert!(state.gk.id_for(LOUNGE, Some("conv")).starts_with("r:"));
     // On once, then off: the next start still reads kept groups from the database (1h)
-    crate::gk_switch(&start(), store, true).await.unwrap();
+    crate::startup::gk_switch(&start(), store, true)
+        .await
+        .unwrap();
     let off = start();
-    crate::gk_switch(&off, store, false).await.unwrap();
+    crate::startup::gk_switch(&off, store, false).await.unwrap();
     assert_eq!(off.gk.id_for(LOUNGE, Some("conv")), "c:conv");
 }

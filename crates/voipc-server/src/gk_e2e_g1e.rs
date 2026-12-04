@@ -193,7 +193,7 @@ async fn hall(db: &Store) -> Arc<ServerState> {
     );
     state.accounts = Some(Arc::new(relay));
     let state = Arc::new(state);
-    crate::gk_switch(&state, db, true).await.unwrap();
+    crate::startup::gk_switch(&state, db, true).await.unwrap();
     for (chan, conv) in [(CHAN, CONV), (CHAN2, CONV2)] {
         crate::state::test_support::put_in_channel(&state, chan, &[]).await;
         let mut channels = state.channels.write().await;
