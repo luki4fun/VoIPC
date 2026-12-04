@@ -439,7 +439,10 @@ pub async fn connect_to_server(
     let channels_snapshot: Arc<std::sync::Mutex<Vec<voipc_protocol::types::ChannelInfo>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
-    // Voice quality stats (read by the get_voice_stats command)
+    // Voice quality stats (read by the get_voice_stats command). The mixer counts into
+    // `voice_quality`, and the connection holds the same one: what the connection bars and
+    // the stats panel show, and our voice's burst protection (the reader takes the relay's
+    // VoiceLossSummary into it)
     let voice_frames_played = Arc::new(AtomicU32::new(0));
     let voice_frames_lost = Arc::new(AtomicU32::new(0));
     let voice_quality = Arc::new(VoiceQuality::default());
@@ -603,9 +606,6 @@ pub async fn connect_to_server(
         is_voice: is_voice.clone(),
     };
     let gk_handle = tokio::spawn(crate::gk_net::gk_task(gk.clone()));
-    // What the connection bars show, and our voice's burst protection (the reader takes
-    // the relay's VoiceLossSummary into it)
-    let voice_quality = Arc::new(VoiceQuality::default());
     let cx = ConnCtx {
         app: app_handle.clone(),
         server: server.clone(),
