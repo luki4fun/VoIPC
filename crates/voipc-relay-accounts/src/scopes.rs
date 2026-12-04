@@ -17,7 +17,7 @@ pub const PROFILES: &str = "voipc:profiles";
 pub const MENTION_ALL: &str = "voipc:mention_all";
 pub const EMOTES: &str = "voipc:emotes";
 pub use voipc_protocol::types::SHARE_HISTORY;
-pub(crate) const APP_SCOPES: &[ScopeDef] = &[
+pub const APP_SCOPES: &[ScopeDef] = &[
     ScopeDef {
         name: MENTION_ALL,
         description: "Call on everybody with @everyone, @here and a group's @&badge",
@@ -70,14 +70,14 @@ pub(crate) const APP_SCOPES: &[ScopeDef] = &[
 ];
 /// Before 1.7, the moderator's one scope: what it became. Frozen: a group from
 /// then keeps what it granted, and never gains what it did not.
-pub(crate) const MODERATE_WAS: &str = "voipc:moderate";
-pub(crate) const MODERATE_BECAME: [&str; 3] = [BAN, CHANNELS, KICK];
+pub const MODERATE_WAS: &str = "voipc:moderate";
+pub const MODERATE_BECAME: [&str; 3] = [BAN, CHANNELS, KICK];
 /// The moderator group of a database made now, sorted as a role keeps them.
-pub(crate) const MODERATOR: [&str; 7] = [BAN, CHANNELS, HIDE, KICK, MODLOG, REPORTS, RESTRICT];
-pub(crate) const MODERATOR_SAYS: &str =
+pub const MODERATOR: [&str; 7] = [BAN, CHANNELS, HIDE, KICK, MODLOG, REPORTS, RESTRICT];
+pub const MODERATOR_SAYS: &str =
     "Kick, ban, restrict, hide messages, read the moderation log, take reports and change the channels' settings";
 /// What the group said before 1.10.
-pub(crate) const MODERATOR_SAID: &str = "Kick, ban and change the channels' settings";
+pub const MODERATOR_SAID: &str = "Kick, ban and change the channels' settings";
 
 /// What a session may do, one bit per privilege (`UserSession::can`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -145,7 +145,7 @@ pub fn holds_power(scopes: &[String]) -> bool {
 
 /// What counts when asking "holds no more than I do": someone who shares is no harder
 /// to act on for it.
-pub(crate) fn without_share(scopes: &[String]) -> Vec<String> {
+pub fn without_share(scopes: &[String]) -> Vec<String> {
     scopes
         .iter()
         .filter(|s| s.as_str() != SHARE_HISTORY)
@@ -155,13 +155,13 @@ pub(crate) fn without_share(scopes: &[String]) -> Vec<String> {
 
 /// A group that gives nobody power over anyone: nothing, or only sharing what its
 /// holder already holds. May start a link, and sit on what the move made.
-pub(crate) fn no_power_over_anyone(scopes: &[String]) -> bool {
+pub fn no_power_over_anyone(scopes: &[String]) -> bool {
     scopes.iter().all(|s| s == SHARE_HISTORY)
 }
 
 /// The groups of `roles` that count: those whose scopes `scopes` (the account's effective
 /// ones) cover. A group a missing second factor withholds counts for nothing, a gate included.
-pub(crate) fn counted<'a>(
+pub fn counted<'a>(
     roles: &'a [l4f_accounts::model::Role],
     scopes: &[String],
 ) -> Vec<&'a l4f_accounts::model::Role> {

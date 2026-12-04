@@ -6,6 +6,7 @@ members = [
     "crates/voipc-crypto",
     "crates/voipc-import",
     "crates/voipc-relay-control",
+    "crates/voipc-relay-accounts",
     "crates/voipc-relay-files",
     "crates/voipc-relay-gk",
     "crates/voipc-relay-rate",
@@ -33,6 +34,7 @@ voipc-protocol = { path = "crates/voipc-protocol" }
 voipc-game = { path = "crates/voipc-game" }
 voipc-crypto = { path = "crates/voipc-crypto" }
 voipc-relay-control = { path = "crates/voipc-relay-control" }
+voipc-relay-accounts = { path = "crates/voipc-relay-accounts" }
 voipc-relay-files = { path = "crates/voipc-relay-files" }
 voipc-relay-gk = { path = "crates/voipc-relay-gk" }
 voipc-relay-rate = { path = "crates/voipc-relay-rate" }
@@ -49,6 +51,14 @@ l4f-accounts = { git = "https://github.com/luki4fun/l4f-accounts.git", tag = "v0
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "sqlite", "migrate", "macros"] }
 dashmap = "6"
 rand = "0.10"
+serde_json = "1.0"
+hex = "0.4"
+ring = "0.17"
+sha2 = "0.11"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+unicode-security = "0.1.2"
+clap = { version = "4", features = ["derive"] }
 
 serde = { version = "1.0", features = ["derive"] }
 postcard = { version = "1.1", features = ["alloc"] }

@@ -373,7 +373,7 @@ container image and updates the release-candidate updater feed.
 4. The `## [x.y.z]` section of `CHANGELOG.md`. One section serves every release candidate of
    that version, because their notes fall back to it.
 5. The migrations the release ships, with their SHA-256, in `SHIPPED` in
-   `crates/voipc-server/tests/migrations.rs`, from the first release candidate on: a relay that
+   `crates/voipc-relay-accounts/tests/migrations.rs`, from the first release candidate on: a relay that
    ran a release candidate has applied them.
 6. One green PR run, with no advisory annotation in its cargo-deny job: advisories block only a
    tag.

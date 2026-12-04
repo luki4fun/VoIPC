@@ -4,6 +4,7 @@
 fn main() {
     std::fs::create_dir_all("../../client/dist-web").expect("create client/dist-web");
     println!("cargo:rerun-if-changed=../../client/dist-web");
-    // sqlx::migrate! embeds migrations/ at compile time; cargo cannot see that.
-    println!("cargo:rerun-if-changed=migrations");
+    // sqlx::migrate! embeds the accounts crate's migrations/ at compile time (its tests and the
+    // kept_load example here do too); cargo cannot see that.
+    println!("cargo:rerun-if-changed=../voipc-relay-accounts/migrations");
 }

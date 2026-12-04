@@ -4,8 +4,9 @@
 use serde::Deserialize;
 
 /// Whether guests may stay when the relay has accounts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default, clap::ValueEnum)]
-#[cfg_attr(test, derive(serde::Serialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(any(test, feature = "test-support"), derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum AccountsMode {
     /// No accounts, no database: the relay as it always was.
@@ -19,7 +20,7 @@ pub enum AccountsMode {
 
 /// Who may make an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-#[cfg_attr(test, derive(serde::Serialize))]
+#[cfg_attr(any(test, feature = "test-support"), derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum RegistrationMode {
     /// Anyone, behind a proof of work their client solves.
@@ -34,7 +35,7 @@ pub enum RegistrationMode {
 /// `[accounts]`. Unknown keys are refused, so a typo fails the start instead
 /// of quietly keeping a default.
 #[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(test, derive(serde::Serialize))]
+#[cfg_attr(any(test, feature = "test-support"), derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
 pub struct AccountsConfig {
     pub mode: AccountsMode,

@@ -2,6 +2,7 @@
 //! limits, threads and their first posts, and the frame's checks.
 
 use super::*;
+use crate::accounts::db::root_taken_back;
 
 /// VARCHAR limits hold on Postgres only: these are in characters, as those are.
 const AUTHOR_CHARS: usize = 64;

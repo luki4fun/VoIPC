@@ -1,4 +1,4 @@
-// The kept path at a big community's shape, through the relay's own `accounts/db/log.rs`, on a
+// The kept path at a big community's shape, through the relay's own `voipc-relay-accounts/src/log.rs`, on a
 // scratch database: rows, bytes a row, disk, and the lines `kept_seats`'s default rests on.
 //
 //   kept_load <database url> [--seats 2000] [--channels 300] [--pairs 1500] [--chains 20]
@@ -49,7 +49,7 @@ macro_rules! db {
 
 // The real file. This run uses part of it.
 #[allow(dead_code)]
-#[path = "../src/accounts/db/log.rs"]
+#[path = "../../voipc-relay-accounts/src/log.rs"]
 mod log;
 
 /// What `log` reads of the real `accounts::Relay`, whose `open` needs the whole server.
@@ -450,8 +450,18 @@ async fn migrate(store: &Store) -> Result<()> {
     }
     let mut held = l4f_accounts::migrate::lock(store).await?;
     let r = match held.conn() {
-        StoreConn::Pg(c) => ours(sqlx::migrate!("migrations/postgres")).run(c).await,
-        StoreConn::Lite(c) => ours(sqlx::migrate!("migrations/sqlite")).run(c).await,
+        StoreConn::Pg(c) => {
+            ours(sqlx::migrate!(
+                "../voipc-relay-accounts/migrations/postgres"
+            ))
+            .run(c)
+            .await
+        }
+        StoreConn::Lite(c) => {
+            ours(sqlx::migrate!("../voipc-relay-accounts/migrations/sqlite"))
+                .run(c)
+                .await
+        }
     };
     l4f_accounts::migrate::unlock(held).await;
     Ok(r?)

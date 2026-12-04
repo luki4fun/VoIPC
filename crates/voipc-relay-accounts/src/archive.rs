@@ -13,22 +13,22 @@ use std::time::{Duration, Instant};
 use voipc_protocol::types::{ArchiveRow, THREAD_TAKEN_BACK};
 
 /// The same words for a channel not there, one behind a gate, and one not joined.
-pub(in super::super) const JOIN_FIRST: &str = "Join the channel first.";
-pub(in super::super) const NOT_AN_ID: &str = "That is not a Discord id.";
+pub const JOIN_FIRST: &str = "Join the channel first.";
+pub const NOT_AN_ID: &str = "That is not a Discord id.";
 
 /// How long what `archive_held` read holds. An import's end and an undo drop it, and their last
 /// frame sends the layout, on which every app online asks again.
 const HELD_KEPT: Duration = Duration::from_secs(60);
 /// And bytes: a reply over a frame is not sent at all.
-pub(in super::super) const PAGE_BYTES: usize = 44 * 1024;
+pub const PAGE_BYTES: usize = 44 * 1024;
 /// Searches at once on a relay.
-pub(in super::super) const SEARCHES: usize = 2;
+pub const SEARCHES: usize = 2;
 /// Rows a transaction of the worker takes, and its breath after: SQLite has one writer, and
 /// everyone's sign-ins wait behind it.
-pub(crate) const BATCH: i64 = 5000;
+pub const BATCH: i64 = 5000;
 
 /// (thread, id, author, name, body, reply_to, reactions, thread_name, replies, pinned)
-pub(in super::super) type ReadRow = (
+pub type ReadRow = (
     i64,
     i64,
     Option<i64>,
@@ -42,18 +42,19 @@ pub(in super::super) type ReadRow = (
 );
 
 /// What someone said, once. A hide can never soften a delete.
-pub(in super::super) const WISH_UP: &str = "INSERT INTO voipc_archive_wishes \
+pub const WISH_UP: &str = "INSERT INTO voipc_archive_wishes \
      (author_dc_id, channel, low, high, erase, at) VALUES ($1, $2, $3, $4, $5, $6) \
      ON CONFLICT (author_dc_id, channel, low, high) DO UPDATE \
      SET erase = voipc_archive_wishes.erase OR excluded.erase";
 
 /// One author's rows in some channels and a span of ids.
-pub(in super::super) const ROWS_BY: &str = "SELECT CAST(COUNT(*) AS BIGINT) FROM voipc_archive \
+pub const ROWS_BY: &str = "SELECT CAST(COUNT(*) AS BIGINT) FROM voipc_archive \
      WHERE author_dc_id = $1 AND channel BETWEEN $2 AND $3 AND dc_id BETWEEN $4 AND $5";
 
 /// A thread's opening row someone took back keeps only that a thread is here: the replies in
 /// it are other people's, and it is the way in to them. A macro so that each statement stays
 /// one `&'static str`. `$1` is the neutral name.
+#[macro_export]
 macro_rules! root_taken_back {
     ($which:literal) => {
         concat!(
@@ -66,39 +67,35 @@ macro_rules! root_taken_back {
         )
     };
 }
-pub(crate) use root_taken_back;
 
 /// A thread's opening row is not among these: `ROOT_BY` and `ROOT_ANYONE` have it.
-pub(in super::super) const ERASE_BY: &str =
-    "DELETE FROM voipc_archive WHERE (channel, thread, dc_id) IN \
+pub const ERASE_BY: &str = "DELETE FROM voipc_archive WHERE (channel, thread, dc_id) IN \
      (SELECT channel, thread, dc_id FROM voipc_archive \
       WHERE author_dc_id = $1 AND channel BETWEEN $2 AND $3 AND dc_id BETWEEN $4 AND $5 \
       AND thread_name IS NULL LIMIT $6)";
 /// By anyone, in one channel (`$1`) or in all (`ERASE_ANYONE_ALL`): two statements, so that
 /// each is a range of an index, `(channel, dc_id)` or `(dc_id)`. With `channel BETWEEN` the
 /// planner walked the primary key over the whole channel, every pass (W2-3).
-pub(in super::super) const ERASE_ANYONE: &str =
-    "DELETE FROM voipc_archive WHERE (channel, thread, dc_id) IN \
+pub const ERASE_ANYONE: &str = "DELETE FROM voipc_archive WHERE (channel, thread, dc_id) IN \
      (SELECT channel, thread, dc_id FROM voipc_archive \
       WHERE channel = $1 AND dc_id BETWEEN $2 AND $3 \
       AND thread_name IS NULL LIMIT $4)";
-pub(in super::super) const ERASE_ANYONE_ALL: &str =
-    "DELETE FROM voipc_archive WHERE (channel, thread, dc_id) IN \
+pub const ERASE_ANYONE_ALL: &str = "DELETE FROM voipc_archive WHERE (channel, thread, dc_id) IN \
      (SELECT channel, thread, dc_id FROM voipc_archive \
       WHERE dc_id BETWEEN $1 AND $2 \
       AND thread_name IS NULL LIMIT $3)";
-pub(in super::super) const ROOT_BY: &str = root_taken_back!(
+pub const ROOT_BY: &str = root_taken_back!(
     "author_dc_id = $2 AND channel BETWEEN $3 AND $4 AND dc_id BETWEEN $5 AND $6 LIMIT $7"
 );
 /// Only what is not that already: this wish still covers the row afterwards. In one channel
 /// or in all, as `ERASE_ANYONE`.
-pub(in super::super) const ROOT_ANYONE: &str = root_taken_back!(
+pub const ROOT_ANYONE: &str = root_taken_back!(
     "channel = $2 AND dc_id BETWEEN $3 AND $4 \
      AND (author_dc_id IS NOT NULL OR author_name <> '' OR body <> '' OR reply_to IS NOT NULL \
      OR reactions IS NOT NULL OR attachments IS NOT NULL OR pinned = TRUE OR thread_name <> $1) \
      LIMIT $5"
 );
-pub(in super::super) const ROOT_ANYONE_ALL: &str = root_taken_back!(
+pub const ROOT_ANYONE_ALL: &str = root_taken_back!(
     "dc_id BETWEEN $2 AND $3 \
      AND (author_dc_id IS NOT NULL OR author_name <> '' OR body <> '' OR reply_to IS NOT NULL \
      OR reactions IS NOT NULL OR attachments IS NOT NULL OR pinned = TRUE OR thread_name <> $1) \
@@ -106,7 +103,7 @@ pub(in super::super) const ROOT_ANYONE_ALL: &str = root_taken_back!(
 );
 /// Past `archive_days`, but its thread has replies inside: it is the way in to them, so it
 /// keeps that a thread is here, and none of its words (W2-7). Only what is not that already.
-pub(in super::super) const ROOT_OLD: &str = root_taken_back!(
+pub const ROOT_OLD: &str = root_taken_back!(
     "channel = $2 AND thread = 0 AND dc_id < $3 \
      AND EXISTS (SELECT 1 FROM voipc_archive r \
        WHERE r.channel = $2 AND r.thread = voipc_archive.dc_id AND r.dc_id >= $3) \
@@ -115,7 +112,7 @@ pub(in super::super) const ROOT_OLD: &str = root_taken_back!(
      LIMIT $4"
 );
 /// Past `archive_days`, but not a thread's opening row while its thread has replies inside.
-pub(in super::super) const ERASE_OLD: &str = "DELETE FROM voipc_archive WHERE (channel, thread, dc_id) IN \
+pub const ERASE_OLD: &str = "DELETE FROM voipc_archive WHERE (channel, thread, dc_id) IN \
      (SELECT a.channel, a.thread, a.dc_id FROM voipc_archive a WHERE a.channel = $1 AND a.dc_id < $2 \
       AND NOT (a.thread = 0 AND a.thread_name IS NOT NULL AND EXISTS (SELECT 1 FROM voipc_archive r \
         WHERE r.channel = $1 AND r.thread = a.dc_id AND r.dc_id >= $2)) LIMIT $3)";
@@ -161,14 +158,14 @@ pub fn verdict(wishes: &Wishes, author: Option<i64>, channel: i64, id: i64) -> V
 }
 
 impl Relay {
-    pub(crate) fn wishes(&self) -> Arc<Wishes> {
+    pub fn wishes(&self) -> Arc<Wishes> {
         self.archive_wishes
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
-    pub(crate) async fn archive_private(&self, conv: &str) -> Result<bool> {
+    pub async fn archive_private(&self, conv: &str) -> Result<bool> {
         let row: Option<bool> = db!(self.store(), pool => {
             sqlx::query_scalar("SELECT archive_private FROM voipc_channels WHERE conv = $1")
                 .bind(conv)
@@ -179,7 +176,7 @@ impl Relay {
     }
 
     /// From now on what this channel keeps counts as private. One way, as the column says.
-    pub(crate) async fn archive_private_set(&self, conv: &str) -> Result<()> {
+    pub async fn archive_private_set(&self, conv: &str) -> Result<()> {
         db!(self.store(), pool => {
             sqlx::query("UPDATE voipc_channels SET archive_private = $1 WHERE conv = $2")
                 .bind(true)
@@ -192,7 +189,7 @@ impl Relay {
 
     /// Whether this channel's key names a Discord channel with rows under it, hidden or wordless
     /// ones too. One made in the app has a random uid, and so none.
-    pub(crate) async fn holds_archive(&self, conv: &str) -> Result<bool> {
+    pub async fn holds_archive(&self, conv: &str) -> Result<bool> {
         match dc_channel(conv) {
             Some(channel) => self.channel_holds_rows(channel).await,
             None => Ok(false),
@@ -211,7 +208,7 @@ impl Relay {
 
     /// Which of these Discord channels hold rows. Read at most once a minute however many
     /// connect at once: a relay's restart is everyone asking in the same few seconds.
-    pub(in super::super) async fn archive_held(&self, all: Vec<i64>) -> Result<Arc<HashSet<i64>>> {
+    pub async fn archive_held(&self, all: Vec<i64>) -> Result<Arc<HashSet<i64>>> {
         let mut held = self.archive_held.lock().await;
         if let Some((at, set)) = held.as_ref() {
             if at.elapsed() < HELD_KEPT {
@@ -230,12 +227,12 @@ impl Relay {
     }
 
     /// An import ended or was undone: which channels hold rows is read afresh.
-    pub(in super::super) async fn archive_held_changed(&self) {
+    pub async fn archive_held_changed(&self) {
         *self.archive_held.lock().await = None;
     }
 
     /// What people said about rows changed: it holds from here on, and the rows go soon.
-    pub(in super::super) async fn archive_changed(&self) -> Result<()> {
+    pub async fn archive_changed(&self) -> Result<()> {
         load(self).await?;
         self.archive_kick.notify_one();
         Ok(())
@@ -287,7 +284,7 @@ pub async fn load(relay: &Relay) -> Result<()> {
 }
 
 /// A decimal Discord id from a front end, which has them as strings.
-pub(in super::super) fn id_of(text: &str) -> Option<i64> {
+pub fn id_of(text: &str) -> Option<i64> {
     text.parse::<u64>()
         .ok()
         .filter(|id| id_ok(*id))
@@ -295,12 +292,12 @@ pub(in super::super) fn id_of(text: &str) -> Option<i64> {
 }
 
 /// The Discord channel behind a channel's key: only one from an import has an archive.
-pub(crate) fn dc_channel(gate_key: &str) -> Option<i64> {
+pub fn dc_channel(gate_key: &str) -> Option<i64> {
     id_of(gate_key.strip_prefix("c:dc-")?)
 }
 
 /// The Discord ids this account has linked: what makes a row its own. A name proves nothing.
-pub(in super::super) async fn discord_ids(relay: &Relay, user: AccountId) -> Result<Vec<i64>> {
+pub async fn discord_ids(relay: &Relay, user: AccountId) -> Result<Vec<i64>> {
     let kind = Kind::Discord.credential_kind();
     let linked = relay.store().credentials_of(user, &kind).await?;
     Ok(linked
@@ -311,12 +308,12 @@ pub(in super::super) async fn discord_ids(relay: &Relay, user: AccountId) -> Res
 
 /// A thread's opening row with nothing left of it: there to open the thread, and neither a pin
 /// nor a search hit. What a search matched in it would say what was taken back.
-pub(in super::super) fn taken_back(row: &ArchiveRow) -> bool {
+pub fn taken_back(row: &ArchiveRow) -> bool {
     row.thread_name == THREAD_TAKEN_BACK && row.body.is_empty() && row.author.is_empty()
 }
 
 /// In thousands, as a person reads a count in the log.
-pub(crate) fn counted(n: u64) -> String {
+pub fn counted(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, d) in digits.chars().enumerate() {

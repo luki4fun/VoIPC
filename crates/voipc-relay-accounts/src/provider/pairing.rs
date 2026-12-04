@@ -23,8 +23,8 @@ pub enum PairEvent {
 
 /// A pairing in progress, from the waiting device's side.
 pub struct PairLink {
-    pub(in super::super::super) user: AccountId,
-    pub(in super::super::super) to_new: mpsc::Sender<PairEvent>,
+    pub user: AccountId,
+    pub to_new: mpsc::Sender<PairEvent>,
 }
 
 impl Relay {
@@ -82,13 +82,13 @@ impl Relay {
     }
 
     /// Pairings in progress.
-    #[cfg(test)]
-    pub(crate) fn pairs_open(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pairs_open(&self) -> usize {
         self.pairs.len()
     }
 
     /// Three asks, then one per ten minutes, per account.
-    pub(crate) fn spend_pair_ask(&self, user: AccountId) -> bool {
+    pub fn spend_pair_ask(&self, user: AccountId) -> bool {
         self.pair_asks
             .entry(user)
             .or_insert_with(|| RateLimiter::new(3.0, 1.0 / 600.0))
@@ -102,12 +102,7 @@ impl Relay {
     }
 
     /// Passes a device's answer on, if the pairing is this account's.
-    pub(in super::super::super) async fn pair_event(
-        &self,
-        user: AccountId,
-        pair: u64,
-        event: PairEvent,
-    ) {
+    pub async fn pair_event(&self, user: AccountId, pair: u64, event: PairEvent) {
         let to_new = self
             .pairs
             .get(&pair)

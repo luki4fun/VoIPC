@@ -547,12 +547,12 @@ jobs:
           done
       # --release: `npm run web` has built every dependency that way already. Only the tests
       # that take a second database: all the others stay on SQLite whatever this says. `gk`:
-      # the group key's store (accounts::gk) and the relay tests that run on it (gk_tests,
+      # the group key's tables (accounts::gk_tables_tests) and the relay tests that run on it (gk_tests,
       # gk_e2e_*).
       - name: Accounts tests on Postgres
         if: matrix.part == 'postgres'
         timeout-minutes: 15
-        run: bash tools/ci-run.sh "accounts tests on Postgres" cargo test --release --locked -p voipc-server --bin voipc-server -- moderator_group accounts::placeholder::tests gk
+        run: bash tools/ci-run.sh "accounts tests on Postgres" cargo test --release --locked -p voipc-server --bin voipc-server -- moderator_group accounts::placeholder_tables_tests gk
         env: { VOIPC_SELFTEST: '1', VOIPC_TEST_POSTGRES: 'postgres://voipc:voipc@127.0.0.1:5432/tests' }
       - name: Community lane on Postgres
         if: ${{ !cancelled() && matrix.part == 'postgres' }}

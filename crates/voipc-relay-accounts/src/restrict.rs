@@ -16,7 +16,7 @@ pub struct Held {
 }
 
 impl Held {
-    pub(crate) fn active(&self, now: i64) -> bool {
+    pub fn active(&self, now: i64) -> bool {
         self.expires_at.is_none_or(|t| t > now)
     }
 }

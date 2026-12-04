@@ -1,0 +1,36 @@
+[package]
+name = "voipc-relay-accounts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+# `AccountsMode` as a command-line value (`voipc-server --accounts`).
+clap = ["dep:clap"]
+# The hooks the relay's own tests reach (what `cfg(test)` gave them while this was a module of
+# the relay). Never on in a build.
+test-support = []
+
+[dependencies]
+voipc-crypto = { workspace = true }
+voipc-protocol = { workspace = true }
+voipc-relay-gk = { workspace = true }
+voipc-relay-rate = { workspace = true }
+l4f-accounts = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+dashmap = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }
+ring = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+reqwest = { workspace = true }
+unicode-security = { workspace = true }
+clap = { workspace = true, optional = true }

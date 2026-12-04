@@ -58,10 +58,11 @@ macro_rules! db {
 
 mod admin;
 pub mod archive;
-pub(crate) mod db;
+// The accounts database is its own crate; the relay names it `db`, as when it was a module here
 use db::refused;
 use db::{bootstrap, relay};
 pub use db::{layout, links, log, placeholder, scopes};
+pub(crate) use voipc_relay_accounts as db;
 #[cfg(test)]
 mod gk_tables_tests;
 pub mod import;
@@ -69,6 +70,8 @@ pub mod import;
 mod kept_sync_tests;
 mod left_out;
 pub mod modlog;
+#[cfg(test)]
+mod placeholder_tables_tests;
 pub mod profile;
 pub mod provider;
 pub use scopes::*;

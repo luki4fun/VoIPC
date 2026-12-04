@@ -36,7 +36,7 @@ pub struct Ban {
 }
 
 impl Ban {
-    pub(crate) fn active(&self, now: i64) -> bool {
+    pub fn active(&self, now: i64) -> bool {
         self.expires_at.is_none_or(|t| t > now)
     }
 
@@ -57,7 +57,7 @@ impl Ban {
 }
 
 use super::Relay;
-use crate::gk::group::cause::BAN;
+use voipc_relay_gk::group::cause::BAN;
 
 /// Out of every channel's log, or the writers go on wrapping each new key to them. A
 /// direct conversation is not in these and stays. Their seats in every group exit too

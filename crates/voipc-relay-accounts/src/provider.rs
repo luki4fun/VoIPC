@@ -23,10 +23,10 @@ pub const CALLBACK_PREFIX: &str = "/account/oauth/";
 pub const CONFIRM_PATH: &str = "/account/oauth/confirm";
 
 /// l4f's sealed flow expires after as long (`FLOW_SECS` in its `social.rs`).
-pub(in super::super) const FLOW_LIFE: Duration = Duration::from_secs(600);
+pub const FLOW_LIFE: Duration = Duration::from_secs(600);
 /// Open flows, all addresses. Each holds a few hundred bytes. A full table makes
 /// room (`Flows::sweep`) and refuses nobody.
-pub(in super::super) const MAX_FLOWS: usize = 4096;
+pub const MAX_FLOWS: usize = 4096;
 /// Flows started per IPv6 /48, which holds 65 536 of the /64s `starts` counts:
 /// enough for a carrier's pool on a move day, a small share of `MAX_FLOWS`. Four
 /// /64s at full pace use it up, which costs only others on that /48.
@@ -37,15 +37,15 @@ const BLOCK_BURST: f64 = 256.0;
 const BLOCK_REFILL: f64 = 1.0;
 /// Past this many limiters in a map, those whose budget is whole again go, at most
 /// once in `PRUNE_SECS`.
-pub(in super::super) const MAX_LIMITERS: usize = 4096;
-pub(in super::super) const PRUNE_SECS: u64 = 30;
+pub const MAX_LIMITERS: usize = 4096;
+pub const PRUNE_SECS: u64 = 30;
 /// A person choosing what opens the account, and typing a 52-letter key.
-pub(crate) const CHOICE_WAIT: Duration = Duration::from_secs(300);
+pub const CHOICE_WAIT: Duration = Duration::from_secs(300);
 /// What the app takes for "not yet" (`AuthStep::ProviderPending` says it first).
 pub const NOT_YET: &str = "Not finished in the browser yet.";
-pub(in super::super) const ENDED: &str = "That sign-in has ended. Start again in the app.";
+pub const ENDED: &str = "That sign-in has ended. Start again in the app.";
 
-pub(in super::super) fn kind_of(k: ProviderKind) -> Kind {
+pub fn kind_of(k: ProviderKind) -> Kind {
     match k {
         ProviderKind::Discord => Kind::Discord,
         ProviderKind::Google => Kind::Google,
@@ -53,7 +53,7 @@ pub(in super::super) fn kind_of(k: ProviderKind) -> Kind {
     }
 }
 
-pub(in super::super) fn kind_from(k: Kind) -> ProviderKind {
+pub fn kind_from(k: Kind) -> ProviderKind {
     match k {
         Kind::Discord => ProviderKind::Discord,
         Kind::Google => ProviderKind::Google,
@@ -63,7 +63,7 @@ pub(in super::super) fn kind_from(k: Kind) -> ProviderKind {
 
 /// The application at each provider whose id and secret are in the environment
 /// (`VOIPC_OAUTH_DISCORD_ID`, `VOIPC_OAUTH_DISCORD_SECRET`, and so on).
-pub(in super::super) fn from_env() -> anyhow::Result<Option<OAuth>> {
+pub fn from_env() -> anyhow::Result<Option<OAuth>> {
     let mut providers: Vec<Provider> = [
         (Kind::Discord, "DISCORD"),
         (Kind::Google, "GOOGLE"),
@@ -100,12 +100,12 @@ pub(in super::super) fn from_env() -> anyhow::Result<Option<OAuth>> {
 /// What a flow is for: a sign-in, or a signed-in connection linking a provider
 /// or proving itself with one.
 #[derive(Clone, Copy)]
-pub(in super::super) enum Purpose {
+pub enum Purpose {
     SignIn,
     Account { session_id: u32 },
 }
 
-pub(in super::super) enum Outcome {
+pub enum Outcome {
     Signed(LoginStep),
     Signup {
         cookie: String,
@@ -117,7 +117,7 @@ pub(in super::super) enum Outcome {
     Failed(String),
 }
 
-pub(in super::super) enum Stage {
+pub enum Stage {
     /// The browser is at the provider.
     Open,
     /// The provider sent it back with this; waiting for the person to type the app's code.
@@ -131,41 +131,41 @@ pub(in super::super) enum Stage {
     Done(Outcome),
 }
 
-pub(in super::super) struct Flow {
-    pub(in super::super) kind: Kind,
+pub struct Flow {
+    pub kind: Kind,
     /// l4f's sealed flow. It never leaves the relay: the browser is held by the
     /// page's key instead (`Stage::Back`), which needs no cookie of its own.
-    pub(in super::super) cookie: String,
-    pub(in super::super) state: String,
-    pub(in super::super) code: String,
+    pub cookie: String,
+    pub state: String,
+    pub code: String,
     /// Wrong codes typed on the page so far (`TRIES`).
-    pub(in super::super) tries: u8,
-    pub(in super::super) purpose: Purpose,
-    pub(in super::super) started: Instant,
-    pub(in super::super) stage: Stage,
+    pub tries: u8,
+    pub purpose: Purpose,
+    pub started: Instant,
+    pub stage: Stage,
     /// Who started it: an IPv6 /48, or an IPv4 address.
-    pub(in super::super) who: IpAddr,
+    pub who: IpAddr,
 }
 
 /// The flows in progress.
 #[derive(Default)]
 pub struct Flows {
-    pub(in super::super) by_ticket: DashMap<[u8; 32], Flow>,
-    pub(in super::super) by_state: DashMap<String, [u8; 32]>,
+    pub by_ticket: DashMap<[u8; 32], Flow>,
+    pub by_state: DashMap<String, [u8; 32]>,
     /// Flows per address (`ConnLimits` key): each asks a provider nothing yet,
     /// but holds memory for ten minutes.
-    pub(in super::super) starts: DashMap<IpAddr, RateLimiter>,
+    pub starts: DashMap<IpAddr, RateLimiter>,
     /// The same per /48 and per /32. Maps of their own: a /48's key is also the /64
     /// key of its subnet 0.
-    pub(in super::super) site_starts: DashMap<IpAddr, RateLimiter>,
-    pub(in super::super) block_starts: DashMap<IpAddr, RateLimiter>,
+    pub site_starts: DashMap<IpAddr, RateLimiter>,
+    pub block_starts: DashMap<IpAddr, RateLimiter>,
     /// When, in seconds, the limiters were last pruned and a full table last logged.
-    pub(in super::super) pruned: AtomicU64,
-    pub(in super::super) full_said: AtomicU64,
+    pub pruned: AtomicU64,
+    pub full_said: AtomicU64,
 }
 
 impl Flows {
-    pub(in super::super) fn remove(&self, ticket: &[u8; 32]) -> Option<Flow> {
+    pub fn remove(&self, ticket: &[u8; 32]) -> Option<Flow> {
         let (_, flow) = self.by_ticket.remove(ticket)?;
         self.by_state.remove(&flow.state);
         Some(flow)
@@ -175,7 +175,7 @@ impl Flows {
     ///
     /// shortcut: a sign-in nobody came back for leaves its l4f session to l4f's
     /// idle sweep, like one a crash left behind; ended here if that ever matters.
-    pub(in super::super) fn sweep(&self) {
+    pub fn sweep(&self) {
         let stale: Vec<[u8; 32]> = self
             .by_ticket
             .iter()
@@ -218,7 +218,7 @@ impl Flows {
     /// Whether `ip` may start a flow. Its /64 or IPv4 address has a budget, and its
     /// IPv6 /48 and /32 have one too. IPv4 has no shared one (`site_key`): a carrier's
     /// NAT or a community at an event is not one stranger.
-    pub(in super::super) fn admit(&self, ip: IpAddr) -> bool {
+    pub fn admit(&self, ip: IpAddr) -> bool {
         self.prune_limiters();
         // Widest first, so a refused prefix grows the maps under it no further. Only
         // looks: someone over their own limit must not spend their neighbours' budget.
@@ -302,7 +302,7 @@ impl Relay {
     }
 
     /// A new flow: where to send the browser, the code to show, and the ticket.
-    pub(in super::super) fn flow_begin(
+    pub fn flow_begin(
         &self,
         kind: ProviderKind,
         purpose: Purpose,

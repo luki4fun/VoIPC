@@ -301,7 +301,7 @@ impl Relay {
     /// The channel, its gate and who keeps its log at once, with the note that its rows are to
     /// go: a crash after this never brings the channel back, and a restart finishes the rows.
     /// Nobody reads them meanwhile: a read asks for a seat in the log, and none is left.
-    pub(crate) async fn purge_begin(&self, conv: &str) -> Result<()> {
+    pub async fn purge_begin(&self, conv: &str) -> Result<()> {
         db!(self.store(), pool => {
             let mut tx = pool.begin().await?;
             for q in [

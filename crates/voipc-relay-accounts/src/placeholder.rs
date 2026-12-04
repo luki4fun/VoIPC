@@ -36,9 +36,9 @@ use super::modlog::{clip, Entry};
 use super::relay::SLOT_LEN;
 use super::{log, refused, Relay};
 
-pub(crate) mod dashboard;
-pub(crate) mod frames;
-pub(crate) mod left_out;
+pub mod dashboard;
+pub mod frames;
+pub mod left_out;
 /// Accounts one pass of the sweep takes, under one row in the log.
 const SWEEP_BATCH: usize = 200;
 /// The groups' list goes in one frame: a group past this is left out and named.
@@ -47,13 +47,13 @@ const GROUPS_BYTES: usize = 60 * 1024;
 const BUILT_IN: [&str; 3] = ["admin", "user", "moderator"];
 /// `item.identity` as a real vault has it: `0x02 | dek_id(8) | iv(12) |` the sealed
 /// identity key pair. A test holds this to `voipc_crypto::account::Vault`.
-const ITEM_IDENTITY_LEN: usize = 1 + 8 + 12 + 2 + 8 + 69 + 16;
+pub const ITEM_IDENTITY_LEN: usize = 1 + 8 + 12 + 2 + 8 + 69 + 16;
 
 type Place = (Vec<u8>, bool, Option<i64>);
 type GroupRow = (Vec<u8>, i64, bool);
 
 /// A Discord id that fits the BIGINT columns: snowflakes do until 2084.
-pub(crate) fn id_ok(id: u64) -> bool {
+pub fn id_ok(id: u64) -> bool {
     id != 0 && id <= i64::MAX as u64
 }
 
@@ -124,7 +124,7 @@ pub fn group_base(raw: &str, dc_id: u64) -> String {
 
 /// The names to try for the plain group. `create_role` answers `RoleTaken` for a taken
 /// one, and there is no adopting by name.
-fn group_names(base: &str, dc_id: u64) -> Vec<String> {
+pub fn group_names(base: &str, dc_id: u64) -> Vec<String> {
     let other = format!("{}-{}", first(base, 19), tail(dc_id, 6));
     if BUILT_IN.contains(&base) {
         vec![other]
@@ -133,7 +133,7 @@ fn group_names(base: &str, dc_id: u64) -> Vec<String> {
     }
 }
 
-fn twin_names(group: &str, dc_id: u64) -> Vec<String> {
+pub fn twin_names(group: &str, dc_id: u64) -> Vec<String> {
     vec![
         format!("{group}-power"),
         format!("{}-{}-power", first(group, 19), tail(dc_id, 6)),
@@ -141,7 +141,7 @@ fn twin_names(group: &str, dc_id: u64) -> Vec<String> {
 }
 
 /// A role's name as a badge: `None` if it could not show as one.
-fn badge_of(name: &str) -> Option<String> {
+pub fn badge_of(name: &str) -> Option<String> {
     let short: String = name.chars().take(32).collect();
     scope::clean_display_name(&short).ok()
 }
@@ -175,21 +175,21 @@ fn info_of(role: &Role) -> GroupInfo {
     }
 }
 
-pub(in super::super) fn account_of(bytes: &[u8]) -> Option<AccountId> {
+pub fn account_of(bytes: &[u8]) -> Option<AccountId> {
     bytes.try_into().ok().map(AccountId)
 }
 
 /// The groups one guild's roles made: by Discord's id, the plain one and the twin.
 #[derive(Default)]
-struct Ledger {
-    plain: HashMap<u64, AccountId>,
-    twin: HashMap<u64, AccountId>,
+pub struct Ledger {
+    pub plain: HashMap<u64, AccountId>,
+    pub twin: HashMap<u64, AccountId>,
     /// What a role is to this guild: Discord's id, and whether it is a twin.
-    of: HashMap<AccountId, (u64, bool)>,
+    pub of: HashMap<AccountId, (u64, bool)>,
 }
 
 /// What making an account came to.
-enum Made {
+pub enum Made {
     Account,
     /// Someone signed up with that Discord this instant: ours went, theirs stays.
     Lost,
@@ -202,7 +202,7 @@ impl Relay {
     /// Keyed, so an id says nothing, and the same every time, so a crash between
     /// writes heals: the next run finds the account again, where a new id would leave one
     /// holding a name with no way in.
-    pub(crate) fn placeholder_id(&self, dc_id: u64) -> AccountId {
+    pub fn placeholder_id(&self, dc_id: u64) -> AccountId {
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.placeholder_key);
         let tag = ring::hmac::sign(&key, &dc_id.to_be_bytes());
         let mut id = [0u8; 16];
@@ -222,7 +222,7 @@ impl Relay {
 
     /// A row that turned out banned goes by what one made banned goes by, everywhere a name
     /// of theirs was. False: both are taken, and it keeps what it has.
-    async fn banned_rename(&self, ctx: &Ctx, id: AccountId, dc_id: u64) -> Result<bool> {
+    pub async fn banned_rename(&self, ctx: &Ctx, id: AccountId, dc_id: u64) -> Result<bool> {
         for name in self.banned_names(dc_id) {
             match self.accounts.rename_as_host(ctx, id, &name).await {
                 Ok(name) => {
@@ -251,7 +251,7 @@ impl Relay {
     }
 
     /// The Discord id the move knows this account by, whether or not it is still linked.
-    pub(in super::super) async fn placeholder_dc_id(&self, id: AccountId) -> Result<Option<i64>> {
+    pub async fn placeholder_dc_id(&self, id: AccountId) -> Result<Option<i64>> {
         Ok(db!(self.store(), pool => {
             sqlx::query_scalar("SELECT CAST(dc_id AS BIGINT) FROM voipc_placeholders WHERE account = $1")
                 .bind(&id.0[..])
@@ -261,10 +261,7 @@ impl Relay {
     }
 
     /// A group's row in the ledger, while its run stands: (Discord's role, a twin, the run).
-    pub(in super::super) async fn group_ledger_row(
-        &self,
-        name: &str,
-    ) -> Result<Option<(i64, bool, i64)>> {
+    pub async fn group_ledger_row(&self, name: &str) -> Result<Option<(i64, bool, i64)>> {
         let name = name.trim().to_ascii_lowercase();
         Ok(db!(self.store(), pool => {
             sqlx::query_as(
@@ -282,12 +279,12 @@ impl Relay {
 
     /// One removed here stays removed, as a channel, a category and an emote do: the row
     /// goes with the run that made the group. Its own row in `voipc_import_groups` is gone.
-    pub(in super::super) async fn group_deleted_here(&self, row: (i64, bool, i64)) -> Result<()> {
+    pub async fn group_deleted_here(&self, row: (i64, bool, i64)) -> Result<()> {
         let (dc_role, twin, run) = row;
         let kind = if twin {
-            crate::accounts::db::import::KIND_TWIN_DELETED
+            crate::import::KIND_TWIN_DELETED
         } else {
-            crate::accounts::db::import::KIND_GROUP_DELETED
+            crate::import::KIND_GROUP_DELETED
         };
         db!(self.store(), pool => {
             sqlx::query(
@@ -304,7 +301,7 @@ impl Relay {
     }
 
     /// A row of the move's that nobody has opened.
-    pub(crate) async fn placeholder_open(&self, id: AccountId) -> Result<bool> {
+    pub async fn placeholder_open(&self, id: AccountId) -> Result<bool> {
         let n: i64 = db!(self.store(), pool => {
             sqlx::query_scalar(
                 "SELECT CAST(COUNT(*) AS BIGINT) FROM voipc_placeholders WHERE account = $1 AND claimed_at IS NULL",
@@ -317,7 +314,7 @@ impl Relay {
     }
 
     /// A row of the move's for someone banned on Discord.
-    pub(in super::super) async fn banned_place(&self, id: AccountId) -> Result<bool> {
+    pub async fn banned_place(&self, id: AccountId) -> Result<bool> {
         let n: i64 = db!(self.store(), pool => {
             sqlx::query_scalar(
                 "SELECT CAST(COUNT(*) AS BIGINT) FROM voipc_placeholders WHERE account = $1 AND banned = TRUE",
@@ -349,7 +346,7 @@ impl Relay {
 
     /// The identity and the mark that the account was opened, both or neither: the sweep
     /// and the dashboard go by the mark.
-    pub(in super::super) async fn claim_done(&self, user: AccountId, key: &[u8]) -> Result<()> {
+    pub async fn claim_done(&self, user: AccountId, key: &[u8]) -> Result<()> {
         let now = util::now();
         db!(self.store(), pool => {
             let mut tx = pool.begin().await?;
@@ -375,7 +372,7 @@ impl Relay {
     /// `name` for an account nobody has opened. Under the lock `claim` holds: a vault is
     /// bound to the name, so a rename slipping past a claim would leave one that never
     /// opens again. `Ok(Err(..))`: what the name screen says, for another try.
-    pub(in super::super) async fn placeholder_rename(
+    pub async fn placeholder_rename(
         &self,
         ctx: &Ctx,
         id: AccountId,
@@ -396,7 +393,7 @@ impl Relay {
     }
 
     /// The account of a Discord id the move has made a row for.
-    pub(in super::super) async fn place_of(&self, dc_id: i64) -> Result<Option<Place>> {
+    pub async fn place_of(&self, dc_id: i64) -> Result<Option<Place>> {
         Ok(db!(self.store(), pool => {
             sqlx::query_as(
                 "SELECT account, banned, CAST(claimed_at AS BIGINT) FROM voipc_placeholders WHERE dc_id = $1",
@@ -420,7 +417,7 @@ impl Relay {
     }
 
     /// `Some(own)` for an id no import touches.
-    async fn excluded_own(&self, dc_id: i64) -> Result<Option<bool>> {
+    pub async fn excluded_own(&self, dc_id: i64) -> Result<Option<bool>> {
         Ok(db!(self.store(), pool => {
             sqlx::query_scalar("SELECT own FROM voipc_import_excluded WHERE dc_id = $1")
                 .bind(dc_id)
@@ -460,7 +457,7 @@ impl Relay {
 
     /// The bytes a sign-in looks the Discord account up by (`Identity.subject`), written
     /// for `id`. False: another account has them.
-    async fn discord_link(&self, id: AccountId, dc_id: u64, handle: &str) -> Result<bool> {
+    pub async fn discord_link(&self, id: AccountId, dc_id: u64, handle: &str) -> Result<bool> {
         let credential = Credential {
             kind: Kind::Discord.credential_kind(),
             ext_id: dc_id.to_string().into_bytes(),
@@ -480,7 +477,7 @@ impl Relay {
     /// An account with no way in but Discord's, from `dc_id`. Or the one a run that died
     /// left behind, never one someone opened. A banned one is `dc-<id>`, so that it squats no
     /// real name, and disabled before it can be signed in to at all.
-    async fn make_account(
+    pub async fn make_account(
         &self,
         dc_id: u64,
         handle: &str,
@@ -554,7 +551,7 @@ impl Relay {
 
     /// An account nobody opened goes, if that is still so with `claiming` held. False: it
     /// was opened meanwhile, or a moderator banned it in the app, which would cascade away.
-    pub(crate) async fn drop_unclaimed(&self, id: AccountId) -> Result<bool> {
+    pub async fn drop_unclaimed(&self, id: AccountId) -> Result<bool> {
         let _one = self.claiming.lock().await;
         let still: i64 = db!(self.store(), pool => {
             sqlx::query_scalar(
@@ -590,7 +587,7 @@ impl Relay {
         }))
     }
 
-    async fn ledger(&self, guild: i64) -> Result<Ledger> {
+    pub async fn ledger(&self, guild: i64) -> Result<Ledger> {
         let rows: Vec<GroupRow> = db!(self.store(), pool => {
             sqlx::query_as(
                 "SELECT g.role, CAST(g.dc_role_id AS BIGINT), g.power FROM voipc_import_groups g
@@ -618,7 +615,7 @@ impl Relay {
 
     /// The group a Discord role made that holds no privileges, by name: all a gate can name
     /// from an import, so that no client can name a group, and no gate lets power through.
-    pub(crate) async fn zero_group_of(&self, dc_role: u64) -> Result<Option<String>> {
+    pub async fn zero_group_of(&self, dc_role: u64) -> Result<Option<String>> {
         Ok(db!(self.store(), pool => {
             sqlx::query_scalar(
                 "SELECT r.name FROM voipc_import_groups g JOIN acct_roles r ON r.id = g.role
@@ -633,11 +630,7 @@ impl Relay {
 
     /// Whether the groups' list would still fit one frame with `group` saved: past that the
     /// panel silently stops getting it, and nobody could see what to shorten.
-    pub(in super::super) async fn group_save_fits(
-        &self,
-        create: bool,
-        group: &GroupInfo,
-    ) -> Result<bool> {
+    pub async fn group_save_fits(&self, create: bool, group: &GroupInfo) -> Result<bool> {
         let mut groups: Vec<GroupInfo> = self
             .groups_in_order()
             .await?
@@ -704,7 +697,7 @@ impl Relay {
 
     /// A group an undo kept is this run's once it takes it up: a delete from then on is kept
     /// under a run that stands, and the group goes with this run's undo.
-    async fn ledger_take_up(&self, dc_role: u64, run: i64) -> Result<()> {
+    pub async fn ledger_take_up(&self, dc_role: u64, run: i64) -> Result<()> {
         db!(self.store(), pool => {
             sqlx::query(
                 "UPDATE voipc_import_groups SET import_id = $1 WHERE dc_role_id = $2
@@ -741,11 +734,7 @@ impl Relay {
         Ok(rows.iter().filter_map(|r| account_of(r)).collect())
     }
 
-    pub(in super::super) async fn waiting_drop(
-        &self,
-        account: AccountId,
-        role: AccountId,
-    ) -> Result<()> {
+    pub async fn waiting_drop(&self, account: AccountId, role: AccountId) -> Result<()> {
         db!(self.store(), pool => {
             sqlx::query("DELETE FROM voipc_power_waiting WHERE account = $1 AND role = $2")
                 .bind(&account.0[..])
@@ -757,7 +746,7 @@ impl Relay {
     }
 
     /// The role and the person's name, if `group` waits for this account's OK.
-    pub(in super::super) async fn waiting_row(
+    pub async fn waiting_row(
         &self,
         account: AccountId,
         group: &str,
@@ -783,7 +772,7 @@ impl Relay {
     /// holding only Share history gives nothing over anyone, and gates may name it. `user`
     /// stays, since it goes to every account, moved or not. `Err`, in words for whoever can act
     /// on them: it holds the last `*`, and nothing changed.
-    pub(in super::super) async fn hold_power(&self, id: AccountId) -> Result<()> {
+    pub async fn hold_power(&self, id: AccountId) -> Result<()> {
         if self.placeholder_dc_id(id).await?.is_none() {
             return Ok(());
         }
@@ -820,7 +809,7 @@ impl Relay {
     /// Back to waiting, for an account of the move's that `admin reclaim` wipes. Someone
     /// else may hold that Discord login next, and what the owner said OK to was for the
     /// person before.
-    pub(in super::super) async fn power_back_to_waiting(&self, id: AccountId) -> Result<()> {
+    pub async fn power_back_to_waiting(&self, id: AccountId) -> Result<()> {
         self.hold_power(id).await?;
         // The next to open it may be someone else: tenure does not carry over
         db!(self.store(), pool => {
@@ -836,7 +825,7 @@ impl Relay {
     /// shaped like the real thing and the same at every ask and after a restart, so that
     /// `Reset` does not say whether anyone has opened it. Whatever key is tried, the
     /// client reads a wrong one, as with a real account.
-    pub(in super::super) fn decoy_blobs(&self, user: AccountId) -> Vec<VaultBlob> {
+    pub fn decoy_blobs(&self, user: AccountId) -> Vec<VaultBlob> {
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.placeholder_key);
         let bytes = |label: &str, n: usize| {
             let mut out = Vec::with_capacity(n + 32);
@@ -873,7 +862,7 @@ impl Relay {
 
     /// The accounts past `imported_at <= before`. The clock is the first import's: a
     /// delta does not restart it.
-    async fn unclaimed_past(&self, before: i64) -> Result<Vec<AccountId>> {
+    pub async fn unclaimed_past(&self, before: i64) -> Result<Vec<AccountId>> {
         let rows: Vec<Vec<u8>> = db!(self.store(), pool => {
             sqlx::query_scalar(
                 "SELECT p.account FROM voipc_placeholders p
@@ -957,21 +946,21 @@ pub async fn sweep(relay: &Relay) -> Result<u64> {
 }
 
 /// Why a name of the move's shape is refused, to anyone, whoever holds one.
-pub(crate) const KEPT_FOR_THE_MOVE: &str =
+pub const KEPT_FOR_THE_MOVE: &str =
     "Names like dc-<number> are kept for accounts moved from Discord: pick another.";
 
 /// `dc-` and a digit: the move's own names (`names_for`, `banned_names`). Nobody else takes
 /// one, as a guest, at sign-up or as a display name, whether or not such an account exists:
 /// an answer that turned on that would tell anyone who knows a Discord id that it was banned
 /// there (W1-30). A look-alike in another script is checked by its ASCII spelling.
-pub(crate) fn kept_for_the_move(name: &str) -> bool {
+pub fn kept_for_the_move(name: &str) -> bool {
     let name = name.trim().as_bytes();
     name.len() > 3 && name[..3].eq_ignore_ascii_case(b"dc-") && name[3].is_ascii_digit()
 }
 
 /// `Host::export`'s entry: what the move holds on an account, with the id in decimal, as
 /// everything reaching a page has it. None: nothing.
-pub(in super::super) async fn discord_member(
+pub async fn discord_member(
     store: &Store,
     user: AccountId,
 ) -> sqlx::Result<Option<serde_json::Value>> {
@@ -994,6 +983,3 @@ pub(in super::super) async fn discord_member(
         })
     }))
 }
-
-#[cfg(test)]
-mod tests;

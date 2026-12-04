@@ -9,11 +9,7 @@ const EXCLUDED_PAGE: i64 = 1000;
 /// can delete it themselves, and someone who did that stays out: nobody may let them back. A
 /// ban by name here holds the account, name and Discord id with it, which leaving out would
 /// then keep while saying done (W1-32): the ban is lifted first, on purpose.
-pub(in super::super::super) async fn exclude_refusal(
-    relay: &Relay,
-    dc_id: i64,
-    on: bool,
-) -> Result<Option<&'static str>> {
+pub async fn exclude_refusal(relay: &Relay, dc_id: i64, on: bool) -> Result<Option<&'static str>> {
     if on {
         let place = relay.place_of(dc_id).await?;
         if matches!(place, Some((_, _, Some(_)))) {
@@ -43,10 +39,7 @@ pub(in super::super::super) async fn exclude_refusal(
 }
 
 /// Whether `dc_id` is left out, and if so whether their posts went with it (`erase`).
-pub(in super::super::super) async fn excluded_erase(
-    relay: &Relay,
-    dc_id: i64,
-) -> Result<Option<bool>> {
+pub async fn excluded_erase(relay: &Relay, dc_id: i64) -> Result<Option<bool>> {
     let held = db!(relay.store(), pool => {
         sqlx::query_scalar::<_, bool>("SELECT erase FROM voipc_import_excluded WHERE dc_id = $1")
             .bind(dc_id)
@@ -58,7 +51,7 @@ pub(in super::super::super) async fn excluded_erase(
 
 /// Someone left out (`on`), or let back in: lifting one whose posts went (`held` is
 /// `Some(true)`) wishes them gone up to now, so their new posts come and the old ones never.
-pub(in super::super::super) async fn exclude_write(
+pub async fn exclude_write(
     relay: &Relay,
     dc_id: i64,
     on: bool,
@@ -89,7 +82,7 @@ pub(in super::super::super) async fn exclude_write(
                 .execute(&mut *tx)
                 .await?;
             if held == Some(true) {
-                sqlx::query(crate::accounts::db::archive::WISH_UP)
+                sqlx::query(crate::archive::WISH_UP)
                     .bind(dc_id)
                     .bind(0i64)
                     .bind(0i64)
@@ -106,10 +99,7 @@ pub(in super::super::super) async fn exclude_write(
 }
 
 /// `AdminOp::MoveExcluded`: by id, past `after`.
-pub(in super::super::super) async fn excluded_page(
-    relay: &Relay,
-    after: i64,
-) -> Result<AccountReply> {
+pub async fn excluded_page(relay: &Relay, after: i64) -> Result<AccountReply> {
     let mut rows: Vec<(i64, bool, bool, i64)> = db!(relay.store(), pool => {
         sqlx::query_as(
             "SELECT CAST(dc_id AS BIGINT), own, erase, CAST(at AS BIGINT) FROM voipc_import_excluded

@@ -342,7 +342,7 @@ loads the page its relay serves. The relay's side is in [OPERATING.md](OPERATING
     kept keys, posts, seals, self-rows and a past epoch served;
   - `client/src/lib/__fixtures__/0.12.0/`: browser settings, checked by `test-ui.mjs`
     section 18;
-- `crates/voipc-server/tests/migrations.rs`: a shipped migration's hash may not change;
+- `crates/voipc-relay-accounts/tests/migrations.rs`: a shipped migration's hash may not change;
 - a "newer than me" test per format.
 
 Each release adds its own fixture directories (a release-checklist step). 1.14's are

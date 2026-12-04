@@ -214,7 +214,7 @@ pub(super) async fn chain_gate(
 }
 
 /// A `ChainPut`'s content.
-pub(crate) struct ChainFrame {
+pub struct ChainFrame {
     pub epoch: u32,
     pub self_wrap: Option<Vec<u8>>,
     pub step: Option<Vec<u8>>,
@@ -314,7 +314,7 @@ fn gk_shaped(put: &ChainFrame, me: &[u8; 16]) -> bool {
 /// each costing it a post and a self-wrap of its quota (about 61 B), so the quota caps them
 /// at about 859k (50 MiB). All of them count, those in their grace too: their posts are ones
 /// a newcomer reads (RV g4 review3, review4).
-pub(crate) async fn gk_tops(store: &Store, writer: i32) -> Result<i64> {
+pub async fn gk_tops(store: &Store, writer: i32) -> Result<i64> {
     Ok(db!(store, pool => {
         sqlx::query_scalar(
             "SELECT CAST(COUNT(*) AS BIGINT) FROM voipc_chains WHERE writer = $1 AND chain > $2 AND done = TRUE
@@ -328,7 +328,7 @@ pub(crate) async fn gk_tops(store: &Store, writer: i32) -> Result<i64> {
 }
 
 /// Whether this account's session shares history now, and whether it may.
-pub(crate) struct Sharing {
+pub struct Sharing {
     pub shares: bool,
     pub may: bool,
 }
@@ -346,7 +346,7 @@ pub(crate) struct Sharing {
 ///   takes the right to share history: an honest app would not, this binds a modified one.
 ///
 /// Who is in a bucket, and who was named, stay the writer's word: the relay cannot read it.
-pub(crate) async fn chain_put(
+pub async fn chain_put(
     relay: &Relay,
     me: AccountId,
     conv: &str,
@@ -899,7 +899,7 @@ pub(crate) async fn chain_put(
 }
 
 /// An `EpochChainStart`'s content: a gk chain's one frame (C4).
-pub(crate) struct GkChainStart {
+pub struct GkChainStart {
     pub epoch: u32,
     pub self_wrap: Vec<u8>,
     pub link: Option<(u32, Vec<u8>)>,
@@ -924,7 +924,7 @@ pub(crate) struct GkChainStart {
 ///
 /// The number, the count per epoch and the link are held in the insert's own transaction,
 /// under the writer's row: two sessions of one account cannot both pass on one view.
-pub(crate) async fn chain_start(
+pub async fn chain_start(
     relay: &Relay,
     me: AccountId,
     conv: &str,
@@ -1106,7 +1106,7 @@ type GkChainRow = (i16, String, Vec<u8>, i64, Vec<u8>);
 /// The gk seals of `chains` of a channel a member reads (C4): each `(owner, chain)` with a
 /// `voipc_gk_chains` row; a chain with none is a 0010 one and gets no key. Every stored
 /// member of the conversation is served: who opens a seal is the group key's to say.
-pub(crate) async fn gk_chain_keys(
+pub async fn gk_chain_keys(
     relay: &Relay,
     me: AccountId,
     conv: &str,
@@ -1166,7 +1166,7 @@ pub(crate) async fn gk_chain_keys(
 /// seats is then 45 MB of a 50 MB quota, where whole it would stop at 166 channels, and
 /// free it would be 354 MB on Postgres from one account with nothing to stop it. Rows on gk
 /// chains not at all: they are a sharer's to newcomers, bounded per answer owed (`chain_put`).
-pub(crate) async fn recount(store: &Store, writer: i32) -> Result<()> {
+pub async fn recount(store: &Store, writer: i32) -> Result<()> {
     db!(store, pool => {
         sqlx::query(
             "UPDATE voipc_writers SET key_bytes =
@@ -1431,7 +1431,7 @@ impl Reach {
 /// `fetch` for a channel on chains: a page holds only what this reader can open, or may yet
 /// be given a key to, so a newcomer in 300 logs downloads no ciphertext it will never read.
 /// At most about a page's worth of rows are looked at per call, however many are left out.
-pub(crate) async fn chain_fetch(
+pub async fn chain_fetch(
     relay: &Relay,
     me: AccountId,
     conv: &str,
@@ -1527,7 +1527,7 @@ pub(crate) async fn chain_fetch(
 /// theirs a writer seals a chain to, a reader pays for the chains of what it reads. A
 /// chain it holds nothing on it reaches, if at all, down a run of links from a chain it
 /// holds the start of: those chains come first in the answer, from the top.
-pub(crate) async fn wraps_page(
+pub async fn wraps_page(
     relay: &Relay,
     me: AccountId,
     conv: &str,
@@ -1770,7 +1770,7 @@ async fn chain_keys(
 }
 
 /// The members by id alone, for a writer's first post in a channel.
-pub(crate) async fn member_ids(
+pub async fn member_ids(
     relay: &Relay,
     me: AccountId,
     conv: &str,
@@ -1801,7 +1801,7 @@ pub(crate) async fn member_ids(
 
 /// Our own chains, newest first: what a device goes on from. A self-wrap the device
 /// cannot open is one it will not write under, whatever is claimed here.
-pub(crate) async fn own_chains(
+pub async fn own_chains(
     relay: &Relay,
     me: AccountId,
     conv: &str,
@@ -1848,7 +1848,7 @@ pub(crate) async fn own_chains(
 }
 
 /// Our own buckets at their newest versions, those the newest chain is sealed to marked.
-pub(crate) async fn own_buckets(
+pub async fn own_buckets(
     relay: &Relay,
     me: AccountId,
     conv: &str,
@@ -1927,7 +1927,7 @@ pub(crate) async fn own_buckets(
     })
 }
 
-pub(crate) async fn bucket_lists(
+pub async fn bucket_lists(
     relay: &Relay,
     me: AccountId,
     conv: &str,
@@ -1963,7 +1963,7 @@ pub(crate) async fn bucket_lists(
 
 /// The rows of one of our own chains. A seal past what one frame holds is left out, and its
 /// bucket then has no proof of having held the start: it fails to not index 0.
-pub(crate) async fn own_chain_rows(
+pub async fn own_chain_rows(
     relay: &Relay,
     me: AccountId,
     conv: &str,

@@ -28,13 +28,13 @@ use super::{refused, Relay};
 // Spelled out, so that `examples/kept_load.rs`, which loads this file by `#[path]`, finds
 // them in `log/` too.
 #[path = "log/chains.rs"]
-pub(crate) mod chains;
+pub mod chains;
 #[path = "log/sweep.rs"]
-pub(crate) mod sweep;
+pub mod sweep;
 use chains::{chain_gate, owed_on_chain, writer_of};
 
 /// Longest entry the relay files (sealed): a chat message with room to spare.
-pub(crate) const MAX_ENTRY: usize = 16 * 1024;
+pub const MAX_ENTRY: usize = 16 * 1024;
 /// A page of entries, under the 64 KiB frame it travels in.
 const PAGE_BYTES: usize = 44 * 1024;
 const PAGE_ROWS: i64 = 200;
@@ -73,11 +73,11 @@ const NEW_LOGKEY_MAX_SECS: i64 = 86_400;
 /// gk chains a writer starts in one gk epoch at most (C4). An app starts one at its first
 /// post in an epoch and again after an hour, which `NEW_EPOCHS_PER_HOUR` does not count: the
 /// epochs bound it. The rest are for an app that lost what it held (a restart in the epoch).
-pub(crate) const GK_STARTS_PER_EPOCH: i64 = 4;
+pub const GK_STARTS_PER_EPOCH: i64 = 4;
 /// Rows on a writer's gk chains to one joiner, per answer it is owed (`voipc_pending`), past
 /// its gk tops in the channel (`gk_tops`): an app answers at each top once, and this is for an
 /// answer that goes round again after a new chain took the place of the newest top.
-pub(crate) const GK_ROWS_SLACK: i64 = 4;
+pub const GK_ROWS_SLACK: i64 = 4;
 
 /// How long `strikes` changes in a row ask to wait before the next.
 fn logkey_wait(strikes: u32) -> i64 {
@@ -145,7 +145,7 @@ type KeyRow = (String, Vec<u8>, Vec<u8>, Vec<u8>);
 type EntryRow = (i64, Vec<u8>, i64, i64, Vec<u8>);
 type MemberRow = (Vec<u8>, String, Vec<u8>, Vec<u8>, Vec<u8>);
 
-pub(crate) fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -223,7 +223,7 @@ async fn members(relay: &Relay, conv: &str, me: &[u8; 16]) -> Result<Option<Vec<
     Ok(members.contains(me).then_some(members))
 }
 
-pub(crate) async fn publish(
+pub async fn publish(
     relay: &Relay,
     me: AccountId,
     logkey: &[u8],
@@ -397,7 +397,7 @@ async fn walk_batch(
 }
 
 /// Whether a sealed message can be kept for `account`: it has published a log key.
-pub(crate) async fn has_key(relay: &Relay, account: &[u8; 16]) -> Result<bool> {
+pub async fn has_key(relay: &Relay, account: &[u8; 16]) -> Result<bool> {
     let row: Option<(i64,)> = db!(relay.store(), pool => {
         sqlx::query_as("SELECT CAST(1 AS BIGINT) FROM voipc_logkeys WHERE account = $1")
             .bind(&account[..])
@@ -407,7 +407,7 @@ pub(crate) async fn has_key(relay: &Relay, account: &[u8; 16]) -> Result<bool> {
     Ok(row.is_some())
 }
 
-pub(crate) async fn keys(relay: &Relay, accounts: &[[u8; 16]]) -> Result<AccountReply> {
+pub async fn keys(relay: &Relay, accounts: &[[u8; 16]]) -> Result<AccountReply> {
     if accounts.len() > MAX_LOGKEY_LOOKUPS {
         return Ok(refused("LogKeys", "too many accounts at once"));
     }
@@ -439,7 +439,7 @@ pub(crate) async fn keys(relay: &Relay, accounts: &[[u8; 16]]) -> Result<Account
 /// This account's Kyber1024 kept key (`item.kept`), checked as the log key is: one its
 /// identity vouches for, or a member's junk would leave every sharer giving it blanks. It
 /// may change, as the vault may lose the item; rows to the old one then open for nobody.
-pub(crate) async fn publish_kem(
+pub async fn publish_kem(
     relay: &Relay,
     me: AccountId,
     kem: &[u8],
@@ -470,7 +470,7 @@ pub(crate) async fn publish_kem(
 /// The kept keys of `accounts`, for those that have one, in `KeptKems` pages: what goes
 /// right before the `LogKeysFound` of the same `LogKeys`, so a sharer holds a newcomer's kept
 /// key by the time it holds its log key.
-pub(crate) async fn kept_kems(relay: &Relay, accounts: &[[u8; 16]]) -> Result<Vec<AccountReply>> {
+pub async fn kept_kems(relay: &Relay, accounts: &[[u8; 16]]) -> Result<Vec<AccountReply>> {
     if accounts.len() > MAX_LOGKEY_LOOKUPS {
         return Ok(Vec::new());
     }
@@ -499,7 +499,7 @@ pub(crate) async fn kept_kems(relay: &Relay, accounts: &[[u8; 16]]) -> Result<Ve
 }
 
 /// Files the wraps; also says which recipients to tell (`LogNews`).
-pub(crate) async fn epoch_put(
+pub async fn epoch_put(
     relay: &Relay,
     me: AccountId,
     conv: &str,
@@ -616,7 +616,7 @@ pub(crate) async fn epoch_put(
     Ok((stored(), told))
 }
 
-pub(crate) async fn wraps(relay: &Relay, me: AccountId, conv: &str) -> Result<AccountReply> {
+pub async fn wraps(relay: &Relay, me: AccountId, conv: &str) -> Result<AccountReply> {
     if !is_member(relay, conv, &me.0).await? {
         return Ok(refused("WrapsFetch", "not a conversation of yours"));
     }
@@ -661,7 +661,7 @@ pub(crate) async fn wraps(relay: &Relay, me: AccountId, conv: &str) -> Result<Ac
     })
 }
 
-pub(crate) async fn append(
+pub async fn append(
     relay: &Relay,
     me: AccountId,
     conv: &str,
@@ -773,12 +773,7 @@ async fn read_start(relay: &Relay, conv: &str, after: i64, now_ms: i64) -> Resul
     Ok((after.max(floor - 1), floor))
 }
 
-pub(crate) async fn fetch(
-    relay: &Relay,
-    me: AccountId,
-    conv: &str,
-    after: i64,
-) -> Result<AccountReply> {
+pub async fn fetch(relay: &Relay, me: AccountId, conv: &str, after: i64) -> Result<AccountReply> {
     if !is_member(relay, conv, &me.0).await? {
         return Ok(refused("LogFetch", "not a conversation of yours"));
     }
@@ -830,7 +825,7 @@ pub(crate) async fn fetch(
 /// An account's direct conversations with something kept: where its id is the first in the
 /// name, a range of `voipc_log_conv_seq` (`$1`..`$2`); the second (`$3`), one of
 /// `voipc_log_dm_second` (0012). Not one read of every direct row (Round C).
-pub(crate) const DIRECT_CONVS: &str = "SELECT conv, MAX(seq) FROM voipc_log
+pub const DIRECT_CONVS: &str = "SELECT conv, MAX(seq) FROM voipc_log
      WHERE conv >= $1 AND conv < $2 AND keep_until > $4 GROUP BY conv
      UNION
      SELECT conv, MAX(seq) FROM voipc_log
@@ -841,10 +836,7 @@ pub(crate) const DIRECT_CONVS: &str = "SELECT conv, MAX(seq) FROM voipc_log
 /// answers, and every joiner still waiting for our keys (one `LogPending` per
 /// conversation). A channel's newest entry is a walk down its index, not a read of the
 /// whole log: a channel keeps thousands, and this runs at every connect.
-pub(crate) async fn index(
-    relay: &Relay,
-    me: AccountId,
-) -> Result<(AccountReply, Vec<AccountReply>)> {
+pub async fn index(relay: &Relay, me: AccountId) -> Result<(AccountReply, Vec<AccountReply>)> {
     let hex = me.hex();
     let now_ms = now_ms();
     let mut convs: Vec<(String, i64)> = db!(relay.store(), pool => {
@@ -1010,7 +1002,7 @@ async fn take_seats(relay: &Relay, me: &[u8; 16], convs: &[&str], cap: i64) -> R
 /// is in that channel now (the relay's own admission decided that). Also
 /// says which writers to tell: each one that keeps keys here owes us an answer. `None`: no
 /// seat was taken now (one held already, or refused).
-pub(crate) async fn join(
+pub async fn join(
     relay: &Relay,
     me: AccountId,
     conv: &str,
@@ -1051,7 +1043,7 @@ pub(crate) async fn join(
 /// log only up to half of `kept_seats`: the rest of its seats are for someone who asked.
 /// A returning account is seated already, and writes nothing. Also says, per conversation,
 /// the writers to tell, which names every log a seat was taken in now.
-pub(crate) async fn join_many(
+pub async fn join_many(
     relay: &Relay,
     me: AccountId,
     convs: &[String],
@@ -1115,7 +1107,7 @@ pub(crate) async fn join_many(
 /// The exit is asked in the store before the membership row goes (dive 4 F7, review R2-1), so
 /// a stop between the two still exits them at the group's next start: the row gone and no ask
 /// left a seat keyed at every opening until its 90-day expiry.
-pub(crate) async fn leave(relay: &Relay, me: AccountId, conv: &str) -> Result<AccountReply> {
+pub async fn leave(relay: &Relay, me: AccountId, conv: &str) -> Result<AccountReply> {
     if !is_channel(conv) {
         return Ok(refused("LogLeave", "not a channel's log"));
     }
@@ -1130,11 +1122,7 @@ pub(crate) async fn leave(relay: &Relay, me: AccountId, conv: &str) -> Result<Ac
 /// Deletes what `me` wrote to the stored logs, in `conv` or everywhere, and
 /// the keys it handed out for it. Other people's entries stay: they are
 /// theirs. Its next post there starts a new key.
-pub(crate) async fn purge(
-    relay: &Relay,
-    me: AccountId,
-    conv: Option<&str>,
-) -> Result<AccountReply> {
+pub async fn purge(relay: &Relay, me: AccountId, conv: Option<&str>) -> Result<AccountReply> {
     let entries: u64 = db!(relay.store(), pool => {
         let mut tx = pool.begin().await?;
         let n = sqlx::query("DELETE FROM voipc_log WHERE sender = $1 AND ($2 IS NULL OR conv = $2)")
@@ -1227,7 +1215,7 @@ pub async fn keep_only(store: &Store, conv: &str, keep: &[[u8; 16]]) -> Result<V
     Ok(out)
 }
 
-pub(crate) async fn members_of(relay: &Relay, me: AccountId, conv: &str) -> Result<AccountReply> {
+pub async fn members_of(relay: &Relay, me: AccountId, conv: &str) -> Result<AccountReply> {
     if !is_channel(conv) || members(relay, conv, &me.0).await?.is_none() {
         return Ok(refused("LogMembers", "not a conversation of yours"));
     }

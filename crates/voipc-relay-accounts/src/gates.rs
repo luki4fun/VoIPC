@@ -13,7 +13,7 @@ use voipc_protocol::types::ChannelGate;
 
 use super::scopes::is_star;
 use super::Relay;
-use crate::gk::group::cause::GATE;
+use voipc_relay_gk::group::cause::GATE;
 
 /// Accounts a gate pass decides at once: reads side by side, on SQLite's WAL as on Postgres.
 const DECIDE_AT_ONCE: usize = 8;
@@ -138,7 +138,7 @@ impl Relay {
             .filter_map(|a| <[u8; 16]>::try_from(a.as_slice()).ok())
             .collect();
         if self.gk().is_some() {
-            held.extend(crate::gk::tables::seated_accounts(self.store(), conv).await?);
+            held.extend(voipc_relay_gk::tables::seated_accounts(self.store(), conv).await?);
         }
         Ok(held)
     }
@@ -205,7 +205,7 @@ impl Relay {
                 .await?
         });
         if self.gk().is_some() {
-            let groups = crate::gk::tables::seats_of_account(self.store(), account).await?;
+            let groups = voipc_relay_gk::tables::seats_of_account(self.store(), account).await?;
             seats.extend(groups.into_iter().map(|(grp, _, _)| grp));
             seats.sort_unstable();
             seats.dedup();

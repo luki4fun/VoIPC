@@ -278,7 +278,7 @@ async fn pending(store: &Store) -> i64 {
 #[tokio::test]
 async fn migrations_13_and_14_come_once_on_top_of_todays_head() {
     // Renumber when another migration lands first (plan, open choice 20)
-    let head = sqlx::migrate!("migrations/sqlite")
+    let head = sqlx::migrate!("../voipc-relay-accounts/migrations/sqlite")
         .iter()
         .map(|m| m.version)
         .max();
@@ -288,8 +288,8 @@ async fn migrations_13_and_14_come_once_on_top_of_todays_head() {
         // As 1.12.0 left it, then a start of this build, then another start
         l4f_accounts::migrate::run(store).await.unwrap();
         let shipped = relay_migrator(match store {
-            Store::Pg(_) => sqlx::migrate!("migrations/postgres"),
-            Store::Lite(_) => sqlx::migrate!("migrations/sqlite"),
+            Store::Pg(_) => sqlx::migrate!("../voipc-relay-accounts/migrations/postgres"),
+            Store::Lite(_) => sqlx::migrate!("../voipc-relay-accounts/migrations/sqlite"),
         });
         match store {
             Store::Pg(b) => shipped.run_to(12, &b.0).await,
@@ -342,8 +342,8 @@ async fn a_database_at_0013_upgrades_to_0014_and_keeps_its_keyholder_entries() {
     for store in &dbs.stores {
         l4f_accounts::migrate::run(store).await.unwrap();
         let shipped = relay_migrator(match store {
-            Store::Pg(_) => sqlx::migrate!("migrations/postgres"),
-            Store::Lite(_) => sqlx::migrate!("migrations/sqlite"),
+            Store::Pg(_) => sqlx::migrate!("../voipc-relay-accounts/migrations/postgres"),
+            Store::Lite(_) => sqlx::migrate!("../voipc-relay-accounts/migrations/sqlite"),
         });
         match store {
             Store::Pg(b) => shipped.run_to(13, &b.0).await,
@@ -492,8 +492,8 @@ async fn an_upgraded_database_keeps_its_rows_and_its_chains_take_group_keys() {
         // As 1.11.0 left it: the kept log of 0010, a writer with one chain
         l4f_accounts::migrate::run(store).await.unwrap();
         let shipped = relay_migrator(match store {
-            Store::Pg(_) => sqlx::migrate!("migrations/postgres"),
-            Store::Lite(_) => sqlx::migrate!("migrations/sqlite"),
+            Store::Pg(_) => sqlx::migrate!("../voipc-relay-accounts/migrations/postgres"),
+            Store::Lite(_) => sqlx::migrate!("../voipc-relay-accounts/migrations/sqlite"),
         });
         match store {
             Store::Pg(b) => shipped.run_to(10, &b.0).await,

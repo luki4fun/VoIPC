@@ -9,7 +9,7 @@ use voipc_protocol::types::PostsMark;
 
 /// Removals told at connect: the newest. A device away for longer than that many is
 /// not told of the rest, as one away past `modlog_days` is not.
-pub(in super::super) const MARKS_AT_CONNECT: i64 = 2000;
+pub const MARKS_AT_CONNECT: i64 = 2000;
 
 /// A row to write. An empty string is no value. The actor is the session
 /// (`put`), or the server's shell, never what a client says.
@@ -28,7 +28,7 @@ pub struct Entry<'a> {
 
 type MarkRow = (Option<Vec<u8>>, String, Option<i64>, Option<i64>, String);
 
-pub(in super::super) type Row = (
+pub type Row = (
     i64,
     i64,
     String,
@@ -41,12 +41,12 @@ pub(in super::super) type Row = (
 );
 
 /// VARCHAR limits hold on Postgres only, which also refuses a NUL.
-pub(crate) fn clip(s: &str, chars: usize) -> String {
+pub fn clip(s: &str, chars: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(chars).collect()
 }
 
 /// What `secs` of a ban come to, in words (0: permanent).
-pub(in super::super) fn lasting(secs: u64) -> String {
+pub fn lasting(secs: u64) -> String {
     let (n, unit) = match secs {
         0 => return "permanent".into(),
         86_400.. => (secs / 86_400, "day"),
@@ -62,7 +62,7 @@ pub fn ban_detail(covers: &str, secs: u64) -> String {
 }
 
 /// What a removal takes of what came from Discord, by when it was written.
-pub(in super::super) struct Imported<'a> {
+pub struct Imported<'a> {
     /// The Discord ids the account has linked.
     pub ids: &'a [i64],
     pub low: i64,
@@ -82,7 +82,7 @@ impl Relay {
     /// Not direct conversations: one is the other party's too, and may be the record
     /// of what got them banned. Not the wraps, unlike `log::purge`: the writer is told
     /// nothing, and goes on sealing under its keys when it is back.
-    pub(in super::super) async fn posts_remove(
+    pub async fn posts_remove(
         &self,
         account: Option<[u8; 16]>,
         imported: Imported<'_>,
@@ -111,7 +111,7 @@ impl Relay {
             let plural = if entries == 1 { "" } else { "s" };
             let mut rows = 0i64;
             for id in imported.ids {
-                sqlx::query(crate::accounts::db::archive::WISH_UP)
+                sqlx::query(crate::archive::WISH_UP)
                     .bind(*id)
                     .bind(0i64)
                     .bind(imported.low)
@@ -120,7 +120,7 @@ impl Relay {
                     .bind(util::now())
                     .execute(&mut *tx)
                     .await?;
-                rows += sqlx::query_scalar::<_, i64>(crate::accounts::db::archive::ROWS_BY)
+                rows += sqlx::query_scalar::<_, i64>(crate::archive::ROWS_BY)
                     .bind(*id)
                     .bind(1i64)
                     .bind(i64::MAX)
@@ -157,7 +157,7 @@ impl Relay {
     }
 
     /// The removals still in the log, newest first, as a client is told of them.
-    pub(in super::super) async fn modlog_marks(&self) -> Result<Vec<PostsMark>> {
+    pub async fn modlog_marks(&self) -> Result<Vec<PostsMark>> {
         let rows: Vec<MarkRow> = db!(self.store(), pool => {
             sqlx::query_as(
                 "SELECT target, target_name, since_ms, before_ms, actor_name
@@ -208,11 +208,7 @@ impl Relay {
     }
 
     /// Newest first, older than id `before`; one row past `limit` says there is more.
-    pub(in super::super) async fn modlog_rows(
-        &self,
-        before: i64,
-        limit: usize,
-    ) -> Result<Vec<Row>> {
+    pub async fn modlog_rows(&self, before: i64, limit: usize) -> Result<Vec<Row>> {
         let before = if before == 0 { i64::MAX } else { before };
         let rows: Vec<Row> = db!(self.store(), pool => {
             sqlx::query_as(
@@ -227,11 +223,7 @@ impl Relay {
         Ok(rows)
     }
 
-    pub(in super::super) async fn modlog_notes_since(
-        &self,
-        actor: [u8; 16],
-        since: i64,
-    ) -> Result<i64> {
+    pub async fn modlog_notes_since(&self, actor: [u8; 16], since: i64) -> Result<i64> {
         let n: i64 = db!(self.store(), pool => {
             sqlx::query_scalar(
                 "SELECT CAST(COUNT(*) AS BIGINT) FROM voipc_modlog

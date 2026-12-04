@@ -12,10 +12,10 @@ use voipc_protocol::names::draws_nothing;
 use voipc_protocol::types::{ProfileInfo, MAX_DISPLAY_NAME_CHARS};
 
 type Row = (Vec<u8>, Option<String>, Option<Vec<u8>>);
-pub(in super::super) const SRV_NAME: &str = "srv_name";
-pub(in super::super) const SRV_DESCRIPTION: &str = "srv_description";
+pub const SRV_NAME: &str = "srv_name";
+pub const SRV_DESCRIPTION: &str = "srv_description";
 const SRV_ICON: &str = "srv_icon";
-pub(in super::super) const SRV_ICON_HASH: &str = "srv_icon_hash";
+pub const SRV_ICON_HASH: &str = "srv_icon_hash";
 
 impl Relay {
     /// Everyone asked about is answered, so nobody asks again, and an account that
@@ -104,7 +104,7 @@ impl Relay {
         Ok(None)
     }
 
-    pub(in super::super) async fn meta_of(&self, k: &str) -> Result<Option<Vec<u8>>> {
+    pub async fn meta_of(&self, k: &str) -> Result<Option<Vec<u8>>> {
         Ok(db!(self.store(), pool => {
             sqlx::query_scalar("SELECT v FROM voipc_meta WHERE k = $1")
                 .bind(k)
@@ -151,11 +151,7 @@ impl Relay {
     }
 
     /// The name to keep, `None` to clear it, or why not.
-    pub(in super::super) async fn display_name_ok(
-        &self,
-        user: &User,
-        name: &str,
-    ) -> Result<Option<String>, String> {
+    pub async fn display_name_ok(&self, user: &User, name: &str) -> Result<Option<String>, String> {
         let name = name.trim();
         if name.is_empty() {
             return Ok(None);
@@ -209,7 +205,7 @@ fn has_tag_tail(name: &str) -> bool {
 /// replaced by its look-alike (UTS #39 confusables), or `None` when `name` is
 /// ASCII already or holds a character with no ASCII look-alike (`ü` stays
 /// `ü`, so "Jürgen" passes for nobody's account).
-pub(crate) fn ascii_look_alike(name: &str) -> Option<String> {
+pub fn ascii_look_alike(name: &str) -> Option<String> {
     if name.is_ascii() {
         return None;
     }

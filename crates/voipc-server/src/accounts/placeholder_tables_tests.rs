@@ -1,8 +1,23 @@
-use super::dashboard::{move_accounts, move_status, waiting_page};
-use super::frames::{bans, members, roles};
-use super::left_out::{exclude_refusal, excluded_page};
-use super::*;
+//! The move's tables (`voipc_relay_accounts::placeholder`) against the relay: its state, its
+//! layout and its moderation log around them.
+
+use crate::accounts::db::placeholder::dashboard::{move_accounts, move_status, waiting_page};
+use crate::accounts::db::placeholder::frames::{bans, members, roles};
+use crate::accounts::db::placeholder::left_out::{exclude_refusal, excluded_page};
+use crate::accounts::db::placeholder::*;
+use crate::accounts::db::relay::SLOT_LEN;
+use crate::accounts::db::{log, Relay};
 use crate::accounts::left_out::exclude;
+use l4f_accounts::model::{AccountId, NewUser, UserStatus};
+use l4f_accounts::oauth::Kind;
+use l4f_accounts::service::{Actor, Ctx};
+use l4f_accounts::store::Store;
+use l4f_accounts::util;
+use voipc_protocol::discord;
+use voipc_protocol::messages::{AccountReply, AdminReply};
+use voipc_protocol::types::{
+    GroupInfo, ImportBan, ImportMember, ImportRole, MoveFilter, MoveState,
+};
 
 const ID: u64 = 175_928_847_299_117_063;
 

@@ -200,7 +200,7 @@ impl Relay {
         }))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn links_all_expired(&self) -> Result<()> {
         db!(self.store(), pool => {
             sqlx::query("UPDATE voipc_invite_links SET expires_at = 1")

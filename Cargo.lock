@@ -8022,6 +8022,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "voipc-relay-accounts"
+version = "1.15.0-rc.1"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "dashmap",
+ "hex",
+ "l4f-accounts",
+ "rand 0.10.4",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "unicode-security",
+ "voipc-crypto",
+ "voipc-protocol",
+ "voipc-relay-gk",
+ "voipc-relay-rate",
+]
+
+[[package]]
 name = "voipc-relay-control"
 version = "1.15.0-rc.1"
 dependencies = [
@@ -8108,6 +8134,7 @@ dependencies = [
  "voipc-crypto",
  "voipc-import",
  "voipc-protocol",
+ "voipc-relay-accounts",
  "voipc-relay-control",
  "voipc-relay-files",
  "voipc-relay-gk",

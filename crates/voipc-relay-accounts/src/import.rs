@@ -16,7 +16,7 @@ use voipc_protocol::types::{ImportOptions, ImportUndoCounts};
 
 /// Copies of the database a relay keeps: each holds everything, so not many.
 const COPIES_KEPT: usize = 2;
-pub(in super::super) const NO_SUCH_RUN: &str = "No such run.";
+pub const NO_SUCH_RUN: &str = "No such run.";
 /// What a run's copy is named, after the database file's own name.
 const COPY_INFIX: &str = ".before-import-";
 /// A resumed run's, when its first copy was dropped meanwhile: it holds what the run did
@@ -24,29 +24,28 @@ const COPY_INFIX: &str = ".before-import-";
 const AGAIN_INFIX: &str = ".before-resuming-import-";
 const PART: &str = ".part";
 /// `voipc_import_items.kind`, a `SMALLINT` on Postgres, so bound as `i16`.
-pub(crate) const KIND_CATEGORY: i16 = 1;
-pub(crate) const KIND_CHANNEL: i16 = 2;
-pub(in super::super) const KIND_EMOTE: i16 = 3;
+pub const KIND_CATEGORY: i16 = 1;
+pub const KIND_CHANNEL: i16 = 2;
+pub const KIND_EMOTE: i16 = 3;
 /// A plain group and a twin someone deleted here: by Discord's role, with nothing to remove,
 /// so that no later run makes them again.
-pub(in super::super) const KIND_GROUP_DELETED: i16 = 4;
-pub(in super::super) const KIND_TWIN_DELETED: i16 = 5;
+pub const KIND_GROUP_DELETED: i16 = 4;
+pub const KIND_TWIN_DELETED: i16 = 5;
 /// A thread a run opened on a message an earlier run filed: by the thread's id, `local` its
 /// channel. The row stays the earlier run's, so only this says the name and count are this
 /// run's, for its undo to take off again (W2-25).
-pub(in super::super) const KIND_THREAD_MADE: i16 = 6;
+pub const KIND_THREAD_MADE: i16 = 6;
 /// Rows of `ImportCursors` a reply holds: about 18 bytes each, under one frame.
 const CURSOR_ROWS: i64 = 2000;
 /// Accounts one `ImportUndo` call takes.
 const UNDO_ACCOUNTS: i64 = 500;
 /// How far something is read, in a run. Only ever up: a frame sent again cannot lower it.
-pub(in super::super) const CURSOR_UP: &str =
-    "INSERT INTO voipc_import_cursors (uid, import_id, high) \
+pub const CURSOR_UP: &str = "INSERT INTO voipc_import_cursors (uid, import_id, high) \
      VALUES ($1, $2, $3) ON CONFLICT (uid, import_id) DO UPDATE \
      SET high = excluded.high WHERE excluded.high > voipc_import_cursors.high";
 
 /// Postgres has no copy from here: the operator says they ran `pg_dump`, for a new run.
-pub(in super::super) fn no_copy_from_here(
+pub fn no_copy_from_here(
     backup_here: bool,
     resumed: bool,
     backup_taken: bool,
@@ -55,7 +54,7 @@ pub(in super::super) fn no_copy_from_here(
 }
 
 /// A refused frame: the driver stops, and a panel's error is no business of its.
-pub(in super::super) fn no_frame(reason: &str) -> AccountReply {
+pub fn no_frame(reason: &str) -> AccountReply {
     AccountReply::Admin(AdminReply::ImportRefused {
         reason: reason.into(),
         channel: None,
@@ -64,13 +63,13 @@ pub(in super::super) fn no_frame(reason: &str) -> AccountReply {
 
 /// A frame that failed here says so, so the driver stops now and can resume: an `Err` is
 /// only logged by the read loop, and it would wait two minutes for an answer.
-pub(in super::super) fn frame_failed(e: anyhow::Error) -> AccountReply {
+pub fn frame_failed(e: anyhow::Error) -> AccountReply {
     warn!("a frame of an import: {e:#}");
     no_frame("The server could not keep that. Try again.")
 }
 
 /// The toggles that are on, in words, for the log.
-pub(in super::super) fn on_words(o: &ImportOptions) -> String {
+pub fn on_words(o: &ImportOptions) -> String {
     let all = [
         ("channels", o.channels),
         ("roles", o.roles),
@@ -106,7 +105,7 @@ fn copy_path(db: &Path, run: i64, again: bool) -> PathBuf {
 /// comes after newer runs' copies, and went at once), then the newest by run; and what a
 /// crash left of a copy at the newest run or later. Goes by the exact name: anything else
 /// beside it is not ours to touch.
-pub(in super::super) fn prune_copies(db: &Path, made: &Path) {
+pub fn prune_copies(db: &Path, made: &Path) {
     let Some(name) = db.file_name().and_then(|n| n.to_str()) else {
         return;
     };
@@ -162,12 +161,7 @@ pub(in super::super) fn prune_copies(db: &Path, made: &Path) {
 
 /// The copy of the database before a run, or `again` before the rest of it: private from
 /// the start, under its real name only once it is whole. Its name goes on the run's row.
-pub(in super::super) async fn take_copy(
-    relay: &Relay,
-    db: &Path,
-    run: i64,
-    again: bool,
-) -> Result<String> {
+pub async fn take_copy(relay: &Relay, db: &Path, run: i64, again: bool) -> Result<String> {
     let to = copy_path(db, run, again);
     let part = with_suffix(&to, PART);
     // What a crash left of this one: SQLite copies only into an empty file
@@ -195,7 +189,7 @@ pub(in super::super) async fn take_copy(
 
 impl Relay {
     /// The file this relay's SQLite database is in; Postgres has none.
-    pub(in super::super) fn db_file(&self) -> Option<PathBuf> {
+    pub fn db_file(&self) -> Option<PathBuf> {
         match self.store() {
             Store::Lite(b) => Some(b.0.connect_options().get_filename().to_path_buf()),
             Store::Pg(_) => None,
@@ -203,10 +197,7 @@ impl Relay {
     }
 
     /// The guild's run nobody finished, with the copy it has.
-    pub(in super::super) async fn run_unfinished(
-        &self,
-        guild: i64,
-    ) -> Result<Option<(i64, Option<String>)>> {
+    pub async fn run_unfinished(&self, guild: i64) -> Result<Option<(i64, Option<String>)>> {
         Ok(db!(self.store(), pool => {
             sqlx::query_as(
                 "SELECT CAST(id AS BIGINT), backup FROM voipc_imports
@@ -221,7 +212,7 @@ impl Relay {
 
     /// An undo of this guild's that has not finished clearing. A channel that comes back
     /// under the same key before then would keep the old rows the undo still has to take.
-    pub(in super::super) async fn run_clearing(&self, guild: i64) -> Result<bool> {
+    pub async fn run_clearing(&self, guild: i64) -> Result<bool> {
         let n: i64 = db!(self.store(), pool => {
             sqlx::query_scalar(
                 "SELECT CAST(COUNT(*) AS BIGINT) FROM voipc_imports i
@@ -237,7 +228,7 @@ impl Relay {
     }
 
     /// Undone runs whose archive rows are still to go.
-    pub(in super::super) async fn runs_with_rows_to_go(&self) -> Result<Vec<i64>> {
+    pub async fn runs_with_rows_to_go(&self) -> Result<Vec<i64>> {
         Ok(db!(self.store(), pool => {
             sqlx::query_scalar(
                 "SELECT CAST(id AS BIGINT) FROM voipc_imports
@@ -248,7 +239,7 @@ impl Relay {
         }))
     }
 
-    pub(in super::super) async fn run_rows_gone(&self, run: i64) -> Result<()> {
+    pub async fn run_rows_gone(&self, run: i64) -> Result<()> {
         db!(self.store(), pool => {
             sqlx::query("UPDATE voipc_imports SET archive_done_at = $1 WHERE id = $2")
                 .bind(util::now())
@@ -261,7 +252,7 @@ impl Relay {
 
     /// An emote an import brought goes by another name now, or `to` is empty, which is
     /// nothing for an undo to remove.
-    pub(crate) async fn emote_item_moved(&self, from: &str, to: &str) -> Result<()> {
+    pub async fn emote_item_moved(&self, from: &str, to: &str) -> Result<()> {
         db!(self.store(), pool => {
             sqlx::query("UPDATE voipc_import_items SET local = $1 WHERE kind = $2 AND local = $3")
                 .bind(to)
@@ -274,10 +265,7 @@ impl Relay {
     }
 
     /// (guild, stored count of archive rows, whether it is undone) of a run.
-    pub(in super::super) async fn run_for_undo(
-        &self,
-        run: i64,
-    ) -> Result<Option<(i64, i64, bool)>> {
+    pub async fn run_for_undo(&self, run: i64) -> Result<Option<(i64, i64, bool)>> {
         let row: Option<(i64, i64, Option<i64>)> = db!(self.store(), pool => {
             sqlx::query_as(
                 "SELECT CAST(guild_id AS BIGINT), CAST(archive_rows AS BIGINT), CAST(undone_at AS BIGINT)
@@ -292,7 +280,7 @@ impl Relay {
 
     /// Runs of this guild after this one that stand: a delta's rows mean nothing without the
     /// channels they live in, so those go first.
-    pub(in super::super) async fn runs_after(&self, guild: i64, run: i64) -> Result<i64> {
+    pub async fn runs_after(&self, guild: i64, run: i64) -> Result<i64> {
         Ok(db!(self.store(), pool => {
             sqlx::query_scalar(
                 "SELECT CAST(COUNT(*) AS BIGINT) FROM voipc_imports
@@ -307,12 +295,7 @@ impl Relay {
 
     /// What the run still has of a kind, with something to remove: Discord's id and the local
     /// name. Blanking `local` is what an undo goes on from.
-    pub(in super::super) async fn undo_items(
-        &self,
-        run: i64,
-        kind: i16,
-        limit: i64,
-    ) -> Result<Vec<(i64, String)>> {
+    pub async fn undo_items(&self, run: i64, kind: i16, limit: i64) -> Result<Vec<(i64, String)>> {
         Ok(db!(self.store(), pool => {
             sqlx::query_as(
                 "SELECT CAST(dc_id AS BIGINT), local FROM voipc_import_items
@@ -326,7 +309,7 @@ impl Relay {
         }))
     }
 
-    pub(in super::super) async fn undo_item_done(&self, kind: i16, dc_id: i64) -> Result<()> {
+    pub async fn undo_item_done(&self, kind: i16, dc_id: i64) -> Result<()> {
         db!(self.store(), pool => {
             sqlx::query("UPDATE voipc_import_items SET local = '' WHERE kind = $1 AND dc_id = $2")
                 .bind(kind)
@@ -339,7 +322,7 @@ impl Relay {
 
     /// This run's accounts `drop_unclaimed` would take. One a moderator banned here stays,
     /// and goes by expiry once that is lifted.
-    pub(in super::super) async fn undo_unclaimed(&self, run: i64) -> Result<Vec<Vec<u8>>> {
+    pub async fn undo_unclaimed(&self, run: i64) -> Result<Vec<Vec<u8>>> {
         Ok(db!(self.store(), pool => {
             sqlx::query_scalar(
                 "SELECT p.account FROM voipc_placeholders p
@@ -360,7 +343,7 @@ impl Relay {
     /// it is all that says who they were on Discord once they take it off, before or after this:
     /// without it a new import would link it back, and a ban's removal would find no rows. How
     /// many there are.
-    pub(in super::super) async fn undo_claimed(&self, run: i64) -> Result<u64> {
+    pub async fn undo_claimed(&self, run: i64) -> Result<u64> {
         let kept: i64 = db!(self.store(), pool => {
             sqlx::query_scalar(
                 "SELECT CAST(COUNT(*) AS BIGINT) FROM voipc_placeholders
@@ -374,7 +357,7 @@ impl Relay {
     }
 
     /// The groups the run made: name, and whether it is a twin.
-    pub(in super::super) async fn undo_groups(&self, run: i64) -> Result<Vec<(String, bool)>> {
+    pub async fn undo_groups(&self, run: i64) -> Result<Vec<(String, bool)>> {
         Ok(db!(self.store(), pool => {
             sqlx::query_as(
                 "SELECT r.name, g.power FROM voipc_import_groups g
@@ -388,7 +371,7 @@ impl Relay {
 
     /// The end of an undo: the threads it opened on earlier runs' messages, the ledger's rows
     /// and how far the run read. With these gone, and its archive rows, a new run may begin.
-    pub(in super::super) async fn undo_ledger_drop(&self, run: i64) -> Result<()> {
+    pub async fn undo_ledger_drop(&self, run: i64) -> Result<()> {
         db!(self.store(), pool => {
             let mut tx = pool.begin().await?;
             sqlx::query(
@@ -414,12 +397,7 @@ impl Relay {
         Ok(())
     }
 
-    pub(in super::super) async fn run_new(
-        &self,
-        guild: i64,
-        by: &str,
-        options: &str,
-    ) -> Result<i64> {
+    pub async fn run_new(&self, guild: i64, by: &str, options: &str) -> Result<i64> {
         let by = clip(by, 64);
         Ok(db!(self.store(), pool => {
             sqlx::query_scalar(
@@ -436,7 +414,7 @@ impl Relay {
     }
 
     /// What a resumed run runs under now: what `ImportMessages` holds a run to.
-    pub(in super::super) async fn run_options_put(&self, run: i64, options: &str) -> Result<()> {
+    pub async fn run_options_put(&self, run: i64, options: &str) -> Result<()> {
         db!(self.store(), pool => {
             sqlx::query("UPDATE voipc_imports SET options = $1 WHERE id = $2")
                 .bind(options)
@@ -448,7 +426,7 @@ impl Relay {
     }
 
     /// The run's guild, while it takes rows.
-    pub(in super::super) async fn run_open_guild(&self, run: i64) -> Result<Option<i64>> {
+    pub async fn run_open_guild(&self, run: i64) -> Result<Option<i64>> {
         Ok(db!(self.store(), pool => {
             sqlx::query_scalar(
                 "SELECT CAST(guild_id AS BIGINT) FROM voipc_imports
@@ -462,7 +440,7 @@ impl Relay {
 
     /// Accounts, groups and bans the run made, for its row in the log. A twin is not
     /// counted: it holds back what its group's role could do.
-    pub(in super::super) async fn run_counts(&self, run: i64) -> Result<(i64, i64, i64)> {
+    pub async fn run_counts(&self, run: i64) -> Result<(i64, i64, i64)> {
         Ok(db!(self.store(), pool => {
             let people = |banned: bool| {
                 sqlx::query_scalar::<_, i64>(
@@ -486,7 +464,7 @@ impl Relay {
     }
 
     /// Whether this ended the run. Finished once: the answer to a second is no.
-    pub(in super::super) async fn run_finish(&self, run: i64, report: &str) -> Result<bool> {
+    pub async fn run_finish(&self, run: i64, report: &str) -> Result<bool> {
         let n = db!(self.store(), pool => {
             sqlx::query(
                 "UPDATE voipc_imports SET finished_at = $1, report = $2
@@ -504,7 +482,7 @@ impl Relay {
 
     /// Whether a run said yes to messages and to what copying them means: checked here as
     /// well, so that it is more than one client's checkbox.
-    pub(in super::super) async fn run_takes_messages(&self, run: i64) -> Result<bool> {
+    pub async fn run_takes_messages(&self, run: i64) -> Result<bool> {
         let options: Option<String> = db!(self.store(), pool => {
             sqlx::query_scalar("SELECT options FROM voipc_imports WHERE id = $1")
                 .bind(run)
@@ -517,7 +495,7 @@ impl Relay {
     }
 
     /// What the runs made of this kind and still own: Discord's id, and the local name.
-    pub(crate) async fn import_items(&self, kind: i16) -> Result<HashMap<i64, String>> {
+    pub async fn import_items(&self, kind: i16) -> Result<HashMap<i64, String>> {
         let rows: Vec<(i64, String)> = db!(self.store(), pool => {
             sqlx::query_as("SELECT CAST(dc_id AS BIGINT), local FROM voipc_import_items WHERE kind = $1")
                 .bind(kind)
@@ -528,9 +506,7 @@ impl Relay {
     }
 
     /// (run, guild) of the newest unfinished run, and the options of the newest not undone.
-    pub(in super::super) async fn runs_for_facts(
-        &self,
-    ) -> Result<(Option<(i64, i64)>, Option<String>)> {
+    pub async fn runs_for_facts(&self) -> Result<(Option<(i64, i64)>, Option<String>)> {
         Ok(db!(self.store(), pool => {
             (
                 sqlx::query_as(
@@ -551,12 +527,7 @@ impl Relay {
 
 /// `AdminOp::ImportEmote`. A ledger row, so an undo finds it, and a cursor, so a delta
 /// skips it: one removed here by hand stays removed.
-pub(in super::super) async fn emote(
-    relay: &Relay,
-    run: i64,
-    dc_id: u64,
-    name: &str,
-) -> Result<AccountReply> {
+pub async fn emote(relay: &Relay, run: i64, dc_id: u64, name: &str) -> Result<AccountReply> {
     let made = db!(relay.store(), pool => {
         let mut tx = pool.begin().await?;
         let made = sqlx::query(
@@ -589,7 +560,7 @@ pub(in super::super) async fn emote(
 /// not undone, and a channel of theirs never walked at 0: "messages off" to a delta, with
 /// nothing else on the relay to say so. Past `after`, in order. Asks for no run, so the
 /// dry-run can read it.
-pub(in super::super) async fn cursors(relay: &Relay, after: u64) -> Result<AccountReply> {
+pub async fn cursors(relay: &Relay, after: u64) -> Result<AccountReply> {
     let after = i64::try_from(after).unwrap_or(i64::MAX);
     let mut rows: Vec<(i64, i64)> = db!(relay.store(), pool => {
         sqlx::query_as(
@@ -622,7 +593,7 @@ pub(in super::super) async fn cursors(relay: &Relay, after: u64) -> Result<Accou
 /// `AdminOp::ImportUndoPreview`: what an undo would take, for the dialog that asks. The
 /// archive's count is the stored one: no index has `import_id`, and a person's deletion since
 /// makes it read a little high, which the dialog says as "about".
-pub(in super::super) async fn undo_preview(relay: &Relay, run: i64) -> Result<AccountReply> {
+pub async fn undo_preview(relay: &Relay, run: i64) -> Result<AccountReply> {
     let Some((guild, archive_rows, _)) = relay.run_for_undo(run).await? else {
         return Ok(refused("Admin", NO_SUCH_RUN));
     };
@@ -691,7 +662,7 @@ pub(in super::super) async fn undo_preview(relay: &Relay, run: i64) -> Result<Ac
 }
 
 /// `AdminOp::ImportReport`.
-pub(in super::super) async fn report(relay: &Relay, run: i64) -> Result<AccountReply> {
+pub async fn report(relay: &Relay, run: i64) -> Result<AccountReply> {
     let row: Option<Option<String>> = db!(relay.store(), pool => {
         sqlx::query_scalar("SELECT report FROM voipc_imports WHERE id = $1")
             .bind(run)

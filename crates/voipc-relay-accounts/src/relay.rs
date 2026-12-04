@@ -24,66 +24,66 @@ use super::bootstrap::{
 use super::config::{AccountsConfig, AccountsMode, RegistrationMode};
 use super::scopes::{counted, Standing, APP_SCOPES};
 use super::{at_connect, log, placeholder, refused};
-use crate::gk::group::cause as gk_cause;
+use voipc_relay_gk::group::cause as gk_cause;
 
 /// A step the client answers by itself.
-pub(crate) const STEP_WAIT: Duration = Duration::from_secs(30);
+pub const STEP_WAIT: Duration = Duration::from_secs(30);
 
-use crate::gk::tables;
+use voipc_relay_gk::tables;
 
 /// The vault's blobs, in l4f's storage under this namespace.
-pub(in super::super) const VAULT_NS: &str = "voipc";
+pub const VAULT_NS: &str = "voipc";
 
-pub(in super::super) const VAULT_MAX_ITEMS: i64 = 64;
+pub const VAULT_MAX_ITEMS: i64 = 64;
 
 /// Under the 64 KiB control frame a write travels in, with room for its name.
-pub(in super::super) const VAULT_MAX_BYTES: usize = 48 * 1024;
+pub const VAULT_MAX_BYTES: usize = 48 * 1024;
 
 /// The whole vault: it goes to a signing-in device in one `AuthStep::Vault`
 /// frame, so it must fit in one with every item's framing (about 80 bytes
 /// each at most) on top.
-pub(in super::super) const VAULT_TOTAL_BYTES: usize = 56 * 1024;
+pub const VAULT_TOTAL_BYTES: usize = 56 * 1024;
 
 /// Pins past what that frame holds (`pins.N`), each page a vault item at most, asked for
 /// one at a time after sign-in.
-pub(crate) const PINS_NS: &str = "voipc.pins";
+pub const PINS_NS: &str = "voipc.pins";
 
-pub(in super::super) const PINS_TOTAL_BYTES: usize = PIN_PAGES as usize * VAULT_MAX_BYTES;
+pub const PINS_TOTAL_BYTES: usize = PIN_PAGES as usize * VAULT_MAX_BYTES;
 
 /// The group key's floor pages (`gkf.0`–`gkf.15`, counters `gkc.0`–`gkc.31`, plan 2g), asked
 /// for one at a time like the pins'; their index `item.gk_floors` stays in the vault.
-pub(crate) const GK_NS: &str = "voipc.gkfloors";
+pub const GK_NS: &str = "voipc.gkfloors";
 
-pub(in super::super) const GK_FLOOR_PAGES: u16 = 16;
+pub const GK_FLOOR_PAGES: u16 = 16;
 
-pub(in super::super) const GK_COUNTER_PAGES: u16 = 32;
+pub const GK_COUNTER_PAGES: u16 = 32;
 
-pub(in super::super) const GK_PAGES: u16 = GK_FLOOR_PAGES + GK_COUNTER_PAGES;
+pub const GK_PAGES: u16 = GK_FLOOR_PAGES + GK_COUNTER_PAGES;
 
-pub(in super::super) const GK_TOTAL_BYTES: usize = GK_PAGES as usize * VAULT_MAX_BYTES;
+pub const GK_TOTAL_BYTES: usize = GK_PAGES as usize * VAULT_MAX_BYTES;
 
 /// Sign-in work at once: a password hash, a device signature, the database.
 /// Held only while the relay works, never while it waits for the client or a
 /// person typing a code: held across those, a few addresses re-dialling every
 /// minute kept every permit and nobody could sign in (1.0 audit H1-02). The
 /// connections themselves are bounded by the pre-authentication pool.
-pub(in super::super) const PENDING_SIGN_INS: usize = 32;
+pub const PENDING_SIGN_INS: usize = 32;
 
 /// Of those, at most this many from one address (IPv6: one /64), so one
 /// address cannot hold them all.
-pub(in super::super) const PENDING_PER_ADDRESS: usize = 4;
+pub const PENDING_PER_ADDRESS: usize = 4;
 
 /// How long a sign-in waits its turn when all of `PENDING_SIGN_INS` are working.
-#[cfg(not(test))]
-pub(in super::super) const SLOT_WAIT: Duration = Duration::from_secs(10);
+#[cfg(not(any(test, feature = "test-support")))]
+pub const SLOT_WAIT: Duration = Duration::from_secs(10);
 
-#[cfg(test)]
-pub(in super::super) const SLOT_WAIT: Duration = Duration::from_millis(300);
+#[cfg(any(test, feature = "test-support"))]
+pub const SLOT_WAIT: Duration = Duration::from_millis(300);
 
 /// What l4f calls back into.
 pub struct RelayHost {
-    pub(in super::super) cfg: Arc<Config>,
-    pub(in super::super) store: Store,
+    pub cfg: Arc<Config>,
+    pub store: Store,
 }
 
 impl Host for RelayHost {
@@ -229,7 +229,7 @@ pub struct Relay {
     pub kept_room: DashMap<[u8; 16], (i64, i64)>,
     /// Each account's log key changes lately: how many, and the last (`log::publish`). In
     /// memory: a restart forgets them, which costs one more change at the short wait.
-    pub(crate) logkey_changes: DashMap<[u8; 16], (u32, i64)>,
+    pub logkey_changes: DashMap<[u8; 16], (u32, i64)>,
     /// How long the moderation log keeps a row.
     pub modlog_days: u32,
     /// How long an account the move made waits for someone to open it. 0: for good.
@@ -239,67 +239,66 @@ pub struct Relay {
     pub imported_groups: DashMap<String, ()>,
     /// How long what came from Discord is kept, by when it was written. 0: until removed.
     pub archive_days: u32,
-    /// What people said about the archive's rows (`crate::accounts::db::archive::load`).
-    pub(in super::super) archive_wishes:
-        std::sync::RwLock<Arc<crate::accounts::db::archive::Wishes>>,
+    /// What people said about the archive's rows (`crate::archive::load`).
+    pub archive_wishes: std::sync::RwLock<Arc<crate::archive::Wishes>>,
     /// Which Discord channels hold rows, and when that was read (`archive::reading::channels`).
-    pub(in super::super) archive_held:
+    pub archive_held:
         tokio::sync::Mutex<Option<(std::time::Instant, Arc<std::collections::HashSet<i64>>)>>,
     /// Something in the archive is to go: `archive::worker::tidy` looks now.
-    pub(crate) archive_kick: tokio::sync::Notify,
+    pub archive_kick: tokio::sync::Notify,
     /// Searches of the archive at once, whatever the number of members.
-    pub(crate) archive_searches: Semaphore,
-    pub(in super::super) pending: Arc<Semaphore>,
-    pub(in super::super) pending_by_address: Arc<DashMap<String, usize>>,
-    pub(in super::super) pow_key: Vec<u8>,
+    pub archive_searches: Semaphore,
+    pub pending: Arc<Semaphore>,
+    pub pending_by_address: Arc<DashMap<String, usize>>,
+    pub pow_key: Vec<u8>,
     /// One sign-up with a link at a time, from the gate's peek to its commit.
-    pub(in super::super) link_lock: tokio::sync::Mutex<()>,
+    pub link_lock: tokio::sync::Mutex<()>,
     /// What address bans are hashed with (`crate::bans`).
-    pub(in super::super) ban_key: Vec<u8>,
+    pub ban_key: Vec<u8>,
     /// What an account the move made gets its id from, and what `Reset` shows for it.
-    pub(in super::super) placeholder_key: Vec<u8>,
+    pub placeholder_key: Vec<u8>,
     /// Recovery-key resets per address (`ConnLimits` key): each fetches a
     /// vault's recovery slot, so they are few (5, then one per 3 minutes).
-    pub(in super::super) resets: DashMap<IpAddr, voipc_relay_rate::RateLimiter>,
+    pub resets: DashMap<IpAddr, voipc_relay_rate::RateLimiter>,
     /// Sign-ins out at a provider's page.
-    pub(in super::super) providers: crate::accounts::db::provider::Flows,
+    pub providers: crate::provider::Flows,
     /// Pairings in progress, and how often each account may ask for one.
-    pub(in super::super) pairs: DashMap<u64, crate::accounts::db::provider::pairing::PairLink>,
-    pub(in super::super) pair_asks: DashMap<AccountId, voipc_relay_rate::RateLimiter>,
+    pub pairs: DashMap<u64, crate::provider::pairing::PairLink>,
+    pub pair_asks: DashMap<AccountId, voipc_relay_rate::RateLimiter>,
     /// One claim of a provider's account at a time (`provider::back::claim`).
-    pub(in super::super) claiming: tokio::sync::Mutex<()>,
+    pub claiming: tokio::sync::Mutex<()>,
     /// What every connect is told before its join, kept a while (W2-16).
-    pub(crate) at_connect: at_connect::AtConnect,
+    pub at_connect: at_connect::AtConnect,
     /// The relay's group keys (`bind_gk`): told who left a log, was reset or deleted (C4).
     /// Never set in a shell command's process, which runs no groups.
-    pub(in super::super) gk: std::sync::OnceLock<Arc<crate::gk::Groups>>,
+    pub gk: std::sync::OnceLock<Arc<voipc_relay_gk::Groups>>,
     /// The device each device-key sign-in came from, by its session's token, until its
     /// connection is up (`gk_device_at_connect`): what a keyholder entry is removed by.
-    pub(in super::super) devkey_signins: DashMap<String, (Vec<u8>, i64)>,
+    pub devkey_signins: DashMap<String, (Vec<u8>, i64)>,
 }
 
 /// A key slot as `voipc_crypto::account::Vault` writes it: version byte,
 /// salt (32), DEK id (8), nonce (12), the wrapped DEK and its tag (48).
-pub(in super::super) const SLOT_LEN: usize = 1 + 32 + 8 + 12 + 48;
+pub const SLOT_LEN: usize = 1 + 32 + 8 + 12 + 48;
 
 /// `slot.reset`: the reset key's public half (Ed25519).
-pub(in super::super) const SLOT_RESET: &str = voipc_crypto::account::SLOT_RESET;
+pub const SLOT_RESET: &str = voipc_crypto::account::SLOT_RESET;
 
 /// `voipc_meta`'s key prefix for an identity reset the relay's groups have not heard of yet,
 /// before the account in unpadded base64url (26 characters of the 32 a key may hold).
-pub(in super::super) const GK_RESET: &str = "gkr:";
+pub const GK_RESET: &str = "gkr:";
 
-pub(in super::super) const RESET_KEY_LEN: usize = 32;
+pub const RESET_KEY_LEN: usize = 32;
 
 /// What a recovery key that does not open the account hears, on a real one and a decoy.
-pub(in super::super) const NOT_THIS_KEY: &str = "That recovery key is not this account's.";
+pub const NOT_THIS_KEY: &str = "That recovery key is not this account's.";
 
 /// One sign-in in progress: a share of the relay's slots and of its
 /// address's, both given back when it ends.
 pub struct PendingSlot {
-    pub(in super::super) _permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    pub(in super::super) by_address: Arc<DashMap<String, usize>>,
-    pub(in super::super) key: String,
+    pub _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub by_address: Arc<DashMap<String, usize>>,
+    pub key: String,
 }
 
 impl Drop for PendingSlot {
@@ -335,7 +334,7 @@ impl Relay {
         let master = master_key(&cfg.key_file, made_with_key)?;
         let mut relay = Self::open_with(cfg, store, &master).await?;
         if !cfg.public_url.is_empty() {
-            match crate::accounts::db::provider::from_env()? {
+            match crate::provider::from_env()? {
                 Some(oauth) => relay = relay.with_providers(oauth),
                 None => warn!(
                     "[accounts] public_url is set, but no VOIPC_OAUTH_<PROVIDER>_ID and _SECRET are"
@@ -397,7 +396,7 @@ impl Relay {
             archive_wishes: std::sync::RwLock::default(),
             archive_held: tokio::sync::Mutex::default(),
             archive_kick: tokio::sync::Notify::new(),
-            archive_searches: Semaphore::new(crate::accounts::db::archive::SEARCHES),
+            archive_searches: Semaphore::new(crate::archive::SEARCHES),
             // As many at once as the database takes, so a storm keeps it busy
             pending: Arc::new(Semaphore::new(
                 PENDING_SIGN_INS.max(cfg.db_connections as usize),
@@ -408,7 +407,7 @@ impl Relay {
             ban_key,
             placeholder_key,
             resets: DashMap::new(),
-            providers: crate::accounts::db::provider::Flows::default(),
+            providers: crate::provider::Flows::default(),
             pairs: DashMap::new(),
             pair_asks: DashMap::new(),
             claiming: tokio::sync::Mutex::new(()),
@@ -418,7 +417,7 @@ impl Relay {
             devkey_signins: DashMap::new(),
         };
         placeholder::load(&relay).await?;
-        crate::accounts::db::archive::load(&relay).await?;
+        crate::archive::load(&relay).await?;
         Ok(relay)
     }
 
@@ -427,24 +426,24 @@ impl Relay {
     }
 
     /// The relay's group keys, which the accounts paths tell of exits from here on (C4).
-    pub fn bind_gk(&self, gk: &Arc<crate::gk::Groups>) {
+    pub fn bind_gk(&self, gk: &Arc<voipc_relay_gk::Groups>) {
         let _ = self.gk.get_or_init(|| gk.clone());
     }
 
     /// The group keys, with the switch on: off, no account hook runs (2i).
-    pub(crate) fn gk(&self) -> Option<&crate::gk::Groups> {
+    pub fn gk(&self) -> Option<&voipc_relay_gk::Groups> {
         self.gk.get().map(|g| &**g).filter(|g| g.on)
     }
 
     /// `me` keeps `conv`'s log now: it takes a seat in the conversation's group at once, with
     /// its published seat keys (plan 2d, C4), up to `kept_seats` a group.
-    pub(crate) async fn gk_joined_log(&self, conv: &str, me: &[u8; 16]) {
+    pub async fn gk_joined_log(&self, conv: &str, me: &[u8; 16]) {
         let Some(gk) = self.gk() else {
             return;
         };
         match self.identity(AccountId(*me)).await {
             Ok(ik) => {
-                if let Some(ik) = ik.as_deref().and_then(crate::gk::store::ik_raw) {
+                if let Some(ik) = ik.as_deref().and_then(voipc_relay_gk::store::ik_raw) {
                     gk.on_log_join(conv, *me, ik).await;
                 }
             }
@@ -455,12 +454,7 @@ impl Relay {
     /// The exit of `accounts`' seats in `conv`'s group for `cause`, asked in the store before
     /// what takes them out is done (`Groups::ask_exit`): when, or `None` (the switch off, or
     /// the write failed).
-    pub(crate) async fn gk_ask_exit(
-        &self,
-        conv: &str,
-        accounts: &[[u8; 16]],
-        cause: u8,
-    ) -> Option<u64> {
+    pub async fn gk_ask_exit(&self, conv: &str, accounts: &[[u8; 16]], cause: u8) -> Option<u64> {
         self.gk()?.ask_exit(conv, accounts, cause).await
     }
 
@@ -468,7 +462,7 @@ impl Relay {
     /// its seats' exit is asked before `remove` runs and posted after (dive 4 F7, review R2-1),
     /// so a stop between the two still exits them at the group's next start. What `remove`
     /// gave: whether a membership row went.
-    pub(crate) async fn gk_log_leave(
+    pub async fn gk_log_leave(
         &self,
         conv: &str,
         account: [u8; 16],
@@ -519,7 +513,7 @@ impl Relay {
     /// its seat keys and self-rows go, and its seats exit and its keyholder entries are
     /// removed, whatever path deleted it. How many of its seats and entries are left, which
     /// keep the stone (each sweep asks again: a group's actor may have stopped meanwhile).
-    pub(crate) async fn gk_tombstone(&self, account: &[u8; 16]) -> Result<i64> {
+    pub async fn gk_tombstone(&self, account: &[u8; 16]) -> Result<i64> {
         tables::forget_account(self.store(), account).await?;
         let m = voipc_crypto::group_key::MemberId::Account(*account).seat_id();
         let left = tables::seats_of(self.store(), account).await?
@@ -532,7 +526,7 @@ impl Relay {
 
     /// Every seat of `account` exits, online or not, and (a ban, an identity reset, a
     /// deletion) its keyholder entries are removed.
-    pub(crate) async fn gk_account_gone(&self, account: &[u8; 16], cause: u8) {
+    pub async fn gk_account_gone(&self, account: &[u8; 16], cause: u8) {
         if let Some(gk) = self.gk() {
             gk.on_account_gone(*account, cause).await;
         }
@@ -544,7 +538,7 @@ impl Relay {
     /// next `SeatKeysPublish` seats it anew. In a process
     /// with no groups (the shell's `reclaim`) the relay is told by a mark it reads with the
     /// bans (`gk_shell_resets`).
-    pub(crate) async fn gk_identity_reset(&self, account: &[u8; 16]) {
+    pub async fn gk_identity_reset(&self, account: &[u8; 16]) {
         if let Err(e) = tables::forget_account(self.store(), account).await {
             warn!("dropping an account's group-key rows after a reset: {e:#}");
         }
@@ -614,7 +608,7 @@ impl Relay {
     }
 
     /// A device-key sign-in's device, until its connection is up (`gk_device_at_connect`).
-    pub(in super::super) fn devkey_signed_in(&self, token: &str, device: Vec<u8>) {
+    pub fn devkey_signed_in(&self, token: &str, device: Vec<u8>) {
         let now = util::now();
         self.devkey_signins
             .retain(|_, (_, at)| now - *at < STEP_WAIT.as_secs() as i64 * 10);
@@ -712,7 +706,7 @@ impl Relay {
 
     /// What an account holds in `ns`. l4f adds up all of an account's blobs against the
     /// quota it is handed, and each namespace here has a bound of its own.
-    pub(in super::super) async fn blob_bytes(&self, user: AccountId, ns: &str) -> Result<i64> {
+    pub async fn blob_bytes(&self, user: AccountId, ns: &str) -> Result<i64> {
         Ok(db!(self.store(), pool => {
             sqlx::query_scalar("SELECT CAST(COALESCE(SUM(LENGTH(v)), 0) AS BIGINT) FROM acct_blobs WHERE user_id = $1 AND ns = $2")
                 .bind(&user.0[..])
@@ -840,26 +834,23 @@ impl Relay {
     }
 }
 
-pub(in super::super) async fn identity_of(
-    store: &Store,
-    user: AccountId,
-) -> sqlx::Result<Option<Vec<u8>>> {
+pub async fn identity_of(store: &Store, user: AccountId) -> sqlx::Result<Option<Vec<u8>>> {
     db!(store, pool => {
         sqlx::query_scalar("SELECT identity_key FROM voipc_identity WHERE account = $1").bind(&user.0[..]).fetch_optional(pool).await
     })
 }
 
 /// `pins.0` to `pins.55`, written one way, so one page has one name.
-pub(in super::super) fn is_pin_page(k: &str) -> bool {
+pub fn is_pin_page(k: &str) -> bool {
     page_of(k, "pins.", PIN_PAGES)
 }
 
 /// `gkf.0` to `gkf.15` and `gkc.0` to `gkc.31`, written one way.
-pub(in super::super) fn is_gk_page(k: &str) -> bool {
+pub fn is_gk_page(k: &str) -> bool {
     page_of(k, "gkf.", GK_FLOOR_PAGES) || page_of(k, "gkc.", GK_COUNTER_PAGES)
 }
 
-pub(in super::super) fn page_of(k: &str, prefix: &str, pages: u16) -> bool {
+pub fn page_of(k: &str, prefix: &str, pages: u16) -> bool {
     k.strip_prefix(prefix)
         .and_then(|n| {
             n.parse::<u16>()
@@ -869,7 +860,7 @@ pub(in super::super) fn page_of(k: &str, prefix: &str, pages: u16) -> bool {
         .is_some_and(|n| n < pages)
 }
 
-pub(in super::super) fn vault_item_ok(k: &str, v: &[u8]) -> Result<(), &'static str> {
+pub fn vault_item_ok(k: &str, v: &[u8]) -> Result<(), &'static str> {
     if !(1..=64).contains(&k.len())
         || !k
             .bytes()
