@@ -29,13 +29,15 @@ pub(super) fn process() {
         .install_default()
         .expect("failed to install rustls crypto provider");
 
-    // Initialize tracing. `accounts` is l4f-accounts' own target: its warnings and errors
-    // (a provider sign-in that failed, a database error) carry hashed addresses and account
-    // ids, never a name; its info lines can name the first admin, so they stay off.
+    // Initialize tracing. `voipc_relay` is the relay's own crates (`voipc_relay_accounts`,
+    // `voipc_relay_gk`, `voipc_relay_files`, …, matched by prefix): their lines are the relay's.
+    // `accounts` is l4f-accounts' own target: its warnings and errors (a provider sign-in that
+    // failed, a database error) carry hashed addresses and account ids, never a name; its info
+    // lines can name the first admin, so they stay off.
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "voipc_server=info,accounts=warn".into()),
+                .unwrap_or_else(|_| "voipc_server=info,voipc_relay=info,accounts=warn".into()),
         )
         .init();
 }
