@@ -86,7 +86,8 @@ pub(super) async fn on_set_history_sharing(cx: &Cx<'_>, enabled: bool) -> Result
         .get(&session_id)
         .and_then(|s| s.account.as_ref().map(|a| (a.user.id.0, s.shares_history)));
     if let (Some(relay), Some((account, on))) = (state.accounts.as_ref(), at_rest) {
-        if let Err(e) = crate::accounts::log::set_shares(relay.store(), &account, on).await {
+        if let Err(e) = crate::accounts::log::chains::set_shares(relay.store(), &account, on).await
+        {
             tracing::warn!("keeping who shares: {e:#}");
         }
     }

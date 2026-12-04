@@ -3740,3 +3740,36 @@ async fn a_stranger_still_cannot_post_into_a_gated_channel_or_hand_it_a_sender_k
     )
     .await;
 }
+
+/// The hourly sweep that takes a removal mark past `modlog_days` drops the copy every connect
+/// is told before its join (`at_connect`): the next one reads again, not the kept copy.
+#[tokio::test]
+async fn the_sweep_that_takes_a_mark_drops_the_copy_connects_are_told() {
+    let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    let relay = state.accounts.clone().unwrap();
+    crate::accounts::raw(
+        &relay,
+        "INSERT INTO voipc_modlog (at, action, actor_name, target_name, since_ms, before_ms) \
+         VALUES (1, 'remove_posts', 'mod', 'someone', 1, 2)",
+    )
+    .await
+    .unwrap();
+    let marks_told = || async {
+        let (tx, mut rx) = voipc_relay_control::control_queue(Arc::new(tokio::sync::Notify::new()));
+        crate::accounts::modlog::send_marks(&state, &tx).await;
+        drop(tx);
+        let mut n = 0;
+        while let Some(data) = rx.recv().await {
+            let mut buf = BytesMut::from(&data[..]);
+            while let Some(payload) = try_decode_frame(&mut buf).unwrap() {
+                if let ServerMessage::PostsHidden { marks } = decode_server_msg(&payload).unwrap() {
+                    n += marks.len();
+                }
+            }
+        }
+        n
+    };
+    assert_eq!(marks_told().await, 1);
+    assert_eq!(crate::accounts::modlog::sweep(&relay).await.unwrap(), 1);
+    assert_eq!(marks_told().await, 0, "not the copy from before the sweep");
+}

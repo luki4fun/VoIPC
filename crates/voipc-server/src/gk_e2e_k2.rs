@@ -999,7 +999,7 @@ async fn e2e_k2_a_page_handing_over_many_past_epochs_is_read_whole_and_every_exi
             _ => {
                 // As l4f's deletion leaves it (`Host::delete_user`), for the hourly sweep
                 tombstone(&w.db, a).await;
-                log::sweep(w.relay()).await.unwrap();
+                log::sweep::sweep(w.relay()).await.unwrap();
             }
         }
         assert!(w.opened(before, &[ann]).await, "exit {k} opened an epoch");

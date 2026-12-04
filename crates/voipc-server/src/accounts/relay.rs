@@ -159,7 +159,7 @@ impl Host for RelayHost {
                 }
             }};
         }
-        // Rows naming them that only the sweep can reach (`log::sweep_tombstones`)
+        // Rows naming them that only the sweep can reach (`log::sweep::sweep_tombstones`)
         macro_rules! stone {
             ($c:expr) => {
                 sqlx::query("INSERT INTO voipc_tombstones (account, at) VALUES ($1, $2) ON CONFLICT DO NOTHING")
@@ -213,10 +213,10 @@ pub struct Relay {
     pub archive_days: u32,
     /// What people said about the archive's rows (`archive::load`).
     pub(super) archive_wishes: std::sync::RwLock<Arc<archive::Wishes>>,
-    /// Which Discord channels hold rows, and when that was read (`archive::channels`).
+    /// Which Discord channels hold rows, and when that was read (`archive::reading::channels`).
     pub(super) archive_held:
         tokio::sync::Mutex<Option<(std::time::Instant, Arc<std::collections::HashSet<i64>>)>>,
-    /// Something in the archive is to go: `archive::tidy` looks now.
+    /// Something in the archive is to go: `archive::worker::tidy` looks now.
     pub(crate) archive_kick: tokio::sync::Notify,
     /// Searches of the archive at once, whatever the number of members.
     pub(crate) archive_searches: Semaphore,
@@ -235,9 +235,9 @@ pub struct Relay {
     /// Sign-ins out at a provider's page.
     pub(super) providers: provider::Flows,
     /// Pairings in progress, and how often each account may ask for one.
-    pub(super) pairs: DashMap<u64, provider::PairLink>,
+    pub(super) pairs: DashMap<u64, provider::pairing::PairLink>,
     pub(super) pair_asks: DashMap<AccountId, voipc_relay_rate::RateLimiter>,
-    /// One claim of a provider's account at a time (`provider::claim`).
+    /// One claim of a provider's account at a time (`provider::back::claim`).
     pub(super) claiming: tokio::sync::Mutex<()>,
     /// What every connect is told before its join, kept a while (W2-16).
     pub(crate) at_connect: at_connect::AtConnect,
@@ -486,7 +486,7 @@ impl Relay {
         out.map(|_| ())
     }
 
-    /// A deleted account's group-key rows, at the tombstone sweep (`log::sweep_tombstones`):
+    /// A deleted account's group-key rows, at the tombstone sweep (`log::sweep::sweep_tombstones`):
     /// its seat keys and self-rows go, and its seats exit and its keyholder entries are
     /// removed, whatever path deleted it. How many of its seats and entries are left, which
     /// keep the stone (each sweep asks again: a group's actor may have stopped meanwhile).

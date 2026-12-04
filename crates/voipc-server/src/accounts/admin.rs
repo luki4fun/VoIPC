@@ -122,7 +122,7 @@ pub(super) async fn handle(
             // Who was banned on Discord is `*`'s. Whoever may not read this hears it from l4f
             if scope::allowed(&scopes, "users:read") && !super::is_star(&scopes) {
                 return Ok(answered(
-                    super::placeholder::users_page(relay, search, offset).await,
+                    super::placeholder::dashboard::users_page(relay, search, offset).await,
                 ));
             }
             let q = Some(search.trim()).filter(|s| !s.is_empty());
@@ -521,7 +521,9 @@ pub(super) async fn handle(
             // l4f first, for its refusals
             let (users, total) = match a.role_members(actor, &name, PAGE, offset).await {
                 Ok(_) if !super::is_star(&scopes) => {
-                    match super::placeholder::members_not_banned(relay, &name, offset).await {
+                    match super::placeholder::dashboard::members_not_banned(relay, &name, offset)
+                        .await
+                    {
                         Ok(page) => page,
                         Err(e) => return Ok(answered(Err(e))),
                     }
@@ -772,7 +774,7 @@ pub(super) async fn handle(
                 return Ok(super::import::no_frame("Too many roles in one frame."));
             }
             Ok(
-                super::placeholder::roles(relay, ctx, actor, run, guild, roles)
+                super::placeholder::frames::roles(relay, ctx, actor, run, guild, roles)
                     .await
                     .map(AccountReply::Admin)
                     .unwrap_or_else(super::import::frame_failed),
@@ -780,11 +782,11 @@ pub(super) async fn handle(
         }
         AdminOp::ImportMembers { run, members } => {
             let guild = frame!(run);
-            if !super::placeholder::members_ok(&members) {
+            if !super::placeholder::frames::members_ok(&members) {
                 return Ok(super::import::no_frame("That frame cannot be right."));
             }
             Ok(
-                super::placeholder::members(relay, user.id, run, guild, &members)
+                super::placeholder::frames::members(relay, user.id, run, guild, &members)
                     .await
                     .map(AccountReply::Admin)
                     .unwrap_or_else(super::import::frame_failed),
@@ -792,10 +794,10 @@ pub(super) async fn handle(
         }
         AdminOp::ImportBans { run, bans } => {
             frame!(run);
-            if !super::placeholder::bans_ok(&bans) {
+            if !super::placeholder::frames::bans_ok(&bans) {
                 return Ok(super::import::no_frame("That frame cannot be right."));
             }
-            Ok(super::placeholder::bans(relay, ctx, run, &bans)
+            Ok(super::placeholder::frames::bans(relay, ctx, run, &bans)
                 .await
                 .map(AccountReply::Admin)
                 .unwrap_or_else(super::import::frame_failed))
@@ -804,7 +806,7 @@ pub(super) async fn handle(
             if !super::is_star(&scopes) {
                 return Ok(refused("Admin", NOT_STAR_POWER));
             }
-            super::placeholder::waiting_page(relay, offset).await
+            super::placeholder::dashboard::waiting_page(relay, offset).await
         }
         AdminOp::PowerAnswer { id, group, grant } => {
             if !super::is_star(&scopes) {
@@ -844,7 +846,7 @@ pub(super) async fn handle(
                 super::refresh_chat_mods(state).await;
                 crate::gates::prune_soon(state);
             }
-            super::placeholder::waiting_page(relay, 0).await
+            super::placeholder::dashboard::waiting_page(relay, 0).await
         }
         AdminOp::ImportCategories { run, rows } => {
             frame!(run);
@@ -877,7 +879,7 @@ pub(super) async fn handle(
         }
         AdminOp::ImportThreads { run, rows } => {
             frame!(run);
-            Ok(super::archive::threads(state, relay, run, &rows)
+            Ok(super::archive::filing::threads(state, relay, run, &rows)
                 .await
                 .unwrap_or_else(super::import::frame_failed))
         }
@@ -890,7 +892,7 @@ pub(super) async fn handle(
         } => {
             frame!(run);
             Ok(
-                super::archive::messages(state, relay, run, channel, thread, high, &rows)
+                super::archive::filing::messages(state, relay, run, channel, thread, high, &rows)
                     .await
                     .unwrap_or_else(super::import::frame_failed),
             )
@@ -911,14 +913,17 @@ pub(super) async fn handle(
             }
             let star = super::is_star(&scopes);
             Ok(answered(
-                super::placeholder::move_accounts(relay, star, search, offset, filter).await,
+                super::placeholder::dashboard::move_accounts(relay, star, search, offset, filter)
+                    .await,
             ))
         }
         AdminOp::MoveStatus => {
             if !super::is_star(&scopes) {
                 return Ok(refused("Admin", NOT_STAR));
             }
-            Ok(answered(super::placeholder::move_status(relay).await))
+            Ok(answered(
+                super::placeholder::dashboard::move_status(relay).await,
+            ))
         }
         AdminOp::MoveExcluded { after } => {
             if !super::is_star(&scopes) {
@@ -933,7 +938,7 @@ pub(super) async fn handle(
                 return Ok(refused("Admin", NOT_A_DISCORD_ID));
             };
             Ok(answered(
-                super::placeholder::excluded_page(relay, after).await,
+                super::placeholder::left_out::excluded_page(relay, after).await,
             ))
         }
         AdminOp::MoveExclude { dc_id, on, erase } => {
@@ -943,13 +948,16 @@ pub(super) async fn handle(
             let Some(dc_id) = super::archive::id_of(&dc_id) else {
                 return Ok(refused("Admin", NOT_A_DISCORD_ID));
             };
-            if let Some(reason) = super::placeholder::exclude_refusal(relay, dc_id, on).await? {
+            if let Some(reason) =
+                super::placeholder::left_out::exclude_refusal(relay, dc_id, on).await?
+            {
                 return Ok(refused("Admin", reason));
             }
             // It removes for good, as `RemovePosts` does
             step_up!();
             Ok(answered(
-                super::placeholder::exclude(state, relay, session_id, dc_id, on, erase).await,
+                super::placeholder::left_out::exclude(state, relay, session_id, dc_id, on, erase)
+                    .await,
             ))
         }
         AdminOp::ImportUndoPreview { run } => {
@@ -981,21 +989,23 @@ pub(super) async fn handle(
                     "Only an admin may delete what came from Discord.",
                 ));
             }
-            let (author, wish) = match super::archive::delete_target(state, &target).await {
+            let (author, wish) = match super::archive::wishes::delete_target(state, &target).await {
                 Ok(what) => what,
                 Err(reason) => return Ok(refused("Admin", reason)),
             };
             // Gone for good: not a step for one stolen session
             step_up!();
             Ok(answered(
-                super::archive::delete(state, relay, session_id, author, &wish).await,
+                super::archive::wishes::delete(state, relay, session_id, author, &wish).await,
             ))
         }
         AdminOp::ArchiveWishes { after } => {
             if !super::is_star(&scopes) {
                 return Ok(refused("Admin", NOT_STAR));
             }
-            Ok(answered(super::archive::wishes_page(relay, after).await))
+            Ok(answered(
+                super::archive::wishes::wishes_page(relay, after).await,
+            ))
         }
     }
 }

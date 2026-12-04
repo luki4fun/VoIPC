@@ -893,3 +893,60 @@ async fn the_load_view_shows_the_edges_and_who_watches_from_them() {
         report.warnings
     );
 }
+
+/// An edge is fed only a share this relay placed a viewer on it for: asking for any other
+/// gets it nothing (THREAT-MODEL, "An edge relay").
+#[tokio::test]
+async fn subscribe_without_a_placement_is_ignored() {
+    use edge_pool::*;
+    let state = pool_state(0, 100, 1000);
+    let (link, _e1) = edge(&state, "e1", roomy()).await;
+    let (mut alice, alice_uid, room) = a_share(&state).await;
+    crate::pool::on_edge_msg(&state, "e1", link, EdgeMsg::Subscribe { share: alice_uid }).unwrap();
+    let pool = state.pool.as_ref().unwrap();
+    assert!(!pool.feeds("e1", alice_uid));
+    assert_eq!(
+        state.limits.take_counts()[&("edge", "unbound subscribe")],
+        1
+    );
+    assert!(state.share_fans.get(&alice_uid).unwrap().feeds.is_empty());
+
+    // Once a viewer is placed there, the same ask is fed, and a keyframe asked for it
+    let mut bob = joined(&state, "bob", room).await;
+    watch_on_edge(&mut bob, alice_uid).await;
+    drained(&mut alice).await;
+    crate::pool::on_edge_msg(&state, "e1", link, EdgeMsg::Subscribe { share: alice_uid }).unwrap();
+    assert!(pool.feeds("e1", alice_uid));
+    assert!(drained(&mut alice)
+        .await
+        .iter()
+        .any(|m| matches!(m, ServerMessage::KeyframeRequested)));
+    let mut feed = pool.take_feed("e1", alice_uid).unwrap();
+    let packet = Bytes::from(
+        voipc_protocol::video::VideoPacket::encrypted_fragment(
+            true,
+            alice_uid,
+            1,
+            0,
+            1,
+            0,
+            1,
+            0x5EED,
+            vec![7; 100],
+        )
+        .to_bytes(),
+    );
+    crate::media::handle_packet(alice_uid, packet.clone(), &state).await;
+    assert_eq!(
+        feed.try_recv().unwrap(),
+        packet,
+        "the share's video goes to the edge"
+    );
+}
+
+/// A viewer whose edge fails it is moved off it, and that edge is avoided for it
+/// (THREAT-MODEL, "An edge relay").
+#[tokio::test]
+async fn edge_failed_moves_and_avoids() {
+    edge_pool::moves_and_avoids().await;
+}

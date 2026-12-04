@@ -70,15 +70,15 @@ pub(super) async fn on_epoch_chain_start(
         let sharing = state
             .sessions
             .get(&session_id)
-            .map(|s| log::Sharing {
+            .map(|s| log::chains::Sharing {
                 shares: s.shares_history,
                 may: holds_share_history(&s),
             })
-            .unwrap_or(log::Sharing {
+            .unwrap_or(log::chains::Sharing {
                 shares: false,
                 may: false,
             });
-        let start = log::GkChainStart {
+        let start = log::chains::GkChainStart {
             epoch,
             self_wrap,
             link,
@@ -88,7 +88,7 @@ pub(super) async fn on_epoch_chain_start(
             sealed,
             last,
         };
-        let (out, told) = log::chain_start(relay, user.id, &conv, start, sharing).await?;
+        let (out, told) = log::chains::chain_start(relay, user.id, &conv, start, sharing).await?;
         for r in told {
             tell(state, &r, AccountReply::LogNews { conv: conv.clone() }).await;
         }

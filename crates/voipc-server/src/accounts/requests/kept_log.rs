@@ -234,15 +234,15 @@ pub(super) async fn on_chain_put(
         let sharing = state
             .sessions
             .get(&session_id)
-            .map(|s| log::Sharing {
+            .map(|s| log::chains::Sharing {
                 shares: s.shares_history,
                 may: holds_share_history(&s),
             })
-            .unwrap_or(log::Sharing {
+            .unwrap_or(log::chains::Sharing {
                 shares: false,
                 may: false,
             });
-        let frame = log::ChainFrame {
+        let frame = log::chains::ChainFrame {
             epoch,
             self_wrap,
             step,
@@ -252,7 +252,7 @@ pub(super) async fn on_chain_put(
             seals,
             last,
         };
-        let (out, told) = log::chain_put(relay, user.id, &conv, frame, sharing).await?;
+        let (out, told) = log::chains::chain_put(relay, user.id, &conv, frame, sharing).await?;
         for r in told {
             tell(state, &r, AccountReply::LogNews { conv: conv.clone() }).await;
         }

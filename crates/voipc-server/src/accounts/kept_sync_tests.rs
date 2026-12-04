@@ -476,7 +476,7 @@ impl World {
                 seals,
                 last,
             } => {
-                let frame = log::ChainFrame {
+                let frame = log::chains::ChainFrame {
                     epoch: *epoch,
                     self_wrap: self_wrap.clone(),
                     step: step.clone(),
@@ -486,11 +486,11 @@ impl World {
                     seals: seals.clone(),
                     last: *last,
                 };
-                let sharing = log::Sharing {
+                let sharing = log::chains::Sharing {
                     shares: self.devices[d].shares,
                     may: self.devices[d].may,
                 };
-                let (out, told) = log::chain_put(relay, me, conv, frame, sharing)
+                let (out, told) = log::chains::chain_put(relay, me, conv, frame, sharing)
                     .await
                     .unwrap();
                 pushes.extend(
@@ -500,25 +500,39 @@ impl World {
                 out
             }
             AccountRequest::LogMemberIds { conv, after } => {
-                log::member_ids(relay, me, conv, *after).await.unwrap()
+                log::chains::member_ids(relay, me, conv, *after)
+                    .await
+                    .unwrap()
             }
             AccountRequest::ChainFetch { conv, after } => {
-                log::chain_fetch(relay, me, conv, *after).await.unwrap()
+                log::chains::chain_fetch(relay, me, conv, *after)
+                    .await
+                    .unwrap()
             }
             AccountRequest::WrapsPage { conv, asks } => {
-                log::wraps_page(relay, me, conv, asks).await.unwrap()
+                log::chains::wraps_page(relay, me, conv, asks)
+                    .await
+                    .unwrap()
             }
             AccountRequest::OwnChains { conv, before } => {
-                log::own_chains(relay, me, conv, *before).await.unwrap()
+                log::chains::own_chains(relay, me, conv, *before)
+                    .await
+                    .unwrap()
             }
             AccountRequest::OwnBuckets { conv, after } => {
-                log::own_buckets(relay, me, conv, *after).await.unwrap()
+                log::chains::own_buckets(relay, me, conv, *after)
+                    .await
+                    .unwrap()
             }
             AccountRequest::BucketLists { conv, wanted } => {
-                log::bucket_lists(relay, me, conv, wanted).await.unwrap()
+                log::chains::bucket_lists(relay, me, conv, wanted)
+                    .await
+                    .unwrap()
             }
             AccountRequest::EpochChainKeys { conv, chains } => {
-                log::gk_chain_keys(relay, me, conv, chains).await.unwrap()
+                log::chains::gk_chain_keys(relay, me, conv, chains)
+                    .await
+                    .unwrap()
             }
             AccountRequest::EpochChainStart {
                 conv,
@@ -531,7 +545,7 @@ impl World {
                 sealed,
                 last,
             } => {
-                let start = log::GkChainStart {
+                let start = log::chains::GkChainStart {
                     epoch: *epoch,
                     self_wrap: self_wrap.clone(),
                     link: link.clone(),
@@ -541,11 +555,11 @@ impl World {
                     sealed: sealed.clone(),
                     last: *last,
                 };
-                let sharing = log::Sharing {
+                let sharing = log::chains::Sharing {
                     shares: self.devices[d].shares,
                     may: self.devices[d].may,
                 };
-                let (out, told) = log::chain_start(relay, me, conv, start, sharing)
+                let (out, told) = log::chains::chain_start(relay, me, conv, start, sharing)
                     .await
                     .unwrap();
                 pushes.extend(
@@ -555,7 +569,7 @@ impl World {
                 out
             }
             AccountRequest::OwnChainRows { conv, chain, after } => {
-                log::own_chain_rows(relay, me, conv, *chain, *after)
+                log::chains::own_chain_rows(relay, me, conv, *chain, *after)
                     .await
                     .unwrap()
             }
@@ -709,7 +723,7 @@ impl World {
         let mut after = None;
         loop {
             let AccountReply::OwnBuckets { buckets, more, .. } =
-                log::own_buckets(&self.relay, me, conv, after)
+                log::chains::own_buckets(&self.relay, me, conv, after)
                     .await
                     .unwrap()
             else {
@@ -874,7 +888,7 @@ async fn a_leaver_cannot_open_the_next_chain() {
 /// The newest entry a writer filed.
 async fn last_entry(w: &World, d: usize) -> LogEntry {
     let AccountReply::ChainPage { entries, .. } =
-        log::chain_fetch(&w.relay, AccountId(w.devices[d].id), CONV, -1)
+        log::chains::chain_fetch(&w.relay, AccountId(w.devices[d].id), CONV, -1)
             .await
             .unwrap()
     else {
@@ -955,7 +969,7 @@ async fn a_new_log_key_and_a_leave_still_end_the_chain() {
     w.read(cy).await;
     assert_eq!(w.texts(cy), ["with mallory", "without"]);
     let holder = w.devices[mallory].id;
-    let AccountReply::WrapsPage { keys, .. } = log::wraps_page(
+    let AccountReply::WrapsPage { keys, .. } = log::chains::wraps_page(
         &w.relay,
         AccountId(w.devices[cy].id),
         CONV,
@@ -1079,7 +1093,9 @@ async fn a_writer_rolled_back_gives_a_listener_nothing_written_since() {
     w.join(bob).await;
     w.post(alice, "at the start").await;
     let me = AccountId(w.id(alice));
-    let rolled_back = log::own_chains(&w.relay, me, CONV, None).await.unwrap();
+    let rolled_back = log::chains::own_chains(&w.relay, me, CONV, None)
+        .await
+        .unwrap();
     let fred = w.person().await;
     w.join(fred).await;
     w.post(alice, "written since").await;
@@ -1256,15 +1272,19 @@ async fn a_removed_member_back_on_a_rolled_back_list_is_named() {
     w.post(alice, "one").await;
     // What the relay keeps to show later
     let me = AccountId(w.id(alice));
-    let old_buckets = log::own_buckets(&w.relay, me, CONV, None).await.unwrap();
+    let old_buckets = log::chains::own_buckets(&w.relay, me, CONV, None)
+        .await
+        .unwrap();
     let AccountReply::OwnBuckets { buckets, .. } = &old_buckets else {
         panic!()
     };
     let (id, version) = (buckets[0].bucket, buckets[0].version);
-    let old_list = log::bucket_lists(&w.relay, me, CONV, &[(id, version)])
+    let old_list = log::chains::bucket_lists(&w.relay, me, CONV, &[(id, version)])
         .await
         .unwrap();
-    let old_chains = log::own_chains(&w.relay, me, CONV, None).await.unwrap();
+    let old_chains = log::chains::own_chains(&w.relay, me, CONV, None)
+        .await
+        .unwrap();
     let gone = w.id(fred);
     w.leave(fred).await;
     w.post(alice, "two").await;
@@ -1312,7 +1332,9 @@ async fn a_bucket_moved_to_another_channel_does_not_open_for_its_writer() {
     w.join(mallory).await;
     w.post(alice, "in the open").await;
     let me = AccountId(w.id(alice));
-    let moved = log::own_buckets(&w.relay, me, CONV, None).await.unwrap();
+    let moved = log::chains::own_buckets(&w.relay, me, CONV, None)
+        .await
+        .unwrap();
     let AccountReply::OwnBuckets { buckets, .. } = &moved else {
         panic!()
     };
@@ -1330,7 +1352,7 @@ async fn a_bucket_moved_to_another_channel_does_not_open_for_its_writer() {
     let s = w.devices[dan].sync.enter(OTHER);
     w.devices[dan].out.extend(s);
     w.pump().await;
-    let moved_list = log::bucket_lists(&w.relay, me, CONV, &[(moved_id, 0)])
+    let moved_list = log::chains::bucket_lists(&w.relay, me, CONV, &[(moved_id, 0)])
         .await
         .unwrap();
     let served = moved.clone();
@@ -1568,7 +1590,7 @@ async fn a_crash_between_rotation_and_chain_still_ends_the_chain() {
         sqlx::query("UPDATE voipc_chains SET created_at = 0 WHERE done = FALSE").execute(pool).await.unwrap();
         sqlx::query("UPDATE voipc_bucket_lists SET created_at = 0").execute(pool).await.unwrap();
     });
-    log::sweep(&w.relay).await.unwrap();
+    log::sweep::sweep(&w.relay).await.unwrap();
     assert_eq!(
         w.rows("SELECT COUNT(*) FROM voipc_chains WHERE done = FALSE")
             .await,
@@ -1597,7 +1619,9 @@ async fn a_seal_to_an_old_version_is_behind() {
     w.crowd(CONV, 124).await;
     w.post(desktop, "one").await;
     let me = AccountId(w.id(desktop));
-    let stale = log::own_buckets(&w.relay, me, CONV, None).await.unwrap();
+    let stale = log::chains::own_buckets(&w.relay, me, CONV, None)
+        .await
+        .unwrap();
     // One out of a bucket of the phone's doing, and later one out of another
     let seats: Vec<(Vec<u8>, i64)> = db!(w.relay.store(), pool => {
         sqlx::query_as("SELECT recipient, bucket FROM voipc_seats WHERE version = 0").fetch_all(pool).await.unwrap()
@@ -1833,7 +1857,7 @@ async fn a_flip_on_gives_nothing_below_a_seats_index() {
 
 async fn first_entry(w: &World, d: usize) -> LogEntry {
     let AccountReply::ChainPage { entries, .. } =
-        log::chain_fetch(&w.relay, AccountId(w.devices[d].id), CONV, 0)
+        log::chains::chain_fetch(&w.relay, AccountId(w.devices[d].id), CONV, 0)
             .await
             .unwrap()
     else {
@@ -2401,7 +2425,7 @@ async fn a_cursor_below_the_floor_says_the_windows_number() {
         // Settled, so the sweep may move the floor
         sqlx::query("UPDATE voipc_log SET server_at = 0").execute(pool).await.unwrap();
     });
-    log::sweep(&w.relay).await.unwrap();
+    log::sweep::sweep(&w.relay).await.unwrap();
     w.log.clear();
     w.read(bob).await;
     assert!(
@@ -3133,7 +3157,7 @@ async fn an_answer_in_frames(chains: usize) -> (World, usize, usize, usize) {
         w.join(bob).await;
     }
     w.sharing(alice, true);
-    log::set_shares(w.relay.store(), &w.id(alice), true)
+    log::chains::set_shares(w.relay.store(), &w.id(alice), true)
         .await
         .unwrap();
     let fred = w.person().await;
@@ -3860,7 +3884,7 @@ async fn gk_head(w: &World, head: u32, ago_ms: i64) {
 
 /// `d`'s `EpochChainStart` of gk chain `chain` under the group's epoch `epoch`.
 async fn gk_start(w: &World, d: usize, chain: u32, epoch: u32, group: &str) -> AccountReply {
-    let start = log::GkChainStart {
+    let start = log::chains::GkChainStart {
         epoch: chain << 1,
         self_wrap: vec![1; voipc_crypto::log::ROW_BYTES],
         link: None,
@@ -3870,11 +3894,11 @@ async fn gk_start(w: &World, d: usize, chain: u32, epoch: u32, group: &str) -> A
         sealed: vec![2; voipc_protocol::gk::CHAIN_SEAL_BYTES],
         last: true,
     };
-    let sharing = log::Sharing {
+    let sharing = log::chains::Sharing {
         shares: false,
         may: false,
     };
-    log::chain_start(&w.relay, AccountId(w.id(d)), CONV, start, sharing)
+    log::chains::chain_start(&w.relay, AccountId(w.id(d)), CONV, start, sharing)
         .await
         .unwrap()
         .0
@@ -3980,7 +4004,7 @@ async fn a_sharers_newcomer_reads_its_gk_posts_at_every_top_it_has() {
         .await;
     assert_eq!(tops, epochs.len() as i64, "one top at each epoch");
     w.sharing(alice, true);
-    log::set_shares(w.relay.store(), &w.id(alice), true)
+    log::chains::set_shares(w.relay.store(), &w.id(alice), true)
         .await
         .unwrap();
     w.join(cy).await;
@@ -4003,7 +4027,7 @@ async fn a_sharers_newcomer_reads_its_gk_posts_at_every_top_it_has() {
 /// `d`'s `EpochChainStart` of gk chain `chain` under epoch `epoch`, linking back to `older`,
 /// as a sharer's does.
 async fn gk_link(w: &World, d: usize, chain: u32, epoch: u32, older: u32) -> AccountReply {
-    let start = log::GkChainStart {
+    let start = log::chains::GkChainStart {
         epoch: chain << 1 | 1,
         self_wrap: vec![1; voipc_crypto::log::ROW_BYTES],
         link: Some((older, vec![4; voipc_crypto::log::ROW_BYTES])),
@@ -4013,11 +4037,11 @@ async fn gk_link(w: &World, d: usize, chain: u32, epoch: u32, older: u32) -> Acc
         sealed: vec![2; voipc_protocol::gk::CHAIN_SEAL_BYTES],
         last: true,
     };
-    let sharing = log::Sharing {
+    let sharing = log::chains::Sharing {
         shares: true,
         may: true,
     };
-    log::chain_start(&w.relay, AccountId(w.id(d)), CONV, start, sharing)
+    log::chains::chain_start(&w.relay, AccountId(w.id(d)), CONV, start, sharing)
         .await
         .unwrap()
         .0
@@ -4025,7 +4049,7 @@ async fn gk_link(w: &World, d: usize, chain: u32, epoch: u32, older: u32) -> Acc
 
 /// `d`'s frame of rows of a gk chain's start, at `epoch`, to `to`, as a sharer answers.
 async fn gk_rows_put(w: &World, d: usize, epoch: u32, to: &[Id], last: bool) -> AccountReply {
-    let frame = log::ChainFrame {
+    let frame = log::chains::ChainFrame {
         epoch,
         self_wrap: None,
         step: None,
@@ -4042,11 +4066,11 @@ async fn gk_rows_put(w: &World, d: usize, epoch: u32, to: &[Id], last: bool) -> 
         seals: vec![],
         last,
     };
-    let sharing = log::Sharing {
+    let sharing = log::chains::Sharing {
         shares: true,
         may: true,
     };
-    log::chain_put(&w.relay, AccountId(w.id(d)), CONV, frame, sharing)
+    log::chains::chain_put(&w.relay, AccountId(w.id(d)), CONV, frame, sharing)
         .await
         .unwrap()
         .0
@@ -4121,7 +4145,7 @@ async fn gk_chains_pass_the_hourly_cap_go_up_on_their_own_and_a_0010_chain_after
     ));
     w.rows("UPDATE voipc_writers SET new_this_hour = 0").await;
     let next = ((GK + 3) >> 11) + 1;
-    let frame = log::ChainFrame {
+    let frame = log::chains::ChainFrame {
         epoch: chain_epoch(next, 0).unwrap(),
         self_wrap: Some(vec![1; voipc_crypto::log::ROW_BYTES]),
         step: None,
@@ -4131,11 +4155,11 @@ async fn gk_chains_pass_the_hourly_cap_go_up_on_their_own_and_a_0010_chain_after
         seals: vec![],
         last: true,
     };
-    let sharing = log::Sharing {
+    let sharing = log::chains::Sharing {
         shares: false,
         may: false,
     };
-    let (out, _) = log::chain_put(&w.relay, AccountId(w.id(ann)), CONV, frame, sharing)
+    let (out, _) = log::chains::chain_put(&w.relay, AccountId(w.id(ann)), CONV, frame, sharing)
         .await
         .unwrap();
     assert!(filed(&out), "{out:?}");
@@ -4172,8 +4196,9 @@ async fn a_post_on_a_gk_chain_needs_only_its_newest_top_and_every_member_reads_i
         ),
         "{out:?}"
     );
-    let AccountReply::ChainPage { entries, .. } =
-        log::chain_fetch(&w.relay, b, CONV, 0).await.unwrap()
+    let AccountReply::ChainPage { entries, .. } = log::chains::chain_fetch(&w.relay, b, CONV, 0)
+        .await
+        .unwrap()
     else {
         panic!("a page");
     };
@@ -4182,7 +4207,9 @@ async fn a_post_on_a_gk_chain_needs_only_its_newest_top_and_every_member_reads_i
         .any(|e| e.epoch == GK << 1 && e.sender == a.0));
     let asks = [(a.0, GK), (a.0, 1)];
     let AccountReply::EpochChainKeys { keys, .. } =
-        log::gk_chain_keys(&w.relay, b, CONV, &asks).await.unwrap()
+        log::chains::gk_chain_keys(&w.relay, b, CONV, &asks)
+            .await
+            .unwrap()
     else {
         panic!("keys");
     };
@@ -4200,8 +4227,12 @@ async fn a_post_on_a_gk_chain_needs_only_its_newest_top_and_every_member_reads_i
     );
     let c = AccountId(w.id(cy));
     for out in [
-        log::gk_chain_keys(&w.relay, c, CONV, &asks).await.unwrap(),
-        log::chain_fetch(&w.relay, c, CONV, 0).await.unwrap(),
+        log::chains::gk_chain_keys(&w.relay, c, CONV, &asks)
+            .await
+            .unwrap(),
+        log::chains::chain_fetch(&w.relay, c, CONV, 0)
+            .await
+            .unwrap(),
     ] {
         assert!(refused_for(&out, "not a conversation of yours"), "{out:?}");
     }
@@ -4220,7 +4251,7 @@ async fn a_sharers_rows_to_newcomers_go_on_its_gk_chain_at_index_0_and_nothing_e
     // A newcomer she owes an answer: a gk chain takes rows to no one else (RV g4 review)
     owe(&w, ann, bob).await;
     let to_bob = w.id(bob);
-    let sized = |index: u32, step: bool, bytes: usize| log::ChainFrame {
+    let sized = |index: u32, step: bool, bytes: usize| log::chains::ChainFrame {
         epoch: GK << 1,
         self_wrap: None,
         step: step.then(|| vec![4; voipc_crypto::log::ROW_BYTES]),
@@ -4239,8 +4270,8 @@ async fn a_sharers_rows_to_newcomers_go_on_its_gk_chain_at_index_0_and_nothing_e
     let put = |frame, may| {
         let relay = &w.relay;
         async move {
-            let sharing = log::Sharing { shares: may, may };
-            log::chain_put(relay, me, CONV, frame, sharing)
+            let sharing = log::chains::Sharing { shares: may, may };
+            log::chains::chain_put(relay, me, CONV, frame, sharing)
                 .await
                 .unwrap()
                 .0
@@ -4339,7 +4370,7 @@ async fn a_sharers_gk_rows_to_newcomers_are_not_charged_to_its_quota_and_go_only
             .await
             .unwrap();
     });
-    let frame = |chain: u32, to: &[Id], last: bool| log::ChainFrame {
+    let frame = |chain: u32, to: &[Id], last: bool| log::chains::ChainFrame {
         epoch: chain << 1,
         self_wrap: None,
         step: None,
@@ -4360,11 +4391,14 @@ async fn a_sharers_gk_rows_to_newcomers_are_not_charged_to_its_quota_and_go_only
     let put = |f| {
         let relay = &w.relay;
         async move {
-            let sharing = log::Sharing {
+            let sharing = log::chains::Sharing {
                 shares: true,
                 may: true,
             };
-            log::chain_put(relay, me, CONV, f, sharing).await.unwrap().0
+            log::chains::chain_put(relay, me, CONV, f, sharing)
+                .await
+                .unwrap()
+                .0
         }
     };
     let out = put(frame(GK, &[b, c], true)).await;
@@ -4385,7 +4419,7 @@ async fn a_sharers_gk_rows_to_newcomers_are_not_charged_to_its_quota_and_go_only
         matches!(posted, AccountReply::LogAppended { .. }),
         "{posted:?}"
     );
-    log::recount(w.relay.store(), writer_here(&w, &a).await.0)
+    log::chains::recount(w.relay.store(), writer_here(&w, &a).await.0)
         .await
         .unwrap();
     assert!(
@@ -4402,7 +4436,10 @@ async fn a_sharers_gk_rows_to_newcomers_are_not_charged_to_its_quota_and_go_only
         chains.push(chain);
     }
     let writer = writer_here(&w, &a).await.0;
-    assert_eq!(log::gk_tops(w.relay.store(), writer).await.unwrap(), 1);
+    assert_eq!(
+        log::chains::gk_tops(w.relay.store(), writer).await.unwrap(),
+        1
+    );
     owe(&w, ann, dan).await;
     for (i, chain) in chains.iter().enumerate() {
         let at = chain << 1 | u32::from(i > 0);
@@ -4438,7 +4475,7 @@ async fn a_sharers_gk_rows_reach_a_newcomer_at_every_top_it_has() {
     let (a, d) = (w.id(ann), w.id(dan));
     let writer = writer_here(&w, &a).await.0;
     assert_eq!(
-        log::gk_tops(w.relay.store(), writer).await.unwrap(),
+        log::chains::gk_tops(w.relay.store(), writer).await.unwrap(),
         i64::from(tops)
     );
     owe(&w, ann, dan).await;
@@ -4470,7 +4507,10 @@ async fn a_gk_chains_link_names_the_writers_highest_chain_only() {
     );
     assert!(filed(&gk_link(&w, ann, GK + 2, 7, GK + 1).await));
     let writer = writer_here(&w, &w.id(ann)).await.0;
-    assert_eq!(log::gk_tops(w.relay.store(), writer).await.unwrap(), 1);
+    assert_eq!(
+        log::chains::gk_tops(w.relay.store(), writer).await.unwrap(),
+        1
+    );
 }
 
 /// C4: a gk chain goes by its entries alone: the newest one with none, a minute old, goes,
@@ -4494,7 +4534,7 @@ async fn a_gk_chain_goes_by_its_entries_alone() {
         util::now() - 120
     ))
     .await;
-    log::sweep(&w.relay).await.unwrap();
+    log::sweep::sweep(&w.relay).await.unwrap();
     assert_eq!(
         w.rows(&format!(
             "SELECT chain FROM voipc_chains WHERE chain >= {GK}"
@@ -4531,12 +4571,12 @@ async fn a_deleted_accounts_group_key_rows_go_at_the_tombstone_sweep_and_a_seat_
             .bind(&a[..])
             .execute(pool).await.unwrap();
     });
-    log::sweep(&w.relay).await.unwrap();
+    log::sweep::sweep(&w.relay).await.unwrap();
     assert_eq!(w.rows("SELECT COUNT(*) FROM voipc_gk_self").await, 0);
     assert_eq!(w.rows("SELECT COUNT(*) FROM voipc_gk_holders").await, 1);
     assert_eq!(w.rows("SELECT COUNT(*) FROM voipc_tombstones").await, 1);
     w.rows("DELETE FROM voipc_gk_seats").await;
-    log::sweep(&w.relay).await.unwrap();
+    log::sweep::sweep(&w.relay).await.unwrap();
     assert_eq!(
         w.rows("SELECT COUNT(*) FROM voipc_tombstones").await,
         1,
@@ -4544,7 +4584,7 @@ async fn a_deleted_accounts_group_key_rows_go_at_the_tombstone_sweep_and_a_seat_
     );
     // The group's actor drops the row once the entry's Remove landed (`put_holders`)
     w.rows("DELETE FROM voipc_gk_holders").await;
-    log::sweep(&w.relay).await.unwrap();
+    log::sweep::sweep(&w.relay).await.unwrap();
     assert_eq!(w.rows("SELECT COUNT(*) FROM voipc_tombstones").await, 0);
 }
 
@@ -4628,7 +4668,7 @@ async fn a_sharers_rows_at_a_gk_chain_the_sweep_took_are_behind_and_a_malformed_
         util::now() - 120
     ))
     .await;
-    log::sweep(&w.relay).await.unwrap();
+    log::sweep::sweep(&w.relay).await.unwrap();
     assert_eq!(
         w.rows(&format!(
             "SELECT COUNT(*) FROM voipc_chains WHERE chain = {GK}"
@@ -4649,26 +4689,30 @@ async fn a_sharers_rows_at_a_gk_chain_the_sweep_took_are_behind_and_a_malformed_
 
     // Not rows alone at index 0, each of the hybrid shape to someone else, at an epoch of the
     // gk range: malformed, there as anywhere
-    let frame = |epoch: u32, to: Id, index: u32, bytes: usize, step: bool| log::ChainFrame {
-        epoch,
-        self_wrap: None,
-        step: step.then(|| vec![4; voipc_crypto::log::ROW_BYTES]),
-        link: None,
-        wraps: vec![voipc_protocol::messages::ChainRow {
-            recipient: to,
-            index,
-            wrapped: vec![3; bytes],
-        }],
-        buckets: vec![],
-        seals: vec![],
-        last: false,
-    };
+    let frame =
+        |epoch: u32, to: Id, index: u32, bytes: usize, step: bool| log::chains::ChainFrame {
+            epoch,
+            self_wrap: None,
+            step: step.then(|| vec![4; voipc_crypto::log::ROW_BYTES]),
+            link: None,
+            wraps: vec![voipc_protocol::messages::ChainRow {
+                recipient: to,
+                index,
+                wrapped: vec![3; bytes],
+            }],
+            buckets: vec![],
+            seals: vec![],
+            last: false,
+        };
     let pq = voipc_crypto::log::PQ_ROW_BYTES;
     let put = |f, may| {
         let relay = &w.relay;
         async move {
-            let sharing = log::Sharing { shares: may, may };
-            log::chain_put(relay, a, CONV, f, sharing).await.unwrap().0
+            let sharing = log::chains::Sharing { shares: may, may };
+            log::chains::chain_put(relay, a, CONV, f, sharing)
+                .await
+                .unwrap()
+                .0
         }
     };
     for (f, why) in [
@@ -4727,10 +4771,10 @@ async fn a_newcomer_through_a_sharer_whose_oldest_gk_top_was_swept_reads_the_res
         util::now() - 120
     ))
     .await;
-    log::sweep(&w.relay).await.unwrap();
+    log::sweep::sweep(&w.relay).await.unwrap();
     assert_eq!(w.rows("SELECT COUNT(*) FROM voipc_chains").await, 9);
     w.sharing(alice, true);
-    log::set_shares(w.relay.store(), &w.id(alice), true)
+    log::chains::set_shares(w.relay.store(), &w.id(alice), true)
         .await
         .unwrap();
     let sent_before = w.log.len();
@@ -4767,7 +4811,7 @@ async fn a_newcomer_through_a_sharer_whose_oldest_gk_top_was_swept_reads_the_res
 fn starts_at_once(
     relay: &Relay,
     me: AccountId,
-    starts: [log::GkChainStart; 2],
+    starts: [log::chains::GkChainStart; 2],
 ) -> [AccountReply; 2] {
     let rt = tokio::runtime::Handle::current();
     tokio::task::block_in_place(|| {
@@ -4775,12 +4819,12 @@ fn starts_at_once(
             let runs = starts.map(|st| {
                 let rt = rt.clone();
                 sc.spawn(move || {
-                    rt.block_on(log::chain_start(
+                    rt.block_on(log::chains::chain_start(
                         relay,
                         me,
                         CONV,
                         st,
-                        log::Sharing {
+                        log::chains::Sharing {
                             shares: true,
                             may: true,
                         },
@@ -4795,8 +4839,8 @@ fn starts_at_once(
 }
 
 /// A start of gk chain `chain` under the group's epoch `epoch`, linking back to `older`.
-fn gk_start_of(chain: u32, epoch: u32, older: Option<u32>) -> log::GkChainStart {
-    log::GkChainStart {
+fn gk_start_of(chain: u32, epoch: u32, older: Option<u32>) -> log::chains::GkChainStart {
+    log::chains::GkChainStart {
         epoch: chain << 1 | u32::from(older.is_some()),
         self_wrap: vec![1; voipc_crypto::log::ROW_BYTES],
         link: older.map(|o| (o, vec![4; voipc_crypto::log::ROW_BYTES])),
@@ -4843,7 +4887,10 @@ async fn two_sessions_linking_gk_chains_at_once_file_one_link_to_each_chain() {
         .await;
     assert_eq!(twice, 0, "no chain is linked twice");
     let writer = writer_here(&w, &me.0).await.0;
-    assert_eq!(log::gk_tops(w.relay.store(), writer).await.unwrap(), 1);
+    assert_eq!(
+        log::chains::gk_tops(w.relay.store(), writer).await.unwrap(),
+        1
+    );
 }
 
 /// RV g4 review3: `GK_STARTS_PER_EPOCH` is held in the insert's own transaction too. With
@@ -4916,14 +4963,14 @@ async fn gk_tops_past_the_kept_window_count_while_their_posts_are_in_their_grace
         util::now() - 7200
     ))
     .await;
-    log::sweep(&w.relay).await.unwrap();
+    log::sweep::sweep(&w.relay).await.unwrap();
     let writer = writer_here(&w, &me.0).await.0;
     assert_eq!(
         w.rows("SELECT COUNT(*) FROM voipc_log").await,
         i64::from(tops)
     );
     assert_eq!(
-        log::gk_tops(w.relay.store(), writer).await.unwrap(),
+        log::chains::gk_tops(w.relay.store(), writer).await.unwrap(),
         i64::from(tops)
     );
     owe(&w, ann, dan).await;
@@ -4939,9 +4986,12 @@ async fn gk_tops_past_the_kept_window_count_while_their_posts_are_in_their_grace
         4 * 86_400_000i64
     ))
     .await;
-    log::sweep(&w.relay).await.unwrap();
+    log::sweep::sweep(&w.relay).await.unwrap();
     assert_eq!(w.rows("SELECT COUNT(*) FROM voipc_log").await, 2);
-    assert_eq!(log::gk_tops(w.relay.store(), writer).await.unwrap(), 2);
+    assert_eq!(
+        log::chains::gk_tops(w.relay.store(), writer).await.unwrap(),
+        2
+    );
     assert_eq!(rows_to(&w, &d).await, 2);
 }
 
@@ -4976,10 +5026,10 @@ async fn gk_tops_kept_by_posts_with_a_timer_of_3_to_6_days_count_past_their_grac
             util::now() - 4 * 86_400
         ))
         .await;
-        log::sweep(&w.relay).await.unwrap();
+        log::sweep::sweep(&w.relay).await.unwrap();
         let writer = writer_here(&w, &me.0).await.0;
         let left = w.rows("SELECT COUNT(*) FROM voipc_log").await;
-        let t = log::gk_tops(w.relay.store(), writer).await.unwrap();
+        let t = log::chains::gk_tops(w.relay.store(), writer).await.unwrap();
         owe(&w, ann, dan).await;
         let d = w.id(dan);
         for i in 0..tops {
@@ -5002,15 +5052,15 @@ async fn a_gk_link_to_no_chain_is_behind_whether_or_not_the_writer_has_one() {
     w.join(ann).await;
     gk_head(&w, 5, 1_000).await;
     let me = AccountId(w.id(ann));
-    let sharing = || log::Sharing {
+    let sharing = || log::chains::Sharing {
         shares: true,
         may: true,
     };
-    let a = log::chain_start(&w.relay, me, CONV, gk_start_of(GK, 5, Some(7)), sharing())
+    let a = log::chains::chain_start(&w.relay, me, CONV, gk_start_of(GK, 5, Some(7)), sharing())
         .await
         .unwrap()
         .0;
-    let b = log::chain_start(
+    let b = log::chains::chain_start(
         &w.relay,
         me,
         CONV,

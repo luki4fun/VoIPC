@@ -19,7 +19,7 @@ use voipc_protocol::discord::snowflake_floor;
 use voipc_protocol::messages::{AccountReply, AdminReply, ServerMessage};
 use voipc_protocol::types::{ChannelId, ModRow, PostsMark, UserId};
 
-use super::archive::{self, counted};
+use super::archive::{self, wishes::counted};
 use super::{holds_power, is_star, refused, Relay};
 use crate::bans::Ban;
 use crate::state::{is_pseudonym, pick_name, ServerState};

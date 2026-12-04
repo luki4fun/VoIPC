@@ -29,7 +29,7 @@ use tokio::task::JoinSet;
 use voipc_crypto::log::{chain_epoch, OWN_ROW_BYTES, ROW_BYTES};
 use voipc_protocol::messages::{AccountReply, BucketIn, ChainAsk, ChainRow, ChainSeal, WrapIn};
 
-use log::{ChainFrame, Sharing};
+use log::chains::{ChainFrame, Sharing};
 
 /// Dispatch over the two backends, as `accounts.rs` has it for `log`.
 macro_rules! db {
@@ -423,7 +423,7 @@ async fn put(relay: &Relay, me: Id, conv: &str, frame: ChainFrame) -> Result<()>
         shares: true,
         may: true,
     };
-    let (reply, _) = log::chain_put(relay, AccountId(me), conv, frame, sharing).await?;
+    let (reply, _) = log::chains::chain_put(relay, AccountId(me), conv, frame, sharing).await?;
     match reply {
         AccountReply::ChainStored { behind: false, .. } => Ok(()),
         other => bail!("{conv}: a chain frame came to {other:?}"),
@@ -484,7 +484,7 @@ async fn accounts(store: &Store, n: usize, first: usize, rng: &mut StdRng) -> Re
 async fn members_but(relay: &Relay, me: Id, conv: &str) -> Result<Vec<Id>> {
     let (mut out, mut after) = (Vec::new(), None);
     loop {
-        let reply = log::member_ids(relay, AccountId(me), conv, after).await?;
+        let reply = log::chains::member_ids(relay, AccountId(me), conv, after).await?;
         let AccountReply::LogMemberIdsFound { ids, more, .. } = reply else {
             bail!("{conv}: the members came to {reply:?}");
         };
@@ -1272,7 +1272,7 @@ async fn main() -> Result<()> {
                 let done = if t % 2 == 0 {
                     post(relay.as_ref(), (&p.conv, p.me, p.epoch), &ct).await
                 } else {
-                    log::chain_fetch(&relay, AccountId(reader), &p.conv, -200)
+                    log::chains::chain_fetch(&relay, AccountId(reader), &p.conv, -200)
                         .await
                         .map(|_| ())
                 };
@@ -1363,7 +1363,8 @@ async fn main() -> Result<()> {
         let mut after = -500;
         loop {
             let at = Instant::now();
-            let reply = log::chain_fetch(relay.as_ref(), AccountId(reader), conv, after).await?;
+            let reply =
+                log::chains::chain_fetch(relay.as_ref(), AccountId(reader), conv, after).await?;
             page_ms.push(millis(at));
             let AccountReply::ChainPage {
                 entries,
@@ -1386,7 +1387,8 @@ async fn main() -> Result<()> {
                 })
                 .collect();
             let at = Instant::now();
-            let keys = log::wraps_page(relay.as_ref(), AccountId(reader), conv, &asks).await?;
+            let keys =
+                log::chains::wraps_page(relay.as_ref(), AccountId(reader), conv, &asks).await?;
             keys_ms.push(millis(at));
             key_bytes += format!("{keys:?}").len() / 4;
             after = upto;
@@ -1413,7 +1415,8 @@ async fn main() -> Result<()> {
             let mut c = t;
             while phase.elapsed() < Duration::from_secs(5) {
                 c = (c + 1) % convs.len();
-                log::chain_fetch(&relay, AccountId(reader), &convs[c], i64::MAX / 2).await?;
+                log::chains::chain_fetch(&relay, AccountId(reader), &convs[c], i64::MAX / 2)
+                    .await?;
                 reads.fetch_add(1, Ordering::Relaxed);
             }
             anyhow::Ok(())
@@ -1517,7 +1520,7 @@ async fn main() -> Result<()> {
         })
     };
     let at = Instant::now();
-    let swept = log::sweep(&relay).await?;
+    let swept = log::sweep::sweep(&relay).await?;
     let sweep_ms = millis(at);
     stop.store(true, Ordering::Relaxed);
     beside.await.context("beside the sweep")?;
@@ -1529,7 +1532,7 @@ async fn main() -> Result<()> {
         percentile(&mut sweep_waits, 100),
     );
     let at = Instant::now();
-    let swept = log::sweep(&relay).await?;
+    let swept = log::sweep::sweep(&relay).await?;
     println!(
         "a sweep with nothing new: {:.1} s, {swept} rows",
         millis(at) / 1000.0

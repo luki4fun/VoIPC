@@ -1081,7 +1081,7 @@ async fn channel_gone(
 
 /// A channel an undo takes: as `channel_delete`, with nobody to ask and no list told, which
 /// the undo does once at its end. What it filed in the archive goes with its row
-/// (`archive::tidy`). One from channels.json is the file's. Whether there was one to take.
+/// (`archive::worker::tidy`). One from channels.json is the file's. Whether there was one to take.
 pub async fn import_purge(
     state: &Arc<ServerState>,
     relay: &Relay,

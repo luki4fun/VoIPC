@@ -42,9 +42,9 @@ pub(super) async fn on_provider_start(
             Ok(())
         };
         match proved {
-            Ok(()) => {
-                provider::start_for_account(relay, session_id, user, kind, link, peer_ip, binding)
-            }
+            Ok(()) => provider::linked::start_for_account(
+                relay, session_id, user, kind, link, peer_ip, binding,
+            ),
             Err(reason) => refused("ProviderStart", &reason),
         }
     })
@@ -87,7 +87,7 @@ pub(super) async fn on_provider_unlink(
                     .get(&session_id)
                     .and_then(|s| s.account.as_ref().map(|a| a.info.clone()))
                     .unwrap_or_else(|| info.clone());
-                provider::unlink(relay, ctx, &now_user, &info, kind).await?
+                provider::linked::unlink(relay, ctx, &now_user, &info, kind).await?
             }
             Err(reason) => refused("ProviderUnlink", &reason),
         }

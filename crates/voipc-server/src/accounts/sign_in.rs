@@ -134,139 +134,21 @@ pub async fn sign_in<S: AsyncRead + AsyncWrite + Unpin>(
     let mut answers = 0u32;
     let mut registered = false;
     let mut by_secret = false;
-    let work = || async { relay.pending_slot(ip).await.ok_or_else(|| BUSY.to_string()) };
+    // What the long steps take; the short ones below still take the handles one by one
+    let mut cx = Start {
+        relay,
+        stream: &mut *stream,
+        buf: &mut *buf,
+        name,
+        ip,
+        binding,
+        ctx: &ctx,
+        answers: &mut answers,
+        by_secret: &mut by_secret,
+    };
     let session: NewSession = match start {
-        AccountStart::Login => {
-            // An account whose password is its login key (22) proves it over this
-            // connection; any other name, and an account that has not moved yet, as before
-            let keyed = {
-                let _work = work().await?;
-                match scope::normalize_username(name, &[]) {
-                    Ok(clean) => match relay.store().user_by_username(&clean).await {
-                        Ok(Some(u)) => relay.accounts.hostkey(u.id).await.ok().flatten().is_some(),
-                        _ => false,
-                    },
-                    Err(_) => false,
-                }
-            };
-            let login = if keyed {
-                // Kept here and never sent, as for a device key
-                let nonce: [u8; 16] = rand::random();
-                let challenge = relay.accounts.hostkey_challenge(None, &nonce);
-                step(
-                    stream,
-                    AuthStep::KeyChallenge {
-                        relay_id: relay.relay_id,
-                        challenge: challenge.clone(),
-                    },
-                )
-                .await?;
-                let AuthContinue::KeySig { signature, web } =
-                    next(stream, buf, STEP_WAIT, &mut answers).await?
-                else {
-                    return Err(unexpected());
-                };
-                let Some(b) = Binding::claimed(web, binding) else {
-                    return Err(NOT_THIS_CONNECTION.into());
-                };
-                let _work = work().await?;
-                relay
-                    .accounts
-                    .login_hostkey(&ctx, name, &challenge, &nonce, None, |key| {
-                        voipc_crypto::bind::login_ok(
-                            key,
-                            &relay.relay_id,
-                            name,
-                            &challenge,
-                            &b,
-                            &signature,
-                        )
-                    })
-                    .await
-            } else {
-                step(
-                    stream,
-                    AuthStep::Salt {
-                        relay_id: relay.relay_id,
-                        pow: None,
-                    },
-                )
-                .await?;
-                let AuthContinue::Secret { auth_secret } =
-                    next(stream, buf, STEP_WAIT, &mut answers).await?
-                else {
-                    return Err(unexpected());
-                };
-                let pw = secret_text(&auth_secret)?;
-                let _work = work().await?;
-                by_secret = true;
-                relay.accounts.login_password(&ctx, name, &pw, None).await
-            };
-            match login {
-                Ok(LoginStep::Done(s)) => s,
-                Ok(LoginStep::NeedMfa(pending)) => {
-                    second_factor(relay, stream, buf, &ctx, pending, &mut answers, ip).await?
-                }
-                Err(e) => return Err(e.message().into()),
-            }
-        }
-        AccountStart::DeviceKey { device_id } => {
-            // Kept here and never sent: a challenge replayed on another
-            // connection, even after a restart, carries the wrong nonce.
-            let nonce: [u8; 16] = rand::random();
-            let challenge = relay.accounts.devkey_challenge(None, &nonce);
-            step(
-                stream,
-                AuthStep::DeviceChallenge {
-                    relay_id: relay.relay_id,
-                    challenge: challenge.clone(),
-                },
-            )
-            .await?;
-            // Only the bound answer (22): an unbound one is what a server passing the
-            // sign-in on would hold (W1-24)
-            let AuthContinue::DeviceSigBound {
-                signature,
-                bind,
-                web,
-            } = next(stream, buf, STEP_WAIT, &mut answers).await?
-            else {
-                return Err(unexpected());
-            };
-            let _work = work().await?;
-            // Before l4f makes a session: the device's own key over this connection
-            let key = relay
-                .store()
-                .credential(DEVKEY_KIND, &device_id)
-                .await
-                .map_err(|e| e.to_string())?
-                .and_then(|c| c.public_key);
-            let bound = Binding::claimed(web, binding).is_some_and(|b| {
-                key.as_deref().is_some_and(|k| {
-                    voipc_crypto::bind::devkey_ok(
-                        k,
-                        &relay.relay_id,
-                        &device_id,
-                        &challenge,
-                        &b,
-                        &bind,
-                    )
-                })
-            });
-            if !bound {
-                // An operator's one sign of a proxy that ends TLS in front of the relay, or of
-                // a server passing sign-ins on (rc.2 device run: this said nothing)
-                info!("device key sign-in refused: not made on this connection");
-                return Err(NOT_THIS_CONNECTION.into());
-            }
-            let session = relay
-                .accounts
-                .devkey_login(&ctx, &challenge, &nonce, &device_id, &signature)
-                .await
-                .map_err(|e| e.message().to_string())?;
-            relay.devkey_signed_in(&session.token, device_id);
-            session
-        }
+        AccountStart::Login => login(&mut cx).await?,
+        AccountStart::DeviceKey { device_id } => device_key(&mut cx, device_id).await?,
         AccountStart::Reset => {
             return reset(
                 state,
@@ -291,7 +173,7 @@ pub async fn sign_in<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(ANSWERED.into());
         }
         AccountStart::ProviderResume { ticket } => {
-            return provider::resume(
+            return provider::back::resume(
                 state,
                 relay,
                 stream,
@@ -306,7 +188,7 @@ pub async fn sign_in<S: AsyncRead + AsyncWrite + Unpin>(
             .await;
         }
         AccountStart::ProviderResumeInvited { ticket, invite } => {
-            return provider::resume(
+            return provider::back::resume(
                 state,
                 relay,
                 stream,
@@ -321,7 +203,7 @@ pub async fn sign_in<S: AsyncRead + AsyncWrite + Unpin>(
             .await;
         }
         AccountStart::ProviderStatus { ticket } => {
-            let answer = if provider::ready(relay, &ticket)? {
+            let answer = if provider::back::ready(relay, &ticket)? {
                 AuthStep::ProviderReady
             } else {
                 AuthStep::ProviderPending
@@ -330,143 +212,7 @@ pub async fn sign_in<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(ANSWERED.into());
         }
         AccountStart::Register { invite } => {
-            // A shape, so it says nothing about who is here (W1-30)
-            if placeholder::kept_for_the_move(name) {
-                return Err(placeholder::KEPT_FOR_THE_MOVE.into());
-            }
-            let invite = invite.filter(|c| !c.trim().is_empty());
-            if invite.is_none() && relay.registration != RegistrationMode::Open {
-                return Err("Making an account here needs an invite.".into());
-            }
-            // A link is told from a code by its length. Many people use one, so
-            // unlike a code it does not stand in for the proof of work
-            let linked = invite.as_deref().filter(|c| links::is_link_code(c));
-            if let Some(code) = linked {
-                if !relay.link_usable(code).await.unwrap_or(false) {
-                    return Err(links::GONE.into());
-                }
-            }
-            let pow = if invite.is_none() || linked.is_some() {
-                let cfg = relay.accounts.host.config();
-                let ch = pow::issue(
-                    &relay.pow_key,
-                    cfg.signup.pow_maxnumber,
-                    cfg.signup.pow_ttl_minutes.saturating_mul(60),
-                );
-                Some(PowChallenge {
-                    altcha: serde_json::to_string(&ch).map_err(|e| e.to_string())?,
-                    ts: pow::stamp(&relay.pow_key, util::now_secs()),
-                })
-            } else {
-                None
-            };
-            step(
-                stream,
-                AuthStep::Salt {
-                    relay_id: relay.relay_id,
-                    pow,
-                },
-            )
-            .await?;
-            // The password's login key, never its secret (22)
-            let AuthContinue::RegisterKey {
-                login_key,
-                altcha,
-                ts,
-                vault,
-            } = next(stream, buf, REGISTER_WAIT, &mut answers).await?
-            else {
-                return Err(unexpected());
-            };
-            let login_key: [u8; 32] = login_key.try_into().map_err(|_| unexpected())?;
-            if vault.len() as i64 > VAULT_MAX_ITEMS
-                || vault.iter().map(|b| b.v.len()).sum::<usize>() > VAULT_TOTAL_BYTES
-            {
-                return Err("The new vault is too big.".into());
-            }
-            if let Some(reason) = vault.iter().find_map(|b| vault_item_ok(&b.k, &b.v).err()) {
-                return Err(reason.into());
-            }
-            // The reset key, which only the recovery key derives: a reset is
-            // checked against it, never against what a device holds (S-006)
-            if !vault
-                .iter()
-                .any(|b| b.k == SLOT_RESET && b.v.len() == RESET_KEY_LEN)
-            {
-                return Err(unexpected());
-            }
-            let _work = work().await?;
-            let s = if let Some(code) = invite.as_deref().filter(|c| links::is_link_code(c)) {
-                links::register(
-                    relay,
-                    &ctx,
-                    code,
-                    name,
-                    links::How::HostKey(&login_key),
-                    &altcha,
-                    &ts,
-                )
-                .await
-                .map_err(links::Refused::text)?
-            } else {
-                match &invite {
-                    Some(code) => {
-                        let form = InviteForm {
-                            code,
-                            username: name,
-                            password: "",
-                            email: None,
-                            display_name: None,
-                        };
-                        relay
-                            .accounts
-                            .register_invite_hostkey(&ctx, form, &login_key)
-                            .await
-                    }
-                    None => {
-                        // l4f takes an empty one as a browser without JavaScript;
-                        // every VoIPC client solves the puzzle.
-                        if altcha.is_empty() {
-                            return Err("The sign-up puzzle was not solved.".into());
-                        }
-                        let proof = pow::Proof {
-                            altcha: &altcha,
-                            ts: &ts,
-                            ..Default::default()
-                        };
-                        let form = RegisterForm {
-                            username: name,
-                            password: "",
-                            email: None,
-                            display_name: None,
-                            proof,
-                        };
-                        relay
-                            .accounts
-                            .register_hostkey(&ctx, form, &login_key)
-                            .await
-                    }
-                }
-                .map_err(|e| e.message().to_string())?
-            };
-            for b in &vault {
-                // Anything but a write (over quota, a conflict) is a failure
-                // too: an account without its vault cannot be opened on
-                // another device, nor on this one after a reinstall
-                // (1.0 audit H1-06)
-                match relay
-                    .store()
-                    .put_blob(s.info.user_id, VAULT_NS, &b.k, &b.v, 0, relay.quota)
-                    .await
-                {
-                    Ok(l4f_accounts::store::PutBlob::Done(_)) => {}
-                    other => {
-                        let _ = relay.accounts.logout(&s.token).await;
-                        warn!("storing a new account's vault: {other:?}");
-                        return Err("Something went wrong. Please try again.".into());
-                    }
-                }
-            }
+            let s = register(&mut cx, invite).await?;
             registered = true;
             s
         }
@@ -488,6 +234,321 @@ pub async fn sign_in<S: AsyncRead + AsyncWrite + Unpin>(
         let _ = relay.accounts.logout(&token).await;
     }
     r
+}
+
+/// What the long steps of one sign-in share (`login`, `device_key`, `register`): the
+/// connection, and what they count and set on the way. `sign_in` makes it; each step reads it
+/// back as the locals it had there.
+struct Start<'a, S> {
+    relay: &'a Relay,
+    stream: &'a mut S,
+    buf: &'a mut BytesMut,
+    name: &'a str,
+    ip: IpAddr,
+    binding: Option<[u8; voipc_crypto::bind::BIND_LEN]>,
+    ctx: &'a Ctx,
+    /// Sign-in answers so far (`MAX_CONTINUES`).
+    answers: &'a mut u32,
+    /// Signed in with the password's secret (`SignedIn::by_secret`).
+    by_secret: &'a mut bool,
+}
+
+/// A sign-in permit for `ip`, or `BUSY` when none is free.
+async fn work_slot(relay: &Relay, ip: IpAddr) -> Result<super::relay::PendingSlot, String> {
+    relay.pending_slot(ip).await.ok_or_else(|| BUSY.to_string())
+}
+
+/// `AccountStart::Login`: by the login key where the account has one, else by the password's
+/// secret, then the second factor if it asks for one.
+async fn login<S: AsyncRead + AsyncWrite + Unpin>(
+    cx: &mut Start<'_, S>,
+) -> Result<NewSession, String> {
+    let relay = cx.relay;
+    let stream = &mut *cx.stream;
+    let buf = &mut *cx.buf;
+    let name = cx.name;
+    let ip = cx.ip;
+    let binding = cx.binding;
+    let ctx = cx.ctx;
+    let answers = &mut *cx.answers;
+    let by_secret = &mut *cx.by_secret;
+    let work = || work_slot(relay, ip);
+    // An account whose password is its login key (22) proves it over this
+    // connection; any other name, and an account that has not moved yet, as before
+    let keyed = {
+        let _work = work().await?;
+        match scope::normalize_username(name, &[]) {
+            Ok(clean) => match relay.store().user_by_username(&clean).await {
+                Ok(Some(u)) => relay.accounts.hostkey(u.id).await.ok().flatten().is_some(),
+                _ => false,
+            },
+            Err(_) => false,
+        }
+    };
+    let login = if keyed {
+        // Kept here and never sent, as for a device key
+        let nonce: [u8; 16] = rand::random();
+        let challenge = relay.accounts.hostkey_challenge(None, &nonce);
+        step(
+            stream,
+            AuthStep::KeyChallenge {
+                relay_id: relay.relay_id,
+                challenge: challenge.clone(),
+            },
+        )
+        .await?;
+        let AuthContinue::KeySig { signature, web } = next(stream, buf, STEP_WAIT, answers).await?
+        else {
+            return Err(unexpected());
+        };
+        let Some(b) = Binding::claimed(web, binding) else {
+            return Err(NOT_THIS_CONNECTION.into());
+        };
+        let _work = work().await?;
+        relay
+            .accounts
+            .login_hostkey(ctx, name, &challenge, &nonce, None, |key| {
+                voipc_crypto::bind::login_ok(key, &relay.relay_id, name, &challenge, &b, &signature)
+            })
+            .await
+    } else {
+        step(
+            stream,
+            AuthStep::Salt {
+                relay_id: relay.relay_id,
+                pow: None,
+            },
+        )
+        .await?;
+        let AuthContinue::Secret { auth_secret } = next(stream, buf, STEP_WAIT, answers).await?
+        else {
+            return Err(unexpected());
+        };
+        let pw = secret_text(&auth_secret)?;
+        let _work = work().await?;
+        *by_secret = true;
+        relay.accounts.login_password(ctx, name, &pw, None).await
+    };
+    Ok(match login {
+        Ok(LoginStep::Done(s)) => s,
+        Ok(LoginStep::NeedMfa(pending)) => {
+            second_factor(relay, stream, buf, ctx, pending, answers, ip).await?
+        }
+        Err(e) => return Err(e.message().into()),
+    })
+}
+
+/// `AccountStart::DeviceKey`: the device's own key, over this connection.
+async fn device_key<S: AsyncRead + AsyncWrite + Unpin>(
+    cx: &mut Start<'_, S>,
+    device_id: Vec<u8>,
+) -> Result<NewSession, String> {
+    let ip = cx.ip;
+    let relay = cx.relay;
+    let stream = &mut *cx.stream;
+    let buf = &mut *cx.buf;
+    let binding = cx.binding;
+    let ctx = cx.ctx;
+    let answers = &mut *cx.answers;
+    let work = || work_slot(relay, ip);
+    // Kept here and never sent: a challenge replayed on another
+    // connection, even after a restart, carries the wrong nonce.
+    let nonce: [u8; 16] = rand::random();
+    let challenge = relay.accounts.devkey_challenge(None, &nonce);
+    step(
+        stream,
+        AuthStep::DeviceChallenge {
+            relay_id: relay.relay_id,
+            challenge: challenge.clone(),
+        },
+    )
+    .await?;
+    // Only the bound answer (22): an unbound one is what a server passing the
+    // sign-in on would hold (W1-24)
+    let AuthContinue::DeviceSigBound {
+        signature,
+        bind,
+        web,
+    } = next(stream, buf, STEP_WAIT, answers).await?
+    else {
+        return Err(unexpected());
+    };
+    let _work = work().await?;
+    // Before l4f makes a session: the device's own key over this connection
+    let key = relay
+        .store()
+        .credential(DEVKEY_KIND, &device_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|c| c.public_key);
+    let bound = Binding::claimed(web, binding).is_some_and(|b| {
+        key.as_deref().is_some_and(|k| {
+            voipc_crypto::bind::devkey_ok(k, &relay.relay_id, &device_id, &challenge, &b, &bind)
+        })
+    });
+    if !bound {
+        // An operator's one sign of a proxy that ends TLS in front of the relay, or of
+        // a server passing sign-ins on (rc.2 device run: this said nothing)
+        info!("device key sign-in refused: not made on this connection");
+        return Err(NOT_THIS_CONNECTION.into());
+    }
+    let session = relay
+        .accounts
+        .devkey_login(ctx, &challenge, &nonce, &device_id, &signature)
+        .await
+        .map_err(|e| e.message().to_string())?;
+    relay.devkey_signed_in(&session.token, device_id);
+    Ok(session)
+}
+
+/// `AccountStart::Register`: a new account by the password's login key, its vault with it.
+async fn register<S: AsyncRead + AsyncWrite + Unpin>(
+    cx: &mut Start<'_, S>,
+    invite: Option<String>,
+) -> Result<NewSession, String> {
+    let ip = cx.ip;
+    let relay = cx.relay;
+    let stream = &mut *cx.stream;
+    let buf = &mut *cx.buf;
+    let name = cx.name;
+    let ctx = cx.ctx;
+    let answers = &mut *cx.answers;
+    let work = || work_slot(relay, ip);
+    // A shape, so it says nothing about who is here (W1-30)
+    if placeholder::kept_for_the_move(name) {
+        return Err(placeholder::KEPT_FOR_THE_MOVE.into());
+    }
+    let invite = invite.filter(|c| !c.trim().is_empty());
+    if invite.is_none() && relay.registration != RegistrationMode::Open {
+        return Err("Making an account here needs an invite.".into());
+    }
+    // A link is told from a code by its length. Many people use one, so
+    // unlike a code it does not stand in for the proof of work
+    let linked = invite.as_deref().filter(|c| links::is_link_code(c));
+    if let Some(code) = linked {
+        if !relay.link_usable(code).await.unwrap_or(false) {
+            return Err(links::GONE.into());
+        }
+    }
+    let pow = if invite.is_none() || linked.is_some() {
+        let cfg = relay.accounts.host.config();
+        let ch = pow::issue(
+            &relay.pow_key,
+            cfg.signup.pow_maxnumber,
+            cfg.signup.pow_ttl_minutes.saturating_mul(60),
+        );
+        Some(PowChallenge {
+            altcha: serde_json::to_string(&ch).map_err(|e| e.to_string())?,
+            ts: pow::stamp(&relay.pow_key, util::now_secs()),
+        })
+    } else {
+        None
+    };
+    step(
+        stream,
+        AuthStep::Salt {
+            relay_id: relay.relay_id,
+            pow,
+        },
+    )
+    .await?;
+    // The password's login key, never its secret (22)
+    let AuthContinue::RegisterKey {
+        login_key,
+        altcha,
+        ts,
+        vault,
+    } = next(stream, buf, REGISTER_WAIT, answers).await?
+    else {
+        return Err(unexpected());
+    };
+    let login_key: [u8; 32] = login_key.try_into().map_err(|_| unexpected())?;
+    if vault.len() as i64 > VAULT_MAX_ITEMS
+        || vault.iter().map(|b| b.v.len()).sum::<usize>() > VAULT_TOTAL_BYTES
+    {
+        return Err("The new vault is too big.".into());
+    }
+    if let Some(reason) = vault.iter().find_map(|b| vault_item_ok(&b.k, &b.v).err()) {
+        return Err(reason.into());
+    }
+    // The reset key, which only the recovery key derives: a reset is
+    // checked against it, never against what a device holds (S-006)
+    if !vault
+        .iter()
+        .any(|b| b.k == SLOT_RESET && b.v.len() == RESET_KEY_LEN)
+    {
+        return Err(unexpected());
+    }
+    let _work = work().await?;
+    let s = if let Some(code) = invite.as_deref().filter(|c| links::is_link_code(c)) {
+        links::register(
+            relay,
+            ctx,
+            code,
+            name,
+            links::How::HostKey(&login_key),
+            &altcha,
+            &ts,
+        )
+        .await
+        .map_err(links::Refused::text)?
+    } else {
+        match &invite {
+            Some(code) => {
+                let form = InviteForm {
+                    code,
+                    username: name,
+                    password: "",
+                    email: None,
+                    display_name: None,
+                };
+                relay
+                    .accounts
+                    .register_invite_hostkey(ctx, form, &login_key)
+                    .await
+            }
+            None => {
+                // l4f takes an empty one as a browser without JavaScript;
+                // every VoIPC client solves the puzzle.
+                if altcha.is_empty() {
+                    return Err("The sign-up puzzle was not solved.".into());
+                }
+                let proof = pow::Proof {
+                    altcha: &altcha,
+                    ts: &ts,
+                    ..Default::default()
+                };
+                let form = RegisterForm {
+                    username: name,
+                    password: "",
+                    email: None,
+                    display_name: None,
+                    proof,
+                };
+                relay.accounts.register_hostkey(ctx, form, &login_key).await
+            }
+        }
+        .map_err(|e| e.message().to_string())?
+    };
+    for b in &vault {
+        // Anything but a write (over quota, a conflict) is a failure
+        // too: an account without its vault cannot be opened on
+        // another device, nor on this one after a reinstall
+        // (1.0 audit H1-06)
+        match relay
+            .store()
+            .put_blob(s.info.user_id, VAULT_NS, &b.k, &b.v, 0, relay.quota)
+            .await
+        {
+            Ok(l4f_accounts::store::PutBlob::Done(_)) => {}
+            other => {
+                let _ = relay.accounts.logout(&s.token).await;
+                warn!("storing a new account's vault: {other:?}");
+                return Err("Something went wrong. Please try again.".into());
+            }
+        }
+    }
+    Ok(s)
 }
 
 /// A code from the authenticator app or a recovery code. A wrong one asks

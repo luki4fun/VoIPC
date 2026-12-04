@@ -658,11 +658,11 @@ mod moderator_group {
         use voipc_crypto::log::{OWN_ROW_BYTES, ROW_BYTES};
         use voipc_protocol::messages::{BucketIn, ChainRow, ChainSeal, WrapIn};
         let row = || vec![0xAB; ROW_BYTES];
-        let (out, _) = log::chain_put(
+        let (out, _) = log::chains::chain_put(
             relay,
             writer,
             conv,
-            log::ChainFrame {
+            log::chains::ChainFrame {
                 epoch: 1 << 12,
                 self_wrap: Some(row()),
                 step: None,
@@ -696,7 +696,7 @@ mod moderator_group {
                 }],
                 last: true,
             },
-            log::Sharing {
+            log::chains::Sharing {
                 shares: true,
                 may: true,
             },
@@ -797,7 +797,7 @@ mod moderator_group {
             )
             .await
             .unwrap();
-            log::sweep(&relay).await.unwrap();
+            log::sweep::sweep(&relay).await.unwrap();
             assert_eq!(count(&live_seats).await, 1);
             assert_eq!(count(&live_rows).await, 1);
             assert_eq!(
@@ -849,11 +849,11 @@ mod moderator_group {
             log::join(&relay, writer, conv, true).await.unwrap();
             let row = || vec![0xAB; ROW_BYTES];
             let put = async |chain: u32, link: Option<u32>, wraps: Vec<ChainRow>, last: bool| {
-                let (out, _) = log::chain_put(
+                let (out, _) = log::chains::chain_put(
                     &relay,
                     writer,
                     conv,
-                    log::ChainFrame {
+                    log::chains::ChainFrame {
                         epoch: chain << 12,
                         self_wrap: Some(row()),
                         step: None,
@@ -863,7 +863,7 @@ mod moderator_group {
                         seals: vec![],
                         last,
                     },
-                    log::Sharing {
+                    log::chains::Sharing {
                         shares: true,
                         may: true,
                     },
@@ -895,7 +895,9 @@ mod moderator_group {
                 chain: 1,
                 from: None,
             }];
-            let out = log::wraps_page(&relay, reader, conv, &asks).await.unwrap();
+            let out = log::chains::wraps_page(&relay, reader, conv, &asks)
+                .await
+                .unwrap();
             let AccountReply::WrapsPage { keys, served, .. } = out else {
                 panic!("{out:?}");
             };
@@ -1047,7 +1049,7 @@ mod moderator_group {
         use voipc_crypto::log::{LogKey, OWN_ROW_BYTES, ROW_BYTES};
         use voipc_protocol::messages::{BucketIn, ChainAsk, ChainRow, ChainSeal, WrapIn};
         let row = || vec![0xAB; ROW_BYTES];
-        let frame = |epoch: u32, self_wrap: bool, last: bool| log::ChainFrame {
+        let frame = |epoch: u32, self_wrap: bool, last: bool| log::chains::ChainFrame {
             epoch,
             self_wrap: self_wrap.then(row),
             step: None,
@@ -1110,7 +1112,7 @@ mod moderator_group {
             let (a, b, c, d, e) = (id(1), id(2), id(3), id(4), id(5));
             let conv = "c:aa";
             let count = async |sql: &str| raw(&relay, sql).await.unwrap();
-            let may = || log::Sharing {
+            let may = || log::chains::Sharing {
                 shares: true,
                 may: true,
             };
@@ -1133,7 +1135,9 @@ mod moderator_group {
                 index: 0,
                 wrapped: row(),
             }];
-            let (out, _) = log::chain_put(&relay, a, conv, f, may()).await.unwrap();
+            let (out, _) = log::chains::chain_put(&relay, a, conv, f, may())
+                .await
+                .unwrap();
             assert!(
                 matches!(out, AccountReply::ChainStored { behind: false, .. }),
                 "{out:?}"
@@ -1161,7 +1165,9 @@ mod moderator_group {
                 index: 1,
                 wrapped: row(),
             }];
-            let (out, _) = log::chain_put(&relay, a, conv, f, may()).await.unwrap();
+            let (out, _) = log::chains::chain_put(&relay, a, conv, f, may())
+                .await
+                .unwrap();
             assert!(
                 matches!(out, AccountReply::ChainStored { behind: false, .. }),
                 "{out:?}"
@@ -1172,7 +1178,9 @@ mod moderator_group {
                 .await
                 .unwrap();
             assert!(matches!(out, AccountReply::LogAppended { .. }), "{out:?}");
-            let out = log::chain_fetch(&relay, e, conv, -500).await.unwrap();
+            let out = log::chains::chain_fetch(&relay, e, conv, -500)
+                .await
+                .unwrap();
             assert!(
                 matches!(&out, AccountReply::ChainPage { entries, skipped: 1, .. } if entries.len() == 1),
                 "{out:?}"
@@ -1184,14 +1192,14 @@ mod moderator_group {
                 chain: 1,
                 from: None,
             };
-            let out = log::wraps_page(&relay, b, conv, std::slice::from_ref(&ask))
+            let out = log::chains::wraps_page(&relay, b, conv, std::slice::from_ref(&ask))
                 .await
                 .unwrap();
             assert!(
                 matches!(&out, AccountReply::WrapsPage { keys, .. } if keys[0].seal.is_some() && keys[0].steps.len() == 1),
                 "{out:?}"
             );
-            let out = log::wraps_page(&relay, a, conv, std::slice::from_ref(&ask))
+            let out = log::chains::wraps_page(&relay, a, conv, std::slice::from_ref(&ask))
                 .await
                 .unwrap();
             assert!(
@@ -1199,36 +1207,46 @@ mod moderator_group {
                 "{out:?}"
             );
             assert!(matches!(
-                log::member_ids(&relay, a, conv, None).await.unwrap(),
+                log::chains::member_ids(&relay, a, conv, None)
+                    .await
+                    .unwrap(),
                 AccountReply::LogMemberIdsFound { .. }
             ));
             assert!(matches!(
-                log::member_ids(&relay, a, conv, Some(b.0)).await.unwrap(),
+                log::chains::member_ids(&relay, a, conv, Some(b.0))
+                    .await
+                    .unwrap(),
                 AccountReply::LogMemberIdsFound { .. }
             ));
-            let out = log::own_chains(&relay, a, conv, None).await.unwrap();
+            let out = log::chains::own_chains(&relay, a, conv, None)
+                .await
+                .unwrap();
             assert!(
                 matches!(&out, AccountReply::OwnChains { chains, newest: Some(1), .. } if chains[0].top == 1),
                 "{out:?}"
             );
-            let out = log::own_buckets(&relay, a, conv, None).await.unwrap();
+            let out = log::chains::own_buckets(&relay, a, conv, None)
+                .await
+                .unwrap();
             assert!(
                 matches!(&out, AccountReply::OwnBuckets { buckets, .. } if buckets[0].bucket == u64::MAX - 7 && buckets[0].seats == 2),
                 "{out:?}"
             );
-            let out = log::bucket_lists(&relay, a, conv, &[(u64::MAX - 7, 0)])
+            let out = log::chains::bucket_lists(&relay, a, conv, &[(u64::MAX - 7, 0)])
                 .await
                 .unwrap();
             assert!(
                 matches!(&out, AccountReply::BucketLists { lists, .. } if lists.len() == 1),
                 "{out:?}"
             );
-            let out = log::own_chain_rows(&relay, a, conv, 1, None).await.unwrap();
+            let out = log::chains::own_chain_rows(&relay, a, conv, 1, None)
+                .await
+                .unwrap();
             assert!(
                 matches!(&out, AccountReply::OwnChainRows { seals, direct, .. } if seals.len() == 1 && direct.len() == 2),
                 "{out:?}"
             );
-            let out = log::own_chain_rows(&relay, a, conv, 1, Some(d.0))
+            let out = log::chains::own_chain_rows(&relay, a, conv, 1, Some(d.0))
                 .await
                 .unwrap();
             assert!(matches!(out, AccountReply::OwnChainRows { .. }), "{out:?}");
@@ -1262,7 +1280,9 @@ mod moderator_group {
                     wrapped: row(),
                 },
             ];
-            let (out, _) = log::chain_put(&relay, a, conv, f, may()).await.unwrap();
+            let (out, _) = log::chains::chain_put(&relay, a, conv, f, may())
+                .await
+                .unwrap();
             assert!(
                 matches!(out, AccountReply::ChainStored { behind: false, .. }),
                 "{out:?}"
@@ -1272,7 +1292,7 @@ mod moderator_group {
                 1,
                 "a leaver's frozen row, and only that"
             );
-            let out = log::wraps_page(&relay, c, conv, std::slice::from_ref(&ask))
+            let out = log::chains::wraps_page(&relay, c, conv, std::slice::from_ref(&ask))
                 .await
                 .unwrap();
             assert!(
@@ -1281,12 +1301,12 @@ mod moderator_group {
             );
             // e holds index 1 of chain 1 by a row, and the start of chain 2 which links
             // down to it: the entry at index 0 opens now, and the path comes with it
-            let out = log::chain_fetch(&relay, e, conv, 0).await.unwrap();
+            let out = log::chains::chain_fetch(&relay, e, conv, 0).await.unwrap();
             assert!(
                 matches!(&out, AccountReply::ChainPage { entries, skipped: 0, .. } if entries.len() == 2),
                 "{out:?}"
             );
-            let out = log::wraps_page(&relay, e, conv, std::slice::from_ref(&ask))
+            let out = log::chains::wraps_page(&relay, e, conv, std::slice::from_ref(&ask))
                 .await
                 .unwrap();
             assert!(
@@ -1322,11 +1342,11 @@ mod moderator_group {
                 count("SELECT COUNT(*) FROM voipc_chain_wraps WHERE dead = TRUE").await,
                 2
             );
-            log::set_shares(store, &a.0, false).await.unwrap();
+            log::chains::set_shares(store, &a.0, false).await.unwrap();
             raw(&relay, "UPDATE voipc_writers SET shares = TRUE")
                 .await
                 .unwrap();
-            log::recheck_shares(&relay).await.unwrap();
+            log::chains::recheck_shares(&relay).await.unwrap();
             assert_eq!(
                 count("SELECT COUNT(*) FROM voipc_writers WHERE shares = TRUE").await,
                 0
@@ -1341,12 +1361,14 @@ mod moderator_group {
                     .await
                     .unwrap();
             });
-            let none = log::Sharing {
+            let none = log::chains::Sharing {
                 shares: false,
                 may: false,
             };
             let f = frame(1 << 12 | 1, false, true);
-            let (out, told) = log::chain_put(&relay, a, conv, f, none).await.unwrap();
+            let (out, told) = log::chains::chain_put(&relay, a, conv, f, none)
+                .await
+                .unwrap();
             assert!(
                 matches!(out, AccountReply::ChainStored { behind: false, .. }),
                 "{out:?}"
@@ -1363,7 +1385,9 @@ mod moderator_group {
             // The sweep: a floor, text and keys under it, an unfinished chain, the stone
             let mut f = frame(3 << 12, true, false);
             f.buckets = vec![bucket(9, 0, a.0, &[c.0])];
-            let (out, _) = log::chain_put(&relay, a, conv, f, may()).await.unwrap();
+            let (out, _) = log::chains::chain_put(&relay, a, conv, f, may())
+                .await
+                .unwrap();
             assert!(
                 matches!(out, AccountReply::ChainStored { behind: false, .. }),
                 "{out:?}"
@@ -1378,7 +1402,9 @@ mod moderator_group {
                 index: 1,
                 wrapped: row(),
             }];
-            let (out, _) = log::chain_put(&relay, a, conv, f, may()).await.unwrap();
+            let (out, _) = log::chains::chain_put(&relay, a, conv, f, may())
+                .await
+                .unwrap();
             assert!(
                 matches!(out, AccountReply::ChainStored { behind: false, .. }),
                 "{out:?}"
@@ -1396,7 +1422,7 @@ mod moderator_group {
             raw(&relay, "UPDATE voipc_bucket_lists SET created_at = 1")
                 .await
                 .unwrap();
-            log::sweep(&relay).await.unwrap();
+            log::sweep::sweep(&relay).await.unwrap();
             assert_eq!(
                 count("SELECT COUNT(*) FROM voipc_log").await,
                 2,
@@ -1412,7 +1438,7 @@ mod moderator_group {
                 0
             );
             assert_eq!(count("SELECT COUNT(*) FROM voipc_tombstones").await, 0);
-            let out = log::chain_fetch(&relay, a, conv, 0).await.unwrap();
+            let out = log::chains::chain_fetch(&relay, a, conv, 0).await.unwrap();
             assert!(matches!(out, AccountReply::ChainPage { .. }), "{out:?}");
 
             // Delete what I wrote, and a channel going

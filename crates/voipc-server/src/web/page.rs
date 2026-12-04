@@ -94,7 +94,7 @@ pub(super) async fn handle_request(
     } else if req.method() == Method::POST && path == provider::CONFIRM_PATH {
         provider_confirm(req, state, peer_ip).await
     } else if req.method() == Method::GET && path.starts_with(provider::CALLBACK_PREFIX) {
-        provider::callback(state, path, req.uri().query().unwrap_or_default())
+        provider::page::callback(state, path, req.uri().query().unwrap_or_default())
     } else if req.method() == Method::GET || head_only {
         route(req.uri().path(), wt)
     } else if req.method() == Method::POST && req.uri().path() == GAME_ROUTES_PATH {
@@ -133,7 +133,7 @@ pub(super) async fn provider_confirm(
         .collect()
         .await
     {
-        Ok(b) => provider::confirm(state, &b.to_bytes(), peer_ip).await,
+        Ok(b) => provider::page::confirm(state, &b.to_bytes(), peer_ip).await,
         Err(_) => plain(StatusCode::PAYLOAD_TOO_LARGE, "body too large"),
     }
 }

@@ -5677,7 +5677,7 @@ async fn a_ban_reset_or_deletion_reaches_each_group_the_account_holds_keys_of() 
                     ),
                 )
                 .await;
-                crate::accounts::log::sweep(&relay).await.unwrap();
+                crate::accounts::log::sweep::sweep(&relay).await.unwrap();
             }
             _ => {
                 // The claim after `reclaim` resets in the relay: the shell's mark is this

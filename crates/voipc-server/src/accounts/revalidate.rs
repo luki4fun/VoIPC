@@ -102,7 +102,7 @@ pub async fn revalidate(state: &Arc<ServerState>) {
     // against them
     refresh_chat_mods(state).await;
     // And the share flag of someone away, whose session cannot clear it
-    if let Err(e) = log::recheck_shares(&relay).await {
+    if let Err(e) = log::chains::recheck_shares(&relay).await {
         warn!("rechecking who shares: {e:#}");
     }
 }
@@ -253,7 +253,7 @@ pub(super) async fn apply_scopes_then(
         state.broadcast_raw_to_all(&data).await;
     }
     if stopped_sharing {
-        log::set_shares(relay.store(), &account, false).await?;
+        log::chains::set_shares(relay.store(), &account, false).await?;
         let data = encode_server_msg(&ServerMessage::UserHistorySharing {
             user_id,
             enabled: false,

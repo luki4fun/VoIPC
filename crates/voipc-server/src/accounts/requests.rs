@@ -155,7 +155,7 @@ pub async fn handle_request(
             relay.vault_put(user.id, &k, &v, expect).await?
         }
         AccountRequest::VaultPage { k } => relay.vault_page(user.id, &k).await?,
-        AccountRequest::ProviderList => provider::list(&relay, &user).await?,
+        AccountRequest::ProviderList => provider::linked::list(&relay, &user).await?,
         AccountRequest::ProviderStart {
             kind,
             link,
@@ -268,35 +268,37 @@ pub async fn handle_request(
             .await?
         }
         AccountRequest::LogMemberIds { conv, after } => {
-            log::member_ids(&relay, user.id, &conv, after)
+            log::chains::member_ids(&relay, user.id, &conv, after)
                 .await
                 .unwrap_or_else(|e| read_failed("LogMemberIds", e))
         }
         AccountRequest::ChainFetch { conv, after } => {
-            log::chain_fetch(&relay, user.id, &conv, after)
+            log::chains::chain_fetch(&relay, user.id, &conv, after)
                 .await
                 .unwrap_or_else(|e| read_failed("ChainFetch", e))
         }
-        AccountRequest::WrapsPage { conv, asks } => log::wraps_page(&relay, user.id, &conv, &asks)
-            .await
-            .unwrap_or_else(|e| read_failed("WrapsPage", e)),
+        AccountRequest::WrapsPage { conv, asks } => {
+            log::chains::wraps_page(&relay, user.id, &conv, &asks)
+                .await
+                .unwrap_or_else(|e| read_failed("WrapsPage", e))
+        }
         AccountRequest::OwnChains { conv, before } => {
-            log::own_chains(&relay, user.id, &conv, before)
+            log::chains::own_chains(&relay, user.id, &conv, before)
                 .await
                 .unwrap_or_else(|e| read_failed("OwnChains", e))
         }
         AccountRequest::OwnBuckets { conv, after } => {
-            log::own_buckets(&relay, user.id, &conv, after)
+            log::chains::own_buckets(&relay, user.id, &conv, after)
                 .await
                 .unwrap_or_else(|e| read_failed("OwnBuckets", e))
         }
         AccountRequest::BucketLists { conv, wanted } => {
-            log::bucket_lists(&relay, user.id, &conv, &wanted)
+            log::chains::bucket_lists(&relay, user.id, &conv, &wanted)
                 .await
                 .unwrap_or_else(|e| read_failed("BucketLists", e))
         }
         AccountRequest::OwnChainRows { conv, chain, after } => {
-            log::own_chain_rows(&relay, user.id, &conv, chain, after)
+            log::chains::own_chain_rows(&relay, user.id, &conv, chain, after)
                 .await
                 .unwrap_or_else(|e| read_failed("OwnChainRows", e))
         }
@@ -338,7 +340,7 @@ pub async fn handle_request(
             thread,
             before,
             pinned,
-        } => archive::fetch(
+        } => archive::reading::fetch(
             state, &relay, session_id, user.id, channel_id, thread, before, pinned,
         )
         .await
@@ -347,15 +349,15 @@ pub async fn handle_request(
             channel_id,
             query,
             from,
-        } => archive::search(state, &relay, session_id, user.id, channel_id, query, from)
+        } => archive::search::search(state, &relay, session_id, user.id, channel_id, query, from)
             .await
             .unwrap_or_else(|e| read_failed("ArchiveSearch", e)),
         AccountRequest::ArchiveMine { action, scope } => {
-            archive::mine(state, &relay, session_id, user.id, action, scope)
+            archive::wishes::mine(state, &relay, session_id, user.id, action, scope)
                 .await
                 .unwrap_or_else(|e| read_failed("ArchiveMine", e))
         }
-        AccountRequest::ArchiveChannels => archive::channels(state, &relay, session_id)
+        AccountRequest::ArchiveChannels => archive::reading::channels(state, &relay, session_id)
             .await
             .unwrap_or_else(|e| read_failed("ArchiveChannels", e)),
         // The group key's (C4). With the switch off only the kept reads are served (1h).
@@ -391,7 +393,7 @@ pub async fn handle_request(
             .await?
         }
         AccountRequest::EpochChainKeys { conv, chains } => {
-            log::gk_chain_keys(&relay, user.id, &conv, &chains)
+            log::chains::gk_chain_keys(&relay, user.id, &conv, &chains)
                 .await
                 .unwrap_or_else(|e| read_failed("EpochChainKeys", e))
         }

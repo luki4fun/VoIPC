@@ -268,7 +268,7 @@ async fn run(state: &Arc<ServerState>, sql: &str) {
 }
 
 async fn sweep(state: &Arc<ServerState>) {
-    crate::accounts::log::sweep(state.accounts.as_ref().unwrap())
+    crate::accounts::log::sweep::sweep(state.accounts.as_ref().unwrap())
         .await
         .unwrap();
 }
@@ -2036,7 +2036,7 @@ async fn non_sharers_get_no_pending() {
         0
     );
     run(&state, "UPDATE voipc_writers SET shares = TRUE").await;
-    crate::accounts::log::recheck_shares(state.accounts.as_ref().unwrap())
+    crate::accounts::log::chains::recheck_shares(state.accounts.as_ref().unwrap())
         .await
         .unwrap();
     assert_eq!(
