@@ -1,4 +1,13 @@
+// The handlers `handle_server_message` routes to, by domain (the browser has the same parts)
+mod e2e;
+mod messaging;
+mod moderation;
+mod roster;
+mod share;
+
 use std::collections::{HashMap, HashSet, VecDeque};
+
+use std::ops::ControlFlow;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
@@ -530,33 +539,32 @@ pub async fn connect_to_server(
     // What the connection bars show, and our voice's burst protection (the reader takes
     // the relay's VoiceLossSummary into it)
     let voice_quality = Arc::new(VoiceQuality::default());
-    let reader_handle = tokio::spawn(control_reader_task(
-        control_recv,
-        buf,
-        app_handle.clone(),
-        current_media_key.clone(),
-        current_channel_id.clone(),
-        signal.clone(),
-        tcp_tx.clone(),
-        user_id,
-        screen_share_active.clone(),
-        watching_user_id_shared.clone(),
-        watching_codec.clone(),
-        share_loss_ms.clone(),
-        share_loss_tally.clone(),
-        share_viewers.clone(),
-        spatial.clone(),
-        channels_snapshot.clone(),
-        server.clone(),
-        is_voice.clone(),
-        voice_asked_at.clone(),
-        transmitting.clone(),
-        account.clone(),
-        files.clone(),
+    let cx = ConnCtx {
+        app: app_handle.clone(),
+        server: server.clone(),
+        own_user_id: user_id,
+        media_key: current_media_key.clone(),
+        channel_id: current_channel_id.clone(),
+        signal: signal.clone(),
+        tcp_tx: tcp_tx.clone(),
+        screen_share_active: screen_share_active.clone(),
+        watching_user_id: watching_user_id_shared.clone(),
+        watching_codec: watching_codec.clone(),
+        share_loss_ms: share_loss_ms.clone(),
+        share_loss_tally: share_loss_tally.clone(),
+        share_viewers: share_viewers.clone(),
+        spatial: spatial.clone(),
+        channels: channels_snapshot.clone(),
+        is_voice: is_voice.clone(),
+        voice_asked_at: voice_asked_at.clone(),
+        transmitting: transmitting.clone(),
+        account: account.clone(),
+        files: files.clone(),
         edge_cmd,
-        gk.clone(),
-        voice_quality.clone(),
-    ));
+        gk: gk.clone(),
+        voice_quality: voice_quality.clone(),
+    };
+    let reader_handle = tokio::spawn(control_reader_task(control_recv, buf, cx));
     let live_handle = (proto >= LIVE_PATH_SINCE).then(|| {
         tokio::spawn(live_task(
             app_handle.clone(),
@@ -1613,33 +1621,60 @@ async fn control_writer_task<W: AsyncWrite + Unpin>(
 /// up here as a read error: QUIC's idle timeout (30 s without acks) closes
 /// the connection even when the OS never reports anything (roam, sleep).
 #[allow(clippy::too_many_arguments)]
+/// What one connection's control stream works with: the app, the server, and the handles to
+/// the state its tasks share. Built once in `connect_to_server`; the reader and the handlers it
+/// calls take it instead of a parameter each (CLAUDE.md rule 7, as `GkLink`).
+#[derive(Clone)]
+pub(crate) struct ConnCtx {
+    pub(crate) app: tauri::AppHandle,
+    pub(crate) server: Arc<str>,
+    /// Ours on this connection: the relay's number for us since `Authenticated`.
+    pub(crate) own_user_id: u32,
+    pub(crate) media_key: Arc<std::sync::Mutex<MediaKeyRing>>,
+    /// The voice channel we stand in (0: none).
+    pub(crate) channel_id: Arc<AtomicU32>,
+    pub(crate) signal: Arc<std::sync::Mutex<SignalState>>,
+    pub(crate) tcp_tx: ControlTx,
+    pub(crate) screen_share_active: Arc<AtomicBool>,
+    /// Whose share we watch (0: none), and its codec.
+    pub(crate) watching_user_id: Arc<AtomicU32>,
+    pub(crate) watching_codec: Arc<AtomicU8>,
+    pub(crate) share_loss_ms: Arc<AtomicU64>,
+    pub(crate) share_loss_tally: Arc<std::sync::Mutex<LossTally>>,
+    pub(crate) share_viewers: Arc<AtomicU32>,
+    pub(crate) spatial: Arc<std::sync::Mutex<crate::app_state::SpatialState>>,
+    /// The channel list as the relay last sent it.
+    pub(crate) channels: Arc<std::sync::Mutex<Vec<ChannelInfo>>>,
+    /// This connection carries the call. Everything a game hears about comes from the voice
+    /// connection only (the handlers' `in_voice`): a user id here means nothing on the server
+    /// the game is playing on.
+    pub(crate) is_voice: Arc<AtomicBool>,
+    pub(crate) voice_asked_at: Arc<VoiceAsks>,
+    pub(crate) transmitting: Arc<AtomicBool>,
+    pub(crate) account: Option<Arc<crate::account::AccountLink>>,
+    pub(crate) files: Arc<crate::files::Files>,
+    pub(crate) edge_cmd: mpsc::Sender<EdgeCmd>,
+    pub(crate) gk: crate::gk_net::GkLink,
+    pub(crate) voice_quality: Arc<VoiceQuality>,
+}
+
 async fn control_reader_task<R: AsyncRead + Unpin>(
     mut read_half: R,
     mut buf: BytesMut,
-    app_handle: tauri::AppHandle,
-    media_key: Arc<std::sync::Mutex<MediaKeyRing>>,
-    channel_id: Arc<AtomicU32>,
-    signal: Arc<std::sync::Mutex<SignalState>>,
-    tcp_tx: ControlTx,
-    own_user_id: u32,
-    screen_share_active: Arc<AtomicBool>,
-    watching_user_id_shared: Arc<AtomicU32>,
-    watching_codec: Arc<AtomicU8>,
-    share_loss_ms: Arc<AtomicU64>,
-    share_loss_tally: Arc<std::sync::Mutex<LossTally>>,
-    share_viewers: Arc<AtomicU32>,
-    spatial: Arc<std::sync::Mutex<crate::app_state::SpatialState>>,
-    channels_snapshot: Arc<std::sync::Mutex<Vec<ChannelInfo>>>,
-    server: Arc<str>,
-    is_voice: Arc<AtomicBool>,
-    voice_asked_at: Arc<VoiceAsks>,
-    transmitting: Arc<AtomicBool>,
-    account: Option<Arc<crate::account::AccountLink>>,
-    files: Arc<crate::files::Files>,
-    edge_cmd: mpsc::Sender<EdgeCmd>,
-    gk: crate::gk_net::GkLink,
-    voice_quality: Arc<VoiceQuality>,
+    cx: ConnCtx,
 ) {
+    // What the reader itself uses, under the names it always had; the handler takes `cx`
+    let ConnCtx {
+        app: app_handle,
+        signal,
+        tcp_tx,
+        server,
+        is_voice,
+        transmitting,
+        account,
+        files,
+        ..
+    } = cx.clone();
     let mut inbound = Inbound::new(std::time::Instant::now());
     // What waits for the pages of pins (`voipc_crypto::waits_for_pins`), in order
     let mut pin_held = VecDeque::<ServerMessage>::new();
@@ -1690,32 +1725,7 @@ async fn control_reader_task<R: AsyncRead + Unpin>(
                     Ok(msg) => {
                         let mut due = VecDeque::from([msg]);
                         while let Some(msg) = due.pop_front() {
-                            handle_server_message(
-                                msg,
-                                &app_handle,
-                                &media_key,
-                                &channel_id,
-                                &signal,
-                                &tcp_tx,
-                                own_user_id,
-                                &screen_share_active,
-                                &watching_user_id_shared,
-                                &watching_codec,
-                                &share_loss_ms,
-                                &share_loss_tally,
-                                &share_viewers,
-                                &spatial,
-                                &channels_snapshot,
-                                &server,
-                                &is_voice,
-                                &voice_asked_at,
-                                &transmitting,
-                                account.as_deref(),
-                                &edge_cmd,
-                                &gk,
-                                &voice_quality,
-                            )
-                            .await;
+                            handle_server_message(msg, &cx).await;
                             crate::account::check_seen(
                                 &app_handle,
                                 &server,
@@ -1989,34 +1999,22 @@ pub(crate) fn init_signal(
 /// Also handles E2E encryption orchestration (session establishment, sender key
 /// distribution, and automatic decryption of encrypted messages).
 #[allow(clippy::too_many_arguments)]
-async fn handle_server_message(
-    msg: ServerMessage,
-    app_handle: &tauri::AppHandle,
-    media_key: &Arc<std::sync::Mutex<MediaKeyRing>>,
-    channel_id_store: &Arc<AtomicU32>,
-    signal: &Arc<std::sync::Mutex<SignalState>>,
-    tcp_tx: &ControlTx,
-    own_user_id: u32,
-    screen_share_active: &Arc<AtomicBool>,
-    watching_user_id_shared: &Arc<AtomicU32>,
-    watching_codec: &Arc<AtomicU8>,
-    share_loss_ms: &Arc<AtomicU64>,
-    share_loss_tally: &Arc<std::sync::Mutex<LossTally>>,
-    share_viewers: &AtomicU32,
-    spatial: &Arc<std::sync::Mutex<crate::app_state::SpatialState>>,
-    channels_snapshot: &Arc<std::sync::Mutex<Vec<ChannelInfo>>>,
-    server: &str,
-    is_voice: &Arc<AtomicBool>,
-    voice_asked_at: &VoiceAsks,
-    transmitting: &Arc<AtomicBool>,
-    account: Option<&crate::account::AccountLink>,
-    edge_cmd: &mpsc::Sender<EdgeCmd>,
-    gk: &crate::gk_net::GkLink,
-    voice_quality: &VoiceQuality,
-) {
-    // Everything a game hears about comes from the voice connection only: a
-    // user id here means nothing on the server the game is playing on.
-    let in_voice = || is_voice.load(Ordering::Relaxed);
+async fn handle_server_message(msg: ServerMessage, cx: &ConnCtx) {
+    // The context under the names this body has always used
+    let ConnCtx {
+        app: app_handle,
+        channel_id: channel_id_store,
+        signal,
+        tcp_tx,
+        channels: channels_snapshot,
+        is_voice,
+        transmitting,
+        gk,
+        ..
+    } = cx;
+    let server: &str = &cx.server;
+    let account = cx.account.as_deref();
+    let voice_quality: &VoiceQuality = &cx.voice_quality;
     let live = tcp_tx.proto() >= LIVE_PATH_SINCE;
     // Who is which account, for the pins and for keeping copies of direct
     // messages. The server never sends an account behind a pseudonym, so an
@@ -2047,656 +2045,70 @@ async fn handle_server_message(
             }
         }
     }
+    // Taken as they are: the event and what of the message it carries (`passthrough`)
+    let msg = match passthrough(msg) {
+        ControlFlow::Break((event, data)) => {
+            emit_server(app_handle, server, event, data);
+            return;
+        }
+        ControlFlow::Continue(msg) => msg,
+    };
     match msg {
+        // Taken by `passthrough` above, which emits them as they are
+        ServerMessage::ChannelLayout { .. }
+        | ServerMessage::Profiles { .. }
+        | ServerMessage::ProfilePicture { .. }
+        | ServerMessage::ServerProfile { .. }
+        | ServerMessage::MentionPower { .. }
+        | ServerMessage::ChatMods { .. }
+        | ServerMessage::PostsHidden { .. }
+        | ServerMessage::MyBadges { .. }
+        | ServerMessage::GroupStyles { .. }
+        | ServerMessage::UserHistorySharing { .. }
+        | ServerMessage::UserUpdated { .. }
+        | ServerMessage::ListenOnly { .. }
+        | ServerMessage::Kicked { .. }
+        | ServerMessage::ChannelUsers { .. }
+        | ServerMessage::ChannelCounts { .. }
+        | ServerMessage::LobbyPage { .. }
+        | ServerMessage::WatchRefused { .. }
+        | ServerMessage::AdminLoad { .. }
+        | ServerMessage::Users { .. }
+        | ServerMessage::InviteReceived { .. }
+        | ServerMessage::InviteAccepted { .. }
+        | ServerMessage::InviteDeclined { .. }
+        | ServerMessage::ScreenShareStarted { .. }
+        | ServerMessage::ScreenShareStopped { .. }
+        | ServerMessage::ScreenShareError { .. }
+        | ServerMessage::IdentityKeyChanged { .. }
+        | ServerMessage::AdminError { .. }
+        | ServerMessage::AdminBans { .. }
+        | ServerMessage::AdminBansPaged { .. }
+        | ServerMessage::ChannelHistoryRequested { .. } => {}
         ServerMessage::VideoLossReported {
             viewer_user_id,
             frames_dropped,
             frames_received,
-        } => {
-            // A viewer lost frames. Only a majority of the current viewers
-            // steps the encoder down (screenshare::FrameProcessor::adapt) — one
-            // viewer on a bad link is that viewer's problem, not the share's.
-            if frames_dropped > 0 {
-                let now = screenshare::epoch_ms();
-                let mut tally = share_loss_tally
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                tally.reports.insert(viewer_user_id, now);
-                tally
-                    .reports
-                    .retain(|_, at| now.saturating_sub(*at) < LOSS_REPORT_TTL_MS);
-                let (reporters, viewers) =
-                    (tally.reports.len(), share_viewers.load(Ordering::Relaxed));
-                drop(tally);
-                if majority_reached(reporters, viewers) {
-                    share_loss_ms.store(now, Ordering::Relaxed);
-                }
-                info!(
-                    viewer_user_id,
-                    frames_dropped,
-                    frames_received,
-                    reporters,
-                    viewers,
-                    "viewer reported frame loss"
-                );
-            }
-        }
-        ServerMessage::ChannelLayout {
-            categories,
-            channels,
-        } => {
-            emit_server(
-                app_handle,
-                server,
-                "channel-layout",
-                serde_json::json!({ "categories": categories, "channels": channels }),
-            );
-        }
-        ServerMessage::Profiles { profiles } => {
-            emit_server(app_handle, server, "profiles", &profiles);
-        }
-        ServerMessage::ProfilePicture { hash, image } => {
-            emit_server(
-                app_handle,
-                server,
-                "profile-picture",
-                serde_json::json!({ "hash": hash, "image": image }),
-            );
-        }
-        ServerMessage::ServerProfile {
-            name,
-            description,
-            icon,
-        } => {
-            emit_server(
-                app_handle,
-                server,
-                "server-profile",
-                serde_json::json!({ "name": name, "description": description, "icon": icon }),
-            );
-        }
-        ServerMessage::MentionPower { user_ids, on } => {
-            emit_server(
-                app_handle,
-                server,
-                "mention-power",
-                serde_json::json!({ "user_ids": user_ids, "on": on }),
-            );
-        }
-        ServerMessage::Restrictions { list } => {
-            if let Some(own) = list.iter().find(|row| row.user_id == own_user_id) {
-                let mut sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-                sig.direct_held = own.direct;
-            }
-            emit_server(
-                app_handle,
-                server,
-                "restrictions",
-                serde_json::json!({ "list": list }),
-            );
-        }
-        ServerMessage::ChatMods { mods } => {
-            emit_server(
-                app_handle,
-                server,
-                "chat-mods",
-                serde_json::json!({ "mods": mods }),
-            );
-        }
-        ServerMessage::PostsHidden { marks } => {
-            emit_server(
-                app_handle,
-                server,
-                "posts-hidden",
-                serde_json::json!({ "marks": marks }),
-            );
-        }
-        ServerMessage::ReportTakers { takers } => {
-            if let Some(link) = account {
-                link.session().note_takers(&takers);
-            }
-            emit_server(
-                app_handle,
-                server,
-                "report-takers",
-                serde_json::json!({ "takers": takers }),
-            );
-        }
-        ServerMessage::MyBadges { badges } => {
-            emit_server(app_handle, server, "my-badges", &badges);
-        }
-        ServerMessage::GroupStyles { groups } => {
-            emit_server(app_handle, server, "group-styles", &groups);
-        }
-        ServerMessage::ChannelList { channels } => {
-            set_channels(channels_snapshot, channels.clone());
-            apply_channel_proximity(
-                spatial,
-                channels_snapshot,
-                channel_id_store.load(Ordering::Relaxed),
-                app_handle,
-                server,
-                is_voice,
-            );
-            emit_server(app_handle, server, "channel-list", &channels);
-            crate::gk_net::channels_changed(gk).await;
-        }
+        } => share::on_video_loss_reported(cx, viewer_user_id, frames_dropped, frames_received),
+        ServerMessage::Restrictions { list } => roster::on_restrictions(cx, list),
+        ServerMessage::ReportTakers { takers } => moderation::on_report_takers(cx, takers),
+        ServerMessage::ChannelList { channels } => roster::on_channel_list(cx, channels).await,
         // A list too long for one frame. The front end hears it at its end, whole, so a reader
         // of `channel-list` needs to know of no frames.
         ServerMessage::ChannelListMore { channels, more } => {
-            let whole = signal
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .channel_parts
-                .take(channels, more);
-            if let Some(whole) = whole {
-                set_channels(channels_snapshot, whole.clone());
-                apply_channel_proximity(
-                    spatial,
-                    channels_snapshot,
-                    channel_id_store.load(Ordering::Relaxed),
-                    app_handle,
-                    server,
-                    is_voice,
-                );
-                emit_server(app_handle, server, "channel-list", &whole);
-                crate::gk_net::channels_changed(gk).await;
-            }
+            roster::on_channel_list_more(cx, channels, more).await
         }
         ServerMessage::UserList { channel_id, users } => {
-            // In a channel with a log: keep it (with cloud copies on), and
-            // read what it kept since last time.
-            if let Some(link) = account {
-                let log = channels_snapshot
-                    .lock()
-                    .ok()
-                    .and_then(|c| {
-                        c.iter()
-                            .find(|ch| ch.channel_id == channel_id)
-                            .map(|ch| ch.log.clone())
-                    })
-                    .unwrap_or_default();
-                if !log.is_empty() {
-                    let a = link.session().enter(&log);
-                    crate::account::run(app_handle, server, tcp_tx, a).await;
-                }
-            }
-            // A text channel is a subscription: it does not move us, so none
-            // of the channel-change teardown below applies — no media key, no
-            // room, no screen share, and the channel we stand in is untouched.
-            if is_text_channel(channels_snapshot, channel_id) {
-                // On the live path no key work starts from a list: only who it names, and
-                // only so it can be drawn.
-                if live {
-                    emit_server(
-                        app_handle,
-                        server,
-                        "user-list",
-                        serde_json::json!({"channel_id": channel_id, "users": users}),
-                    );
-                    return;
-                }
-                let newly = {
-                    let mut sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-                    let newly = sig.channels.join_text(channel_id);
-                    // Who a sender key may go to here, and who one may come
-                    // from (send_sender_key and handle_sender_key_received
-                    // both ask).
-                    sig.channels
-                        .set_members(channel_id, users.iter().map(|u| u.user_id));
-                    if newly {
-                        let SignalState {
-                            stores, channels, ..
-                        } = &mut *sig;
-                        channels.reset_channel(stores.as_mut(), own_user_id, channel_id);
-                        let sources = history_sources_of(&users, own_user_id);
-                        sig.channels.want_history_from(channel_id, sources);
-                    }
-                    newly
-                };
-                if newly {
-                    info!(channel_id, members = users.len(), "joined text channel");
-                }
-
-                request_prekey_bundles_for_users(&users, own_user_id, signal, tcp_tx).await;
-
-                // A voice channel gets its sender keys through the join dance:
-                // everyone already there reciprocates when the newcomer's key
-                // arrives. Here nobody moved, so the subscriber keys up with
-                // the members it already holds a session with.
-                let established: Vec<u32> = {
-                    let sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-                    users
-                        .iter()
-                        .map(|u| u.user_id)
-                        .filter(|uid| *uid != own_user_id && sig.established_sessions.contains(uid))
-                        .collect()
-                };
-                for uid in established {
-                    distribute_sender_key_to_user(
-                        channel_id,
-                        uid,
-                        own_user_id,
-                        signal,
-                        media_key,
-                        tcp_tx,
-                    )
-                    .await;
-                }
-
-                emit_server(
-                    app_handle,
-                    server,
-                    "user-list",
-                    serde_json::json!({"channel_id": channel_id, "users": users}),
-                );
-                return;
-            }
-
-            // A voice seat we did not ask this server for is refused, before
-            // anything here changes. Taking voice ends the call on whichever
-            // server had it and opens the microphone into this room — whose
-            // members, and so whose media key, the server chooses. An honest
-            // server only seats us where we asked (a join, a created channel,
-            // an accepted invite, a game's hello), the one that carries our
-            // voice too (`seat_wants_ask`).
-            let holds_voice = is_voice.load(Ordering::Relaxed);
-            if seat_wants_ask(
-                channel_id,
-                channel_id_store.load(Ordering::Relaxed),
-                holds_voice,
-            ) && !take_voice_ask(voice_asked_at)
-            {
-                warn!(
-                    server,
-                    channel_id, "server seated us in a voice channel we did not join; leaving it"
-                );
-                // The call it moved: the microphone closes here, not when the
-                // relay answers the leave below (dive 6 F7, as F10's leave), in
-                // the order a capture start takes its locks, so one already on
-                // its way is closed too (review F7-R2)
-                if holds_voice {
-                    leave_voice_now(&app_handle.state::<AppState>(), app_handle, server).await;
-                    leave_voice(app_handle, server, is_voice, transmitting).await;
-                }
-                let _ = send_tcp_message(
-                    tcp_tx,
-                    &ClientMessage::JoinChannel {
-                        channel_id: 0,
-                        password: None,
-                    },
-                )
-                .await;
-                emit_server(
-                    app_handle,
-                    server,
-                    "channel-error",
-                    serde_json::json!({
-                        "reason": "The server put you in a voice channel you did not join — you were taken out of it again"
-                    }),
-                );
-                return;
-            }
-
-            // Update the Rust-side channel tracking so commands (PTT, chat, etc.)
-            // know which channel we're in. This handles the moves the server
-            // makes for us: the ones we asked for above (create_channel
-            // auto-join, invites), and a kick to the lobby
-            let old_ch = channel_id_store.swap(channel_id, Ordering::Relaxed);
-            {
-                let mut sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-                // The room we left is not ours to key any more: its roster,
-                // the record of who holds our chain there and the chain itself
-                // all go, exactly as walking out of a text channel does. (The
-                // roster alone used to go, which left a pending rotation and a
-                // usable chain behind for a room we were no longer in.)
-                if old_ch != channel_id {
-                    let SignalState {
-                        stores, channels, ..
-                    } = &mut *sig;
-                    channels.forget_channel(stores.as_mut(), own_user_id, old_ch);
-                }
-                sig.channels
-                    .set_members(channel_id, users.iter().map(|u| u.user_id));
-            }
-            if old_ch != channel_id {
-                // Clear media key — the new channel's key comes from an
-                // existing member over Signal, or we generate one if alone
-                // (see below, after the user list is known)
-                {
-                    let mut mk = media_key.lock().unwrap_or_else(PoisonError::into_inner);
-                    mk.clear();
-                }
-                // Reset sender key state for the new channel
-                let sources = {
-                    let mut sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-                    let SignalState {
-                        stores, channels, ..
-                    } = &mut *sig;
-                    channels.reset_channel(stores.as_mut(), own_user_id, channel_id);
-                    // Ask the members who share (`ask_room_history`)
-                    let anonymous = channels_snapshot.lock().is_ok_and(|list| {
-                        list.iter()
-                            .any(|c| c.channel_id == channel_id && c.anonymous)
-                    });
-                    if anonymous {
-                        HashSet::new()
-                    } else {
-                        history_sources_of(&users, own_user_id)
-                    }
-                };
-                ask_room_history(signal, tcp_tx, channel_id, sources).await;
-                info!(old_ch, channel_id, "channel changed via UserList");
-                crate::gk_net::room_changed(gk, old_ch, channel_id).await;
-
-                // Stop screen share and watching on channel change
-                if screen_share_active.swap(false, Ordering::Relaxed) {
-                    // Was sharing — tell server to stop
-                    let _ = send_tcp_message(tcp_tx, &ClientMessage::StopScreenShare).await;
-                    emit_server(app_handle, server, "screen-share-force-stopped", ());
-                    info!("screen share force-stopped due to channel change");
-                }
-                if watching_user_id_shared.swap(0, Ordering::Relaxed) != 0 {
-                    let _ = send_tcp_message(tcp_tx, &ClientMessage::StopWatchingScreenShare).await;
-                    emit_server(app_handle, server, "screen-share-force-stopped", ());
-                }
-
-                // Voice follows the latest voice channel any server confirms.
-                // Before `on_channel_changed`, so what that tells a game comes
-                // from the connection that has voice by then.
-                if channel_id != 0 {
-                    claim_voice(app_handle, server, is_voice).await;
-                } else {
-                    leave_voice(app_handle, server, is_voice, transmitting).await;
-                }
-
-                // The room belongs to the channel we just left; the new
-                // channel's mode is what the mixer renders from here on.
-                // This is the only place a join reaches the spatial state:
-                // the server sends ChannelList once at login and
-                // ChannelUpdated only on a settings change.
-                on_channel_changed(
-                    spatial,
-                    channels_snapshot,
-                    channel_id,
-                    app_handle,
-                    server,
-                    is_voice,
-                );
-            } else if channel_id != 0 && !is_voice.load(Ordering::Relaxed) {
-                // The same room confirmed again while voice is elsewhere: the
-                // leave the handover asked for was refused, and the user has
-                // joined this room anew (the ask was checked above — a mere
-                // roster refresh of that room does not get here). It is a
-                // confirmation like any other — the front end and the browser
-                // backend take voice on it too, and all three have to agree on
-                // where the call is.
-                claim_voice(app_handle, server, is_voice).await;
-                // A game the user walked away from may be waiting for them
-                // here (sdk.rs `returned`)
-                app_handle
-                    .state::<AppState>()
-                    .sdk_event(crate::app_state::SdkEvent::Moved);
-            }
-
-            // Auto-request prekey bundles for users we don't have sessions with.
-            // This must happen for ALL channels (including Channel 0) because
-            // pairwise sessions are needed for DMs and pokes, not just channel chat.
-            // (A text channel's list returned above.)
-            ask_listed_bundles(
-                channel_id,
-                false,
-                channel_id,
-                &users,
-                own_user_id,
-                signal,
-                tcp_tx,
-            )
-            .await;
-
-            // Media keys never touch the server: one member of a channel
-            // generates one; everyone else receives it from an existing member
-            // over a pairwise Signal session (distribute_sender_key_to_user →
-            // distribute_media_key_to_user).
-            //
-            // Which member is the same election that picks who re-keys after
-            // somebody leaves: the lowest user id in the roster. "Whoever is
-            // alone here" would be the obvious rule and was the old one, but
-            // two people arriving in the same instant each see the other in
-            // their first roster, so neither is alone, neither mints, and the
-            // channel has no key at all until somebody leaves and comes back.
-            // Ids only ever increase, so the lowest is the longest-present
-            // member and a newcomer never mints over a key that already
-            // exists; if two do mint at once, `MediaKeyRing::install` settles
-            // it the same way on every client. Under the group key nobody
-            // mints: the room's keys come from its epoch key (`install_gk`).
-            let have_key = media_key
-                .lock()
-                .map(|g| g.has_channel(channel_id))
-                .unwrap_or(false);
-            let we_mint = {
-                let sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-                sig.channels.media_key_minter(channel_id) == Some(own_user_id) && !sig.gk.on()
-            };
-            if channel_id != 0 && !have_key && we_mint {
-                match MediaKey::generate(channel_id, 0, own_user_id) {
-                    Ok(key) => {
-                        install_media_key(media_key, channel_id, key, app_handle, server);
-                        info!(channel_id, members = users.len(), "generated media key");
-                    }
-                    Err(e) => error!(channel_id, "media key generation failed: {}", e),
-                }
-            }
-
-            emit_server(
-                app_handle,
-                server,
-                "user-list",
-                serde_json::json!({"channel_id": channel_id, "users": users}),
-            );
+            roster::on_user_list(cx, channel_id, users).await
         }
-        ServerMessage::UserJoined { ref user } => {
-            // Auto-request prekey bundle for new user (all channels, needed for DMs/pokes)
-            let own_room = channel_id_store.load(Ordering::Relaxed);
-            ask_listed_bundles(
-                user.channel_id,
-                is_text_channel(channels_snapshot, user.channel_id),
-                own_room,
-                std::slice::from_ref(user),
-                own_user_id,
-                signal,
-                tcp_tx,
-            )
-            .await;
-
-            // Somebody joined a channel we are in. Nobody else will tell them
-            // our sender key: a text channel does not move us, so we get no
-            // UserList of our own, and waiting for them to key us first only
-            // works if they happen to have no session with us yet. So the
-            // member does it, here, for voice and text alike.
-            let keyed_up = {
-                let own_channel = channel_id_store.load(Ordering::Relaxed);
-                let mut sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-                // The same question the browser asks, in the same words: is
-                // this a channel we are in? (It used to be "do we hold a
-                // roster for it", which is the same answer by a different
-                // route — one question, one predicate.)
-                // Not a text channel on the live path: a key goes there only to who a
-                // check named, never because a relay said someone joined.
-                if user.user_id != own_user_id
-                    && sig.channels.in_channel(own_channel, user.channel_id)
-                    && (!live || user.channel_id == own_channel)
-                {
-                    sig.channels.add_member(user.channel_id, user.user_id);
-                    sig.established_sessions.contains(&user.user_id)
-                } else {
-                    false
-                }
-            };
-            // Never for channel 0: it is where everybody stands who is in no
-            // voice channel, and there is nothing there to encrypt.
-            if keyed_up && user.channel_id != 0 {
-                distribute_sender_key_to_user(
-                    user.channel_id,
-                    user.user_id,
-                    own_user_id,
-                    signal,
-                    media_key,
-                    tcp_tx,
-                )
-                .await;
-            }
-
-            emit_server(app_handle, server, "user-joined", user);
-        }
+        ServerMessage::UserJoined { ref user } => roster::on_user_joined(cx, user).await,
         ServerMessage::UserLeft {
             user_id,
             channel_id,
-        } => {
-            // Leaving a text channel is not leaving the server: the person is
-            // still online, still someone we DM, still in our voice channel
-            // perhaps. Only that channel's group keys go.
-            if is_text_channel(channels_snapshot, channel_id) {
-                {
-                    let mut sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-                    sig.channels.drop_member(channel_id, user_id);
-                    if user_id == own_user_id {
-                        // Our own chain there goes with the subscription. It
-                        // used to be left behind, so re-joining wrote on the
-                        // key every former member still had.
-                        let SignalState {
-                            stores, channels, ..
-                        } = &mut *sig;
-                        channels.forget_channel(stores.as_mut(), own_user_id, channel_id);
-                    } else if sig.channels.is_text(channel_id) {
-                        // Somebody else walked out of a channel we are in: the
-                        // chain key they hold must stop working, so our next
-                        // message there starts a new one (rotate_sender_key_if_stale).
-                        sig.channels.note_stale(channel_id);
-                    }
-                }
-                // Out of the channel's log too: the relay took us out of it
-                // (1.0, D10), and a rejoin keeps it again
-                if user_id == own_user_id {
-                    crate::gk_net::untrack(gk, channel_id).await;
-                    if let Some(link) = account {
-                        let log = channels_snapshot
-                            .lock()
-                            .ok()
-                            .and_then(|c| {
-                                c.iter()
-                                    .find(|ch| ch.channel_id == channel_id)
-                                    .map(|ch| ch.log.clone())
-                            })
-                            .unwrap_or_default();
-                        if !log.is_empty() {
-                            let a = link.session().leave(&log, false);
-                            crate::account::run(app_handle, server, tcp_tx, a).await;
-                        }
-                    }
-                }
-                emit_server(
-                    app_handle,
-                    server,
-                    "user-left",
-                    serde_json::json!({"user_id": user_id, "channel_id": channel_id}),
-                );
-                return;
-            }
-
-            crate::gk_net::user_gone(gk, user_id);
-            // Clean up E2E state for departing user
-            let left_our_room;
-            {
-                let mut sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-                // The pairwise session stays. It is per person and per
-                // connection, not per room: they are still someone we DM, and
-                // now they may be in text channels with us that a voice leave
-                // says nothing about. Forgetting it made their next appearance
-                // anywhere run X3DH a second time — two session states for one
-                // person, which is the `MAC verification failed` followed by a
-                // decrypt "with PREVIOUS session state" — and made us skip
-                // handing them our sender key when they turned up next door.
-                // Only the channel they left. Walking out of a voice room says
-                // nothing about the text channels we still share with them, and
-                // forgetting those keys there would leave both sides unable to
-                // read the other with nothing left to trigger a re-key.
-                sig.channels.drop_member(channel_id, user_id);
-                // They kept the chain key of every channel we shared; our next
-                // message in the one we stand in starts a fresh one.
-                if user_id != own_user_id && channel_id == channel_id_store.load(Ordering::Relaxed)
-                {
-                    sig.channels.note_stale(channel_id);
-                }
-                left_our_room = user_id != own_user_id
-                    && channel_id == channel_id_store.load(Ordering::Relaxed);
-            }
-            // Their copy of the room's media key stops working from the next
-            // generation on; the sender-key half of the same idea is the
-            // `note_stale` above. Channel 0 has no media key to rotate: it is
-            // no room, only where people stand who are in none.
-            if left_our_room && channel_id != 0 {
-                rotate_media_key_if_minter(
-                    channel_id,
-                    own_user_id,
-                    signal,
-                    media_key,
-                    tcp_tx,
-                    app_handle,
-                    server,
-                )
-                .await;
-            }
-
-            // Forget where they stood — the id is reused for the next joiner,
-            // and so are the extra ways a game had us hearing them, and the
-            // glide that was carrying them there.
-            if let Ok(mut sp) = spatial.lock() {
-                sp.sources.remove(&user_id);
-                sp.layers.remove(&user_id);
-                sp.motion.remove(&user_id);
-            }
-
-            emit_server(
-                app_handle,
-                server,
-                "user-left",
-                serde_json::json!({"user_id": user_id, "channel_id": channel_id}),
-            );
-        }
-        ServerMessage::UserMuted { user_id, muted } => {
-            emit_server(
-                app_handle,
-                server,
-                "user-muted",
-                serde_json::json!({"user_id": user_id, "muted": muted}),
-            );
-            if in_voice() {
-                app_handle
-                    .state::<AppState>()
-                    .sdk_event(SdkEvent::Muted { user_id, muted });
-            }
-        }
-        ServerMessage::UserHistorySharing { user_id, enabled } => {
-            emit_server(
-                app_handle,
-                server,
-                "user-history-sharing",
-                serde_json::json!({"user_id": user_id, "enabled": enabled}),
-            );
-        }
+        } => roster::on_user_left(cx, user_id, channel_id).await,
+        ServerMessage::UserMuted { user_id, muted } => roster::on_user_muted(cx, user_id, muted),
         ServerMessage::UserDeafened { user_id, deafened } => {
-            emit_server(
-                app_handle,
-                server,
-                "user-deafened",
-                serde_json::json!({"user_id": user_id, "deafened": deafened}),
-            );
-            if in_voice() {
-                app_handle
-                    .state::<AppState>()
-                    .sdk_event(SdkEvent::Deafened { user_id, deafened });
-            }
+            roster::on_user_deafened(cx, user_id, deafened)
         }
         ServerMessage::Ping { timestamp } => {
             // Reply to server keepalive ping to prevent idle disconnect
@@ -2717,182 +2129,12 @@ async fn handle_server_message(
         ServerMessage::MovedToChannel { channel_id } => {
             info!("moved to channel {}", channel_id);
         }
-        ServerMessage::ChannelCreated { channel } => {
-            upsert_channel(channels_snapshot, channel.clone());
-            emit_server(app_handle, server, "channel-created", &channel);
-        }
-        ServerMessage::UserUpdated { user } => {
-            emit_server(app_handle, server, "user-updated", user);
-        }
-        ServerMessage::ListenOnly { channel_id, on } => {
-            emit_server(
-                app_handle,
-                server,
-                "listen-only",
-                serde_json::json!({"channel_id": channel_id, "on": on}),
-            );
-        }
+        ServerMessage::ChannelCreated { channel } => roster::on_channel_created(cx, channel),
         ServerMessage::ChannelDeleted { channel_id } => {
-            if let Ok(mut list) = channels_snapshot.lock() {
-                list.retain(|c| c.channel_id != channel_id);
-            }
-            {
-                let mut sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-                let own = sig.own_user_id.unwrap_or(0);
-                let SignalState {
-                    stores, channels, ..
-                } = &mut *sig;
-                channels.forget_channel(stores.as_mut(), own, channel_id);
-            }
-            crate::gk_net::untrack(gk, channel_id).await;
-            emit_server(
-                app_handle,
-                server,
-                "channel-deleted",
-                serde_json::json!({"channel_id": channel_id}),
-            );
+            roster::on_channel_deleted(cx, channel_id).await
         }
-        ServerMessage::ChannelError { reason } => {
-            // A leave the relay refused (its join budget: the leave left voice here at
-            // once, dive 6 F10) still seats us in the room: asked again once the budget
-            // has a token (2 a second), until it is taken (review F10-R1)
-            if !is_voice.load(Ordering::Relaxed) && channel_id_store.load(Ordering::Relaxed) != 0 {
-                let tx = tcp_tx.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                    let _ = send_tcp_message(
-                        &tx,
-                        &ClientMessage::JoinChannel {
-                            channel_id: 0,
-                            password: None,
-                        },
-                    )
-                    .await;
-                });
-            }
-            emit_server(
-                app_handle,
-                server,
-                "channel-error",
-                serde_json::json!({"reason": reason.clone()}),
-            );
-            // A mod waiting for its `hello` join learns why it failed — the
-            // one event every connection publishes, because the join it waits
-            // for is not on the voice connection yet; it names the server.
-            app_handle
-                .state::<AppState>()
-                .sdk_event(SdkEvent::ChannelError {
-                    server: server.to_string(),
-                    reason,
-                });
-        }
-        ServerMessage::ChannelUpdated { channel } => {
-            upsert_channel(channels_snapshot, channel.clone());
-            apply_channel_proximity(
-                spatial,
-                channels_snapshot,
-                channel_id_store.load(Ordering::Relaxed),
-                app_handle,
-                server,
-                is_voice,
-            );
-            emit_server(app_handle, server, "channel-updated", &channel);
-            crate::gk_net::channels_changed(gk).await;
-        }
-        ServerMessage::Kicked { channel_id, reason } => {
-            emit_server(
-                app_handle,
-                server,
-                "kicked",
-                serde_json::json!({"channel_id": channel_id, "reason": reason}),
-            );
-        }
-        ServerMessage::ChannelUsers { channel_id, users } => {
-            emit_server(
-                app_handle,
-                server,
-                "channel-users",
-                serde_json::json!({"channel_id": channel_id, "users": users}),
-            );
-        }
-        ServerMessage::ChannelCounts { counts } => {
-            emit_server(
-                app_handle,
-                server,
-                "channel-counts",
-                serde_json::json!({"counts": counts}),
-            );
-        }
-        ServerMessage::LobbyPage {
-            rows,
-            next,
-            total,
-            sections,
-            prefix,
-        } => {
-            emit_server(
-                app_handle,
-                server,
-                "lobby-page",
-                serde_json::json!({"rows": rows, "next": next, "total": total, "sections": sections, "prefix": prefix}),
-            );
-        }
-        ServerMessage::WatchRefused {
-            sharer_user_id,
-            reason,
-        } => {
-            emit_server(
-                app_handle,
-                server,
-                "watch-refused",
-                serde_json::json!({"sharer_user_id": sharer_user_id, "reason": reason}),
-            );
-        }
-        ServerMessage::AdminLoad { report } => {
-            emit_server(app_handle, server, "admin-load", serde_json::json!(report));
-        }
-        ServerMessage::Users { rows, gone } => {
-            emit_server(
-                app_handle,
-                server,
-                "users",
-                serde_json::json!({"rows": rows, "gone": gone}),
-            );
-        }
-        ServerMessage::InviteReceived {
-            channel_id,
-            channel_name,
-            invited_by,
-        } => {
-            emit_server(
-                app_handle,
-                server,
-                "invite-received",
-                serde_json::json!({"channel_id": channel_id, "channel_name": channel_name, "invited_by": invited_by}),
-            );
-        }
-        ServerMessage::InviteAccepted {
-            channel_id,
-            user_id,
-        } => {
-            emit_server(
-                app_handle,
-                server,
-                "invite-accepted",
-                serde_json::json!({"channel_id": channel_id, "user_id": user_id}),
-            );
-        }
-        ServerMessage::InviteDeclined {
-            channel_id,
-            user_id,
-        } => {
-            emit_server(
-                app_handle,
-                server,
-                "invite-declined",
-                serde_json::json!({"channel_id": channel_id, "user_id": user_id}),
-            );
-        }
+        ServerMessage::ChannelError { reason } => roster::on_channel_error(cx, reason).await,
+        ServerMessage::ChannelUpdated { channel } => roster::on_channel_updated(cx, channel).await,
         ServerMessage::PokeReceived {
             from_user_id,
             from_username,
@@ -2900,236 +2142,33 @@ async fn handle_server_message(
             message_type,
             account: from_account,
         } => {
-            // Decrypt the poke message using Signal Protocol
-            let message = {
-                let result = tokio::task::block_in_place(|| {
-                    let mut sig = signal.lock().map_err(|e| format!("signal lock: {e}"))?;
-                    let stores = sig
-                        .stores
-                        .as_mut()
-                        .ok_or_else(|| "Signal not initialized".to_string())?;
-                    tokio::runtime::Handle::current()
-                        .block_on(voipc_crypto::session::decrypt_message(
-                            stores,
-                            from_user_id,
-                            &ciphertext,
-                            message_type,
-                        ))
-                        .map_err(|e| format!("decrypt poke: {e}"))
-                });
-                // Its sender's identity against the pins before it is shown (S-012)
-                crate::account::check_seen(app_handle, server, account, signal, tcp_tx).await;
-                match result {
-                    Ok(plaintext) => {
-                        // If PreKeySignalMessage, mark session as established
-                        if message_type == 1 {
-                            let mut sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-                            sig.session_up(from_user_id);
-                        }
-                        String::from_utf8_lossy(&plaintext).to_string()
-                    }
-                    Err(e) => {
-                        tracing::warn!(from_user_id, "failed to decrypt poke: {e}");
-                        String::new()
-                    }
-                }
-            };
-
-            emit_server(
-                app_handle,
-                server,
-                "poke-received",
-                serde_json::json!({
-                    "from_user_id": from_user_id,
-                    "from_username": from_username,
-                    "from_account": from_account,
-                    "message": message,
-                }),
-            );
-
-            // Also inject the poke as a DM so it appears in chat history
-            if !message.is_empty() {
-                let timestamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                emit_server(
-                    app_handle,
-                    server,
-                    "direct-chat-message",
-                    serde_json::json!({
-                        "from_user_id": from_user_id,
-                        "from_username": from_username,
-                        "from_account": from_account,
-                        "to_user_id": own_user_id,
-                        "content": format!("[Poke] {}", message),
-                        "timestamp": timestamp,
-                    }),
-                );
-            }
-
-            // Flash/blink the window to get user attention (desktop only)
-            #[cfg(not(target_os = "android"))]
-            if let Some(window) = app_handle.get_webview_window("main") {
-                let _ =
-                    window.request_user_attention(Some(tauri::UserAttentionType::Informational));
-            }
-        }
-        // ── Screenshare events ──
-        ServerMessage::ScreenShareStarted {
-            user_id,
-            username,
-            resolution,
-        } => {
-            emit_server(
-                app_handle,
-                server,
-                "screenshare-started",
-                serde_json::json!({"user_id": user_id, "username": username, "resolution": resolution}),
-            );
-        }
-        ServerMessage::ScreenShareStopped { user_id } => {
-            emit_server(
-                app_handle,
-                server,
-                "screenshare-stopped",
-                serde_json::json!({"user_id": user_id}),
-            );
+            messaging::on_poke_received(
+                cx,
+                from_user_id,
+                from_username,
+                ciphertext,
+                message_type,
+                from_account,
+            )
+            .await
         }
         ServerMessage::WatchingScreenShare {
             sharer_user_id,
             codec,
-        } => {
-            // A watch starts over the session. When the relay puts us on an edge its
-            // `WatchAt` follows at once, a watch of the same share again included (it
-            // revoked the old ticket for a new one).
-            let _ = edge_cmd.send(EdgeCmd::Close).await;
-            // Before the first fragment arrives: the decode task builds its
-            // decoder from this and rebuilds it when the value changes.
-            watching_codec.store(codec as u8, Ordering::Relaxed);
-            // A codec the WebView decodes goes to it from the first frame (view_queue.rs)
-            let gen = crate::view_queue::watch(codec);
-            emit_server(
-                app_handle,
-                server,
-                "watching-screenshare",
-                serde_json::json!({
-                    "sharer_user_id": sharer_user_id,
-                    "codec": format!("{codec:?}"),
-                    "view": if gen.is_some() { "webview" } else { "native" },
-                    "gen": gen.unwrap_or(0),
-                }),
-            );
-        }
+        } => share::on_watching_screen_share(cx, sharer_user_id, codec).await,
         ServerMessage::StoppedWatchingScreenShare { reason } => {
-            let _ = edge_cmd.send(EdgeCmd::Close).await;
-            crate::view_queue::native();
-            emit_server(
-                app_handle,
-                server,
-                "stopped-watching-screenshare",
-                serde_json::json!({"reason": reason}),
-            );
+            share::on_stopped_watching_screen_share(cx, reason).await
         }
         ServerMessage::ViewerCountChanged { viewer_count } => {
-            share_viewers.store(viewer_count, Ordering::Relaxed);
-            emit_server(
-                app_handle,
-                server,
-                "viewer-count-changed",
-                serde_json::json!({"viewer_count": viewer_count}),
-            );
+            share::on_viewer_count_changed(cx, viewer_count)
         }
-        ServerMessage::KeyframeRequested => {
-            // A viewer needs an IDR now: the capture loop reads the flag
-            if let Some(c) = app_handle
-                .state::<AppState>()
-                .connections
-                .read()
-                .await
-                .get(server)
-            {
-                c.keyframe_requested.store(true, Ordering::Relaxed);
-            }
-        }
-        ServerMessage::ScreenShareError { reason } => {
-            emit_server(
-                app_handle,
-                server,
-                "screenshare-error",
-                serde_json::json!({"reason": reason}),
-            );
-        }
+        ServerMessage::KeyframeRequested => share::on_keyframe_requested(cx).await,
         // ── E2E Encryption: PreKeyBundle → establish session + distribute sender keys ──
         ServerMessage::PreKeyBundle { user_id, bundle } => {
-            // Their identity against the one first seen for their account.
-            if let Some(link) = account {
-                let a = link.session().check_identity(user_id, &bundle.identity_key);
-                crate::account::run(app_handle, server, tcp_tx, a).await;
-            }
-            // Verify's, or what it was for has run out. Nothing to send means no session
-            // (`live_bundle_wanted`)
-            let wanted = !live || {
-                let sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-                let now = voipc_crypto::time::now_millis();
-                sig.pending_messages.iter().any(|m| m.fresh_for(user_id))
-                    || sig.channels.live_bundle_wanted(
-                        user_id,
-                        channel_id_store.load(Ordering::Relaxed),
-                        now,
-                    )
-            };
-            if !wanted {
-                signal
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pending_sessions
-                    .remove(&user_id);
-                drain_pending_dms(user_id, signal, tcp_tx, (app_handle, server)).await;
-                return;
-            }
-            handle_prekey_bundle(
-                user_id,
-                &bundle,
-                own_user_id,
-                signal,
-                media_key,
-                tcp_tx,
-                channel_id_store,
-                (app_handle, server),
-            )
-            .await;
+            e2e::on_pre_key_bundle(cx, user_id, bundle).await
         }
         ServerMessage::PreKeyBundleUnavailable { user_id } => {
-            info!(
-                user_id,
-                "prekey bundle unavailable — cannot establish E2E session"
-            );
-            // Remove from pending so we don't loop
-            let mut sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-            sig.pending_sessions.remove(&user_id);
-            sig.channels.live_no_bundle(user_id);
-            // What waited for that session is going nowhere, and looks sent.
-            // It need not mean they left: the request may be what was refused.
-            let before = sig.pending_messages.len();
-            sig.pending_messages.retain(|m| {
-                !matches!(
-                    m.target,
-                    PendingTarget::Direct { target_user_id } | PendingTarget::Poke { target_user_id }
-                        if target_user_id == user_id
-                )
-            });
-            let expired = before - sig.pending_messages.len();
-            drop(sig);
-            if expired > 0 {
-                let kept = account.is_some_and(|l| l.session().kept_for(user_id));
-                emit_server(
-                    app_handle,
-                    server,
-                    "dm-undelivered",
-                    serde_json::json!({"user_id": user_id, "expired": expired, "kept": kept}),
-                );
-            }
+            e2e::on_pre_key_bundle_unavailable(cx, user_id)
         }
         // During a key job they wait for its end: a refill per 50 hellos is a fifth on top
         // of the job's own upload
@@ -3163,35 +2202,7 @@ async fn handle_server_message(
             }
         }
         ServerMessage::DirectMessageUndelivered { target_user_id } => {
-            // About a hand-off: nobody wrote anything to anyone
-            let sealed = signal
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .channels
-                .live_undelivered_was_sealed(target_user_id, voipc_crypto::time::now_millis());
-            if sealed {
-                return;
-            }
-            // Between two accounts with cloud copies on, it went into the stored
-            // log as well (send_direct_message): they read it when they are back.
-            let kept = account.is_some_and(|l| l.session().kept_for(target_user_id));
-            emit_server(
-                app_handle,
-                server,
-                "dm-undelivered",
-                serde_json::json!({"user_id": target_user_id, "kept": kept}),
-            );
-        }
-        ServerMessage::IdentityKeyChanged {
-            user_id,
-            new_identity_key,
-        } => {
-            emit_server(
-                app_handle,
-                server,
-                "identity-key-changed",
-                serde_json::json!({"user_id": user_id, "new_identity_key": new_identity_key}),
-            );
+            messaging::on_direct_message_undelivered(cx, target_user_id)
         }
         // ── E2E: Encrypted direct message → decrypt and emit as plaintext ──
         ServerMessage::EncryptedDirectChatMessage {
@@ -3202,22 +2213,16 @@ async fn handle_server_message(
             message_type,
             timestamp,
             account: from_account,
-        } => {
-            handle_encrypted_direct_message(
-                from_user_id,
-                &from_username,
-                from_account,
-                to_user_id,
-                &ciphertext,
-                message_type,
-                timestamp,
-                own_user_id,
-                signal,
-                app_handle,
-                server,
-                (account, tcp_tx),
-            );
-        }
+        } => messaging::on_encrypted_direct_chat_message(
+            cx,
+            from_user_id,
+            from_username,
+            to_user_id,
+            ciphertext,
+            message_type,
+            timestamp,
+            from_account,
+        ),
         // ── E2E: Encrypted channel message → decrypt and emit as plaintext ──
         ServerMessage::EncryptedChannelChatMessage {
             channel_id,
@@ -3225,20 +2230,9 @@ async fn handle_server_message(
             username,
             ciphertext,
             timestamp,
-        } => {
-            handle_encrypted_channel_message(
-                channel_id,
-                user_id,
-                &username,
-                &ciphertext,
-                timestamp,
-                own_user_id,
-                channel_id_store.load(Ordering::Relaxed),
-                signal,
-                app_handle,
-                server,
-            );
-        }
+        } => messaging::on_encrypted_channel_chat_message(
+            cx, channel_id, user_id, username, ciphertext, timestamp,
+        ),
         // Under the group key no key comes this way (`group_key_on`): taking one
         // would reciprocate, flush queued chat on the old path and install a
         // media key over the room's epoch keys, all of which the relay drops
@@ -3254,19 +2248,14 @@ async fn handle_server_message(
             distribution_message,
             message_type,
         } => {
-            handle_sender_key_received(
+            e2e::on_sender_key_received(
+                cx,
                 channel_id,
                 from_user_id,
-                &distribution_message,
+                distribution_message,
                 message_type,
-                own_user_id,
-                channel_id_store.load(Ordering::Relaxed),
-                signal,
-                media_key,
-                tcp_tx,
-                (app_handle, server),
             )
-            .await;
+            .await
         }
         ServerMessage::MediaKeyReceived {
             channel_id,
@@ -3274,45 +2263,18 @@ async fn handle_server_message(
             encrypted_media_key,
             message_type,
         } => {
-            handle_media_key_received(
+            e2e::on_media_key_received(
+                cx,
                 channel_id,
                 from_user_id,
-                &encrypted_media_key,
+                encrypted_media_key,
                 message_type,
-                signal,
-                media_key,
-                channel_id_store,
-                app_handle,
-                server,
             )
-            .await;
+            .await
         }
         // ── Moderation ──
         ServerMessage::AdminStatus { user_id, is_admin } => {
-            // `own` decided here: a role admin's comes right after the
-            // sign-in, before the page may know its own id on this server
-            emit_server(
-                app_handle,
-                server,
-                "admin-status",
-                serde_json::json!({"user_id": user_id, "is_admin": is_admin, "own": user_id == own_user_id}),
-            );
-        }
-        ServerMessage::AdminError { reason } => {
-            emit_server(
-                app_handle,
-                server,
-                "admin-error",
-                serde_json::json!({"reason": reason}),
-            );
-        }
-        ServerMessage::AdminBans { bans } => {
-            emit_server(
-                app_handle,
-                server,
-                "admin-bans",
-                serde_json::json!({"bans": bans}),
-            );
+            moderation::on_admin_status(cx, user_id, is_admin)
         }
         // The live path's frames (protocol 21): `ChannelKeying` says what each comes to
         ServerMessage::TextJoined { .. }
@@ -3348,19 +2310,6 @@ async fn handle_server_message(
                 _ => {}
             }
         }
-        ServerMessage::AdminBansPaged {
-            search,
-            offset,
-            total,
-            bans,
-        } => {
-            emit_server(
-                app_handle,
-                server,
-                "admin-bans-page",
-                serde_json::json!({"search": search, "offset": offset, "total": total, "bans": bans}),
-            );
-        }
         ServerMessage::Disconnected { reason } => {
             // The server closes the socket next; the UI must not auto-reconnect
             info!("disconnected by server: {}", reason);
@@ -3371,38 +2320,20 @@ async fn handle_server_message(
                 serde_json::json!({"reason": reason}),
             );
         }
-        // ── Channel history hand-off ──
-        ServerMessage::ChannelHistoryRequested {
-            channel_id,
-            from_user_id,
-        } => {
-            emit_server(
-                app_handle,
-                server,
-                "channel-history-requested",
-                serde_json::json!({"channel_id": channel_id, "from_user_id": from_user_id}),
-            );
-        }
         ServerMessage::ChannelHistoryReceived {
             channel_id,
             from_user_id,
             from_username,
             ciphertext,
             message_type,
-        } => {
-            handle_channel_history_received(
-                channel_id,
-                from_user_id,
-                &from_username,
-                &ciphertext,
-                message_type,
-                channel_id_store.load(Ordering::Relaxed),
-                signal,
-                app_handle,
-                server,
-                (account, tcp_tx),
-            );
-        }
+        } => messaging::on_channel_history_received(
+            cx,
+            channel_id,
+            from_user_id,
+            from_username,
+            ciphertext,
+            message_type,
+        ),
         ServerMessage::Account(reply) => match account {
             Some(link) => {
                 crate::account::on_reply(gk, link, reply).await;
@@ -3457,28 +2388,9 @@ async fn handle_server_message(
             sharer_user_id,
             placement,
             edge,
-        } => {
-            // Only for the share we watch: an edge is dialled for nothing else
-            if watching_user_id_shared.load(Ordering::Relaxed) != sharer_user_id {
-                debug!(sharer_user_id, "WatchAt for a share not watched, ignoring");
-            } else {
-                let cmd = match edge {
-                    Some(view) => EdgeCmd::Open {
-                        sharer: sharer_user_id,
-                        placement,
-                        view,
-                    },
-                    None => EdgeCmd::Close,
-                };
-                let _ = edge_cmd.send(cmd).await;
-            }
-        }
+        } => share::on_watch_at(cx, sharer_user_id, placement, edge).await,
         ServerMessage::VideoLossSummary { reporters, viewers } => {
-            // In place of each viewer's report past 8 viewers: the same majority, counted
-            // by the relay
-            if loss_summary_steps_down(reporters, viewers, share_loss_ms, screenshare::epoch_ms()) {
-                info!(reporters, viewers, "most viewers report frame loss");
-            }
+            share::on_video_loss_summary(cx, reporters, viewers)
         }
         ServerMessage::VoiceLossSummary {
             uplink_permille,
@@ -3497,6 +2409,154 @@ async fn handle_server_message(
             voice_quality.on_summary(report, screenshare::epoch_ms());
         }
     }
+}
+
+/// The server messages the UI takes as they are: each one's event, and what of the message it
+/// carries (the browser's passthrough.ts). Any other message comes back as `Continue`, for the
+/// handlers. Runs after the roster notes every message gets.
+fn passthrough(
+    msg: ServerMessage,
+) -> ControlFlow<(&'static str, serde_json::Value), ServerMessage> {
+    ControlFlow::Break(match msg {
+        ServerMessage::ChannelLayout {
+            categories,
+            channels,
+        } => (
+            "channel-layout",
+            serde_json::json!({ "categories": categories, "channels": channels }),
+        ),
+        ServerMessage::Profiles { profiles } => ("profiles", serde_json::json!(&profiles)),
+        ServerMessage::ProfilePicture { hash, image } => (
+            "profile-picture",
+            serde_json::json!({ "hash": hash, "image": image }),
+        ),
+        ServerMessage::ServerProfile {
+            name,
+            description,
+            icon,
+        } => (
+            "server-profile",
+            serde_json::json!({ "name": name, "description": description, "icon": icon }),
+        ),
+        ServerMessage::MentionPower { user_ids, on } => (
+            "mention-power",
+            serde_json::json!({ "user_ids": user_ids, "on": on }),
+        ),
+        ServerMessage::ChatMods { mods } => ("chat-mods", serde_json::json!({ "mods": mods })),
+        ServerMessage::PostsHidden { marks } => {
+            ("posts-hidden", serde_json::json!({ "marks": marks }))
+        }
+        ServerMessage::MyBadges { badges } => ("my-badges", serde_json::json!(&badges)),
+        ServerMessage::GroupStyles { groups } => ("group-styles", serde_json::json!(&groups)),
+        ServerMessage::UserHistorySharing { user_id, enabled } => (
+            "user-history-sharing",
+            serde_json::json!({"user_id": user_id, "enabled": enabled}),
+        ),
+        ServerMessage::UserUpdated { user } => ("user-updated", serde_json::json!(user)),
+        ServerMessage::ListenOnly { channel_id, on } => (
+            "listen-only",
+            serde_json::json!({"channel_id": channel_id, "on": on}),
+        ),
+        ServerMessage::Kicked { channel_id, reason } => (
+            "kicked",
+            serde_json::json!({"channel_id": channel_id, "reason": reason}),
+        ),
+        ServerMessage::ChannelUsers { channel_id, users } => (
+            "channel-users",
+            serde_json::json!({"channel_id": channel_id, "users": users}),
+        ),
+        ServerMessage::ChannelCounts { counts } => {
+            ("channel-counts", serde_json::json!({"counts": counts}))
+        }
+        ServerMessage::LobbyPage {
+            rows,
+            next,
+            total,
+            sections,
+            prefix,
+        } => (
+            "lobby-page",
+            serde_json::json!({"rows": rows, "next": next, "total": total, "sections": sections, "prefix": prefix}),
+        ),
+        ServerMessage::WatchRefused {
+            sharer_user_id,
+            reason,
+        } => (
+            "watch-refused",
+            serde_json::json!({"sharer_user_id": sharer_user_id, "reason": reason}),
+        ),
+        ServerMessage::AdminLoad { report } => ("admin-load", serde_json::json!(report)),
+        ServerMessage::Users { rows, gone } => {
+            ("users", serde_json::json!({"rows": rows, "gone": gone}))
+        }
+        ServerMessage::InviteReceived {
+            channel_id,
+            channel_name,
+            invited_by,
+        } => (
+            "invite-received",
+            serde_json::json!({"channel_id": channel_id, "channel_name": channel_name, "invited_by": invited_by}),
+        ),
+        ServerMessage::InviteAccepted {
+            channel_id,
+            user_id,
+        } => (
+            "invite-accepted",
+            serde_json::json!({"channel_id": channel_id, "user_id": user_id}),
+        ),
+        ServerMessage::InviteDeclined {
+            channel_id,
+            user_id,
+        } => (
+            "invite-declined",
+            serde_json::json!({"channel_id": channel_id, "user_id": user_id}),
+        ),
+        // ── Screenshare events ──
+        ServerMessage::ScreenShareStarted {
+            user_id,
+            username,
+            resolution,
+        } => (
+            "screenshare-started",
+            serde_json::json!({"user_id": user_id, "username": username, "resolution": resolution}),
+        ),
+        ServerMessage::ScreenShareStopped { user_id } => (
+            "screenshare-stopped",
+            serde_json::json!({"user_id": user_id}),
+        ),
+        ServerMessage::ScreenShareError { reason } => {
+            ("screenshare-error", serde_json::json!({"reason": reason}))
+        }
+        ServerMessage::IdentityKeyChanged {
+            user_id,
+            new_identity_key,
+        } => (
+            "identity-key-changed",
+            serde_json::json!({"user_id": user_id, "new_identity_key": new_identity_key}),
+        ),
+        ServerMessage::AdminError { reason } => {
+            ("admin-error", serde_json::json!({"reason": reason}))
+        }
+        ServerMessage::AdminBans { bans } => ("admin-bans", serde_json::json!({"bans": bans})),
+        ServerMessage::AdminBansPaged {
+            search,
+            offset,
+            total,
+            bans,
+        } => (
+            "admin-bans-page",
+            serde_json::json!({"search": search, "offset": offset, "total": total, "bans": bans}),
+        ),
+        // ── Channel history hand-off ──
+        ServerMessage::ChannelHistoryRequested {
+            channel_id,
+            from_user_id,
+        } => (
+            "channel-history-requested",
+            serde_json::json!({"channel_id": channel_id, "from_user_id": from_user_id}),
+        ),
+        other => return ControlFlow::Continue(other),
+    })
 }
 
 /// What the live path asked for: the pins checked first, then its frames and events.

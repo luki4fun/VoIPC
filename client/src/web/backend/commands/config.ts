@@ -3,7 +3,7 @@
 
 import { audio } from "../audio";
 import { getConfig, resetConfig, updateConfig } from "../config";
-import * as session from "../session";
+import { allSessions } from "../sessions";
 import type { SavedServer } from "../../../lib/stores/settings";
 import { bool, fail, str, u32 } from "./args";
 import type { Handler } from "./args";
@@ -114,7 +114,7 @@ export const configCommands: Record<string, Handler> = {
     audio.applySettings(getConfig());
     // Every server hears the mute and deafen the reset cleared, as the desktop tells them
     // (review D-P1): else others go on seeing the user muted while they are not
-    for (const s of session.allSessions()) {
+    for (const s of allSessions()) {
       if (audio.muted !== wasMuted) s.sendControl({ SetMuted: { muted: audio.muted } });
       if (audio.deafened !== wasDeafened) s.sendControl({ SetDeafened: { deafened: audio.deafened } });
     }
@@ -132,7 +132,7 @@ export const configCommands: Record<string, Handler> = {
   // "Help hold keys", live on every open connection (the browser keeps no switch of it)
   set_help_hold_keys: ({ enabled }) => {
     const on = bool(enabled, "enabled");
-    for (const s of session.allSessions()) s.gkSetVolunteer(on);
+    for (const s of allSessions()) s.gkSetVolunteer(on);
   },
   set_config_bool: ({ key, value }) => {
     const enabled = bool(value, "value");

@@ -3,7 +3,7 @@
 
 import { audio } from "../audio";
 import { updateConfig } from "../config";
-import * as session from "../session";
+import { allSessions } from "../sessions";
 import { FX_NONE, effectFromId } from "../worklets/mixer-worklet.js";
 import { bool, fail, num, proximityMode, str, u32, voice } from "./args";
 import type { Handler } from "./args";
@@ -44,7 +44,7 @@ export const voiceCommands: Record<string, Handler> = {
   // shows them next to our name.
   toggle_mute: async () => {
     const muted = await audio.toggleMute();
-    for (const s of session.allSessions()) s.sendControl({ SetMuted: { muted } });
+    for (const s of allSessions()) s.sendControl({ SetMuted: { muted } });
     updateConfig((c) => {
       c.muted = muted;
     });
@@ -52,7 +52,7 @@ export const voiceCommands: Record<string, Handler> = {
   },
   toggle_deafen: async () => {
     const deafened = await audio.toggleDeafen();
-    for (const s of session.allSessions()) s.sendControl({ SetDeafened: { deafened } });
+    for (const s of allSessions()) s.sendControl({ SetDeafened: { deafened } });
     updateConfig((c) => {
       c.deafened = deafened;
     });

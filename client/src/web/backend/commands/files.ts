@@ -1,7 +1,7 @@
 // Files posted in chat (../files.ts; client/src-tauri/src/files.rs).
 // Each entry mirrors the Tauri command of the same name.
 
-import * as session from "../session";
+import { sessionFor } from "../sessions";
 import * as files from "../files";
 import { bool, fail, need, num, optStr, str } from "./args";
 import type { Args, Handler } from "./args";
@@ -22,7 +22,7 @@ export const filesCommands: Record<string, Handler> = {
   },
   fetch_file: ({ server, conv, file, op }) =>
     files.fetchFile(
-      session.sessionFor(str(server, "server"))?.files ?? null,
+      sessionFor(str(server, "server"))?.files ?? null,
       str(server, "server"),
       files.parseConv(conv),
       files.parseFileArg(file),
@@ -30,7 +30,7 @@ export const filesCommands: Record<string, Handler> = {
     ),
   file_image: ({ server, conv, file, profile, op, still }) =>
     files.fileImage(
-      session.sessionFor(str(server, "server"))?.files ?? null,
+      sessionFor(str(server, "server"))?.files ?? null,
       str(server, "server"),
       files.parseConv(conv),
       files.parseFileArg(file),

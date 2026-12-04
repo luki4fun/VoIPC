@@ -2,7 +2,8 @@
 // Each entry mirrors the Tauri command of the same name.
 
 import { audio } from "../audio";
-import * as session from "../session";
+import { voiceSession } from "../call";
+import { setMetered } from "../page";
 import { bool, byteLength, fail, ids, need, optStr, proximityMode, str, u32 } from "./args";
 import type { Handler } from "./args";
 
@@ -36,7 +37,7 @@ export const channelsCommands: Record<string, Handler> = {
       if (channel !== 0) s.askVoice();
       // Leaving the call: the microphone shuts here, not when the relay answers, and stays
       // shut until it does (dive 6 F10). The room's state still waits for the answer
-      else if (session.voiceSession() === s) await audio.closeForLeave();
+      else if (voiceSession() === s) await audio.closeForLeave();
     }
     s.sendControl({ JoinChannel: { channel_id: channel, password: optStr(password, "password") } });
   },
@@ -54,7 +55,7 @@ export const channelsCommands: Record<string, Handler> = {
     need(server).sendControl({ LookupUsers: { ids: ids(asked, "ids"), names: n, accounts: accountIds(accounts) } });
   },
   watch_lobby: ({ server, on }) => need(server).sendControl({ WatchLobby: { on: bool(on, "on") } }),
-  set_metered: ({ metered }) => session.setMetered(bool(metered, "metered")),
+  set_metered: ({ metered }) => setMetered(bool(metered, "metered")),
   key_job_answer: ({ server, channelId, go }) => need(server).keyJobAnswer(u32(channelId, "channelId"), bool(go, "go")),
   create_channel: ({ server, name, password, proximity, anonymous, text }) => {
     const channelName = str(name, "name");

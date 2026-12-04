@@ -4,7 +4,7 @@
 
 import { onShareMoved, updateConfig } from "../config";
 import { emit as emitEvent } from "../events";
-import * as session from "../session";
+import { allSessions } from "../sessions";
 import { bool, fail, ids, need, u32 } from "./args";
 import type { Handler } from "./args";
 
@@ -13,7 +13,7 @@ const WEB_NO_CHAT_HISTORY = "Chat history is not available in the web client";
 /** The switch moved: every open server. None is not a failure: the flag goes out again on
  *  the next connect, from the config already written. */
 function moveShare(on: boolean): void {
-  for (const s of session.allSessions()) {
+  for (const s of allSessions()) {
     // A switch that does not count here is no news to this relay
     if (!on || s.mayShare()) s.sendControl({ SetHistorySharing: { enabled: on } });
     // The same consent hands our older keys to who joins a channel's log.

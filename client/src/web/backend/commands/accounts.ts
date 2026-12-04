@@ -3,6 +3,9 @@
 
 import { openProviderPage } from "../provider-page";
 import * as session from "../session";
+import { askRelay, disconnect } from "../connecting";
+import { forgetKept, forgetMirrorOf } from "../kept";
+import { allSessions, sessionFor, sessionOrSigningIn } from "../sessions";
 import { forgetDevice, listDevices } from "../devices";
 import { forgetMirror, mirrorKey } from "../gk-mirror";
 import { wasm } from "../wasm";
@@ -13,7 +16,7 @@ import type { Args, Handler } from "./args";
 
 /** An account command's connection and its account (account.rs `signed_in`). */
 function needAccount(server: unknown): { s: session.Session; account: NonNullable<session.Session["account"]> } {
-  const s = session.sessionFor(str(server, "server")) ?? fail("Not connected to that server");
+  const s = sessionFor(str(server, "server")) ?? fail("Not connected to that server");
   return { s, account: s.account ?? fail("Not signed in to an account on that server") };
 }
 
@@ -27,12 +30,12 @@ function importer(cmd: string, args: Args): Promise<unknown> {
 export const accountsCommands: Record<string, Handler> = {
   // Asked mid-sign-in, before the session is listed.
   account_totp: ({ server, code, recovery }) => {
-    const s = session.sessionOrSigningIn(str(server, "server"));
+    const s = sessionOrSigningIn(str(server, "server"));
     if (!s?.account) fail("No sign-in is waiting for a code.");
     s.account.answerTotp(str(code, "code"), recovery === true);
   },
   account_cancel: ({ server }) => {
-    session.sessionOrSigningIn(str(server, "server"))?.account?.cancel();
+    sessionOrSigningIn(str(server, "server"))?.account?.cancel();
   },
   account_provider_ask: ({ address, ask }) => {
     const a = ask as Record<string, unknown>;
@@ -40,14 +43,14 @@ export const accountsCommands: Record<string, Handler> = {
       a.kind === "providers" ? "providers"
       : a.kind === "open" ? { open: a.provider }
       : { status: a.ticket };
-    return session.askRelay(str(address, "address"), question);
+    return askRelay(str(address, "address"), question);
   },
   account_open_page: ({ url }) => {
     const page = str(url, "url");
     openProviderPage(page, (u) => wasm().providerPageOk(u), (u) => window.open(u, "_blank", "noopener"));
   },
   account_provider_answer: ({ server, answer }) => {
-    const s = session.sessionOrSigningIn(str(server, "server"));
+    const s = sessionOrSigningIn(str(server, "server"));
     if (!s?.account) fail("No sign-in is waiting for that.");
     s.account.answerProvider(answer as ProviderAnswer);
   },
@@ -115,11 +118,11 @@ export const accountsCommands: Record<string, Handler> = {
   forget_device: async ({ server, name }) => {
     const at = str(server, "server");
     const who = str(name, "name");
-    session.forgetKept(at);
+    forgetKept(at);
     // The group key's counters kept for the account go with it, as its read cursors do: the
     // row the record names, and the row of a connection signed in as it now (a password
     // sign-in has no record), which writes there no more, so the row stays gone
-    const live = session.forgetMirrorOf(at, who);
+    const live = forgetMirrorOf(at, who);
     const known = await forgetDevice(at, who);
     for (const key of new Set([live, known && mirrorKey(known.relay_id, known.name)])) {
       if (key) await forgetMirror(key);
@@ -169,11 +172,11 @@ export const accountsCommands: Record<string, Handler> = {
     return wasm().qrSvg(t) ?? fail("could not draw the code");
   },
   // A reconnect clearing the way, not a person leaving: what it kept is for what comes next.
-  disconnect: ({ server, keepSessions }) => session.disconnect(str(server, "server"), keepSessions === true),
+  disconnect: ({ server, keepSessions }) => disconnect(str(server, "server"), keepSessions === true),
   // A page load starts with no sessions anyway; this is here for the desktop
   // backend's sake, where a reloaded page can find connections still open.
   disconnect_all: async () => {
-    await Promise.all(session.allSessions().map((s) => s.end(true)));
+    await Promise.all(allSessions().map((s) => s.end(true)));
   },
   ping: ({ server }) => need(server).sendControl({ Ping: { timestamp: Date.now() } }),
   get_platform: () => "web",

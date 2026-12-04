@@ -1,31 +1,16 @@
-// The connection: a port of client/src-tauri/src/network.rs (connect,
-// server message dispatch, Signal Protocol orchestration, RTT keepalive)
-// and of the chat/poke commands that need the Signal state, minus native
-// I/O. Media packets are handed to audio.ts / video.ts, which see this
-// session through the SessionContext interface.
-//
-// One Session per server, keyed by the id the UI connected with. The media
-// modules are single (one mic, one mixer, one viewer), so they serve exactly
-// one of them: the voice session, the one whose voice channel we are in.
+// One connection to a relay in the browser: its transport and control stream, signing in, and
+// the parts it holds (e2e.ts, messaging.ts, share-watch.ts; dispatch.ts routes to them). Which
+// connections are open is sessions.ts; opening and closing them, connecting.ts. It ports the
+// connection of client/src-tauri/src/network.rs; media packets go to audio.ts and video.ts, which
+// see it only through the SessionContext interface.
 
 import { emit as emitEvent } from "./events";
 import { getConfig } from "./config";
-import {
-  loadWasm,
-  wasm,
-  type GkOut,
-  type KeptGk,
-  type KeptPins,
-  type KeptSessions,
-  type LiveOut,
-  type MediaKeys,
-  type SignalClient,
-} from "./wasm";
-import { ACCOUNT_STEP_MS, AccountDriver, frameGoesOn, type AccountArgs, type AccountHost } from "./account";
-import { connect as openTransport, type Transport } from "./transport";
+import { wasm, type GkOut, type LiveOut, type MediaKeys, type SignalClient } from "./wasm";
+import { AccountDriver, frameGoesOn, type AccountHost } from "./account";
+import type { Transport } from "./transport";
 import { entryAsksHistory, gkVoiceRoom, roomAsksBundles, seatNeedsAsk, type SessionContext } from "./types";
 import type { ChannelInfo } from "../../lib/types";
-import { parseHostPort } from "../../lib/invite";
 import type { ProximityMode } from "../../lib/spatial";
 import { audio } from "./audio";
 import { video } from "./video";
@@ -35,15 +20,30 @@ import { Emotes, emoteLimitsOf } from "./emotes";
 import { motionOf } from "./media";
 import { passthrough } from "./passthrough";
 import { traceVoice } from "./share-trace";
-import { asksBundles, ChannelListParts, GkPump, gkPathAfter, gkPosts, gkRuns, KeptByAccount, LivePump, ReadyClock, yieldTask, type GkPath } from "./live";
+import {
+  asksBundles,
+  ChannelListParts,
+  GkPump,
+  gkPathAfter,
+  gkPosts,
+  gkRuns,
+  LivePump,
+  yieldTask,
+  type GkPath,
+} from "./live";
 import { mirrorOf, saveMirror } from "./gk-mirror";
 import { E2e } from "./e2e";
 import { Messaging } from "./messaging";
 import { ShareWatch } from "./share-watch";
 import { handlers } from "./dispatch";
+import { sessions } from "./sessions";
+import { voiceOwner, detachVoice, takeVoice } from "./call";
+import { keptSessions, keptPins, keptGk } from "./kept";
+import { uploadClock, metered, pageVisible, gkPageState } from "./page";
+import { heard, said, told, barriers } from "./taps";
 
 /** Bound for the authentication response (network.rs CONNECT_TIMEOUT). */
-const AUTH_TIMEOUT_MS = 10_000;
+export const AUTH_TIMEOUT_MS = 10_000;
 /** Datagram keepalive period: measures RTT (a dead QUIC path closes the transport). */
 const KEEPALIVE_MS = 10_000;
 /** The live path's clock (`ChannelKeying::live_tick`). */
@@ -53,8 +53,6 @@ const LIVE_TICK_MS = 1_000;
  *  fallback (choice 31). */
 const GK_STEP_MS = 8;
 const GK_STEP_CALL_MS = 2;
-/** How often a keyholder's waiting upload looks at its transport (live.ts `DRAIN_POLL_MS`). */
-const GK_UPLOAD_LOOK_MS = 5;
 /** An account's group-key counters go to this browser's store this long after they moved
  *  (gk-mirror.ts): one write for a burst of frames. Sooner when the page goes or hides. */
 const GK_MIRROR_MS = 1_000;
@@ -74,307 +72,6 @@ type Body = Record<string, any>;
 const nowU32 = () => Date.now() >>> 0;
 /** How long an ask for a voice seat stays good (network.rs VOICE_ASK_TTL_MS). */
 const VOICE_ASK_TTL_MS = 10_000;
-
-/** Live sessions by server id: the exact `address` the UI connected with. */
-const sessions = new Map<string, Session>();
-/** What an account's last connection to a server kept for its next. */
-const keptSessions = new KeptByAccount<KeptSessions>();
-const keptPins = new KeptByAccount<KeptPins>();
-/** The group key's floors, for the next connection to a relay in this page (plan 3d), by
- *  account ("" for a guest): kept for the page's life, signed in or not. */
-const keptGk = new KeptByAccount<KeptGk>();
-// The page going (a reload, a closed tab) or hidden: each account's counters that moved go to
-// this browser's store now, not at a timer the page may not live to see (dive 1 F1)
-function gkMirrorsNow(): void {
-  for (const s of sessions.values()) s.gkMirrorSave();
-}
-globalThis.addEventListener?.("pagehide", gkMirrorsNow);
-globalThis.document?.addEventListener("visibilitychange", () => {
-  if (globalThis.document?.visibilityState === "hidden") gkMirrorsNow();
-});
-/** The page's one clock for keyholders' uploads, a worker's: a hidden tab clamps its own
- *  timers to a second or more, and a voice keyholder keeps its duty there (plan 3g). */
-let uploadTicks: Worker | undefined;
-const uploadClock = new ReadyClock((tick) => {
-  uploadTicks ??= new Worker(new URL("./worklets/tick-worker.js", import.meta.url), { type: "module" });
-  uploadTicks.onmessage = tick;
-  uploadTicks.postMessage({ type: "start", intervalMs: GK_UPLOAD_LOOK_MS });
-  return () => uploadTicks?.postMessage({ type: "stop" });
-});
-/** On mobile data, as the front end last said. */
-let metered = false;
-/**
- * Connects to one server run one after another (network.rs connect_lock);
- * per id, so a server that takes its full auth timeout holds up no other.
- */
-const connectQueues = new Map<string, Promise<unknown>>();
-/**
- * The session the media modules are attached to, or null when we are in no
- * voice channel anywhere. Stored rather than derived from `channelId !== 0`:
- * during a switch the old server keeps its channel id until its own UserList
- * arrives, and for that round trip both would claim voice.
- */
-let voiceOwner: Session | null = null;
-
-/** The session for a server id, or null when not connected to it. */
-export function sessionFor(server: string): Session | null {
-  return sessions.get(server) ?? null;
-}
-
-/** Sessions still signing in (not in `sessions` until Authenticated): an
- *  account's code prompt answers to one of these. */
-const signingIn = new Map<string, Session>();
-
-/** The session that is listed, or still signing in, for `server`. */
-export function sessionOrSigningIn(server: string): Session | null {
-  return sessions.get(server) ?? signingIn.get(server) ?? null;
-}
-
-// A test build's way to hand a session a frame no honest relay sends (test-provider.mjs),
-// to see which frames came and what went, and to cut a link (test-community.mjs).
-const heard: [string, number | string | undefined, number][] = [];
-const said: unknown[] = [];
-/** A test build's record of what the group key told the page (`gk-*`), and of posts marked not
- *  sent: [when, event, its data], the latest few hundred. */
-const told: [number, string, unknown][] = [];
-/** A test build's barriers: a Ping's timestamp, and what its Pong resolves. */
-const barriers = new Map<number, () => void>();
-let barrierNext = 1;
-if (__SELFTEST__) {
-  const page = window as unknown as {
-    __voipc_frame: unknown;
-    __voipc_heard: unknown;
-    __voipc_said: unknown;
-    __voipc_told: unknown;
-    __voipc_cut: unknown;
-    __voipc_barrier: unknown;
-  };
-  // Resolves once the relay answered a Ping sent now: it handled everything this page
-  // sent before, and whatever it passed on is in the other side's queue (the lanes' rule 5).
-  // Not what it sends on its own ticks (ChannelExits, ChannelCounts): a lane waits for those
-  // where they matter (soak 45269825608)
-  page.__voipc_barrier = (server: string) =>
-    new Promise<boolean>((resolve) => {
-      const session = sessionFor(server);
-      if (!session) return resolve(false);
-      // Far past any real Ping's milliseconds, and never twice
-      const stamp = 2 ** 52 + barrierNext++;
-      barriers.set(stamp, () => resolve(true));
-      session.sendControl({ Ping: { timestamp: stamp } });
-    });
-  page.__voipc_said = said;
-  page.__voipc_frame = (server: string, payload: number[]) => {
-    const bytes = Uint8Array.from(payload);
-    sessionOrSigningIn(server)?.onControl(bytes);
-    return wasm().decodeServerMsg(bytes);
-  };
-  page.__voipc_heard = heard;
-  page.__voipc_told = told;
-  page.__voipc_cut = (server: string) => sessionFor(server)?.onTransportClosed("a test cut the link");
-}
-
-/** The session whose voice channel we are in, or null. */
-export function voiceSession(): Session | null {
-  return voiceOwner;
-}
-
-export function allSessions(): Session[] {
-  return [...sessions.values()];
-}
-
-/** Connect and authenticate (as a guest, or to `account`). Resolves with our user id. */
-export function connect(address: string, username: string, account?: AccountArgs): Promise<number> {
-  const run = (connectQueues.get(address) ?? Promise.resolve()).then(() => doConnect(address, username, account));
-  const tail = run.catch(() => {});
-  connectQueues.set(address, tail);
-  void tail.then(() => {
-    if (connectQueues.get(address) === tail) connectQueues.delete(address);
-  });
-  return run;
-}
-
-/** Idempotent, and an id we are not connected to is fine: sends Disconnect,
- *  closes the transport and drops all Signal state of that one server.
- *  `keepSessions`: a reconnect clearing the way, not a person leaving. */
-export async function disconnect(server: string, keepSessions = false): Promise<void> {
-  // A person leaving: new pins go now, or they would be new again next time
-  if (!keepSessions) await sessions.get(server)?.savePins();
-  await sessions.get(server)?.end(true);
-  if (!keepSessions) forgetKept(server);
-}
-
-/** What accounts kept here goes: a person's leave, or a device forgotten. */
-export function forgetKept(server: string): void {
-  keptSessions.forget(server);
-  keptPins.forget(server);
-}
-
-/** A device forgotten (commands.ts `forget_device`): the connection to `server` signed in as
- *  `name` keeps no more of its group-key counters in this browser, and says under which row
- *  it kept them (gk-mirror.ts), which a sign-in with no device record has too. */
-export function forgetMirrorOf(server: string, name: string): string | null {
-  return sessionOrSigningIn(server)?.gkMirrorForget(name) ?? null;
-}
-
-/** On mobile data or not: a large key job asks first, and fewer sessions open at once. */
-export function setMetered(on: boolean): void {
-  metered = on;
-  for (const s of sessions.values()) s.signal.liveSetMetered(on);
-}
-
-/** Whether the page is shown. */
-function pageVisible(): boolean {
-  return globalThis.document?.visibilityState !== "hidden";
-}
-
-/** The page shown or hidden, a call begun or ended: every connection's offer to hold text
- *  keys follows (plan 3g, choice 31). */
-function gkPageState(): void {
-  for (const s of sessions.values()) s.gkPageState();
-}
-globalThis.document?.addEventListener("visibilitychange", gkPageState);
-
-/** Hand the media modules to `s`, detaching them from the previous owner. */
-function attachVoice(s: Session): void {
-  detachVoice();
-  voiceOwner = s;
-  audio.attach(s);
-  video.attach(s);
-  share.attach(s);
-}
-
-function detachVoice(): void {
-  if (!voiceOwner) return;
-  // Its frames go to the media modules, which move or stop now
-  voiceOwner.watch.closeEdge();
-  voiceOwner = null;
-  audio.detach();
-  video.detach();
-  share.detach();
-}
-
-/**
- * `s` confirmed a voice channel: it is the voice session now, whoever held
- * voice before. The latest confirmation wins, so a join the UI did not start
- * (create-channel auto-join, an accepted invite) moves voice too. This is the
- * only place the backend leaves voice on its own.
- */
-function takeVoice(s: Session): void {
-  const previous = voiceOwner;
-  if (previous === s) return;
-  // No await inside: the capture closes and the EOT goes out to the old room
-  // before the media modules move.
-  void audio.stopTransmit();
-  // Moved before the leave: detaching stops a share of ours there, and a
-  // StopScreenShare that arrives after the leave is answered with an error.
-  attachVoice(s);
-  gkPageState();
-  // ponytail: sent once, no retry. A server that refuses the leave keeps us
-  // listed in its room, but our audio there is already closed here; the join
-  // budget (channel_budget + 4, refilling 2/s) makes a refusal unlikely.
-  previous?.sendControl({ JoinChannel: { channel_id: 0, password: null } });
-}
-
-async function doConnect(address: string, username: string, account?: AccountArgs): Promise<number> {
-  // Replaces only this server's connection (e.g. after a page reload race);
-  // every other server stays as it is.
-  await sessions.get(address)?.end(true);
-
-  const { host, port } = parseAddress(address);
-  const api = await loadWasm();
-  const driver = account ? await AccountDriver.create(address, username, account) : null;
-  // Fresh Signal identity per connection: ephemeral by design, and the
-  // server reassigns user ids on restart (network.rs connect_to_server). An
-  // account's identity replaces this one during its sign-in.
-  const session = new Session(address, api.newSignalClient(), username);
-  session.account = driver;
-  signingIn.set(address, session);
-  try {
-    session.transport = await openTransport(host, port, {
-      onControl: (payload) => session.onControl(payload),
-      onDatagram: (bytes) => session.onDatagram(bytes),
-      onVideoPacket: (bytes) => session.onVideoPacket(bytes),
-      onClosed: (reason) => session.onTransportClosed(reason),
-    });
-    const authenticated = session.awaitAuthentication(driver ? ACCOUNT_STEP_MS : AUTH_TIMEOUT_MS);
-    if (driver) {
-      session.sendRaw(driver.first());
-    } else {
-      const { identity_key, prekey_bundle } = session.signal.bundle();
-      session.sendControl({
-        Authenticate: {
-          username,
-          protocol_version: api.protocolVersion(),
-          app_version: api.appVersion(),
-          identity_key,
-          prekey_bundle,
-        },
-      });
-    }
-    await authenticated;
-    // The transport can close between Authenticated and this continuation
-    if (session.isEnded) throw new Error("Server closed connection during authentication");
-  } catch (e) {
-    await session.end(false);
-    throw e;
-  } finally {
-    if (signingIn.get(address) === session) signingIn.delete(address);
-  }
-  sessions.set(address, session);
-  session.start();
-  session.account?.afterConnect(session);
-  return session.userId;
-}
-
-/** A question for the relay at `address` that ends with its answer, on a
- *  connection of its own (account.rs `account_provider_ask`). */
-export async function askRelay(address: string, ask: unknown): Promise<unknown> {
-  const { host, port } = parseAddress(address);
-  const api = await loadWasm();
-  return new Promise((resolve, reject) => {
-    let transport: Transport | undefined;
-    let over = false;
-    const end = (go: () => void) => {
-      if (over) return;
-      over = true;
-      clearTimeout(timer);
-      transport?.close();
-      go();
-    };
-    const timer = setTimeout(() => end(() => reject(new Error("The server did not answer."))), AUTH_TIMEOUT_MS);
-    openTransport(host, port, {
-      onControl: (payload) => {
-        const [tag, body] = Object.entries(api.decodeServerMsg(payload) as Record<string, any>)[0] ?? ["", null];
-        if (tag === "AuthError") return end(() => reject(new Error(body.reason)));
-        // Another protocol: an older relay has no providers
-        if (tag === "Refused") return end(() => resolve({ providers: [] }));
-        if (tag !== "AuthStep") return;
-        const [step, b] = typeof body === "string" ? [body, null] : (Object.entries(body)[0] as [string, any]);
-        if (step === "Providers") end(() => resolve({ providers: b.kinds }));
-        else if (step === "OpenBrowser") end(() => resolve({ url: b.url, code: b.code, ticket: Array.from(b.ticket as number[]) }));
-        else if (step === "ProviderReady") end(() => resolve({ ready: true }));
-        else if (step === "ProviderPending") end(() => resolve({ ready: false }));
-      },
-      onDatagram: () => {},
-      onVideoPacket: () => {},
-      onClosed: (reason) => end(() => reject(new Error(reason))),
-    }).then(
-      (t) => {
-        if (over) return t.close();
-        transport = t;
-        t.sendControl(api.providerAsk(ask));
-      },
-      (e) => end(() => reject(e)),
-    );
-  });
-}
-
-/** network.rs parse_address's rules: the port defaults to 9987. */
-function parseAddress(address: string): { host: string; port: number } {
-  const parsed = parseHostPort(address);
-  if (!parsed) throw new Error("Invalid address, expected host:port or [IPv6]:port");
-  return parsed;
-}
 
 export class Session implements SessionContext, AccountHost {
   /** Keying: pairwise sessions, sender keys, the media key, and what waits for a session. */

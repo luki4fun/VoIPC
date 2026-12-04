@@ -94,8 +94,9 @@ const LIVE = `
 `;
 registerHooks({
   resolve(specifier, context, next) {
-    // The command table is split by area (commands/*.ts); each of them reaches session.ts
-    if (specifier === "../session" && context.parentURL?.includes("/web/backend/commands/")) return { url: "live-stand-in:session", shortCircuit: true };
+    // The command table is split by area (commands/*.ts); each of them reaches session.ts, and
+    // what a connection keeps (forgetKept, forgetMirrorOf) through kept.ts
+    if ((specifier === "../session" || specifier === "../kept") && context.parentURL?.includes("/web/backend/commands/")) return { url: "live-stand-in:session", shortCircuit: true };
     return next(specifier, context);
   },
   load(url, context, next) {

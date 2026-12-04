@@ -2,6 +2,8 @@
 // a mirror of the Rust commands' (which check the same things for the native app).
 
 import * as session from "../session";
+import { voiceSession } from "../call";
+import { sessionFor } from "../sessions";
 import type { ProximityMode } from "../../../lib/spatial";
 import { fileRef } from "../../../lib/chat-rules";
 import type { ChatEvent, Forwarded } from "../../../lib/types";
@@ -17,12 +19,12 @@ export function fail(msg: string): never {
 /** A server-scoped command's connection: `server` is the id connect was given. */
 export function need(server: unknown): session.Session {
   const id = str(server, "server");
-  return session.sessionFor(id) ?? fail(`Not connected to ${id}`);
+  return sessionFor(id) ?? fail(`Not connected to ${id}`);
 }
 
 /** A voice-scoped command's connection: the one whose voice channel we are in. */
 export function voice(): session.Session {
-  return session.voiceSession() ?? fail("Not in a voice channel");
+  return voiceSession() ?? fail("Not in a voice channel");
 }
 
 export function str(v: unknown, name: string): string {

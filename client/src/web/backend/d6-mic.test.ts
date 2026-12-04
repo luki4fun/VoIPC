@@ -295,7 +295,7 @@ test("F7: a move to another room needs an ask on the connection carrying the cal
 
 test("F10 and F7: the browser closes the microphone at a leave, and at a move it refused", () => {
   const commands = read(new URL("./commands/channels.ts", import.meta.url), "utf8");
-  assert.match(commands, /join_channel: async[^]*?if \(channel !== 0\) s\.askVoice\(\);[^]*?else if \(session\.voiceSession\(\) === s\) await audio\.closeForLeave\(\);/);
+  assert.match(commands, /join_channel: async[^]*?if \(channel !== 0\) s\.askVoice\(\);[^]*?else if \(voiceSession\(\) === s\) await audio\.closeForLeave\(\);/);
   const session = read(new URL("./session.ts", import.meta.url), "utf8");
   assert.match(session, /if \(seatNeedsAsk\(channelId, voiceOwner === this, this\.channelId\) && !this\.takeVoiceAsk\(\)\) \{\n.*\n\s*if \(voiceOwner === this\) void audio\.closeForLeave\(\);/);
 });

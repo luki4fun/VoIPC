@@ -1,7 +1,7 @@
 // Connecting to a relay and leaving it.
 // Each entry mirrors the Tauri command of the same name.
 
-import * as session from "../session";
+import { connect } from "../connecting";
 import { type AccountArgs } from "../account";
 import { byteLength, fail, optStr, str } from "./args";
 import type { Handler } from "./args";
@@ -35,6 +35,6 @@ export const connectionCommands: Record<string, Handler> = {
     // A provider's sign-in has no name yet: its answer decides the account.
     const args = accountArgs(account);
     if ((name.length === 0 && args?.kind !== "provider") || byteLength(name) > 37) fail("username must be 1-32 characters");
-    return session.connect(addr, name, args);
+    return connect(addr, name, args);
   },
 };
