@@ -6,6 +6,7 @@ import { openEdgeView } from "./transport";
 import { EdgeView } from "./edge-view";
 import { audio } from "./audio";
 import { video } from "./video";
+import { voiceOwner } from "./call";
 import type { Session } from "./session";
 
 /** Fields of a decoded ServerMessage variant. */
@@ -19,7 +20,7 @@ export class ShareWatch {
   }
 
   /** The sharer we are watching (0 = none). */
-  watchingUserId = 0;
+  private watchingUserId = 0;
 
   /** The media edge the watched share comes from, when the relay placed us on one (protocol 26). */
   edge: EdgeView | null = null;
@@ -30,6 +31,18 @@ export class ShareWatch {
    * server confirms the move (UserList), so a rejected join (wrong password,
    * channel full) leaves the current channel's voice working.
    */
+  /** A move to another room: what we watched belonged to the old one. Told to the relay and
+   *  the page. */
+  forceStop(): void {
+    if (this.watchingUserId !== 0) {
+      this.watchingUserId = 0;
+      this.closeEdge();
+      this.s.sendControl("StopWatchingScreenShare");
+      this.s.emit("screen-share-force-stopped");
+      if (this.s === voiceOwner) video.stopWatching();
+    }
+  }
+
   clearWatching(): void {
     this.watchingUserId = 0;
     this.closeEdge();

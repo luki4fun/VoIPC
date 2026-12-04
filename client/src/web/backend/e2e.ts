@@ -43,9 +43,24 @@ export class E2e {
   }
 
   // Pairwise session tracking (app_state.rs SignalState). Keys are user ids.
-  readonly establishedSessions = new Set<number>();
-  readonly pendingSessions = new Set<number>();
-  pendingMessages: PendingMessage[] = [];
+  private readonly establishedSessions = new Set<number>();
+  private readonly pendingSessions = new Set<number>();
+  private pendingMessages: PendingMessage[] = [];
+
+  /** Whether a pairwise session with `userId` is up. */
+  hasSession(userId: number): boolean {
+    return this.establishedSessions.has(userId);
+  }
+
+  /** The live path dropped the session with `userId`. */
+  sessionGone(userId: number): void {
+    this.establishedSessions.delete(userId);
+  }
+
+  /** A message that waits for a session (`drainPending`, `drainPendingDms`). */
+  queuePending(message: PendingMessage): void {
+    this.pendingMessages.push(message);
+  }
 
   /** The safety number with `userId` (account_session.rs safety_number). Nobody has met
    *  anyone until they write, and Verify is to work with anyone online: a person's own

@@ -5,7 +5,6 @@ import { entryAsksHistory, roomAsksBundles, seatNeedsAsk } from "./types";
 import type { ChannelInfo } from "../../lib/types";
 import type { ProximityMode } from "../../lib/spatial";
 import { audio } from "./audio";
-import { video } from "./video";
 import { share } from "./share";
 import { asksBundles, ChannelListParts } from "./live";
 import { voiceOwner, detachVoice, takeVoice } from "./call";
@@ -28,9 +27,14 @@ export class Roster {
   /** A list too long for one frame, until its last. */
   private readonly channelParts = new ChannelListParts<ChannelInfo>();
 
+  /** The channel `channelId` as the list last said, if it named one. */
+  channel(channelId: number): ChannelInfo | undefined {
+    return this.channels.find((c) => c.channel_id === channelId);
+  }
+
   /** A channel's proximity mode, "off" for one we have never seen. */
   proximityOf(channelId: number): ProximityMode {
-    return this.channels.find((c) => c.channel_id === channelId)?.proximity ?? "off";
+    return this.channel(channelId)?.proximity ?? "off";
   }
 
   /** Never mutates in place: the array must not be shared with anything emitted. */
@@ -63,7 +67,7 @@ export class Roster {
     this.noteRows(b.users);
     // In a channel with a log: keep it (with cloud copies on), and read
     // what it kept since last time.
-    const log = this.channels.find((c) => c.channel_id === b.channel_id)?.log;
+    const log = this.channel(b.channel_id)?.log;
     if (log) this.s.account?.enter(this.s, log);
     this.onUserList(b.channel_id, b.users);
   }
@@ -75,7 +79,7 @@ export class Roster {
     if (b.user.user_id !== this.s.userId && asksBundles(b.user.channel_id, this.s.channelId)) {
       if (roomAsksBundles(true, this.s.gk.room(b.user.channel_id))) this.s.e2e.requestPrekeyBundlesForUsers([b.user]);
       this.s.signal.addMember(b.user.channel_id, b.user.user_id);
-      if (this.s.e2e.establishedSessions.has(b.user.user_id)) {
+      if (this.s.e2e.hasSession(b.user.user_id)) {
         this.s.e2e.distributeSenderKeyToUser(b.user.channel_id, b.user.user_id);
       }
     }
@@ -101,9 +105,9 @@ export class Roster {
         this.s.signal.forgetChannel(this.s.userId, b.channel_id);
         // Out of the channel's log too: the relay took us out of it
         // (1.0, D10), and a rejoin keeps it again
-        const log = this.channels.find((c) => c.channel_id === b.channel_id)?.log;
+        const log = this.channel(b.channel_id)?.log;
         if (log) this.s.account?.leave(this.s, log, false);
-        this.s.gk.followed.delete(b.channel_id);
+        this.s.gk.unfollow(b.channel_id);
         this.s.gk.trackAll();
       }
       this.s.emit("user-left", { user_id: uid, channel_id: b.channel_id });
@@ -139,7 +143,7 @@ export class Roster {
   handleChannelDeleted(b: Body): void {
     this.channels = this.channels.filter((c) => c.channel_id !== b.channel_id);
     this.s.signal.forgetChannel(this.s.userId, b.channel_id);
-    this.s.gk.followed.delete(b.channel_id);
+    this.s.gk.unfollow(b.channel_id);
     this.s.gk.trackAll();
     this.s.emit("channel-deleted", { channel_id: b.channel_id });
   }
@@ -250,19 +254,13 @@ export class Roster {
       // or we generate one if alone (below, once the user list is known)
       this.s.mediaKeys.clear();
       this.s.signal.resetChannel(this.s.userId, channelId);
-      const anonymous = this.channels.find((c) => c.channel_id === channelId)?.anonymous;
+      const anonymous = this.channel(channelId)?.anonymous;
       const sources = anonymous ? new Uint32Array() : this.s.messaging.historySources(users);
       // The old path asks each sharer once its sender key arrives; under the group key none
       // does, so the ask goes now, the DM way (`askHistory`)
       if (entryAsksHistory(this.s.gk.room(channelId), channelId)) this.s.messaging.askHistory(channelId, [...sources]);
       else this.s.signal.wantHistoryFrom(channelId, sources);
-      if (this.s.watch.watchingUserId !== 0) {
-        this.s.watch.watchingUserId = 0;
-        this.s.watch.closeEdge();
-        this.s.sendControl("StopWatchingScreenShare");
-        this.s.emit("screen-share-force-stopped");
-        if (this.s === voiceOwner) video.stopWatching();
-      }
+      this.s.watch.forceStop();
       // Our own share belonged to the old channel's members and its media key
       if (this.s === voiceOwner && share.sharing) share.stop();
     }

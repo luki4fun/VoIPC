@@ -269,14 +269,14 @@ export class Messaging {
   /** Poke: pairwise-encrypted. Nothing opened a session with them yet, and one kept from
    *  before is a key's alone: it waits, as a direct message does, for one both ends hold. */
   sendPoke(targetUserId: number, message: string): void {
-    if (this.s.e2e.establishedSessions.has(targetUserId)) {
+    if (this.s.e2e.hasSession(targetUserId)) {
       try {
         this.sendPokeNow(targetUserId, message);
       } catch (e) {
         throw new Error(`poke encryption failed: ${errorText(e)}`);
       }
     } else {
-      this.s.e2e.pendingMessages.push({ target: { kind: "poke", targetUserId }, id: "", content: message, queuedAt: Date.now() });
+      this.s.e2e.queuePending({ target: { kind: "poke", targetUserId }, id: "", content: message, queuedAt: Date.now() });
       this.s.e2e.requestPrekeyBundlesForUsers([{ user_id: targetUserId }]);
     }
     // Emit the poke as a local DM for the sender's chat history
@@ -341,7 +341,7 @@ export class Messaging {
     // A channel with a log keeps it for its members too (cloud copies on),
     // whether or not anybody is here to read it now. Under the group key a text channel's
     // copy goes once the post does, under its epoch; a voice room's log keeps its own path.
-    const log = this.s.roster.channels.find((c) => c.channel_id === channelId)?.log;
+    const log = this.s.roster.channel(channelId)?.log;
     if (log && !(gk && text)) this.s.account?.outgoingChannel(this.s, log, envelope, ttlSecs);
     // Shown as sent: what the group key cannot send it says (`gk-state`, `gk-post-dropped`)
     if (gk) {
@@ -371,7 +371,7 @@ export class Messaging {
       this.sendChannelCiphertext(channelId, messageId, ciphertext);
     } else {
       // Sent once sender key distribution completes; shown immediately as pending
-      this.s.e2e.pendingMessages.push({ target: { kind: "channel", channelId }, id: messageId, content, ttlSecs, refs, queuedAt: Date.now() });
+      this.s.e2e.queuePending({ target: { kind: "channel", channelId }, id: messageId, content, ttlSecs, refs, queuedAt: Date.now() });
       this.s.emit("channel-chat-message", { ...event, pending: true });
     }
   }
@@ -395,7 +395,7 @@ export class Messaging {
    * by accident or because somebody who was away is here now. Who was asked.
    */
   requestChannelHistory(channelId: number, targetUserIds: number[]): number[] {
-    if (this.s.roster.channels.find((c) => c.channel_id === channelId)?.anonymous) throw new Error("an anonymous channel shares no history");
+    if (this.s.roster.channel(channelId)?.anonymous) throw new Error("an anonymous channel shares no history");
     const asked = this.askHistory(channelId, targetUserIds);
     if (asked.length === 0) throw new Error("nobody here can share that history yet");
     return asked;
@@ -415,7 +415,7 @@ export class Messaging {
     // A pairwise session is all an answer needs — history travels over that,
     // not over the channel's group key, and asking for the group key here
     // would block the one repair a member has when keying went wrong.
-    const reachable = Uint32Array.from(targetUserIds.filter((uid) => this.s.e2e.establishedSessions.has(uid)));
+    const reachable = Uint32Array.from(targetUserIds.filter((uid) => this.s.e2e.hasSession(uid)));
     const targets = wasm().pickHistorySources(reachable);
     for (const target_user_id of targets) {
       if (text) this.s.signal.liveNoteAsked(channelId, target_user_id);
@@ -434,7 +434,7 @@ export class Messaging {
     // Between two accounts, and with cloud copies on, it is kept for them too.
     this.s.account?.outgoingDm(this.s, targetUserId, wasm().envelope(messageId, content, ttlSecs, refs), ttlSecs);
     let encrypted: { ciphertext: Uint8Array; message_type: number } | null = null;
-    if (this.s.e2e.establishedSessions.has(targetUserId)) {
+    if (this.s.e2e.hasSession(targetUserId)) {
       try {
         encrypted = this.s.signal.encrypt(targetUserId, wasm().envelope(messageId, content, ttlSecs, refs));
       } catch (e) {
@@ -466,7 +466,7 @@ export class Messaging {
       // The server echo cannot be decrypted by the sender (ratchet advanced): show it locally
       this.s.emit("direct-chat-message", { ...event, encrypted: true });
     } else {
-      this.s.e2e.pendingMessages.push({ target: { kind: "direct", targetUserId }, id: messageId, content, ttlSecs, refs, queuedAt: Date.now() });
+      this.s.e2e.queuePending({ target: { kind: "direct", targetUserId }, id: messageId, content, ttlSecs, refs, queuedAt: Date.now() });
       this.s.emit("direct-chat-message", { ...event, pending: true });
       // Rosters only start one with people our rooms told us of
       this.s.e2e.requestPrekeyBundlesForUsers([{ user_id: targetUserId }]);

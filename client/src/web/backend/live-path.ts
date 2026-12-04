@@ -42,7 +42,7 @@ export class LivePath {
   frame(payload: Uint8Array): void {
     const out = this.s.signal.liveFrame(this.s.channelId, payload);
     // Channels newly followed: keep their logs, all in one frame, and read what they kept.
-    const logOf = (channelId: number) => this.s.roster.channels.find((c) => c.channel_id === channelId)?.log;
+    const logOf = (channelId: number) => this.s.roster.channel(channelId)?.log;
     for (const channelId of out.gated) {
       const log = logOf(channelId);
       if (log) this.s.account?.noteGatedLog(log);
@@ -64,7 +64,7 @@ export class LivePath {
     for (const frame of out.send) this.s.sendRaw(frame);
     for (const { name, payload } of out.emit) this.s.emit(name, payload);
     for (const userId of out.made) this.s.e2e.markEstablished(userId);
-    for (const userId of out.gone) this.s.e2e.establishedSessions.delete(userId);
+    for (const userId of out.gone) this.s.e2e.sessionGone(userId);
     if (out.work) this.pump.wake();
   }
 

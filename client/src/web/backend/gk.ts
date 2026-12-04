@@ -5,7 +5,7 @@
 import { getConfig } from "./config";
 import { wasm, type GkOut } from "./wasm";
 import { gkVoiceRoom } from "./types";
-import { GkPump, gkPosts, gkRuns, yieldTask, type GkPath } from "./live";
+import { GkPump, gkPathAfter, gkPosts, gkRuns, yieldTask, type GkPath } from "./live";
 import { mirrorOf, saveMirror } from "./gk-mirror";
 import { keptGk } from "./kept";
 import { uploadClock, pageVisible } from "./page";
@@ -34,7 +34,7 @@ export class Gk {
   path: GkPath = "none";
 
   /** Text channels we follow (`TextJoined`), and the channels the group key tracks. */
-  readonly followed = new Set<number>();
+  private readonly followed = new Set<number>();
 
   private readonly tracked = new Set<number>();
 
@@ -198,6 +198,21 @@ export class Gk {
     if (floors) keptGk.put(this.s.server, this.s.account?.accountHex() ?? "", floors);
     this.mirrorSave();
     this.mirrorKey = null;
+  }
+
+  /** What a message from the relay says of the group key (live.ts `gkPathAfter`). */
+  heard(tag: string, on: boolean | undefined): void {
+    this.path = gkPathAfter(this.path, tag, on);
+  }
+
+  /** We follow the text channel `channelId` now (`TextJoined`). */
+  follow(channelId: number): void {
+    this.followed.add(channelId);
+  }
+
+  /** We follow `channelId` no more: refused, left or gone. */
+  unfollow(channelId: number): void {
+    this.followed.delete(channelId);
   }
 
   /** "Help hold keys", switched while connected. */

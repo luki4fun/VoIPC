@@ -18,7 +18,7 @@ import { Emotes, emoteLimitsOf } from "./emotes";
 import { motionOf } from "./media";
 import { passthrough } from "./passthrough";
 import { traceVoice } from "./share-trace";
-import { gkPathAfter, gkPosts, gkRuns } from "./live";
+import { gkPosts, gkRuns } from "./live";
 import { E2e } from "./e2e";
 import { Messaging } from "./messaging";
 import { ShareWatch } from "./share-watch";
@@ -409,7 +409,7 @@ export class Session implements SessionContext, AccountHost {
     this.mediaKeys.free();
     // Posts that waited showed as sent. By name: the page has forgotten this connection's ids
     for (const { channel_id, expired } of this.signal.liveEnd()) {
-      const name = this.roster.channels.find((c) => c.channel_id === channel_id)?.name;
+      const name = this.roster.channel(channel_id)?.name;
       this.emit("channel-undelivered", { channel_id, expired, name });
     }
     // An account's sessions, for its next connection to this server (network.rs
@@ -545,7 +545,7 @@ export class Session implements SessionContext, AccountHost {
       if (entries.length !== 1) return;
       [tag, b] = entries[0];
     }
-    this.gk.path = gkPathAfter(this.gk.path, tag, b.on);
+    this.gk.heard(tag, b.on);
 
     // Taken as they are: the event and what of the message it carries (passthrough.ts)
     // Own keys only, as the switch was: `constructor` names no message
@@ -699,9 +699,9 @@ export class Session implements SessionContext, AccountHost {
   // `PreKeysLow` waits for its end: a refill per 50 hellos is a fifth on top of its upload.
   handleTextJoined(b: Body, payload: Uint8Array): void {
     // The text channels we follow: the group key tracks them
-    for (const [channelId] of b.joined as [number, ...unknown[]][]) this.gk.followed.add(channelId);
+    for (const [channelId] of b.joined as [number, ...unknown[]][]) this.gk.follow(channelId);
     for (const channelId of b.refused as number[]) {
-      this.gk.followed.delete(channelId);
+      this.gk.unfollow(channelId);
       // Posts that waited for it to be tracked are dropped, told why
       if (gkPosts(this.gk.path)) this.gk.run(() => this.signal.gkJoinRefused(channelId));
     }
@@ -711,7 +711,7 @@ export class Session implements SessionContext, AccountHost {
 
   handleMemberGone(b: Body, payload: Uint8Array): void {
     // Our chain there ends at our next post, whatever the relay says after this.
-    const log = this.roster.channels.find((c) => c.channel_id === b.channel_id)?.log;
+    const log = this.roster.channel(b.channel_id)?.log;
     if (log) this.account?.memberGone(log, b.user_id);
     this.live.frame(payload);
   }
