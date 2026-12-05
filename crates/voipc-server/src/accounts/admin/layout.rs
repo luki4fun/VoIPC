@@ -11,8 +11,8 @@ pub(super) async fn on_gate_get(cx: &Cx<'_>, channel_id: ChannelId) -> Result<Ac
     let state = cx.state;
     let relay = cx.relay;
     let session_id = cx.session_id;
-    if !state.can(session_id, Powers::CHANNELS) {
-        return Ok(refused("Admin", "You may not change channels' gates."));
+    if let Some(r) = may_change(cx, NOT_GATES) {
+        return Ok(r);
     }
     let gate = state
         .channels
@@ -36,8 +36,8 @@ pub(super) async fn on_gate_set(
     let state = cx.state;
     let relay = cx.relay;
     let session_id = cx.session_id;
-    if !state.can(session_id, Powers::CHANNELS) {
-        return Ok(refused("Admin", "You may not change channels' gates."));
+    if let Some(r) = may_change(cx, NOT_GATES) {
+        return Ok(r);
     }
     match crate::gates::set(state, session_id, channel_id, gate).await {
         Ok(gate) => gate_reply(relay, channel_id, gate).await,
@@ -59,8 +59,8 @@ pub(super) async fn on_channel_save(
 ) -> Result<AccountReply> {
     let state = cx.state;
     let session_id = cx.session_id;
-    if !state.can(session_id, Powers::CHANNELS) {
-        return Ok(refused("Admin", "You may not change channels."));
+    if let Some(r) = may_change(cx, NOT_CHANNELS) {
+        return Ok(r);
     }
     Ok(done(
         crate::layout::channel_save(
@@ -83,8 +83,8 @@ pub(super) async fn on_channel_save(
 pub(super) async fn on_channel_delete(cx: &Cx<'_>, id: ChannelId) -> Result<AccountReply> {
     let state = cx.state;
     let session_id = cx.session_id;
-    if !state.can(session_id, Powers::CHANNELS) {
-        return Ok(refused("Admin", "You may not change channels."));
+    if let Some(r) = may_change(cx, NOT_CHANNELS) {
+        return Ok(r);
     }
     if let Err(reason) = crate::layout::channel_delete_refusal(state, session_id, id).await {
         return Ok(refused("Admin", &reason));
@@ -106,8 +106,8 @@ pub(super) async fn on_category_save(
 ) -> Result<AccountReply> {
     let state = cx.state;
     let session_id = cx.session_id;
-    if !state.can(session_id, Powers::CHANNELS) {
-        return Ok(refused("Admin", "You may not change channels."));
+    if let Some(r) = may_change(cx, NOT_CHANNELS) {
+        return Ok(r);
     }
     Ok(done(
         crate::layout::category_save(state, session_id, id, &name)
@@ -120,8 +120,8 @@ pub(super) async fn on_category_save(
 pub(super) async fn on_category_delete(cx: &Cx<'_>, id: u32) -> Result<AccountReply> {
     let state = cx.state;
     let session_id = cx.session_id;
-    if !state.can(session_id, Powers::CHANNELS) {
-        return Ok(refused("Admin", "You may not change channels."));
+    if let Some(r) = may_change(cx, NOT_CHANNELS) {
+        return Ok(r);
     }
     Ok(done(
         crate::layout::category_delete(state, session_id, id)
@@ -138,8 +138,8 @@ pub(super) async fn on_layout_set(
 ) -> Result<AccountReply> {
     let state = cx.state;
     let session_id = cx.session_id;
-    if !state.can(session_id, Powers::CHANNELS) {
-        return Ok(refused("Admin", "You may not change channels."));
+    if let Some(r) = may_change(cx, NOT_CHANNELS) {
+        return Ok(r);
     }
     Ok(done(
         crate::layout::layout_set(state, session_id, &categories, &channels)
@@ -155,8 +155,8 @@ pub(super) async fn on_welcome_set(
 ) -> Result<AccountReply> {
     let state = cx.state;
     let session_id = cx.session_id;
-    if !state.can(session_id, Powers::CHANNELS) {
-        return Ok(refused("Admin", "You may not change channels."));
+    if let Some(r) = may_change(cx, NOT_CHANNELS) {
+        return Ok(r);
     }
     Ok(done(
         crate::layout::welcome_set(state, session_id, channel_id)
@@ -190,4 +190,16 @@ pub(super) async fn gate_reply(
         gate,
         groups,
     }))
+}
+
+const NOT_CHANNELS: &str = "You may not change channels.";
+const NOT_GATES: &str = "You may not change channels' gates.";
+
+/// Changing channels, or their gates, takes `Powers::CHANNELS`: otherwise `refusal`.
+fn may_change(cx: &Cx<'_>, refusal: &str) -> Option<AccountReply> {
+    if cx.state.can(cx.session_id, Powers::CHANNELS) {
+        None
+    } else {
+        Some(refused("Admin", refusal))
+    }
 }

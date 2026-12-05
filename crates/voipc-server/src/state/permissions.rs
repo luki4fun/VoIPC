@@ -96,6 +96,33 @@ impl ServerState {
             None => false,
         }
     }
+
+    /// The scopes of the account signed in on `session_id`: none for a guest, or a session gone.
+    pub fn scopes_of(&self, session_id: SessionId) -> Vec<String> {
+        self.sessions
+            .get(&session_id)
+            .and_then(|s| s.account.as_ref().map(|a| a.scopes.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Whether the account on `session_id` gave a fresh code (a step-up) less than `within` ago.
+    pub fn stepped_up_within(&self, session_id: SessionId, within: std::time::Duration) -> bool {
+        self.sessions.get(&session_id).is_some_and(|s| {
+            s.account
+                .as_ref()
+                .and_then(|a| a.step_up_at)
+                .is_some_and(|t| t.elapsed() < within)
+        })
+    }
+
+    /// The account on `session_id` gave a fresh code now.
+    pub fn mark_stepped_up(&self, session_id: SessionId) {
+        if let Some(mut s) = self.sessions.get_mut(&session_id) {
+            if let Some(a) = s.account.as_mut() {
+                a.step_up_at = Some(std::time::Instant::now());
+            }
+        }
+    }
 }
 
 /// The one admission decision. Returns whether an invite is what let them in —

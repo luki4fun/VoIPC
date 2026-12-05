@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use l4f_accounts::model::{AccountId, User};
@@ -69,8 +69,6 @@ const PAGE: u32 = 50;
 /// How long a code given for a step-up lasts.
 const STEP_UP: Duration = Duration::from_secs(10 * 60);
 
-const NOT_OPENED: &str = "Nobody has opened this account yet.";
-
 fn no(e: Error) -> AccountReply {
     refused("Admin", e.message())
 }
@@ -112,13 +110,7 @@ impl Cx<'_> {
         let (state, relay, session_id, user, ctx) =
             (self.state, self.relay, self.session_id, self.user, self.ctx);
         let code = self.code.as_deref();
-        let fresh = state.sessions.get(&session_id).is_some_and(|s| {
-            s.account
-                .as_ref()
-                .and_then(|a| a.step_up_at)
-                .is_some_and(|t| t.elapsed() < STEP_UP)
-        });
-        if fresh {
+        if state.stepped_up_within(session_id, STEP_UP) {
             return None;
         }
         let Some(code) = code.map(str::trim).filter(|c| !c.is_empty()) else {
@@ -131,11 +123,7 @@ impl Cx<'_> {
         {
             return Some(no(e));
         }
-        if let Some(mut s) = state.sessions.get_mut(&session_id) {
-            if let Some(a) = s.account.as_mut() {
-                a.step_up_at = Some(Instant::now());
-            }
-        }
+        state.mark_stepped_up(session_id);
         None
     }
 }
@@ -152,11 +140,7 @@ pub(super) async fn handle(
     code: Option<String>,
 ) -> Result<AccountReply> {
     let (state, session_id) = (rq.state, rq.session_id);
-    let scopes = state
-        .sessions
-        .get(&session_id)
-        .and_then(|s| s.account.as_ref().map(|a| a.scopes.clone()))
-        .unwrap_or_default();
+    let scopes = state.scopes_of(session_id);
     let cx = Cx {
         state,
         relay: rq.relay,
@@ -289,19 +273,6 @@ fn answered(r: Result<AccountReply>) -> AccountReply {
         tracing::warn!("a step of the move: {e:#}");
         refused("Admin", "That did not go through. Try it again.")
     })
-}
-
-/// Someone online hears of a change made to them. Their connection may be ending just now,
-/// and that must not leave the admin who made it without an answer: an `Err` from here is
-/// only logged by the read loop, and the admin's panel would wait on.
-async fn told(state: &Arc<ServerState>, relay: &Relay, session_id: u32, id: AccountId) {
-    if let Err(e) = super::refresh(state, relay, session_id, id).await {
-        tracing::warn!("telling an account of a change: {e:#}");
-    }
-}
-
-fn online(state: &ServerState, account: &[u8; 16]) -> Option<u32> {
-    state.account_sessions.get(account).map(|s| *s)
 }
 
 /// An account's name, looked up once per reply.

@@ -45,11 +45,9 @@ pub(super) async fn on_grant(cx: &Cx<'_>, id: [u8; 16], group: String) -> Result
     let a = &cx.relay.accounts;
     need!(cx, "users:admin");
     if holds_power(relay, &group).await {
-        // It would go to whoever opens the account next
-        if relay.power_would_wait(AccountId(id)).await? {
-            return Ok(refused("Admin", NOT_OPENED));
+        if let Some(r) = may_give_power(cx, AccountId(id)).await? {
+            return Ok(r);
         }
-        step_up!(cx);
     }
     if let Err(e) = a.grant_role(ctx, actor, AccountId(id), &group).await {
         return Ok(no(e));
@@ -58,12 +56,7 @@ pub(super) async fn on_grant(cx: &Cx<'_>, id: [u8; 16], group: String) -> Result
     if let Some((role, _)) = relay.waiting_row(AccountId(id), &group).await? {
         relay.waiting_drop(AccountId(id), role).await?;
     }
-    if let Some(sid) = online(state, &id) {
-        told(state, relay, sid, AccountId(id)).await;
-    }
-    // They may be away, where no session's scopes change
-    crate::accounts::refresh_chat_mods(state).await;
-    crate::gates::prune_soon(state);
+    granted(state, relay, id).await;
     Ok(user_reply(relay, actor, AccountId(id)).await)
 }
 
@@ -182,4 +175,40 @@ pub(super) async fn user_reply(relay: &Relay, actor: Actor<'_>, id: AccountId) -
         groups: detail.roles.into_iter().map(|r| r.name).collect(),
         audit,
     })
+}
+
+/// Handing out power: refused for an account nobody has opened yet, as it would go to whoever
+/// opens it next; otherwise the fresh code it asks first.
+pub(super) async fn may_give_power(cx: &Cx<'_>, who: AccountId) -> Result<Option<AccountReply>> {
+    // It would go to whoever opens the account next
+    if cx.relay.power_would_wait(who).await? {
+        return Ok(Some(refused("Admin", NOT_OPENED)));
+    }
+    Ok(cx.step_up().await)
+}
+
+/// Power given to `id`: its session, if online, is told; the chat's moderators and the gates
+/// follow.
+pub(super) async fn granted(state: &Arc<ServerState>, relay: &Relay, id: [u8; 16]) {
+    if let Some(sid) = online(state, &id) {
+        told(state, relay, sid, AccountId(id)).await;
+    }
+    // They may be away, where no session's scopes change
+    crate::accounts::refresh_chat_mods(state).await;
+    crate::gates::prune_soon(state);
+}
+
+pub(super) const NOT_OPENED: &str = "Nobody has opened this account yet.";
+
+/// Someone online hears of a change made to them. Their connection may be ending just now,
+/// and that must not leave the admin who made it without an answer: an `Err` from here is
+/// only logged by the read loop, and the admin's panel would wait on.
+pub(super) async fn told(state: &Arc<ServerState>, relay: &Relay, session_id: u32, id: AccountId) {
+    if let Err(e) = crate::accounts::refresh(state, relay, session_id, id).await {
+        tracing::warn!("telling an account of a change: {e:#}");
+    }
+}
+
+pub(super) fn online(state: &ServerState, account: &[u8; 16]) -> Option<u32> {
+    state.account_sessions.get(account).map(|s| *s)
 }

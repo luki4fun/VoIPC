@@ -195,10 +195,9 @@ pub(super) async fn on_power_answer(
         return Ok(refused("Admin", "That is not waiting any more."));
     };
     if grant {
-        if relay.power_would_wait(who).await? {
-            return Ok(refused("Admin", NOT_OPENED));
+        if let Some(r) = super::users::may_give_power(cx, who).await? {
+            return Ok(r);
         }
-        step_up!(cx);
     }
     let row = crate::accounts::db::modlog::Entry {
         action: if grant { "power_grant" } else { "power_drop" },
@@ -218,11 +217,7 @@ pub(super) async fn on_power_answer(
     }
     relay.waiting_drop(who, role).await?;
     if grant {
-        if let Some(sid) = online(state, &id) {
-            told(state, relay, sid, who).await;
-        }
-        crate::accounts::refresh_chat_mods(state).await;
-        crate::gates::prune_soon(state);
+        super::users::granted(state, relay, id).await;
     }
     crate::accounts::placeholder::dashboard::waiting_page(relay, 0).await
 }

@@ -364,11 +364,7 @@ pub(super) async fn delete_account(
 ) -> Result<(), String> {
     let secret = (!secret.is_empty()).then_some(secret);
     let user = prove_recent(state, relay, session_id, ctx, user, info, secret, second).await?;
-    let scopes = state
-        .sessions
-        .get(&session_id)
-        .and_then(|s| s.account.as_ref().map(|a| a.scopes.clone()))
-        .unwrap_or_default();
+    let scopes = state.scopes_of(session_id);
     let actor = l4f_accounts::service::Actor {
         user: &user,
         scopes: &scopes,

@@ -8,9 +8,8 @@ use voipc_protocol::types::InviteInfo;
 /// `AdminOp::InviteLinks`.
 pub(super) async fn on_invite_links(cx: &Cx<'_>) -> Result<AccountReply> {
     let relay = cx.relay;
-    let scopes = &cx.scopes;
-    if !scope::allowed(scopes, "users:admin") {
-        return Ok(refused("Admin", "You may not manage invites."));
+    if let Some(r) = may_invite(cx) {
+        return Ok(r);
     }
     links_reply(relay).await
 }
@@ -24,9 +23,8 @@ pub(super) async fn on_invite_link_new(
 ) -> Result<AccountReply> {
     let relay = cx.relay;
     let user = cx.user;
-    let scopes = &cx.scopes;
-    if !scope::allowed(scopes, "users:admin") {
-        return Ok(refused("Admin", "You may not manage invites."));
+    if let Some(r) = may_invite(cx) {
+        return Ok(r);
     }
     if relay.registration == RegistrationMode::Closed {
         return Ok(refused(
@@ -78,9 +76,8 @@ pub(super) async fn on_invite_link_new(
 pub(super) async fn on_invite_link_revoke(cx: &Cx<'_>, id: String) -> Result<AccountReply> {
     let relay = cx.relay;
     let user = cx.user;
-    let scopes = &cx.scopes;
-    if !scope::allowed(scopes, "users:admin") {
-        return Ok(refused("Admin", "You may not manage invites."));
+    if let Some(r) = may_invite(cx) {
+        return Ok(r);
     }
     if relay.link_revoke(&id).await? {
         relay
@@ -159,4 +156,13 @@ pub(super) async fn invites_reply(relay: &Relay, actor: Actor<'_>) -> AccountRep
         });
     }
     AccountReply::Admin(AdminReply::Invites { invites: out })
+}
+
+/// Invites take `users:admin`.
+fn may_invite(cx: &Cx<'_>) -> Option<AccountReply> {
+    if scope::allowed(&cx.scopes, "users:admin") {
+        None
+    } else {
+        Some(refused("Admin", "You may not manage invites."))
+    }
 }
