@@ -19,44 +19,13 @@ pub(super) async fn authenticate<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // The first frame within 5 s; an account's later steps keep their own
-    // clocks (a person typing a code gets two minutes).
-    let payload = match read_frame(stream, buf, Duration::from_secs(5)).await {
-        Ok(payload) => payload,
-        Err(NoFrame::TimedOut) => anyhow::bail!("authentication timed out"),
-        Err(NoFrame::Malformed) => anyhow::bail!("malformed frame during authentication"),
-        Err(NoFrame::Closed) => anyhow::bail!("client disconnected during authentication"),
-    };
-
-    let msg = match decode_client_msg(&payload) {
-        Ok(msg) => msg,
-        Err(e) => {
-            if let Some(v) = legacy_protocol_version(&payload).filter(|v| *v != PROTOCOL_VERSION) {
-                refuse_version(stream, v).await?;
-                anyhow::bail!("protocol version mismatch");
-            }
-            return Err(e.into());
-        }
-    };
-    let ClientMessage::Authenticate {
+    let Hello {
         username,
-        protocol_version,
         app_version,
         identity_key,
         prekey_bundle,
         account,
-    } = msg
-    else {
-        anyhow::bail!("expected Authenticate message, got unexpected message type");
-    };
-
-    // A relay admits only its own protocol (1.0); any app version that speaks
-    // it is in, and since 1.6 a newer app comes back speaking this one
-    // (voipc_protocol::compat). `app_version` still names the client to l4f.
-    if protocol_version != PROTOCOL_VERSION {
-        refuse_version(stream, protocol_version).await?;
-        anyhow::bail!("protocol version mismatch");
-    }
+    } = hello(stream, buf).await?;
 
     // Before an account's sign-in, which costs a hash and database work.
     if state.user_count() >= state.max_users as usize {
@@ -123,69 +92,9 @@ where
     let tagged = username
         .rsplit_once('#')
         .filter(|(_, tag)| tag.len() == 4 && tag.bytes().all(|b| b.is_ascii_digit()));
-    let name = tagged.map_or(username.as_str(), |(name, _)| name);
-    if name.trim().is_empty() || name.len() > 32 {
-        refuse(stream, "username must be 1-32 characters").await?;
-        anyhow::bail!("invalid username");
-    }
+    name_rules(stream, &relay, &signed_in, &username, tagged).await?;
 
-    if username.chars().any(bad_name_char) {
-        refuse(stream, "username contains invalid characters").await?;
-        anyhow::bail!("invalid username characters");
-    }
-
-    if let (Some(relay), None) = (&relay, &signed_in) {
-        if tagged.is_none() {
-            refuse(stream, "a guest's name needs a #tag on this server").await?;
-            anyhow::bail!("untagged guest name");
-        }
-        // Account names are ASCII (`normalize_username`), so a guest's in
-        // another script can only pass for one: a Cyrillic `а` for `a`. The
-        // name its look-alikes spell is checked like the name itself (S-014).
-        let look = ascii_look_alike(name);
-        if [Some(name), look.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(crate::accounts::placeholder::kept_for_the_move)
-        {
-            refuse(stream, crate::accounts::placeholder::KEPT_FOR_THE_MOVE).await?;
-            anyhow::bail!("guest took the move's name shape");
-        }
-        if let Some(look) = look {
-            if relay.is_account_name(&look).await? {
-                refuse(stream, "that name looks like an account's on this server").await?;
-                anyhow::bail!("guest name looks like an account's");
-            }
-        }
-        if relay.is_account_name(name).await? {
-            refuse(
-                stream,
-                "that name belongs to an account here — sign in, or pick another",
-            )
-            .await?;
-            anyhow::bail!("guest took an account's name");
-        }
-    }
-
-    // An account's ban, then the address's; someone holding a role here gets
-    // past an address ban (1.0 audit H1-07)
-    if let Some(why) = crate::bans::refusal(
-        state,
-        peer_ip,
-        signed_in
-            .as_ref()
-            .map(|s| (s.user.id.0, crate::accounts::holds_power(&s.scopes))),
-    ) {
-        end_unused_sign_in(state, signed_in.as_ref().map(|s| s.token.as_str())).await;
-        refuse(stream, &why).await?;
-        anyhow::bail!("banned");
-    }
-
-    if prekey_bundle.as_ref().is_some_and(|b| !bundle_is_sane(b)) {
-        end_unused_sign_in(state, signed_in.as_ref().map(|s| s.token.as_str())).await;
-        refuse(stream, "pre-key bundle is malformed").await?;
-        anyhow::bail!("oversized pre-key bundle");
-    }
+    turned_away(stream, state, peer_ip, &signed_in, &prekey_bundle).await?;
 
     let user_id = state.next_user_id();
     // Deliberately the same value: the client keys per-user
@@ -203,29 +112,7 @@ where
     };
     let username_lower = username.to_lowercase();
     let account_id = signed_in.as_ref().map(|s| s.user.id.0);
-    match &signed_in {
-        // An account signing in again takes over: the name and the account
-        // move to this connection, and the old one is told why it closes.
-        Some(s) => {
-            state
-                .username_to_session
-                .insert(username_lower.clone(), session_id);
-            if let Some(old) = state.account_sessions.insert(s.user.id.0, session_id) {
-                force_disconnect(state, old, "signed in on another device").await;
-            }
-        }
-        // Atomic username reservation — prevents race between two
-        // simultaneous registrations with the same name
-        None => match state.username_to_session.entry(username_lower.clone()) {
-            dashmap::mapref::entry::Entry::Occupied(_) => {
-                refuse(stream, "username already taken").await?;
-                anyhow::bail!("username taken");
-            }
-            dashmap::mapref::entry::Entry::Vacant(entry) => {
-                entry.insert(session_id);
-            }
-        },
-    }
+    take_name(stream, state, &signed_in, &username_lower, session_id).await?;
 
     // Create a placeholder sender (will be replaced after split)
     let placeholder_tx = ControlTx::placeholder();
@@ -317,6 +204,228 @@ where
         anyhow::bail!("{reason} (session {session_id})");
     }
     state.sessions.insert(session_id, session);
+    settle(state, session_id, account_id, peer_ip).await;
+    // The bridge can start routing this session's media now
+    let _ = sid_tx.send(session_id);
+
+    // No network I/O after this point: every failure past the
+    // inserts must run cleanup_session (handle_connection does).
+    debug!(
+        peer = %peer_addr,
+        username = %username,
+        user_id,
+        session_id,
+        account = account.is_some(),
+        "authenticated"
+    );
+
+    Ok(Admitted {
+        user_id,
+        session_id,
+        account,
+    })
+}
+
+/// What the first frame says: an `Authenticate` in our protocol.
+struct Hello {
+    username: String,
+    app_version: String,
+    identity_key: Option<Vec<u8>>,
+    prekey_bundle: Option<PreKeyBundleData>,
+    account: Option<AccountStart>,
+}
+
+/// The first frame, which must be an `Authenticate` in our protocol; a client that speaks another
+/// is told which one this relay speaks.
+async fn hello<S>(stream: &mut S, buf: &mut BytesMut) -> Result<Hello>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // The first frame within 5 s; an account's later steps keep their own
+    // clocks (a person typing a code gets two minutes).
+    let payload = match read_frame(stream, buf, Duration::from_secs(5)).await {
+        Ok(payload) => payload,
+        Err(NoFrame::TimedOut) => anyhow::bail!("authentication timed out"),
+        Err(NoFrame::Malformed) => anyhow::bail!("malformed frame during authentication"),
+        Err(NoFrame::Closed) => anyhow::bail!("client disconnected during authentication"),
+    };
+
+    let msg = match decode_client_msg(&payload) {
+        Ok(msg) => msg,
+        Err(e) => {
+            if let Some(v) = legacy_protocol_version(&payload).filter(|v| *v != PROTOCOL_VERSION) {
+                refuse_version(stream, v).await?;
+                anyhow::bail!("protocol version mismatch");
+            }
+            return Err(e.into());
+        }
+    };
+    let ClientMessage::Authenticate {
+        username,
+        protocol_version,
+        app_version,
+        identity_key,
+        prekey_bundle,
+        account,
+    } = msg
+    else {
+        anyhow::bail!("expected Authenticate message, got unexpected message type");
+    };
+
+    // A relay admits only its own protocol (1.0); any app version that speaks
+    // it is in, and since 1.6 a newer app comes back speaking this one
+    // (voipc_protocol::compat). `app_version` still names the client to l4f.
+    if protocol_version != PROTOCOL_VERSION {
+        refuse_version(stream, protocol_version).await?;
+        anyhow::bail!("protocol version mismatch");
+    }
+    Ok(Hello {
+        username,
+        app_version,
+        identity_key,
+        prekey_bundle,
+        account,
+    })
+}
+
+/// The rules a name must follow: its length and its characters, and for a guest on a relay with
+/// accounts a #tag, and no name an account has or looks like.
+async fn name_rules<S>(
+    stream: &mut S,
+    relay: &Option<Arc<crate::accounts::Relay>>,
+    signed_in: &Option<crate::accounts::SignedIn>,
+    username: &str,
+    tagged: Option<(&str, &str)>,
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let name = tagged.map_or(username, |(name, _)| name);
+    if name.trim().is_empty() || name.len() > 32 {
+        refuse(stream, "username must be 1-32 characters").await?;
+        anyhow::bail!("invalid username");
+    }
+
+    if username.chars().any(bad_name_char) {
+        refuse(stream, "username contains invalid characters").await?;
+        anyhow::bail!("invalid username characters");
+    }
+
+    if let (Some(relay), None) = (&relay, &signed_in) {
+        if tagged.is_none() {
+            refuse(stream, "a guest's name needs a #tag on this server").await?;
+            anyhow::bail!("untagged guest name");
+        }
+        // Account names are ASCII (`normalize_username`), so a guest's in
+        // another script can only pass for one: a Cyrillic `а` for `a`. The
+        // name its look-alikes spell is checked like the name itself (S-014).
+        let look = ascii_look_alike(name);
+        if [Some(name), look.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(crate::accounts::placeholder::kept_for_the_move)
+        {
+            refuse(stream, crate::accounts::placeholder::KEPT_FOR_THE_MOVE).await?;
+            anyhow::bail!("guest took the move's name shape");
+        }
+        if let Some(look) = look {
+            if relay.is_account_name(&look).await? {
+                refuse(stream, "that name looks like an account's on this server").await?;
+                anyhow::bail!("guest name looks like an account's");
+            }
+        }
+        if relay.is_account_name(name).await? {
+            refuse(
+                stream,
+                "that name belongs to an account here — sign in, or pick another",
+            )
+            .await?;
+            anyhow::bail!("guest took an account's name");
+        }
+    }
+    Ok(())
+}
+
+/// Who is turned away at the door: a banned account or address, and a malformed pre-key bundle.
+async fn turned_away<S>(
+    stream: &mut S,
+    state: &Arc<ServerState>,
+    peer_ip: IpAddr,
+    signed_in: &Option<crate::accounts::SignedIn>,
+    prekey_bundle: &Option<PreKeyBundleData>,
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    // An account's ban, then the address's; someone holding a role here gets
+    // past an address ban (1.0 audit H1-07)
+    if let Some(why) = crate::bans::refusal(
+        state,
+        peer_ip,
+        signed_in
+            .as_ref()
+            .map(|s| (s.user.id.0, crate::accounts::holds_power(&s.scopes))),
+    ) {
+        end_unused_sign_in(state, signed_in.as_ref().map(|s| s.token.as_str())).await;
+        refuse(stream, &why).await?;
+        anyhow::bail!("banned");
+    }
+
+    if prekey_bundle.as_ref().is_some_and(|b| !bundle_is_sane(b)) {
+        end_unused_sign_in(state, signed_in.as_ref().map(|s| s.token.as_str())).await;
+        refuse(stream, "pre-key bundle is malformed").await?;
+        anyhow::bail!("oversized pre-key bundle");
+    }
+    Ok(())
+}
+
+/// The name this session takes: an account signing in again takes it over from its older
+/// session; a guest's is reserved, or refused when taken.
+async fn take_name<S>(
+    stream: &mut S,
+    state: &Arc<ServerState>,
+    signed_in: &Option<crate::accounts::SignedIn>,
+    username_lower: &str,
+    session_id: SessionId,
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    match &signed_in {
+        // An account signing in again takes over: the name and the account
+        // move to this connection, and the old one is told why it closes.
+        Some(s) => {
+            state
+                .username_to_session
+                .insert(username_lower.to_string(), session_id);
+            if let Some(old) = state.account_sessions.insert(s.user.id.0, session_id) {
+                force_disconnect(state, old, "signed in on another device").await;
+            }
+        }
+        // Atomic username reservation — prevents race between two
+        // simultaneous registrations with the same name
+        None => match state.username_to_session.entry(username_lower.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                refuse(stream, "username already taken").await?;
+                anyhow::bail!("username taken");
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                entry.insert(session_id);
+            }
+        },
+    }
+    Ok(())
+}
+
+/// What may have changed while this sign-in was under way, once its session is listed: a second
+/// sign-in of the same account that finished with it, a ban that landed; then its restrictions
+/// and its gates.
+async fn settle(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    account_id: Option<[u8; 16]>,
+    peer_ip: IpAddr,
+) {
     // Two sign-ins of one account that finish together: the takeover above
     // ran before either was listed, so the later one found nothing to close.
     // Whichever does not hold the account now steps aside (1.0 audit H1-10).
@@ -341,25 +450,6 @@ where
     }
     crate::restrict::admit(state, session_id);
     crate::gates::prune_own(state, session_id).await;
-    // The bridge can start routing this session's media now
-    let _ = sid_tx.send(session_id);
-
-    // No network I/O after this point: every failure past the
-    // inserts must run cleanup_session (handle_connection does).
-    debug!(
-        peer = %peer_addr,
-        username = %username,
-        user_id,
-        session_id,
-        account = account.is_some(),
-        "authenticated"
-    );
-
-    Ok(Admitted {
-        user_id,
-        session_id,
-        account,
-    })
 }
 
 /// An account session this connection will not use after all: ended now,
