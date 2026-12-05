@@ -826,3 +826,23 @@ pub async fn key_job_answer(
 pub(super) fn asks_bundles(live: bool, channel: u32, own_room: u32) -> bool {
     !live || (channel == own_room && own_room != 0)
 }
+
+/// `ServerMessage::PreKeysLow`.
+pub(super) fn on_pre_keys_low(cx: &ConnCtx) {
+    let signal = &cx.signal;
+    let tcp_tx = &cx.tcp_tx;
+    // The relay has handed out most of our one-time pre-keys
+    let more = {
+        let mut sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
+        sig.stores.as_mut().map(|s| {
+            voipc_crypto::prekey::more_prekeys(s, voipc_crypto::prekey::PREKEY_REFILL_COUNT)
+        })
+    };
+    match more {
+        Some(Ok(prekeys)) => {
+            let _ = tcp_tx.send(&ClientMessage::UploadPreKeys { prekeys });
+        }
+        Some(Err(e)) => warn!("could not make more pre-keys: {e}"),
+        None => {}
+    }
+}

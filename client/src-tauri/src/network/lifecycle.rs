@@ -228,3 +228,29 @@ pub(super) fn tell_undelivered(
         );
     }
 }
+
+/// `ServerMessage::ServerShutdown`.
+pub(super) async fn on_server_shutdown(cx: &ConnCtx, reason: String) {
+    let app_handle = &cx.app;
+    let is_voice = &cx.is_voice;
+    let transmitting = &cx.transmitting;
+    let server: &str = &cx.server;
+    // The UI shows the call gone at once: so does the capture, without waiting for
+    // the link to close or the reconnect's first step (dive 6 F4)
+    leave_voice(app_handle, server, is_voice, transmitting).await;
+    emit_lost(app_handle, server, format!("Server shutdown: {}", reason));
+}
+
+/// `ServerMessage::Disconnected`.
+pub(super) fn on_disconnected(cx: &ConnCtx, reason: String) {
+    let app_handle = &cx.app;
+    let server: &str = &cx.server;
+    // The server closes the socket next; the UI must not auto-reconnect
+    info!("disconnected by server: {}", reason);
+    emit_server(
+        app_handle,
+        server,
+        "server-disconnected",
+        serde_json::json!({"reason": reason}),
+    );
+}

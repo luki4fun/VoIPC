@@ -942,3 +942,23 @@ pub async fn get_source_levels(state: State<'_, AppState>) -> Result<HashMap<u32
     let levels = connection.source_levels.lock().map_err(|e| e.to_string())?;
     Ok(levels.clone())
 }
+
+/// `ServerMessage::VoiceLossSummary`.
+pub(super) fn on_voice_loss_summary(
+    cx: &ConnCtx,
+    uplink_permille: u16,
+    listeners: u32,
+    lossy_listeners: u32,
+    worst_downlink_permille: u16,
+) {
+    let voice_quality: &VoiceQuality = &cx.voice_quality;
+    // Our voice's last second as the relay saw it: burst protection on while a
+    // path is lossy, and the uplink figure (protocol 27)
+    let report = l4f_audio::encoder::LossReport {
+        uplink_permille: uplink_permille.min(1000),
+        listeners,
+        lossy_listeners: lossy_listeners.min(listeners),
+        worst_downlink_permille: worst_downlink_permille.min(1000),
+    };
+    voice_quality.on_summary(report, screenshare::epoch_ms());
+}

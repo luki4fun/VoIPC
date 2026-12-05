@@ -1,6 +1,7 @@
 //! The live path's task: the frames keying holds back, run when their turn comes, on its clock.
 
 use super::*;
+use voipc_protocol::messages::AccountReply;
 
 /// What the live path asked for: the pins checked first, then its frames and events.
 pub(crate) async fn run_live(
@@ -168,4 +169,32 @@ pub(super) async fn live_task(
         crate::account::check_seen(&app_handle, &server, account.as_deref(), &signal, &tcp_tx)
             .await;
     }
+}
+
+/// `ServerMessage::Account`.
+pub(super) async fn on_account(cx: &ConnCtx, reply: AccountReply) {
+    let app_handle = &cx.app;
+    let channel_id_store = &cx.channel_id;
+    let signal = &cx.signal;
+    let tcp_tx = &cx.tcp_tx;
+    let gk = &cx.gk;
+    let server: &str = &cx.server;
+    let account = cx.account.as_deref();
+    match account {
+        Some(link) => {
+            crate::account::on_reply(gk, link, reply).await;
+            // The pages of pins came in: the key jobs that waited for them
+            if link.session().take_pins_in() {
+                let own_channel = channel_id_store.load(Ordering::Relaxed);
+                let now = voipc_crypto::time::now_millis();
+                let out = with_keys(signal, |stores, keying| {
+                    keying.live_pins_in(stores, own_channel, now)
+                });
+                if let Some(out) = out {
+                    run_live(app_handle, server, tcp_tx, signal, account, out).await;
+                }
+            }
+        }
+        None => debug!("account reply on a guest connection, ignoring"),
+    };
 }

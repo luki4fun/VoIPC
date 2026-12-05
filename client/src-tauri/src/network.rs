@@ -175,14 +175,11 @@ async fn handle_server_message(msg: ServerMessage, cx: &ConnCtx) {
         signal,
         tcp_tx,
         channels: channels_snapshot,
-        is_voice,
-        transmitting,
         gk,
         ..
     } = cx;
     let server: &str = &cx.server;
     let account = cx.account.as_deref();
-    let voice_quality: &VoiceQuality = &cx.voice_quality;
     let live = tcp_tx.proto() >= LIVE_PATH_SINCE;
     // Who is which account, for the pins and for keeping copies of direct
     // messages. The server never sends an account behind a pseudonym, so an
@@ -288,12 +285,7 @@ async fn handle_server_message(msg: ServerMessage, cx: &ConnCtx) {
             // keepalive ping, where the timestamp is the SERVER's clock —
             // computing a "RTT" from it yielded clock skew, not latency.
         }
-        ServerMessage::ServerShutdown { reason } => {
-            // The UI shows the call gone at once: so does the capture, without waiting for
-            // the link to close or the reconnect's first step (dive 6 F4)
-            leave_voice(app_handle, server, is_voice, transmitting).await;
-            emit_lost(app_handle, server, format!("Server shutdown: {}", reason));
-        }
+        ServerMessage::ServerShutdown { reason } => lifecycle::on_server_shutdown(cx, reason).await,
         ServerMessage::MovedToChannel { channel_id } => {
             info!("moved to channel {}", channel_id);
         }
@@ -353,22 +345,7 @@ async fn handle_server_message(msg: ServerMessage, cx: &ConnCtx) {
             )
             .await;
         }
-        ServerMessage::PreKeysLow { .. } => {
-            // The relay has handed out most of our one-time pre-keys
-            let more = {
-                let mut sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-                sig.stores.as_mut().map(|s| {
-                    voipc_crypto::prekey::more_prekeys(s, voipc_crypto::prekey::PREKEY_REFILL_COUNT)
-                })
-            };
-            match more {
-                Some(Ok(prekeys)) => {
-                    let _ = tcp_tx.send(&ClientMessage::UploadPreKeys { prekeys });
-                }
-                Some(Err(e)) => warn!("could not make more pre-keys: {e}"),
-                None => {}
-            }
-        }
+        ServerMessage::PreKeysLow { .. } => e2e::on_pre_keys_low(cx),
         ServerMessage::DirectMessageUndelivered { target_user_id } => {
             messaging::on_direct_message_undelivered(cx, target_user_id)
         }
@@ -478,16 +455,7 @@ async fn handle_server_message(msg: ServerMessage, cx: &ConnCtx) {
                 _ => {}
             }
         }
-        ServerMessage::Disconnected { reason } => {
-            // The server closes the socket next; the UI must not auto-reconnect
-            info!("disconnected by server: {}", reason);
-            emit_server(
-                app_handle,
-                server,
-                "server-disconnected",
-                serde_json::json!({"reason": reason}),
-            );
-        }
+        ServerMessage::Disconnected { reason } => lifecycle::on_disconnected(cx, reason),
         ServerMessage::ChannelHistoryReceived {
             channel_id,
             from_user_id,
@@ -502,23 +470,7 @@ async fn handle_server_message(msg: ServerMessage, cx: &ConnCtx) {
             ciphertext,
             message_type,
         ),
-        ServerMessage::Account(reply) => match account {
-            Some(link) => {
-                crate::account::on_reply(gk, link, reply).await;
-                // The pages of pins came in: the key jobs that waited for them
-                if link.session().take_pins_in() {
-                    let own_channel = channel_id_store.load(Ordering::Relaxed);
-                    let now = voipc_crypto::time::now_millis();
-                    let out = with_keys(signal, |stores, keying| {
-                        keying.live_pins_in(stores, own_channel, now)
-                    });
-                    if let Some(out) = out {
-                        run_live(app_handle, server, tcp_tx, signal, account, out).await;
-                    }
-                }
-            }
-            None => debug!("account reply on a guest connection, ignoring"),
-        },
+        ServerMessage::Account(reply) => live::on_account(cx, reply).await,
         ServerMessage::Authenticated { .. }
         | ServerMessage::AuthError { .. }
         | ServerMessage::AuthStep(_)
@@ -565,17 +517,13 @@ async fn handle_server_message(msg: ServerMessage, cx: &ConnCtx) {
             listeners,
             lossy_listeners,
             worst_downlink_permille,
-        } => {
-            // Our voice's last second as the relay saw it: burst protection on while a
-            // path is lossy, and the uplink figure (protocol 27)
-            let report = l4f_audio::encoder::LossReport {
-                uplink_permille: uplink_permille.min(1000),
-                listeners,
-                lossy_listeners: lossy_listeners.min(listeners),
-                worst_downlink_permille: worst_downlink_permille.min(1000),
-            };
-            voice_quality.on_summary(report, screenshare::epoch_ms());
-        }
+        } => mixer::on_voice_loss_summary(
+            cx,
+            uplink_permille,
+            listeners,
+            lossy_listeners,
+            worst_downlink_permille,
+        ),
     }
 }
 
