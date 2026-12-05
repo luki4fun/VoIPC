@@ -7956,6 +7956,7 @@ dependencies = [
  "voipc-game",
  "voipc-import",
  "voipc-protocol",
+ "voipc-share",
  "webpki-roots",
  "windows",
  "wtransport",
@@ -8142,6 +8143,19 @@ dependencies = [
  "webpki-roots",
  "wtransport",
  "zeroize",
+]
+
+[[package]]
+name = "voipc-share"
+version = "1.15.0-rc.1"
+dependencies = [
+ "anyhow",
+ "ffmpeg-next",
+ "l4f-video",
+ "tracing",
+ "turbojpeg",
+ "voipc-crypto",
+ "voipc-protocol",
 ]
 
 [[package]]

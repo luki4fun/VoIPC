@@ -20,11 +20,11 @@ pub(super) fn on_video_loss_reported(
     frames_dropped: u32,
     frames_received: u32,
 ) {
-    let share_loss_ms = &cx.share_loss_ms;
-    let share_loss_tally = &cx.share_loss_tally;
-    let share_viewers: &AtomicU32 = &cx.share_viewers;
+    let share_loss_ms = &cx.screen.loss_ms;
+    let share_loss_tally = &cx.screen.loss_tally;
+    let share_viewers: &AtomicU32 = &cx.screen.viewers;
     // A viewer lost frames. Only a majority of the current viewers
-    // steps the encoder down (screenshare::FrameProcessor::adapt) — one
+    // steps the encoder down (voipc_share::sender::FrameProcessor::adapt) — one
     // viewer on a bad link is that viewer's problem, not the share's.
     if frames_dropped > 0 {
         let now = screenshare::epoch_ms();
@@ -54,7 +54,7 @@ pub(super) async fn on_watching_screen_share(
     codec: VideoCodec,
 ) {
     let app_handle = &cx.app;
-    let watching_codec = &cx.watching_codec;
+    let watching_codec = &cx.screen.watching_codec;
     let edge_cmd = &cx.edge_cmd;
     let server: &str = &cx.server;
     // A watch starts over the session. When the relay puts us on an edge its
@@ -97,7 +97,7 @@ pub(super) async fn on_stopped_watching_screen_share(cx: &ConnCtx, reason: Strin
 /// `ServerMessage::ViewerCountChanged`.
 pub(super) fn on_viewer_count_changed(cx: &ConnCtx, viewer_count: u32) {
     let app_handle = &cx.app;
-    let share_viewers: &AtomicU32 = &cx.share_viewers;
+    let share_viewers: &AtomicU32 = &cx.screen.viewers;
     let server: &str = &cx.server;
     share_viewers.store(viewer_count, Ordering::Relaxed);
     emit_server(
@@ -120,7 +120,7 @@ pub(super) async fn on_keyframe_requested(cx: &ConnCtx) {
         .await
         .get(server)
     {
-        c.keyframe_requested.store(true, Ordering::Relaxed);
+        c.screen.keyframe_requested.store(true, Ordering::Relaxed);
     }
 }
 
@@ -131,7 +131,7 @@ pub(super) async fn on_watch_at(
     placement: u64,
     edge: Option<EdgeView>,
 ) {
-    let watching_user_id_shared = &cx.watching_user_id;
+    let watching_user_id_shared = &cx.screen.watching_user_id;
     let edge_cmd = &cx.edge_cmd;
     // Only for the share we watch: an edge is dialled for nothing else
     if watching_user_id_shared.load(Ordering::Relaxed) != sharer_user_id {
@@ -151,7 +151,7 @@ pub(super) async fn on_watch_at(
 
 /// `ServerMessage::VideoLossSummary`.
 pub(super) fn on_video_loss_summary(cx: &ConnCtx, reporters: u32, viewers: u32) {
-    let share_loss_ms = &cx.share_loss_ms;
+    let share_loss_ms = &cx.screen.loss_ms;
     // In place of each viewer's report past 8 viewers: the same majority, counted
     // by the relay
     if loss_summary_steps_down(reporters, viewers, share_loss_ms, screenshare::epoch_ms()) {
@@ -170,7 +170,8 @@ pub async fn report_view_timing(
     if report.resolution != 0 {
         let conns = state.connections.read().await;
         if let Ok(c) = voice(&state, &conns) {
-            c.screen_video_resolution
+            c.screen
+                .video_resolution
                 .store(report.resolution, Ordering::Relaxed);
         }
     }
@@ -209,21 +210,26 @@ pub async fn watch_screen_share(
 
     connection.watching_user_id = Some(sharer_user_id);
     connection
-        .watching_user_id_shared
+        .screen
+        .watching_user_id
         .store(sharer_user_id, Ordering::Relaxed);
 
     // Reset receiver stats for this new viewing session
     connection
-        .screen_video_frames_received
+        .screen
+        .video_frames_received
         .store(0, Ordering::Relaxed);
     connection
-        .screen_video_frames_dropped
+        .screen
+        .video_frames_dropped
         .store(0, Ordering::Relaxed);
     connection
-        .screen_video_bytes_received
+        .screen
+        .video_bytes_received
         .store(0, Ordering::Relaxed);
     connection
-        .screen_video_resolution
+        .screen
+        .video_resolution
         .store(0, Ordering::Relaxed);
 
     Ok(())
@@ -282,7 +288,8 @@ pub async fn stop_watching_screen_share(state: State<'_, AppState>) -> Result<()
     crate::view_queue::native();
     connection.watching_user_id = None;
     connection
-        .watching_user_id_shared
+        .screen
+        .watching_user_id
         .store(0, Ordering::Relaxed);
     Ok(())
 }

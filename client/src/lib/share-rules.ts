@@ -1,6 +1,6 @@
 // Pure rules of the browser screen sharer (web/backend/share.ts) and viewer
 // (web/backend/video.ts), here so Node can test them. Each mirrors the native
-// side: client/src-tauri/src/screenshare/mod.rs, or l4f-video.
+// side: crates/voipc-share (the desktop sharer's frame path), or l4f-video.
 
 /** l4f_video::KEYFRAME_INTERVAL_SECS, in ms: the periodic IDR, a safety net. */
 export const KEYFRAME_INTERVAL_MS = 4000;
@@ -8,7 +8,7 @@ export const KEYFRAME_INTERVAL_MS = 4000;
 const FORCED_KEY_SPACING_MS = 1000;
 
 /**
- * Pacing on the capture clock (mod.rs encode_at): the deadline a frame stamped
+ * Pacing on the capture clock (voipc-share pacing.rs encode_at): the deadline a frame stamped
  * `tsUs` sets for the next one, or null when it is held back (the sharer's tick
  * encodes it if nothing newer comes). A quarter interval early still counts as
  * on time, and the deadline steps by one interval rather than from the frame,
@@ -37,8 +37,31 @@ export function shouldForceKey(
   return backlog === 0 || sinceForcedMs >= FORCED_KEY_SPACING_MS;
 }
 
+// ── The wire's frame limit (voipc_protocol::video, held to it by share-rules.test.ts) ──
+/** MAX_VIDEO_PACKET_SIZE: one fragment on the wire, its header and tag included. */
+const MAX_VIDEO_PACKET_BYTES = 1280;
+/** ENCRYPTED_VIDEO_HEADER_SIZE: a sealed fragment's header. */
+const ENCRYPTED_VIDEO_HEADER_BYTES = 21;
+/** The AES-256-GCM tag after each sealed fragment's payload. */
+const GCM_TAG_BYTES = 16;
+/** MAX_FRAGMENTS_PER_FRAME: the fragment count is one byte. */
+const MAX_FRAGMENTS_PER_FRAME = 255;
 /**
- * Quality ladder (mod.rs LEVELS): bitrate scale and fps divisor per level.
+ * Largest frame the wire carries: MAX_FRAGMENTS_PER_FRAME fragments of
+ * MAX_ENCRYPTED_VIDEO_PAYLOAD_SIZE. wasm's buildVideoFrameStream refuses
+ * anything larger, so the sharer drops such a frame before sealing it.
+ */
+export const MAX_FRAME_BYTES =
+  MAX_FRAGMENTS_PER_FRAME * (MAX_VIDEO_PACKET_BYTES - ENCRYPTED_VIDEO_HEADER_BYTES - GCM_TAG_BYTES);
+/** The wire numbers MAX_FRAME_BYTES is made of, for the test that holds them to video.rs. */
+export const VIDEO_WIRE = {
+  MAX_VIDEO_PACKET_SIZE: MAX_VIDEO_PACKET_BYTES,
+  ENCRYPTED_VIDEO_HEADER_SIZE: ENCRYPTED_VIDEO_HEADER_BYTES,
+  MAX_FRAGMENTS_PER_FRAME,
+} as const;
+
+/**
+ * Quality ladder (voipc-share ladder.rs LEVELS): bitrate scale and fps divisor per level.
  * Level 0 is the configured quality.
  */
 export const LEVELS: readonly (readonly [number, number])[] = [
@@ -47,7 +70,7 @@ export const LEVELS: readonly (readonly [number, number])[] = [
   [0.4, 2],
   [0.25, 2],
 ];
-/** Where a share's video starts: one level below its quality (mod.rs START_LEVEL). */
+/** Where a share's video starts: one level below its quality (voipc-share ladder.rs START_LEVEL). */
 export const START_LEVEL = 1;
 const LOSS_RECENT_MS = 2_000;
 const STEP_DOWN_HOLD_MS = 3_000;
@@ -59,7 +82,7 @@ const FIRST_CLIMB_MS = 5_000;
 export type LadderChange = "start" | "up" | "down";
 
 /**
- * mod.rs next_level, verbatim. A share's video starts at START_LEVEL: started
+ * voipc-share ladder.rs next_level, verbatim. A share's video starts at START_LEVEL: started
  * at full quality, it overloaded a small uplink for the seconds before the
  * first loss report came back, and voice lost frames meanwhile (capped-link
  * lane, 2026-11-23). The first climb comes once the link has carried the start

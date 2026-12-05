@@ -6,10 +6,15 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
+use voipc_share::codec::{codec_of, forced_encoder};
+use voipc_share::ladder::{level_rate, Change, START_LEVEL};
+use voipc_share::pacing::run_encode_loop;
+use voipc_share::sender::FrameProcessor;
+use voipc_share::slot::{CapturedFrame, FrameSlot, PixFmt};
+
 use super::{
-    level_rate, run_encode_loop, AudioProcessor, CapturedFrame, Change, DisplayInfo,
-    FrameProcessor, FrameSlot, PixFmt, WindowInfo, SCREEN_AUDIO_BITRATE, SCREEN_AUDIO_FRAME_SIZE,
-    START_LEVEL,
+    AudioProcessor, DisplayInfo, SharePreview, VideoTx, WindowInfo, SCREEN_AUDIO_BITRATE,
+    SCREEN_AUDIO_FRAME_SIZE,
 };
 
 // ── Win32 imports for window/monitor enumeration ──────────────────────────
@@ -388,12 +393,12 @@ fn run_capture_and_encode(
     // At the ladder's start level, which the first watched frame starts from
     let (start_kbps, start_fps) = level_rate(bitrate, target_fps, START_LEVEL);
     let encoder = l4f_video::encoder::Encoder::new(
-        super::codec_of(codec),
+        codec_of(codec),
         target_width,
         target_height,
         start_kbps,
         start_fps,
-        super::forced_encoder().as_deref(),
+        forced_encoder().as_deref(),
     )
     .map_err(|e| format!("Failed to create the {codec:?} encoder: {e}"))?;
 
@@ -442,12 +447,11 @@ fn run_capture_and_encode(
 
     // ── Run encode loop on this thread ───────────────────────────────────
     let processor = FrameProcessor {
-        encoder,
+        encoder: Some(encoder),
         codec,
         i420_buf: Vec::new(),
         full_res_i420_buf: Vec::new(),
         converter: None,
-        frame_id: 0,
         last_idr: None,
         start_time,
         target_width,
@@ -461,7 +465,7 @@ fn run_capture_and_encode(
         level_changed: Instant::now(),
         last_change: Change::Start,
         sent_since_start: false,
-        video_tx,
+        video_tx: VideoTx(video_tx),
         session_id,
         media_key,
         channel_id,
@@ -469,14 +473,20 @@ fn run_capture_and_encode(
         bytes_sent,
         viewers,
         watched: false,
+        clock: Instant::now,
+        times: Default::default(),
+    };
+    let preview = SharePreview {
         preview,
         app,
         preview_conv: None,
         preview_jpeg: None,
         preview_at: None,
+        target_width,
+        target_height,
     };
 
-    run_encode_loop(&slot, processor);
+    run_encode_loop(&slot, processor, preview);
 
     // ── Cleanup ──────────────────────────────────────────────────────────
     let _ = capture_thread.join();

@@ -116,48 +116,21 @@ pub async fn connect_to_server(
     // Screen share audio datagram channel
     let (screen_audio_tx, screen_audio_rx) = mpsc::channel::<Vec<u8>>(128);
 
-    // Shared state for media encryption, screen audio, and transmit control
-    let screen_audio_send_count = Arc::new(AtomicU32::new(0));
-    let screen_audio_recv_count = Arc::new(AtomicU32::new(0));
+    // Shared state for media encryption and transmit control
     let transmitting = Arc::new(AtomicBool::new(false));
-    let screen_audio_enabled = Arc::new(AtomicBool::new(true));
     let current_media_key = Arc::new(std::sync::Mutex::new(MediaKeyRing::default()));
     let current_channel_id = Arc::new(AtomicU32::new(0));
 
-    // Screen share video stats
-    let screen_video_frames_sent = Arc::new(AtomicU32::new(0));
-    let screen_video_bytes_sent = Arc::new(AtomicU64::new(0));
-    let screen_video_frames_received = Arc::new(AtomicU32::new(0));
-    let screen_video_frames_dropped = Arc::new(AtomicU32::new(0));
-    let screen_video_bytes_received = Arc::new(AtomicU64::new(0));
-    let screen_video_resolution = Arc::new(AtomicU32::new(0));
+    // The screen share's handles, ours and the one we watch: made once here, and every task
+    // below takes its handles from this one set (the control reader resets them on a channel
+    // change, the encode thread reads the loss and the viewers, the receivers count)
+    let screen = ShareHandles::new();
 
     // Video decode channel — assembled video frames sent to a blocking decode task
     // to avoid stalling the UDP receiver (which also handles voice).
     // Tuple: (frame_data, is_keyframe, gap_before), in order, so the decode task
     // sees each loss exactly where it happened.
     let (video_decode_tx, video_decode_rx) = mpsc::channel::<(Vec<u8>, bool, bool)>(64);
-
-    // Render suppression flag — set by the decode task while its reference chain
-    // is broken; the stream receiver re-requests a keyframe while it is set.
-    let needs_keyframe = Arc::new(AtomicBool::new(false));
-
-    // Last frame-loss signal for our own share (viewer reports, our own path
-    // stats); read by the encode thread to step quality down. The tally decides
-    // which viewer reports count as loss.
-    let share_loss_ms = Arc::new(AtomicU64::new(0));
-    let share_loss_tally = Arc::new(std::sync::Mutex::new(LossTally::default()));
-    // People watching our share, as the server last counted them. The tally's
-    // majority reads it, and the capture task sends nothing while it is 0 —
-    // capture may run for the sharer's own preview alone.
-    let share_viewers = Arc::new(AtomicU32::new(0));
-
-    // Shared screen share state — created early so the control reader can reset on channel change
-    let screen_share_active = Arc::new(AtomicBool::new(false));
-    let watching_user_id_shared = Arc::new(AtomicU32::new(0));
-    // Codec of the share we are watching (VideoCodec as u8), set from
-    // WatchingScreenShare before its first frame arrives.
-    let watching_codec = Arc::new(AtomicU8::new(voipc_protocol::types::VideoCodec::H264 as u8));
 
     // Per-user volume control — shared between voice mixer and commands
     let user_volumes: Arc<std::sync::Mutex<HashMap<u32, f32>>> =
@@ -285,7 +258,7 @@ pub async fn connect_to_server(
         gen: edge_gen,
         video_in: edge_video_in,
         datagrams_in: edge_datagrams_in,
-    } = edge_view::Pipes::new(watching_user_id_shared.clone());
+    } = edge_view::Pipes::new(screen.watching_user_id.clone());
     let last_good_frame_ms = Arc::new(AtomicU64::new(0));
     let (edge_cmd, edge_cmd_rx) = mpsc::channel::<EdgeCmd>(32);
     let edge_handle = tokio::spawn(edge_view::run(
@@ -295,7 +268,7 @@ pub async fn connect_to_server(
             tcp_tx: tcp_tx.clone(),
             out: edge_out,
             gen: edge_gen,
-            watching: watching_user_id_shared.clone(),
+            watching: screen.watching_user_id.clone(),
             last_good_frame_ms: last_good_frame_ms.clone(),
             emit: Box::new({
                 let (app, server) = (app_handle.clone(), server.clone());
@@ -357,12 +330,7 @@ pub async fn connect_to_server(
         channel_id: current_channel_id.clone(),
         signal: signal.clone(),
         tcp_tx: tcp_tx.clone(),
-        screen_share_active: screen_share_active.clone(),
-        watching_user_id: watching_user_id_shared.clone(),
-        watching_codec: watching_codec.clone(),
-        share_loss_ms: share_loss_ms.clone(),
-        share_loss_tally: share_loss_tally.clone(),
-        share_viewers: share_viewers.clone(),
+        screen: screen.clone(),
         spatial: spatial.clone(),
         channels: channels_snapshot.clone(),
         is_voice: is_voice.clone(),
@@ -391,10 +359,10 @@ pub async fn connect_to_server(
     }
     let video_decode_handle = tokio::task::spawn_blocking({
         let app_handle = app_handle.clone();
-        let watching_uid = watching_user_id_shared.clone();
-        let watch_codec = watching_codec.clone();
-        let video_res = screen_video_resolution.clone();
-        let needs_kf = needs_keyframe.clone();
+        let watching_uid = screen.watching_user_id.clone();
+        let watch_codec = screen.watching_codec.clone();
+        let video_res = screen.video_resolution.clone();
+        let needs_kf = screen.needs_keyframe.clone();
         let server = server.clone();
         move || {
             video_decode_render_task(
@@ -416,7 +384,7 @@ pub async fn connect_to_server(
         app_handle.clone(),
         mix_in,
         eot_taken,
-        screen_audio_recv_count.clone(),
+        screen.audio_recv_count.clone(),
         current_media_key.clone(),
         current_channel_id.clone(),
         spatial.clone(),
@@ -430,12 +398,12 @@ pub async fn connect_to_server(
         video_decode_tx,
         current_media_key.clone(),
         current_channel_id.clone(),
-        screen_video_frames_received.clone(),
-        screen_video_frames_dropped.clone(),
-        screen_video_bytes_received.clone(),
+        screen.video_frames_received.clone(),
+        screen.video_frames_dropped.clone(),
+        screen.video_bytes_received.clone(),
         tcp_tx.clone(),
-        watching_user_id_shared.clone(),
-        needs_keyframe,
+        screen.watching_user_id.clone(),
+        screen.needs_keyframe.clone(),
     ));
 
     // A ping every 10 s on the media path, either transport: its pong is
@@ -459,8 +427,8 @@ pub async fn connect_to_server(
     let congestion_handle = match &conn {
         Conn::Quic(quic) => Some(tokio::spawn(congestion_task(
             quic.connection.clone(),
-            screen_share_active.clone(),
-            share_loss_ms.clone(),
+            screen.active.clone(),
+            screen.loss_ms.clone(),
         ))),
         Conn::Tunnel(_) => None,
     };
@@ -523,24 +491,9 @@ pub async fn connect_to_server(
         is_screen_sharing: false,
         screen_share_codec: voipc_protocol::types::VideoCodec::H264,
         screen_capture_task: None,
-        screen_share_active,
-        keyframe_requested: Arc::new(AtomicBool::new(false)),
-        share_loss_ms,
-        share_loss_tally,
-        share_viewers,
-        share_preview: Arc::new(AtomicBool::new(false)),
         watching_user_id: None,
-        watching_user_id_shared,
         capture_session: None,
-        screen_audio_enabled,
-        screen_audio_send_count,
-        screen_audio_recv_count,
-        screen_video_frames_sent,
-        screen_video_bytes_sent,
-        screen_video_frames_received,
-        screen_video_frames_dropped,
-        screen_video_bytes_received,
-        screen_video_resolution,
+        screen,
         current_media_key,
         current_channel_id,
         voice_mode: state.voice_mode.clone(),

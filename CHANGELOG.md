@@ -2,6 +2,19 @@
 
 All notable changes to VoIPC are documented here.
 
+## [1.16.0] - in progress
+
+Screen share quality: a share should look good, sound good and never stutter or lag, all inside the end-to-end
+encryption (picture and sound are still plaintext only on the sharing and the watching device).
+
+### Fixed
+- **Sharing from the desktop app on an NVIDIA GPU no longer crashes the app when the share changes quality.** The old
+  encoder is now closed before the new one opens. If the new one will not open, the share moves to the next encoder,
+  at worst the CPU's for the rest of that share, instead of ending.
+- **A browser share no longer drops a frame of about 317 KB silently.** The size limit counted a 17-byte packet header
+  where the wire has 21, so such a frame failed to encrypt and viewers kept a broken picture until the next keyframe.
+  The limit now matches the wire, and a frame that cannot be encrypted asks for a keyframe like any other lost frame.
+
 ## [1.15.0] - release candidate
 
 Protocol 27: a 1.15 relay admits only 1.15 apps, so update the apps first. A 1.15 app still talks to older relays, down

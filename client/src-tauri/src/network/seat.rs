@@ -36,7 +36,7 @@ pub(crate) fn release_holds(app: &tauri::AppHandle) {
 /// portal session goes with it, so the system's "sharing your screen"
 /// indicator does not outlive the call. Returns whether a share was running.
 pub(super) fn end_screen_share(c: &mut ActiveConnection) -> bool {
-    c.screen_share_active.store(false, Ordering::Relaxed);
+    c.screen.active.store(false, Ordering::Relaxed);
     c.screen_capture_task = None;
     c.capture_session = None;
     c.watching_user_id = None;
@@ -92,7 +92,7 @@ pub(super) async fn claim_voice(app: &tauri::AppHandle, server: &str, is_voice: 
         if end_screen_share(other) {
             let _ = send_tcp_message(&other.tcp_tx, &ClientMessage::StopScreenShare).await;
         }
-        if other.watching_user_id_shared.swap(0, Ordering::Relaxed) != 0 {
+        if other.screen.watching_user_id.swap(0, Ordering::Relaxed) != 0 {
             let _ = send_tcp_message(&other.tcp_tx, &ClientMessage::StopWatchingScreenShare).await;
         }
         forget_people(other);

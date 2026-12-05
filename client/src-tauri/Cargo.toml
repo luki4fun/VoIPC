@@ -19,6 +19,8 @@ l4f-audio = { workspace = true }
 voipc-game = { path = "../../crates/voipc-game" }
 l4f-video = { workspace = true }
 voipc-crypto = { path = "../../crates/voipc-crypto" }
+# The share's frame path (pace, convert, encode, seal; assemble, decode)
+voipc-share = { workspace = true }
 # Pictures other people made, decoded here and shown only as PNG it wrote
 l4f-media = { workspace = true }
 tauri = { version = "2", features = [] }

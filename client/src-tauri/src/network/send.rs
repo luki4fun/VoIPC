@@ -223,7 +223,7 @@ pub(super) async fn tunnel_datagram_task(
 
 /// Video fragments → the TCP fallback's video lane. It waits for room, so
 /// a slow uplink backs up into video_tx, where the encoder sees it as loss
-/// and steps the share down (screenshare::FrameProcessor).
+/// and steps the share down (voipc_share::sender::FrameProcessor).
 pub(super) async fn tunnel_video_task(
     lane: mpsc::Sender<Vec<u8>>,
     mut rx: mpsc::Receiver<Vec<u8>>,

@@ -170,13 +170,8 @@ pub(crate) struct ConnCtx {
     pub(crate) channel_id: Arc<AtomicU32>,
     pub(crate) signal: Arc<std::sync::Mutex<SignalState>>,
     pub(crate) tcp_tx: ControlTx,
-    pub(crate) screen_share_active: Arc<AtomicBool>,
-    /// Whose share we watch (0: none), and its codec.
-    pub(crate) watching_user_id: Arc<AtomicU32>,
-    pub(crate) watching_codec: Arc<AtomicU8>,
-    pub(crate) share_loss_ms: Arc<AtomicU64>,
-    pub(crate) share_loss_tally: Arc<std::sync::Mutex<LossTally>>,
-    pub(crate) share_viewers: Arc<AtomicU32>,
+    /// The screen share's handles: ours, and whose share we watch (0: none) with its codec.
+    pub(crate) screen: crate::app_state::ShareHandles,
     pub(crate) spatial: Arc<std::sync::Mutex<crate::app_state::SpatialState>>,
     /// The channel list as the relay last sent it.
     pub(crate) channels: Arc<std::sync::Mutex<Vec<ChannelInfo>>>,

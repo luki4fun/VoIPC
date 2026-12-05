@@ -30,9 +30,7 @@ pub async fn teardown(
     // is: a wedged device must not hang the disconnect — and with it, through
     // the connect lock, every reconnect to this server.
     connection.transmitting.store(false, Ordering::Relaxed);
-    connection
-        .screen_share_active
-        .store(false, Ordering::Relaxed);
+    connection.screen.active.store(false, Ordering::Relaxed);
     for task in [
         connection.capture_task.take(),
         connection.screen_capture_task.take(),
@@ -122,7 +120,7 @@ pub(crate) async fn quit_all(state: &AppState, app: &tauri::AppHandle) -> Vec<St
         let mut conns = state.connections.write().await;
         for c in conns.values() {
             c.transmitting.store(false, Ordering::Relaxed);
-            c.screen_share_active.store(false, Ordering::Relaxed);
+            c.screen.active.store(false, Ordering::Relaxed);
         }
         conns.drain().collect()
     };

@@ -92,8 +92,8 @@ pub(super) async fn on_user_list(cx: &ConnCtx, channel_id: ChannelId, users: Vec
     let channel_id_store = &cx.channel_id;
     let signal = &cx.signal;
     let tcp_tx = &cx.tcp_tx;
-    let screen_share_active = &cx.screen_share_active;
-    let watching_user_id_shared = &cx.watching_user_id;
+    let screen_share_active = &cx.screen.active;
+    let watching_user_id_shared = &cx.screen.watching_user_id;
     let spatial = &cx.spatial;
     let channels_snapshot = &cx.channels;
     let is_voice = &cx.is_voice;

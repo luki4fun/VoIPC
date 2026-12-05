@@ -671,47 +671,12 @@ pub struct ActiveConnection {
     pub screen_share_codec: VideoCodec,
     /// Handle to the screen capture task (when sharing).
     pub screen_capture_task: Option<tokio::task::JoinHandle<()>>,
-    /// Flag to signal the capture task to stop.
-    pub screen_share_active: Arc<AtomicBool>,
-    /// Flag set when a viewer requests a keyframe.
-    pub keyframe_requested: Arc<AtomicBool>,
-    /// Epoch ms of the last frame-loss signal for our screen share (a
-    /// viewer's report, our own path stats or local send backpressure); the
-    /// encoder steps its bitrate/fps down while these keep coming. 0 = none.
-    pub share_loss_ms: Arc<AtomicU64>,
-    /// Recent viewer loss reports; only a majority of viewers steps the share
-    /// down, so one flaky (or hostile) viewer cannot degrade it for everyone.
-    pub share_loss_tally: Arc<std::sync::Mutex<LossTally>>,
-    /// How many people watch our share, as the server last said. Capture can
-    /// run with none (the sharer's own preview); nothing is encoded or sent then.
-    pub share_viewers: Arc<AtomicU32>,
-    /// The sharer's own preview is on screen: the capture task renders to it.
-    pub share_preview: Arc<AtomicBool>,
     /// The user_id of the screenshare we're currently watching (if any).
     pub watching_user_id: Option<UserId>,
-    /// Shared atomic version of watching_user_id for cross-task access (0 = not watching).
-    pub watching_user_id_shared: Arc<AtomicU32>,
     /// Active capture session (keeps screen capture alive while sharing).
     pub capture_session: Option<crate::screenshare::CaptureSession>,
-    /// Whether screen share audio is enabled (toggle for the sharer).
-    pub screen_audio_enabled: Arc<AtomicBool>,
-    /// Counter of screen audio packets sent (for activity indicator).
-    pub screen_audio_send_count: Arc<AtomicU32>,
-    /// Counter of screen audio packets received (for activity indicator).
-    pub screen_audio_recv_count: Arc<AtomicU32>,
-    // ── Screen share video stats ──
-    /// Total video frames successfully encoded and sent (sender side).
-    pub screen_video_frames_sent: Arc<AtomicU32>,
-    /// Total bytes sent as video fragments (sender side, for bitrate calc).
-    pub screen_video_bytes_sent: Arc<AtomicU64>,
-    /// Total video frames assembled from fragments (receiver side).
-    pub screen_video_frames_received: Arc<AtomicU32>,
-    /// Video frames dropped because decode channel was full (receiver side).
-    pub screen_video_frames_dropped: Arc<AtomicU32>,
-    /// Total bytes received as video fragments (receiver side, for bitrate calc).
-    pub screen_video_bytes_received: Arc<AtomicU64>,
-    /// Resolution of the screen share: packed as (width << 16) | height (receiver side).
-    pub screen_video_resolution: Arc<AtomicU32>,
+    /// The screen share's handles every task of this connection shares (`ShareHandles`).
+    pub screen: ShareHandles,
     /// Current channel's media encryption key (shared with capture/receive tasks).
     /// Updated when the user joins a channel or receives a new media key.
     pub current_media_key: Arc<std::sync::Mutex<MediaKeyRing>>,
@@ -1046,8 +1011,87 @@ impl SpatialState {
     }
 }
 
+/// One stream's share handles on a connection: every flag and counter its tasks share about
+/// our share and the one we watch. Made once in `connect_to_server` and cloned whole into the
+/// connection, its control reader (`ConnCtx`) and the tasks that take a handle of it, so no
+/// task can hold a copy of its own (CLAUDE.md rule 7). A further stream kind gets its own set.
+#[derive(Clone)]
+pub struct ShareHandles {
+    // ── Our share ──
+    /// Flag to signal the capture task to stop.
+    pub active: Arc<AtomicBool>,
+    /// Flag set when a viewer requests a keyframe.
+    pub keyframe_requested: Arc<AtomicBool>,
+    /// Epoch ms of the last frame-loss signal for our screen share (a
+    /// viewer's report, our own path stats or local send backpressure); the
+    /// encoder steps its bitrate/fps down while these keep coming. 0 = none.
+    pub loss_ms: Arc<AtomicU64>,
+    /// Recent viewer loss reports; only a majority of viewers steps the share
+    /// down, so one flaky (or hostile) viewer cannot degrade it for everyone.
+    pub loss_tally: Arc<std::sync::Mutex<LossTally>>,
+    /// How many people watch our share, as the server last said. Capture can
+    /// run with none (the sharer's own preview); nothing is encoded or sent then.
+    pub viewers: Arc<AtomicU32>,
+    /// The sharer's own preview is on screen: the capture task renders to it.
+    pub preview: Arc<AtomicBool>,
+    /// Whether screen share audio is enabled (toggle for the sharer).
+    pub audio_enabled: Arc<AtomicBool>,
+    /// Counter of screen audio packets sent (for activity indicator).
+    pub audio_send_count: Arc<AtomicU32>,
+    /// Total video frames successfully encoded and sent (sender side).
+    pub video_frames_sent: Arc<AtomicU32>,
+    /// Total bytes sent as video fragments (sender side, for bitrate calc).
+    pub video_bytes_sent: Arc<AtomicU64>,
+    // ── The share we watch ──
+    /// Whose share we watch, for cross-task access (0 = not watching).
+    pub watching_user_id: Arc<AtomicU32>,
+    /// Codec of the share we are watching (VideoCodec as u8), set from
+    /// WatchingScreenShare before its first frame arrives.
+    pub watching_codec: Arc<AtomicU8>,
+    /// Render suppression flag — set by the decode task while its reference chain
+    /// is broken; the stream receiver re-requests a keyframe while it is set.
+    pub needs_keyframe: Arc<AtomicBool>,
+    /// Counter of screen audio packets received (for activity indicator).
+    pub audio_recv_count: Arc<AtomicU32>,
+    /// Total video frames assembled from fragments (receiver side).
+    pub video_frames_received: Arc<AtomicU32>,
+    /// Video frames dropped because decode channel was full (receiver side).
+    pub video_frames_dropped: Arc<AtomicU32>,
+    /// Total bytes received as video fragments (receiver side, for bitrate calc).
+    pub video_bytes_received: Arc<AtomicU64>,
+    /// Resolution of the screen share: packed as (width << 16) | height (receiver side).
+    pub video_resolution: Arc<AtomicU32>,
+}
+
+impl ShareHandles {
+    /// A connection's set before anything was shared or watched: share sound on, the watched
+    /// codec H.264, everything else zero.
+    pub fn new() -> Self {
+        ShareHandles {
+            active: Arc::new(AtomicBool::new(false)),
+            keyframe_requested: Arc::new(AtomicBool::new(false)),
+            loss_ms: Arc::new(AtomicU64::new(0)),
+            loss_tally: Arc::new(std::sync::Mutex::new(LossTally::default())),
+            viewers: Arc::new(AtomicU32::new(0)),
+            preview: Arc::new(AtomicBool::new(false)),
+            audio_enabled: Arc::new(AtomicBool::new(true)),
+            audio_send_count: Arc::new(AtomicU32::new(0)),
+            video_frames_sent: Arc::new(AtomicU32::new(0)),
+            video_bytes_sent: Arc::new(AtomicU64::new(0)),
+            watching_user_id: Arc::new(AtomicU32::new(0)),
+            watching_codec: Arc::new(AtomicU8::new(VideoCodec::H264 as u8)),
+            needs_keyframe: Arc::new(AtomicBool::new(false)),
+            audio_recv_count: Arc::new(AtomicU32::new(0)),
+            video_frames_received: Arc::new(AtomicU32::new(0)),
+            video_frames_dropped: Arc::new(AtomicU32::new(0)),
+            video_bytes_received: Arc::new(AtomicU64::new(0)),
+            video_resolution: Arc::new(AtomicU32::new(0)),
+        }
+    }
+}
+
 /// Who reported frame loss on our screen share; compared against
-/// `ActiveConnection::share_viewers`. See `network::majority_reached`.
+/// `ShareHandles::viewers`. See `network::majority_reached`.
 #[derive(Default)]
 pub struct LossTally {
     /// Viewer user id → epoch ms of its last report of dropped frames.

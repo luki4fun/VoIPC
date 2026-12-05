@@ -41,13 +41,13 @@ use voipc_protocol::compat::{
 use voipc_protocol::messages::{AuthStep, ClientMessage, ServerMessage, REFUSED_VERSION};
 use voipc_protocol::types::*;
 use voipc_protocol::video::{
-    FrameAssembler, FrameGrouper, ScreenShareAudioPacket, VideoPacket, SCREEN_AUDIO_HEADER_SIZE,
-    VIDEO_HEADER_SIZE,
+    FrameGrouper, ScreenShareAudioPacket, VideoPacket, SCREEN_AUDIO_HEADER_SIZE, VIDEO_HEADER_SIZE,
 };
 use voipc_protocol::voice::{PositionPayload, VoicePacket, VoicePacketType};
+use voipc_share::viewer::{Assembly, Decode, FrameBudget, MAX_DECODE_BATCH};
 
 use crate::app_state::{
-    encrypt_pairwise, with_keys, ActiveConnection, AppState, LossTally, PendingTarget, SdkEvent,
+    encrypt_pairwise, with_keys, ActiveConnection, AppState, PendingTarget, SdkEvent, ShareHandles,
     SignalState,
 };
 use crate::screenshare;
@@ -101,8 +101,6 @@ pub(crate) use self::mixer::VoiceQuality;
 use self::mixer::{log_due, VoiceMixer, MAX_MIX_SOURCES, SCREEN_AUDIO_FLAG};
 #[cfg(test)]
 use self::mixer::{mix_layers, LayerMix, PlayedLost, UPLINK_FIGURE_MS};
-#[cfg(test)]
-use self::receive::{chain_intact, FrameBudget, MAX_VIEW_FPS};
 use self::receive::{datagram_receiver_task, video_decode_render_task, video_stream_receiver_task};
 use self::seat::{
     apply_channel_proximity, claim_voice, clear_voice, leave_voice, on_channel_changed,

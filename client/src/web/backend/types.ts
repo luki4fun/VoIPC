@@ -81,7 +81,7 @@ export interface SessionContext {
   /**
    * Monotonic per-connection video frame id and screen-audio sequence. Like the
    * voice sequence they must never restart: they feed the AES-GCM nonce under
-   * the channel key (screenshare/mod.rs SHARE_FRAME_ID / SHARE_AUDIO_SEQ).
+   * the channel key (voipc-share sender.rs SHARE_FRAME_ID, screenshare/mod.rs SHARE_AUDIO_SEQ).
    */
   nextVideoFrameId(): number;
   nextScreenAudioSequence(): number;

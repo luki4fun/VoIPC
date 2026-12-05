@@ -10,6 +10,8 @@ import {
   shouldForceKey,
   frameTooLarge,
   MAX_DECODE_PIXELS,
+  MAX_FRAME_BYTES,
+  VIDEO_WIRE,
   EDGE_SILENT_MS,
   edgeFailedDue,
   validEdgeView,
@@ -38,6 +40,32 @@ test("a backed-up uplink gets one keyframe a second, not one a frame", () => {
   assert.equal(shouldForceKey(true, 1000, 200, 12), false, "the storm");
   assert.equal(shouldForceKey(true, 1000, 1000, 12), true, "spaced out, still sent");
   assert.equal(shouldForceKey(false, KEYFRAME_INTERVAL_MS, 5000, 3), true, "the periodic IDR");
+});
+
+test("the sharer's frame limit is the wire's: every larger frame would fail to seal", () => {
+  // The numbers it is made of, read from voipc_protocol::video as declared there
+  const rust = readFileSync(new URL("../../../crates/voipc-protocol/src/video.rs", import.meta.url), "utf8");
+  const declared = (name: string) => {
+    const m = rust.match(new RegExp(`pub const ${name}: usize = (\\d+);`));
+    assert.ok(m, `${name} is declared in video.rs`);
+    return Number(m[1]);
+  };
+  for (const [name, value] of Object.entries(VIDEO_WIRE)) assert.equal(value, declared(name), name);
+  assert.ok(
+    rust.includes("MAX_VIDEO_PACKET_SIZE - ENCRYPTED_VIDEO_HEADER_SIZE - 16;"),
+    "a sealed fragment's payload is the packet less its header and the 16-byte tag",
+  );
+  // build_video_frame_stream (voipc-web media.rs): needed = div_ceil(len, payload), at most 255
+  const payload = VIDEO_WIRE.MAX_VIDEO_PACKET_SIZE - VIDEO_WIRE.ENCRYPTED_VIDEO_HEADER_SIZE - 16;
+  const seals = (len: number) => Math.ceil(len / payload) <= VIDEO_WIRE.MAX_FRAGMENTS_PER_FRAME;
+  assert.equal(MAX_FRAME_BYTES, 316_965);
+  assert.ok(seals(MAX_FRAME_BYTES), "the largest frame let through seals");
+  assert.ok(!seals(MAX_FRAME_BYTES + 1), "one byte more does not");
+  // The frames a 17-byte header let through, which then failed to seal
+  for (const len of [316_966, 317_500, 317_985]) {
+    assert.ok(len > MAX_FRAME_BYTES, `${len} bytes are over the limit`);
+    assert.ok(!seals(len), `${len} bytes do not seal`);
+  }
 });
 
 test("a viewer stops on a picture larger than the desktop viewer decodes", () => {
@@ -190,7 +218,7 @@ test("nextLevel: a share starts one level low, climbs after 5 s without loss, an
 });
 
 test("nextLevel gives share-ladder-grid.txt, which the native sharer's next_level is held to too", () => {
-  // The same grid, in the same order, as mod.rs ladder_tests: a change to one sharer's
+  // The same grid, in the same order, as voipc-share ladder/tests.rs: a change to one sharer's
   // rule alone fails here or there. After a change to both, regenerate the file from this.
   const AGES = [100, 1_999, 2_000, 3_000, 4_999, 5_000, 6_000, 30_000, 1_000_000_000_000];
   let got = "";

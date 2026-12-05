@@ -404,8 +404,7 @@ pub(super) async fn video_stream_receiver_task(
     watching_user_id: Arc<AtomicU32>,
     needs_keyframe: Arc<AtomicBool>,
 ) {
-    let mut video_assembler = FrameAssembler::new();
-    let mut current_video_session: Option<u32> = None;
+    let mut video_assembler = Assembly::default();
     let (mut key_log, mut decrypt_log, mut budget_log) = (None, None, None);
     let mut last_keyframe_request = std::time::Instant::now() - std::time::Duration::from_secs(10);
     // A frame went missing since the last one handed to the decode task
@@ -476,17 +475,10 @@ pub(super) async fn video_stream_receiver_task(
                 }
             }
 
-            // Detect sharer change — reset assembler (the old
-            // sharer's audio source just goes idle and is pruned)
-            if current_video_session != Some(packet.session_id) {
-                video_assembler.reset();
-                current_video_session = Some(packet.session_id);
-            }
-
             if first_fragment.is_none_or(|(id, _)| id != packet.frame_id) {
                 first_fragment = Some((packet.frame_id, std::time::Instant::now()));
             }
-            let result = video_assembler.add_fragment(&packet);
+            let result = video_assembler.add(&packet);
 
             // A frame was lost: the next one handed on carries the gap, and
             // the decode task suppresses rendering from there
@@ -582,43 +574,6 @@ pub(super) async fn video_stream_receiver_task(
     }
 }
 
-/// The most frames decoded between two renders (about 130 ms at 60 fps).
-pub(super) const MAX_DECODE_BATCH: usize = 8;
-
-/// The most frames a viewer hands its decoder in a second, on average and in
-/// one burst: past any share's 60 fps. A sharer that sends more (tiny frames,
-/// thousands a second) makes the viewer drop the rest and ask for a
-/// keyframe, never decode without end (S-045).
-pub(super) const MAX_VIEW_FPS: f64 = 90.0;
-
-/// A token bucket of `MAX_VIEW_FPS` over the frames handed to the decoder.
-pub(super) struct FrameBudget {
-    tokens: f64,
-    at: std::time::Instant,
-}
-
-impl FrameBudget {
-    pub(super) fn new(now: std::time::Instant) -> Self {
-        FrameBudget {
-            tokens: MAX_VIEW_FPS,
-            at: now,
-        }
-    }
-
-    /// Whether one more frame may be decoded at `now`.
-    pub(super) fn take(&mut self, now: std::time::Instant) -> bool {
-        let since = now.saturating_duration_since(self.at).as_secs_f64();
-        self.tokens = (self.tokens + since * MAX_VIEW_FPS).min(MAX_VIEW_FPS);
-        self.at = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
 /// Video decode + render task: runs on a blocking thread to avoid stalling
 /// the media receivers. Decodes ALL frames to maintain codec state, but only
 /// JPEG-encodes and emits the most recent frame (frame skipping).
@@ -639,7 +594,7 @@ pub(super) fn video_decode_render_task(
     needs_keyframe: Arc<AtomicBool>,
     server: Arc<str>,
 ) {
-    let mut decoder: Option<l4f_video::decoder::Decoder> = None;
+    let mut view = Decode::default();
     let mut buffers = match screenshare::FrameDecodeBuffers::new() {
         Ok(b) => b,
         Err(e) => {
@@ -647,57 +602,32 @@ pub(super) fn video_decode_render_task(
             return;
         }
     };
-    let mut suppress_render = false;
-    // The share the current decoder belongs to (sharer, codec); a change in
-    // either invalidates its reference frames.
-    let mut decoder_for: Option<(u32, voipc_protocol::types::VideoCodec)> = None;
     let mut reported_missing_decoder: Option<voipc_protocol::types::VideoCodec> = None;
 
     while let Some(first) = decode_rx.blocking_recv() {
-        // A different codec cannot be read by this decoder at all, and a
-        // different sharer's deltas would decode against the previous share's
-        // reference frames. Either way: start over and wait for a keyframe.
         let want_codec =
             voipc_protocol::types::VideoCodec::from_u8(watching_codec.load(Ordering::Relaxed));
         let want_sharer = watching_user_id.load(Ordering::Relaxed);
-        if decoder_for.is_some_and(|had| had != (want_sharer, want_codec)) {
-            info!("screen share changed (sharer {want_sharer}, {want_codec:?}) — rebuilding the decoder");
-            decoder = None;
-            suppress_render = true;
-        }
-
-        let dec = match decoder.as_mut() {
-            Some(d) => d,
-            None => {
-                match l4f_video::decoder::Decoder::new(crate::screenshare::codec_of(want_codec)) {
-                    Ok(d) => {
-                        decoder_for = Some((want_sharer, want_codec));
-                        reported_missing_decoder = None;
-                        decoder.insert(d)
-                    }
-                    Err(e) => {
-                        warn!("{want_codec:?} decoder creation failed: {e} — skipping frame");
-                        suppress_render = true;
-                        needs_keyframe.store(true, Ordering::Release);
-                        // Tell the user once per codec instead of logging per frame
-                        if reported_missing_decoder != Some(want_codec) {
-                            reported_missing_decoder = Some(want_codec);
-                            emit_server(
-                                &app_handle,
-                                &server,
-                                "screenshare-error",
-                                serde_json::json!({
-                                    "reason": format!(
-                                        "This device cannot decode the {want_codec:?} video this share uses"
-                                    )
-                                }),
-                            );
-                        }
-                        continue;
-                    }
-                }
+        if let Err(e) = view.open(want_sharer, want_codec) {
+            warn!("{want_codec:?} decoder creation failed: {e} — skipping frame");
+            needs_keyframe.store(true, Ordering::Release);
+            // Tell the user once per codec instead of logging per frame
+            if reported_missing_decoder != Some(want_codec) {
+                reported_missing_decoder = Some(want_codec);
+                emit_server(
+                    &app_handle,
+                    &server,
+                    "screenshare-error",
+                    serde_json::json!({
+                        "reason": format!(
+                            "This device cannot decode the {want_codec:?} video this share uses"
+                        )
+                    }),
+                );
             }
-        };
+            continue;
+        }
+        reported_missing_decoder = None;
 
         // ALWAYS decode — maintains codec reference state even when render is suppressed.
         // Skipping decode would cause even more corruption when rendering resumes.
@@ -709,20 +639,16 @@ pub(super) fn video_decode_render_task(
         while let Some((frame_data, is_keyframe, gap_before)) = next {
             batch += 1;
             let started = std::time::Instant::now();
-            let decoded = dec.decode(&frame_data);
+            let decoded = view.decode(&frame_data);
             #[cfg(target_os = "android")]
-            let copy = Some(dec.take_copy_time());
+            let copy = Some(view.take_copy_time());
             #[cfg(not(target_os = "android"))]
             let copy = None;
             crate::view_timing::decoded(started.elapsed(), copy);
             if let Err(e) = &decoded {
                 warn!("{want_codec:?} decode error: {}", e);
             }
-            let intact = chain_intact(!suppress_render, gap_before, is_keyframe, decoded.is_ok());
-            if intact && suppress_render {
-                info!("render resumed after keyframe");
-            }
-            suppress_render = !intact;
+            view.judge(gap_before, is_keyframe, decoded.is_ok());
             if let Ok(d) = decoded {
                 latest_decoded = d;
             }
@@ -735,10 +661,10 @@ pub(super) fn video_decode_render_task(
                 None
             };
         }
-        needs_keyframe.store(suppress_render, Ordering::Release);
+        needs_keyframe.store(view.suppressed(), Ordering::Release);
 
         // JPEG-encode and emit only if not suppressed
-        if !suppress_render {
+        if !view.suppressed() {
             for df in &mut latest_decoded {
                 let packed = (df.width << 16) | df.height;
                 screen_video_resolution.store(packed, Ordering::Relaxed);
@@ -747,16 +673,4 @@ pub(super) fn video_decode_render_task(
         }
     }
     info!("video decode+render task ended");
-}
-
-/// Whether the decoder's reference chain is intact after one more frame: a
-/// keyframe that decoded mends it; a gap in front of a frame, or a frame that
-/// failed to decode, breaks it.
-pub(super) fn chain_intact(
-    intact: bool,
-    gap_before: bool,
-    is_keyframe: bool,
-    decoded: bool,
-) -> bool {
-    decoded && (is_keyframe || (intact && !gap_before))
 }

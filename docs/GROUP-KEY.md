@@ -2687,8 +2687,8 @@ How to read the answers:
    - Two senders never share a key, whatever ids the relay hands out (group_key/tests.rs:586;
      voice.rs:555).
    - Nonces: the voice and position counters are per connection, the share counters process-wide, and
-     the type byte gives each kind its own domain (network.rs:581, 651; screenshare/mod.rs:272-274;
-     media_keys.rs:166-176).
+     the type byte gives each kind its own domain (network.rs:581, 651; voipc-share sender.rs:100;
+     screenshare/mod.rs:116; media_keys.rs:166-176).
    - Old-path media keys are ignored under the group key (network.rs:2970-2973; web session.ts:1829).
 
    Caveats:
@@ -2697,10 +2697,10 @@ How to read the answers:
    - The spec says the ring is cleared at a generation change. The code replaces the GkRoom and keeps
      the stream id (media_keys.rs:410-441). That is harmless because gen is in the context. Wording fix.
    - The 300 ms on the previous key after a leave is Q7's window.
-   - **Unverified (low)** [q9-q10] screenshare/mod.rs:844. The desktop sender uses one frame_id for
-     every packet one encoder call returns. Two same-kind packets from one call would repeat (key,
-     nonce). Uniqueness rests on encoder behaviour, which RV could not check without hardware. This
-     predates the group key. It was not checked in 1.14 and stays open.
+   - **Closed in 1.16** [q9-q10]. The desktop sender used one frame_id for every packet one encoder
+     call returned, so two same-kind packets from one call would have repeated (key, nonce). Each
+     packet now goes under a frame id of its own (voipc-share sender.rs `send_encoded_frames`; test
+     `every_packet_of_one_encode_goes_under_a_frame_id_of_its_own`).
 
 10. **Names** (§4.4 rule 4): is a signed running hash over the `added` lists, each step bound to its
     header's `time`, `epoch` and `join`, which a writer folds from its names floor to the head before

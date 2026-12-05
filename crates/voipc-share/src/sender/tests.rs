@@ -1,0 +1,384 @@
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Mutex;
+
+use ffmpeg_next::util::frame::video::Video;
+use l4f_video::convert::Pixel;
+use voipc_crypto::{MediaKey, MediaKeyRing};
+use voipc_protocol::types::VideoCodec;
+use voipc_protocol::video::VideoPacket;
+
+use super::*;
+
+const CHANNEL: u32 = 1;
+const SHARER: u32 = 7;
+const SIZE: u32 = 64;
+/// Long enough to take two fragments, so a reused id would repeat fragment indexes too.
+const PACKET_BYTES: usize = voipc_protocol::video::MAX_ENCRYPTED_VIDEO_PAYLOAD_SIZE + 100;
+
+/// Every sealed fragment the sender hands over, in order.
+#[derive(Clone, Default)]
+struct Wire(Rc<RefCell<Vec<Vec<u8>>>>);
+
+impl VideoSink for Wire {
+    fn capacity(&self) -> usize {
+        usize::MAX
+    }
+
+    fn try_send(&self, packet: Vec<u8>) -> Result<(), Refused> {
+        self.0.borrow_mut().push(packet);
+        Ok(())
+    }
+}
+
+/// An encoder that gives back two packets for every call, as one with a delay or a flush does
+/// (l4f-video's encode collects every packet the call yields): a key then a delta when a key
+/// is forced, else two deltas.
+struct TwoPackets;
+
+fn two_packets(force_keyframe: bool) -> Vec<EncodedFrame> {
+    [force_keyframe, false]
+        .into_iter()
+        .enumerate()
+        .map(|(n, is_keyframe)| EncodedFrame {
+            data: vec![n as u8 + 1; PACKET_BYTES],
+            is_keyframe,
+            pts: n as i64,
+        })
+        .collect()
+}
+
+impl ShareEncoder for TwoPackets {
+    fn open(_: VideoCodec, _: u32, _: u32, _: u32, _: u32) -> anyhow::Result<Self> {
+        Ok(TwoPackets)
+    }
+
+    fn pixel_format(&self) -> Pixel {
+        Pixel::YUV420P
+    }
+
+    fn set_rate(&mut self, _: u32, _: u32) -> bool {
+        true
+    }
+
+    fn encode_video_frame(
+        &mut self,
+        _: &mut Video,
+        force_keyframe: bool,
+    ) -> anyhow::Result<Vec<EncodedFrame>> {
+        Ok(two_packets(force_keyframe))
+    }
+
+    fn encode(
+        &mut self,
+        _: &[u8],
+        _: i64,
+        force_keyframe: bool,
+    ) -> anyhow::Result<Vec<EncodedFrame>> {
+        Ok(two_packets(force_keyframe))
+    }
+}
+
+thread_local! {
+    /// Where this test's clock started, and how far it has run.
+    static ORIGIN: Instant = Instant::now();
+    static ELAPSED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    /// What the scripted encoders did, in order.
+    static EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// How many encoders opened so far; how many of the next opens the chain refuses; the
+    /// pixel format the next one opens in.
+    static OPENED: Cell<u32> = const { Cell::new(0) };
+    static REFUSE: Cell<u32> = const { Cell::new(0) };
+    static FORMAT: Cell<Pixel> = const { Cell::new(Pixel::YUV420P) };
+}
+
+/// The sender's clock in these tests: still until `advance` moves it.
+fn test_now() -> Instant {
+    ORIGIN.with(|origin| *origin) + ELAPSED.get()
+}
+
+fn advance(by: Duration) {
+    ELAPSED.set(ELAPSED.get() + by);
+}
+
+/// What the scripted encoders did since the last look.
+fn events() -> Vec<String> {
+    EVENTS.take()
+}
+
+/// An encoder factory's stand-in for l4f-video's chain: each open gives the next encoder,
+/// numbered, in the pixel format `FORMAT` says, or is refused while `REFUSE` counts (the whole
+/// chain refused). Each encoder logs when it closes. None takes a new rate in place (as NVENC
+/// and VAAPI: a ladder step rebuilds), and each gives back one packet per call, refusing a
+/// frame converted for another pixel format.
+struct Scripted {
+    n: u32,
+    format: Pixel,
+}
+
+impl Scripted {
+    /// One opened at `level`'s rate, as linux.rs opens a share's first encoder.
+    fn at(level: u8) -> Scripted {
+        let (kbps, fps) = level_rate(3000, 30, level);
+        Scripted::open(VideoCodec::H264, SIZE, SIZE, kbps, fps).expect("the first encoder")
+    }
+}
+
+impl ShareEncoder for Scripted {
+    fn open(_: VideoCodec, _: u32, _: u32, kbps: u32, _: u32) -> anyhow::Result<Self> {
+        if REFUSE.get() > 0 {
+            REFUSE.set(REFUSE.get() - 1);
+            EVENTS.with_borrow_mut(|e| e.push(format!("refused at {kbps}")));
+            anyhow::bail!("no encoder in the chain opens");
+        }
+        let n = OPENED.get() + 1;
+        OPENED.set(n);
+        EVENTS.with_borrow_mut(|e| e.push(format!("open {n} at {kbps}")));
+        Ok(Scripted {
+            n,
+            format: FORMAT.get(),
+        })
+    }
+
+    fn pixel_format(&self) -> Pixel {
+        self.format
+    }
+
+    fn set_rate(&mut self, _: u32, _: u32) -> bool {
+        false
+    }
+
+    fn encode_video_frame(
+        &mut self,
+        frame: &mut Video,
+        force_keyframe: bool,
+    ) -> anyhow::Result<Vec<EncodedFrame>> {
+        anyhow::ensure!(
+            frame.format() == self.format,
+            "a {:?} frame for a {:?} encoder",
+            frame.format(),
+            self.format
+        );
+        self.encode(&[], 0, force_keyframe)
+    }
+
+    fn encode(
+        &mut self,
+        _: &[u8],
+        _: i64,
+        force_keyframe: bool,
+    ) -> anyhow::Result<Vec<EncodedFrame>> {
+        Ok(vec![EncodedFrame {
+            data: vec![self.n as u8; 100],
+            is_keyframe: force_keyframe,
+            pts: 0,
+        }])
+    }
+}
+
+impl Drop for Scripted {
+    fn drop(&mut self) {
+        let n = self.n;
+        EVENTS.with_borrow_mut(|e| e.push(format!("close {n}")));
+    }
+}
+
+/// The packet type of each sealed fragment, in order.
+fn types(wire: &Wire) -> Vec<u8> {
+    wire.0.take().iter().map(|bytes| bytes[0]).collect()
+}
+
+const DELTA: u8 = 0x13;
+const KEY: u8 = 0x14;
+
+/// The channel's media key, as the sharer and a viewer both hold it.
+fn keys() -> MediaKeyRing {
+    let mut ring = MediaKeyRing::default();
+    ring.install(MediaKey::new(CHANNEL, 1, SHARER, [7u8; 32]), CHANNEL);
+    ring
+}
+
+/// A sharer with one viewer and the channel's key, as linux.rs builds one, around `encoder`.
+fn processor<E: ShareEncoder>(encoder: E, wire: Wire) -> FrameProcessor<Wire, E> {
+    FrameProcessor {
+        encoder: Some(encoder),
+        codec: VideoCodec::H264,
+        i420_buf: Vec::new(),
+        full_res_i420_buf: Vec::new(),
+        converter: None,
+        last_idr: None,
+        start_time: test_now(),
+        target_width: SIZE,
+        target_height: SIZE,
+        active: Arc::new(AtomicBool::new(true)),
+        keyframe_requested: Arc::default(),
+        loss_ms: Arc::default(),
+        base_bitrate_kbps: 3000,
+        base_fps: 30,
+        level: START_LEVEL,
+        level_changed: test_now(),
+        last_change: Change::Start,
+        sent_since_start: false,
+        video_tx: wire,
+        session_id: SHARER,
+        media_key: Arc::new(Mutex::new(keys())),
+        channel_id: Arc::new(AtomicU32::new(CHANNEL)),
+        frames_sent: Arc::default(),
+        bytes_sent: Arc::default(),
+        viewers: Arc::new(AtomicU32::new(1)),
+        watched: false,
+        clock: test_now,
+        times: EncodeTimes::default(),
+    }
+}
+
+/// A grey BGRA capture at the share's size.
+fn captured() -> CapturedFrame {
+    CapturedFrame {
+        pixels: vec![0x80; (SIZE * SIZE * 4) as usize],
+        width: SIZE as usize,
+        height: SIZE as usize,
+        stride: (SIZE * 4) as usize,
+        fmt: PixFmt::Bgra,
+    }
+}
+
+/// D1: an encoder that gives back two packets for one captured frame. Each packet goes under
+/// a frame id of its own, so no two sealed fragments share a nonce (stream ‖ frame id ‖ packet
+/// type ‖ fragment index) under the key; all open, and the ids rise in the order sent.
+#[test]
+fn every_packet_of_one_encode_goes_under_a_frame_id_of_its_own() {
+    let wire = Wire::default();
+    let mut p = processor(TwoPackets, wire.clone());
+    // The first watched frame forces a key (a key and a delta), the second does not (two deltas)
+    p.process(&captured());
+    p.process(&captured());
+
+    let sealed = wire.0.take();
+    assert_eq!(
+        sealed.len(),
+        8,
+        "two frames of two packets of two fragments"
+    );
+    let mut viewer = keys();
+    let mut nonces = HashSet::new();
+    let mut ids = Vec::new();
+    for bytes in &sealed {
+        let packet = VideoPacket::from_bytes(bytes).expect("a sealed fragment");
+        let nonce = (
+            packet.stream_id,
+            packet.frame_id,
+            bytes[0],
+            packet.fragment_index,
+        );
+        assert!(
+            nonces.insert(nonce),
+            "nonce reused: frame {} type {:#04x} fragment {}",
+            packet.frame_id,
+            bytes[0],
+            packet.fragment_index
+        );
+        let key = viewer
+            .get_for(CHANNEL, packet.session_id, packet.stream_id, packet.key_id)
+            .expect("the channel's key");
+        let aad = voipc_crypto::build_aad(CHANNEL, bytes[0], packet.session_id);
+        voipc_crypto::media_decrypt(
+            key,
+            packet.stream_id,
+            packet.frame_id,
+            packet.fragment_index as u32,
+            &aad,
+            &packet.payload,
+        )
+        .expect("each fragment opens");
+        if packet.fragment_index == 0 {
+            ids.push(packet.frame_id);
+        }
+    }
+    assert_eq!(ids.len(), 4);
+    assert!(
+        ids.windows(2).all(|w| w[0] < w[1]),
+        "one id per packet, rising in send order: {ids:?}"
+    );
+    assert_eq!(p.frames_sent.load(Ordering::Relaxed), 2);
+}
+
+/// A ladder step on an encoder that cannot take a new rate in place (NVENC, VAAPI) closes the
+/// old encoder before it opens the new one: with both open for a moment, NVENC (driver
+/// 620.73.04) crashed the process in its driver on 8 of 9 ladder runs; closed first, on 0 of 7.
+#[test]
+fn a_rebuild_closes_the_old_encoder_before_it_opens_the_new_one() {
+    let wire = Wire::default();
+    let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
+    p.process(&captured());
+    assert_eq!(types(&wire), [KEY]);
+
+    p.set_level(2, Change::Down);
+    assert_eq!(events(), ["open 1 at 1800", "close 1", "open 2 at 1200"]);
+    assert_eq!(p.level, 2);
+    p.process(&captured());
+    assert_eq!(types(&wire), [KEY], "a new encoder starts on a key");
+    p.process(&captured());
+    assert_eq!(types(&wire), [DELTA]);
+}
+
+/// The closed encoder need not open again: the chain's next one may (l4f-video's open walks
+/// them), in another pixel format (QSV takes NV12). The frame path converts for the encoder it
+/// now has, and starts it on a key.
+#[test]
+fn a_rebuild_onto_another_encoder_converts_for_it_and_starts_on_a_key() {
+    let wire = Wire::default();
+    let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
+    p.process(&captured());
+    assert_eq!(types(&wire), [KEY]);
+
+    FORMAT.set(Pixel::NV12);
+    p.set_level(2, Change::Down);
+    assert_eq!(events(), ["open 1 at 1800", "close 1", "open 2 at 1200"]);
+    p.process(&captured());
+    assert_eq!(
+        types(&wire),
+        [KEY],
+        "encoder 2 took an NV12 frame and sent a key"
+    );
+}
+
+/// When no encoder in the chain opens, the old one is gone all the same, and the level stays:
+/// the share encodes nothing (no frame id spent, an owed key still owed) until a try after
+/// [`REOPEN_AFTER`] opens one at its level, whose first frame is a key.
+#[test]
+fn with_no_encoder_open_nothing_is_encoded_until_a_later_try_opens_one() {
+    let wire = Wire::default();
+    let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
+    p.process(&captured());
+    assert_eq!(types(&wire), [KEY]);
+
+    REFUSE.set(1);
+    p.set_level(2, Change::Down);
+    assert_eq!(events(), ["open 1 at 1800", "close 1", "refused at 1200"]);
+    assert!(p.encoder.is_none());
+    assert_eq!(p.level, START_LEVEL);
+
+    // A viewer asks for a key meanwhile
+    p.keyframe_requested.store(true, Ordering::Relaxed);
+    advance(REOPEN_AFTER - Duration::from_millis(1));
+    p.process(&captured());
+    assert!(types(&wire).is_empty());
+    assert!(events().is_empty(), "no try before REOPEN_AFTER");
+    // A frame id is taken only with the `Encoded` it goes into
+    assert!(
+        p.encode(&captured()).is_none(),
+        "nothing encoded, no frame id spent"
+    );
+    assert!(
+        p.keyframe_requested.load(Ordering::Relaxed),
+        "the key stays owed"
+    );
+
+    advance(Duration::from_millis(1));
+    p.process(&captured());
+    assert_eq!(events(), ["open 2 at 1800"], "again, at the share's level");
+    assert_eq!(types(&wire), [KEY]);
+    assert_eq!(p.level, START_LEVEL);
+}

@@ -1,8 +1,9 @@
 // Sharing our own screen from the browser: getDisplayMedia -> WebCodecs
 // VideoEncoder -> wasm fragment+encrypt -> one WebTransport stream per frame.
 // The send-side mirror of video.ts, and a port of the native sharer
-// (client/src-tauri/src/screenshare/mod.rs): same bitrate table, same keyframe
-// cadence, same quality ladder, same packet bytes on the wire.
+// (crates/voipc-share, which client/src-tauri/src/screenshare runs): same
+// bitrate table, same keyframe cadence, same quality ladder, same packet bytes
+// on the wire.
 //
 // Codec: Chromium encodes H.264, which every viewer decodes. Firefox cannot
 // (Bugzilla 1918769 — isConfigSupported says yes and the encoder then refuses),
@@ -20,6 +21,7 @@ import { wasm } from "./wasm";
 import { displayConstraints } from "../../lib/display-capture";
 import {
   LEVELS,
+  MAX_FRAME_BYTES,
   START_LEVEL,
   lossMajority,
   nextLevel,
@@ -45,13 +47,6 @@ const ENCODER_CANDIDATES: { codec: VideoCodec; webCodec: string }[] = [
 const BITRATE_KBPS: Record<number, number> = { 480: 1500, 720: 3000, 1080: 5000 };
 /** l4f_video::Resolution: the width that goes with each share height. */
 const WIDTH_FOR_HEIGHT: Record<number, number> = { 480: 854, 720: 1280, 1080: 1920 };
-/**
- * Largest frame the wire format carries: 255 fragments of
- * MAX_ENCRYPTED_VIDEO_PAYLOAD_SIZE (1280 - 17 - 16) bytes. WebCodecs has no
- * VBV, so a busy keyframe can exceed it; we drop that frame and lower the
- * bitrate instead of sending something no viewer can reassemble.
- */
-const MAX_FRAME_BYTES = 255 * (1280 - 17 - 16);
 /** Consecutive encoder failures before the share gives up and tells the user. */
 const MAX_ENCODER_FAILURES = 3;
 
@@ -481,7 +476,7 @@ export class ShareSender implements ShareApi {
   /** Adapt, (re)open the encoder, encode `frame`. Does not close it. */
   private encode(frame: VideoFrame): void {
     // No media key yet: nothing could be sent, so spend no encode on it and
-    // leave an owed keyframe owed (screenshare/mod.rs does the same).
+    // leave an owed keyframe owed (voipc-share sender.rs does the same).
     const ctx = this.ctx;
     if (!ctx?.mediaKeys.hasChannel(ctx.channelId)) return;
     this.adapt();
@@ -661,7 +656,7 @@ export class ShareSender implements ShareApi {
     return null;
   }
 
-  /** Step the quality ladder when the loss picture changed (mod.rs adapt). */
+  /** Step the quality ladder when the loss picture changed (voipc-share sender.rs adapt). */
   private adapt(): void {
     const now = performance.now();
     // Our own uplink found queued: loss to the ladder, as network.rs congestion_task's is,
@@ -736,7 +731,7 @@ export class ShareSender implements ShareApi {
     // drops below take no frame id, so no viewer would see the gap either.
     if (this.dropDeltasUntilKey && !key) return;
     if (!ctx.mediaKeys.hasChannel(ctx.channelId)) {
-      // Never send plaintext (screenshare/mod.rs)
+      // Never send plaintext (voipc-share sender.rs)
       this.dropDeltasUntilKey = true;
       this.keyframeRequested = true;
       return;
@@ -770,7 +765,11 @@ export class ShareSender implements ShareApi {
         data,
       );
     } catch (e) {
+      // Not sent, like a frame refused anywhere else: every delta after it
+      // references a frame no viewer got, so they wait for the next keyframe.
       console.warn(`video encryption failed (frame ${frameId}):`, e);
+      this.dropDeltasUntilKey = true;
+      this.keyframeRequested = true;
       return;
     }
     const sent = ctx.sendVideoFrame(body, key);

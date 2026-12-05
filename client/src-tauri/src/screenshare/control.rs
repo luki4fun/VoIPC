@@ -18,17 +18,16 @@ pub(crate) fn end_share_for_move(
 ) -> Option<tokio::task::JoinHandle<()>> {
     let mut capture = None;
     if connection.is_screen_sharing {
-        connection
-            .screen_share_active
-            .store(false, Ordering::Relaxed);
+        connection.screen.active.store(false, Ordering::Relaxed);
         capture = connection.screen_capture_task.take();
         connection.capture_session = None;
         connection.is_screen_sharing = false;
-        connection.share_viewers.store(0, Ordering::Relaxed);
+        connection.screen.viewers.store(0, Ordering::Relaxed);
     }
     connection.watching_user_id = None;
     connection
-        .watching_user_id_shared
+        .screen
+        .watching_user_id
         .store(0, Ordering::Relaxed);
     capture
 }
@@ -104,7 +103,7 @@ pub async fn start_screen_share(
         let codec = crate::app_state::share_codec_from_str(&state.config().screen_share_codec);
         connection.screen_share_codec = codec;
         // A new share starts unwatched; the server counts its viewers afresh
-        connection.share_viewers.store(0, Ordering::Relaxed);
+        connection.screen.viewers.store(0, Ordering::Relaxed);
 
         network::send_tcp_message(
             &connection.tcp_tx,
@@ -134,10 +133,8 @@ pub async fn stop_screen_share(state: State<'_, AppState>) -> Result<(), String>
         }
 
         // Stop the capture task
-        connection
-            .screen_share_active
-            .store(false, Ordering::Relaxed);
-        connection.share_viewers.store(0, Ordering::Relaxed);
+        connection.screen.active.store(false, Ordering::Relaxed);
+        connection.screen.viewers.store(0, Ordering::Relaxed);
 
         network::send_tcp_message(&connection.tcp_tx, &ClientMessage::StopScreenShare).await?;
         connection.is_screen_sharing = false;
@@ -236,7 +233,8 @@ pub async fn toggle_screen_audio(state: State<'_, AppState>) -> Result<bool, Str
     let conns = state.connections.read().await;
     let connection = voice(&state, &conns)?;
     let was_enabled = connection
-        .screen_audio_enabled
+        .screen
+        .audio_enabled
         .fetch_xor(true, Ordering::Relaxed);
     let now_enabled = !was_enabled;
     tracing::info!(
@@ -252,8 +250,8 @@ pub async fn toggle_screen_audio(state: State<'_, AppState>) -> Result<bool, Str
 pub async fn get_screen_audio_status(state: State<'_, AppState>) -> Result<(u32, u32), String> {
     let conns = state.connections.read().await;
     let connection = voice(&state, &conns)?;
-    let send = connection.screen_audio_send_count.load(Ordering::Relaxed);
-    let recv = connection.screen_audio_recv_count.load(Ordering::Relaxed);
+    let send = connection.screen.audio_send_count.load(Ordering::Relaxed);
+    let recv = connection.screen.audio_recv_count.load(Ordering::Relaxed);
     Ok((send, recv))
 }
 
@@ -267,12 +265,12 @@ pub async fn get_screen_share_stats(
     let conns = state.connections.read().await;
     let c = voice(&state, &conns)?;
     Ok((
-        c.screen_video_frames_sent.load(Ordering::Relaxed),
-        c.screen_video_bytes_sent.load(Ordering::Relaxed),
-        c.screen_video_frames_received.load(Ordering::Relaxed),
-        c.screen_video_frames_dropped.load(Ordering::Relaxed),
-        c.screen_video_bytes_received.load(Ordering::Relaxed),
-        c.screen_video_resolution.load(Ordering::Relaxed),
+        c.screen.video_frames_sent.load(Ordering::Relaxed),
+        c.screen.video_bytes_sent.load(Ordering::Relaxed),
+        c.screen.video_frames_received.load(Ordering::Relaxed),
+        c.screen.video_frames_dropped.load(Ordering::Relaxed),
+        c.screen.video_bytes_received.load(Ordering::Relaxed),
+        c.screen.video_resolution.load(Ordering::Relaxed),
     ))
 }
 
@@ -282,7 +280,8 @@ pub async fn get_screen_share_stats(
 #[cfg(not(target_os = "android"))]
 fn clear_loss_tally(connection: &crate::app_state::ActiveConnection) {
     let mut tally = connection
-        .share_loss_tally
+        .screen
+        .loss_tally
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     *tally = crate::app_state::LossTally::default();
@@ -341,19 +340,19 @@ fn spawn_share_capture(
     // Guard against fps=0 (division by zero in pacing/keyframe interval).
     let fps = fps.clamp(1, 60);
 
-    connection
-        .screen_share_active
-        .store(true, Ordering::Relaxed);
+    connection.screen.active.store(true, Ordering::Relaxed);
 
     // Reset sender stats for this new capture session
     connection
-        .screen_video_frames_sent
+        .screen
+        .video_frames_sent
         .store(0, Ordering::Relaxed);
     connection
-        .screen_video_bytes_sent
+        .screen
+        .video_bytes_sent
         .store(0, Ordering::Relaxed);
     // A loss report from a previous share must not bump the new one
-    connection.share_loss_ms.store(0, Ordering::Relaxed);
+    connection.screen.loss_ms.store(0, Ordering::Relaxed);
     clear_loss_tally(connection);
 
     let task = screenshare::spawn_capture_task(
@@ -364,20 +363,20 @@ fn spawn_share_capture(
         res.bitrate_kbps_at(fps),
         connection.screen_share_codec,
         connection.session_id,
-        connection.screen_share_active.clone(),
-        connection.keyframe_requested.clone(),
-        connection.share_loss_ms.clone(),
+        connection.screen.active.clone(),
+        connection.screen.keyframe_requested.clone(),
+        connection.screen.loss_ms.clone(),
         connection.video_tx.clone(),
         connection.screen_audio_tx.clone(),
-        connection.screen_audio_enabled.clone(),
-        connection.screen_audio_send_count.clone(),
+        connection.screen.audio_enabled.clone(),
+        connection.screen.audio_send_count.clone(),
         connection.current_media_key.clone(),
         connection.current_channel_id.clone(),
-        connection.screen_video_frames_sent.clone(),
-        connection.screen_video_bytes_sent.clone(),
+        connection.screen.video_frames_sent.clone(),
+        connection.screen.video_bytes_sent.clone(),
         app,
-        connection.share_preview.clone(),
-        connection.share_viewers.clone(),
+        connection.screen.preview.clone(),
+        connection.screen.viewers.clone(),
     )?;
 
     connection.screen_capture_task = Some(task);
@@ -391,9 +390,7 @@ pub async fn stop_screen_capture(state: State<'_, AppState>) -> Result<(), Strin
     let task = {
         let mut conns = state.connections.write().await;
         let connection = voice_mut(&state, &mut conns)?;
-        connection
-            .screen_share_active
-            .store(false, Ordering::Relaxed);
+        connection.screen.active.store(false, Ordering::Relaxed);
         connection.screen_capture_task.take()
     };
     wait_for_capture(task).await;
@@ -444,9 +441,7 @@ pub async fn switch_screen_share_source(
             if !connection.is_screen_sharing {
                 return Err("Not currently screen sharing".into());
             }
-            connection
-                .screen_share_active
-                .store(false, Ordering::Relaxed);
+            connection.screen.active.store(false, Ordering::Relaxed);
             let task = connection.screen_capture_task.take();
             (task, connection.capture_session.replace(new_session))
         };
@@ -493,6 +488,6 @@ pub async fn set_screen_share_codec(
 pub async fn set_share_preview(state: State<'_, AppState>, on: bool) -> Result<(), String> {
     let conns = state.connections.read().await;
     let connection = voice(&state, &conns)?;
-    connection.share_preview.store(on, Ordering::Relaxed);
+    connection.screen.preview.store(on, Ordering::Relaxed);
     Ok(())
 }

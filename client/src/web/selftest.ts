@@ -46,6 +46,13 @@
 //                        no lane or mic effects, the talker's sent audio and the listener's
 //                        mixer output recorded for the driver, each side's loop ending with
 //                        the talk; bench_apm=0 asks the talker's getUserMedia for no AEC/NS/AGC
+//   sharebench=1         the share bench (tools/share-bench/lane_browser.sh, selftest-share-bench.ts):
+//                        the share shows a scene (scene=<webm url>, scene_w/h/fps, scene_audio=<wav
+//                        url>) instead of the synthetic canvas, the sharer logs each frame's number
+//                        and capture time, the viewer each drawn frame's (probe=0: time only), both
+//                        record the share's sound; pic_every=N keeps every Nth frame as a PNG;
+//                        watch_delay_ms=<ms> watches that long after the share started (late
+//                        viewer); talk=0 keeps the talker silent (sound runs); no voice effects
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -54,6 +61,7 @@ import { checkGoldenValues, testLabel, type ProximityMode } from "../lib/spatial
 import { share, type ShareSender } from "./backend/share";
 import { traceFrames, traceLag, traceLagStart, traceVoiceIn, traceVoiceOut, traceWrites } from "./backend/share-trace";
 import { installBench } from "./selftest-bench";
+import { installShareBench } from "./selftest-share-bench";
 
 interface ChannelInfo { channel_id: number; name: string; text?: boolean }
 interface UserInfo { user_id: number; username: string; channel_id: number; is_screen_sharing?: boolean }
@@ -278,6 +286,19 @@ export async function run(params: URLSearchParams): Promise<void> {
 
   // The voice bench, before connect: it wraps the worklet nodes the app builds on joining
   const bench = params.get("bench") === "1" ? installBench(role, params, () => myUserId, log) : null;
+  // The share bench, before connect too: the scene is loaded while nothing is connected
+  const shareBench = params.get("sharebench") === "1" ? installShareBench(role, params, log) : null;
+  const watchDelayMs = Number(params.get("watch_delay_ms") ?? 0);
+  const mayTalk = params.get("talk") !== "0";
+  /** When this side first knew a peer shares (the viewer's late-watch clock). */
+  let sharerSeenAt = 0;
+  if (shareBench) {
+    try {
+      await shareBench.prepare();
+    } catch (e) {
+      log("error", { message: `sharebench prepare: ${String(e)}` });
+    }
+  }
 
   const watched = [
     "channel-list", "user-list", "user-joined", "user-left", "media-key-installed",
@@ -345,7 +366,10 @@ export async function run(params: URLSearchParams): Promise<void> {
       if (ev === "server-disconnected") kicked = true;
       if (ev === "screenshare-started") {
         const p = e.payload as { user_id: number };
-        if (p.user_id !== myUserId) sharerUserId = p.user_id;
+        if (p.user_id !== myUserId) {
+          sharerUserId = p.user_id;
+          if (sharerSeenAt === 0) sharerSeenAt = Date.now();
+        }
       }
       if (ev === "screenshare-frame") framesDrawn++;
       if (ev === "direct-chat-message") {
@@ -622,7 +646,7 @@ export async function run(params: URLSearchParams): Promise<void> {
     // an exception anywhere in the worklet's mix stops the stats message this
     // run asserts on. Deliberately not its own check line — one that cannot
     // fail is worse than none.
-    if (!effectsSet && peers.length > 0 && !bench) {
+    if (!effectsSet && peers.length > 0 && !bench && !shareBench) {
       effectsSet = true;
       try {
         await invoke("set_user_fx", {
@@ -675,7 +699,7 @@ export async function run(params: URLSearchParams): Promise<void> {
     if (doShare && !sharing && peers.length > 0 && Date.now() - started > 3000) {
       sharing = true;
       try {
-        fakeDisplayCapture(shareFps, shareRes, shareNoise);
+        if (!shareBench) fakeDisplayCapture(shareFps, shareRes, shareNoise);
         await invoke("start_screen_share", {
           sourceType: "display",
           sourceId: "0",
@@ -694,20 +718,23 @@ export async function run(params: URLSearchParams): Promise<void> {
     if (doWatch && !watching && Date.now() - started > 4000) {
       const target =
         sharerUserId || peers.find((u) => u.is_screen_sharing)?.user_id || 0;
-      if (target !== 0) {
+      if (target !== 0 && sharerSeenAt === 0) sharerSeenAt = Date.now();
+      if (target !== 0 && Date.now() - sharerSeenAt >= watchDelayMs) {
         watching = true;
         try {
           // The viewer component's job: hand the canvas to the web backend
           const canvas = document.createElement("canvas");
           document.body.appendChild(canvas);
           // Every picture the viewer puts on it, counted (the frame event comes once)
-          const g = canvas.getContext("2d")!;
+          const g = canvas.getContext("2d", shareBench ? { willReadFrequently: true } : undefined)!;
           const draw = g.drawImage.bind(g) as (...a: unknown[]) => void;
           (g as unknown as { drawImage: (...a: unknown[]) => void }).drawImage = (...a: unknown[]) => {
             canvasDraws++;
             draw(...a);
           };
+          shareBench?.watchCanvas(canvas, g);
           (window as any).__voipc_web?.setVideoCanvas(canvas);
+          shareBench?.watchAsked();
           await invoke("watch_screen_share", { sharerUserId: target });
           log("watch-requested", { sharer: target });
           startShareWindows();
@@ -717,7 +744,7 @@ export async function run(params: URLSearchParams): Promise<void> {
         }
       }
     }
-    if (role === "talker" && !talked && peers.length > 0 && Date.now() - started > 5000) {
+    if (role === "talker" && mayTalk && !talked && peers.length > 0 && Date.now() - started > 5000) {
       talked = true;
       try {
         await invoke("start_transmit");
@@ -741,6 +768,7 @@ export async function run(params: URLSearchParams): Promise<void> {
     if (bench?.listenerDone()) break;
   }
   if (bench) await bench.finish();
+  if (shareBench) await shareBench.finish();
 
   // Everything this side can read in the text channel, named rather than
   // counted: a missing group key shows up here as the message that is absent.

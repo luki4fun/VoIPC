@@ -193,7 +193,7 @@ pub fn build_screen_audio_packet(
 /// One encoded video frame as the body of a per-frame stream: fragmented,
 /// each fragment encrypted, each prefixed with its `u16` big-endian length —
 /// what the server's `RecordReader` expects and what the native sharer writes
-/// (client/src-tauri/src/screenshare/mod.rs `send_encoded_frames`).
+/// (crates/voipc-share/src/sender.rs `send_encoded_frames`).
 ///
 /// Fails for a frame that needs more than 255 fragments (~316 KB) instead of
 /// truncating it: a truncated frame would leave every viewer's decoder stuck.

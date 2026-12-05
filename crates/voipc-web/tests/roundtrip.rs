@@ -157,7 +157,7 @@ fn video_fragments_reassemble() {
     let frame: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
     let (session_id, frame_id, timestamp) = (9, 0, 1234);
 
-    // Encrypted exactly like the native sharer (client/src-tauri/src/screenshare/mod.rs).
+    // Encrypted exactly like the native sharer (crates/voipc-share/src/sender.rs).
     let packets: Vec<Vec<u8>> = fragment_frame(
         &frame,
         true,

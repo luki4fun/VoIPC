@@ -4,6 +4,7 @@ members = [
     "crates/voipc-protocol",
     "crates/voipc-game",
     "crates/voipc-crypto",
+    "crates/voipc-share",
     "crates/voipc-import",
     "crates/voipc-relay-control",
     "crates/voipc-relay-accounts",
@@ -33,6 +34,7 @@ rust-version = "1.99"
 voipc-protocol = { path = "crates/voipc-protocol" }
 voipc-game = { path = "crates/voipc-game" }
 voipc-crypto = { path = "crates/voipc-crypto" }
+voipc-share = { path = "crates/voipc-share" }
 voipc-relay-control = { path = "crates/voipc-relay-control" }
 voipc-relay-accounts = { path = "crates/voipc-relay-accounts" }
 voipc-relay-files = { path = "crates/voipc-relay-files" }
