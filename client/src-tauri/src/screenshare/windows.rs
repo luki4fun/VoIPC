@@ -14,7 +14,8 @@ use super::{
 
 // ── Win32 imports for window/monitor enumeration ──────────────────────────
 
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
@@ -66,7 +67,7 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
 
     unsafe {
         let _ = EnumDisplayMonitors(
-            HDC::default(),
+            None,
             None,
             Some(enum_monitors_callback),
             LPARAM(&mut monitors as *mut Vec<DisplayInfo> as isize),
@@ -197,7 +198,7 @@ fn get_process_name(pid: u32) -> String {
         };
 
         let mut buf = [0u16; 260];
-        let len = GetModuleFileNameExW(handle, None, &mut buf);
+        let len = GetModuleFileNameExW(Some(handle), None, &mut buf);
         let _ = windows::Win32::Foundation::CloseHandle(handle);
 
         if len == 0 {
@@ -386,12 +387,13 @@ fn run_capture_and_encode(
 ) -> Result<(), String> {
     // At the ladder's start level, which the first watched frame starts from
     let (start_kbps, start_fps) = level_rate(bitrate, target_fps, START_LEVEL);
-    let encoder = voipc_video::encoder::Encoder::new(
-        codec,
+    let encoder = l4f_video::encoder::Encoder::new(
+        super::codec_of(codec),
         target_width,
         target_height,
         start_kbps,
         start_fps,
+        super::forced_encoder().as_deref(),
     )
     .map_err(|e| format!("Failed to create the {codec:?} encoder: {e}"))?;
 
@@ -773,7 +775,7 @@ fn create_d3d11_device() -> Result<
         D3D11CreateDevice(
             None,
             D3D_DRIVER_TYPE_HARDWARE,
-            None,
+            HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             None,
             D3D11_SDK_VERSION,
@@ -885,12 +887,12 @@ fn setup_loopback_audio_inner(
         .default_output_config()
         .map_err(|e| format!("Failed to get output config: {e}"))?;
 
-    let sample_rate = config.sample_rate().0;
+    let sample_rate = config.sample_rate();
     let channels = config.channels() as u32;
 
     info!(
         "WASAPI loopback: device={}, rate={}Hz, channels={}",
-        device.name().unwrap_or_default(),
+        l4f_audio::device::device_name(&device).unwrap_or_default(),
         sample_rate,
         channels
     );
@@ -904,7 +906,7 @@ fn setup_loopback_audio_inner(
 
     // Create the Opus encoder up front (unlike Linux where PipeWire negotiates
     // format first). WASAPI loopback delivers audio in the output device's format.
-    let encoder = voipc_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE)
+    let encoder = l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE)
         .map_err(|e| format!("Failed to create Opus encoder: {e}"))?;
 
     let audio_processor = Arc::new(std::sync::Mutex::new(AudioProcessor {
@@ -939,7 +941,7 @@ fn setup_loopback_audio_inner(
             let flag = active.clone();
             device
                 .build_input_stream(
-                    &stream_config,
+                    stream_config,
                     move |data: &[f32], _: &cpal::InputCallbackInfo| {
                         if !flag.load(Ordering::Relaxed) {
                             return;
@@ -964,7 +966,7 @@ fn setup_loopback_audio_inner(
             let flag = active.clone();
             device
                 .build_input_stream(
-                    &stream_config,
+                    stream_config,
                     move |data: &[i16], _: &cpal::InputCallbackInfo| {
                         if !flag.load(Ordering::Relaxed) {
                             return;

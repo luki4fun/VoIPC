@@ -51,11 +51,51 @@ pub fn decode(
     }
     let n = match mode {
         Mode::Packet if !packet.is_empty() => decoder.decode(packet, FRAME, out),
-        Mode::Fec if !packet.is_empty() => decoder.decode_fec(packet, FRAME, out),
+        Mode::Fec if !packet.is_empty() => {
+            // rusty-opus reads in-band FEC from a code-0 packet only
+            let mut unpadded = [0u8; MAX_PACKET];
+            let packet = as_code_zero(packet, &mut unpadded).unwrap_or(packet);
+            decoder.decode_fec(packet, FRAME, out)
+        }
         _ => decoder.decode(&[], FRAME, out),
     }
     .ok()?;
     (n <= FRAME).then_some(n)
+}
+
+/// A one-frame code-3 packet as the code-0 packet of the same frame, written
+/// into `buf`: its padding (where a 1.15 sender's DRED rides, 1.15.0 T3.3)
+/// and frame-count byte dropped (RFC 6716 3.2.5). `None` for any other
+/// packet, or a malformed one, which is then used as it came.
+///
+/// rusty-opus' `decode_fec` conceals for every packet that is not code 0, so
+/// without this a talker sending DRED would cost a browser listener the
+/// in-band FEC of every packet it sends.
+fn as_code_zero<'a>(packet: &[u8], buf: &'a mut [u8; MAX_PACKET]) -> Option<&'a [u8]> {
+    let &[toc, count, ref rest @ ..] = packet else {
+        return None;
+    };
+    let mut rest: &[u8] = rest;
+    // Code 3, one frame (with one frame, a VBR packet codes no lengths)
+    if toc & 3 != 3 || count & 0x3f != 1 {
+        return None;
+    }
+    let mut padding = 0usize;
+    if count & 0x40 != 0 {
+        loop {
+            let (&b, tail) = rest.split_first()?;
+            rest = tail;
+            padding += if b == 255 { 254 } else { b as usize };
+            if b != 255 {
+                break;
+            }
+        }
+    }
+    let frame = &rest[..rest.len().checked_sub(padding)?];
+    let out = buf.get_mut(..1 + frame.len())?;
+    out[0] = toc & !3;
+    out[1..].copy_from_slice(frame);
+    Some(out)
 }
 
 /// A new voice, or null if the decoder could not be made.
@@ -202,6 +242,40 @@ mod tests {
         }
         assert!(energy > 1.0, "decoded silence");
         unsafe { opus_free(slot) };
+    }
+
+    /// A one-frame code-3 packet, padded or not, reads as the code-0 packet
+    /// of its frame; anything else, or a malformed one, is left alone.
+    #[test]
+    fn a_one_frame_code_3_packet_reads_as_code_0() {
+        let mut buf = [0u8; MAX_PACKET];
+        // TOC 0x7b (hybrid FB 20 ms, code 3), one frame, padding 3 bytes
+        let padded = [0x7b, 0x41, 3, 10, 11, 12, 0xd0, 0xd1, 0xd2];
+        assert_eq!(
+            as_code_zero(&padded, &mut buf),
+            Some(&[0x78, 10, 11, 12][..])
+        );
+        // A padding length over 254 takes more than one byte
+        let mut long = vec![0x7b, 0xc1, 255, 1, 7, 8];
+        long.extend([0u8; 255]);
+        assert_eq!(as_code_zero(&long, &mut buf), Some(&[0x78, 7, 8][..]));
+        // Without padding, VBR or not
+        assert_eq!(
+            as_code_zero(&[0x7b, 0x01, 5], &mut buf),
+            Some(&[0x78, 5][..])
+        );
+        assert_eq!(
+            as_code_zero(&[0x7b, 0x81, 5], &mut buf),
+            Some(&[0x78, 5][..])
+        );
+        // Not this shape: code 0, two frames, too short
+        assert_eq!(as_code_zero(&[0x78, 1, 2], &mut buf), None);
+        assert_eq!(as_code_zero(&[0x7b, 0x02, 1, 2], &mut buf), None);
+        assert_eq!(as_code_zero(&[0x7b], &mut buf), None);
+        // Malformed: more padding than bytes, a length byte missing
+        assert_eq!(as_code_zero(&[0x7b, 0x41, 9, 1, 2], &mut buf), None);
+        assert_eq!(as_code_zero(&[0x7b, 0x41], &mut buf), None);
+        assert_eq!(as_code_zero(&[0x7b, 0x41, 255], &mut buf), None);
     }
 
     #[test]

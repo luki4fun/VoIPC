@@ -2714,6 +2714,24 @@ pub enum ServerMessage {
     /// SHA-256 over the post's `ciphertext` (voipc-crypto `group_key::wire::post_digest`): the
     /// app files that post's kept copy now, under the epoch it went under.
     EpochPostTaken { group: String, post: [u8; 16] },
+
+    // ── Voice protection (protocol v27) ─────────────────────────────
+    /// To a talker that is on air, once a second: what the relay saw of its voice in the
+    /// last second, counted from what it handles anyway (never from audio, which it cannot
+    /// read). `uplink_permille`: of the talker's voice packets, how many per thousand did
+    /// not reach the relay (gaps in their cleartext sequence). `listeners`: how many other
+    /// members its channel has (all of them in a routed channel too, never how many are in
+    /// range). `lossy_listeners`: of those, how many lost at least 3 % on the way out
+    /// (their QUIC path's loss, and voice their queue at the relay dropped);
+    /// `worst_downlink_permille`: the worst of them. The talker's app switches its burst
+    /// protection (DRED) on and off by it, and shows the uplink figure. Counts only, never
+    /// who.
+    VoiceLossSummary {
+        uplink_permille: u16,
+        listeners: u32,
+        lossy_listeners: u32,
+        worst_downlink_permille: u16,
+    },
 }
 
 /// A relay's refusal of `AccountRequest::KeyChallenge` for an account whose password is not a

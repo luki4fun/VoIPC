@@ -1,6 +1,6 @@
 // Mixer worklet: the playback half of the voice pipeline, a port of the native
 // voice mixer (client/src-tauri/src/network.rs voice_mixer_task) and the
-// per-source jitter buffer (crates/voipc-audio/src/jitter.rs).
+// per-source jitter buffer (l4f-audio/src/jitter.rs).
 //
 // The main thread posts each Opus packet with its sequence number; this
 // worklet keeps one JitterBuffer per source and decodes each packet the moment
@@ -35,7 +35,7 @@ const OPUS_PACKET = 0;
 const OPUS_FEC = 1;
 const OPUS_CONCEAL = 2;
 
-// ── The effect chain, mirrored from crates/voipc-audio/src/mixer.rs ──────
+// ── The effect chain, mirrored from l4f-audio/src/mixer.rs ──────
 //
 // Same constants, same order, same state names. The Rust suite and the Node
 // suite assert the same golden vector, so the two cannot drift apart unnoticed.
@@ -67,7 +67,7 @@ const PLAIN = {
 /**
  * Every chain, indexed by effect id minus one — the same thirteen rows, in the
  * same order, with the same numbers as `PRESETS` in
- * crates/voipc-audio/src/mixer.rs. The Rust suite and the Node suite assert the
+ * l4f-audio/src/mixer.rs. The Rust suite and the Node suite assert the
  * same golden vector for all of them, which is what stops the two drifting.
  */
 export const PRESETS = [
@@ -120,7 +120,7 @@ export function onePoleA(fc) {
 
 const UW_FC_MIN = 230;
 /** Solved backwards from the two-pole response for an even step at 1 kHz --
- *  see the note on UW_FC in crates/voipc-audio/src/mixer.rs. */
+ *  see the note on UW_FC in l4f-audio/src/mixer.rs. */
 const UW_FC = [0, 1688, 1103, 828, 657, 537, 446, 374, 317, 269, UW_FC_MIN];
 const UW_CUT_DB = 6;
 const UW_CUT_CURVE = 2.0;
@@ -130,7 +130,7 @@ const REVERB_DAMP_FC = 4000;
 const REVERB_FB_MIN = 0.7;
 const REVERB_FB_SPAN = 0.22;
 /** Normalised by the comb bank's own broadband power gain — see the note in
- *  crates/voipc-audio/src/mixer.rs on why a flat 0.015 was 35 dB too quiet. */
+ *  l4f-audio/src/mixer.rs on why a flat 0.015 was 35 dB too quiet. */
 const REVERB_NORM = 0.7;
 const reverbIn = (fb) => REVERB_NORM * Math.sqrt((1 - fb * fb) / 4);
 const REVERB_WET_MAX = 0.47;
@@ -138,7 +138,7 @@ const REVERB_WET_CURVE = 1.35;
 /** How much the dry path is trimmed, so a room full of talkers keeps headroom.
  *  Exported because it is the only handle a cross-language test has on it: the
  *  trim scales the wet send and the dry path alike, so it cancels out of every
- *  wet-to-dry ratio. Mirrors `dry_trim` in crates/voipc-audio/src/mixer.rs. */
+ *  wet-to-dry ratio. Mirrors `dry_trim` in l4f-audio/src/mixer.rs. */
 export const dryTrim = (reverb) => {
   const r = Math.min(Math.max(reverb, 0), MAX_ROOM) / MAX_ROOM;
   const wet = REVERB_WET_MAX * r ** REVERB_WET_CURVE;
@@ -321,7 +321,7 @@ export class ReverbWater {
   /**
    * Over a mono buffer: a lane before it is panned, or our own microphone on
    * its way out. Mirrors `apply_reverb_water_mono` in
-   * crates/voipc-audio/src/mixer.rs, and the Rust suite asserts the two paths
+   * l4f-audio/src/mixer.rs, and the Rust suite asserts the two paths
    * agree sample for sample.
    */
   applyMono(buf, underwater, reverb, hadInput) {
@@ -359,7 +359,7 @@ export class ReverbWater {
     const wasWet = this.wet;
     // With no wet path and nothing still ringing, the bank's output is
     // multiplied by zero: skip it rather than feed it. Mirrors `run_reverb` in
-    // crates/voipc-audio/src/mixer.rs.
+    // l4f-audio/src/mixer.rs.
     const runReverb = wetT > 0 || wasWet > 0 || this.tail > 0;
     if (!runReverb && this.bankLive) this.clearBank();
 
@@ -489,6 +489,16 @@ const MAX_TARGET_DELAY = 8;
 const MAX_BUFFER_CAP = 32;
 const DECAY_QUIET = 10;
 const GROW_COOLDOWN = 1;
+/**
+ * The target a lane is held at while it loses packets: one frame of look-ahead
+ * over the floor, so the packet behind a lost one is there in time to carry its
+ * FEC (jitter.rs LOSS_DEPTH; the browser has no DRED, so it stays here).
+ */
+export const LOSS_DEPTH = 3;
+/** How far back a voice sequence still counts as before another (voice_mix.rs SEQ_WINDOW). */
+const SEQ_WINDOW = 1000;
+/** `a` is `b` or after it, by less than SEQ_WINDOW (wrap-safe). */
+const atOrAfter = (a, b) => ((a - b) >>> 0) < SEQ_WINDOW;
 
 // network.rs: sources with no packets for this long are dropped
 const SOURCE_IDLE_PRUNE = 60;
@@ -544,16 +554,74 @@ export class JitterBuffer {
     this.plcRun = 0;
     /** Fewest frames waiting when a packet arrived this phrase (null: none yet). */
     this.minDepth = null;
-    /** Consecutive pops that left more than SHED_MARGIN over the target. */
+    /** Consecutive pops that left more than the shed margin over the target. */
     this.deepPops = 0;
+    /** The target losses grow it to and hold it at (jitter.rs loss_depth). */
+    this.lossDepth = LOSS_DEPTH;
+    /**
+     * Concealed frames owed to a running stream whose target grew: its depth
+     * follows, up to lossDepth (above it the target only sets the next
+     * re-buffer, as natively), so a late packet costs at most that one frame.
+     */
+    this.owe = 0;
+    /**
+     * A lost frame can be concealed (the wasm decoder is there). Without it
+     * (WebCodecs mode) LOST plays as silence, so nothing is owed then: an owed
+     * frame would be a second hole right after the late one.
+     */
+    this.conceals = true;
+    /** The last pop was such a frame (conceal it, never from the next packet's FEC). */
+    this.stretched = false;
+    /** When a running stream last looked at decaying (null: not yet). */
+    this.decayCheck = null;
   }
 
   noteTrouble() {
+    const before = this.targetDelay;
     if (!(this.lastChange !== null && currentTime - this.lastChange < GROW_COOLDOWN)) {
       this.targetDelay = Math.min(this.targetDelay + 1, MAX_TARGET_DELAY);
     }
     this.lastChange = currentTime;
     this.maxBuffer = Math.min(this.targetDelay * 4, MAX_BUFFER_CAP);
+    return this.targetDelay > before;
+  }
+
+  /**
+   * A lost packet whose successor came too late to carry its FEC in time (a stall
+   * frame, then the gap): one frame of look-ahead closes that. Grow to lossDepth
+   * and hold there while losses go on; never above it on losses alone (jitter.rs
+   * note_loss_stall).
+   */
+  noteLossStall() {
+    // No frame owed: the stall frame in front of the FEC already deepened it
+    if (this.targetDelay < this.lossDepth) {
+      this.noteTrouble();
+    } else if (this.targetDelay === this.lossDepth) {
+      this.lastChange = currentTime;
+    }
+  }
+
+  /** The depth rule for loss (jitter.rs set_loss_depth): the hook a DRED rule would set. */
+  setLossDepth(frames) {
+    this.lossDepth = Math.min(Math.max(frames, MIN_TARGET_DELAY), MAX_TARGET_DELAY);
+  }
+
+  /** The talker's phrase ended: what waits for a full cushion plays now (jitter.rs end_buffering). */
+  endBuffering() {
+    if (this.buffering && this.entries.length > 0) {
+      this.buffering = false;
+      this.nextSeq = this.entries[0].seq;
+    }
+  }
+
+  /**
+   * The shed margin: two frames (bursty links swing by that much on their own),
+   * one once the link has been quiet for DECAY_QUIET, so latency a stall or a
+   * burst added comes back down on a calm link too (B2-F4).
+   */
+  shedMargin() {
+    const quiet = this.lastChange === null || currentTime - this.lastChange >= DECAY_QUIET;
+    return quiet ? 1 : SHED_MARGIN;
   }
 
   /**
@@ -588,7 +656,22 @@ export class JitterBuffer {
           this.nextSeq = null;
           this.buffering = true;
         } else {
-          if (distance <= MAX_PLC_RUN) this.noteTrouble();
+          // Late: the cushion was too shallow. A running stream also gets the
+          // frame its new target owes it, or the target only rises on paper
+          // until the next re-buffer (B2-F2): on a continuous stream that is
+          // never, and late frames go on being concealed. Only up to the loss
+          // depth (one frame of look-ahead, the native rule's bound): a link
+          // that keeps coming late past that pays latency for little (FA-1
+          // H7; browser jitter profile: +54..+93 ms uncapped, +11..+24 capped).
+          if (
+            distance <= MAX_PLC_RUN &&
+            this.noteTrouble() &&
+            !this.buffering &&
+            this.conceals &&
+            this.targetDelay <= this.lossDepth
+          ) {
+            this.owe = Math.min(this.owe + 1, 2);
+          }
           return;
         }
       } else {
@@ -606,18 +689,29 @@ export class JitterBuffer {
       this.entries.splice(i, 0, { seq, pcm });
     }
 
-    // Fast-forward past dropped frames instead of playing a run of silence
-    while (this.entries.length > this.maxBuffer) {
+    // Fast-forward past dropped frames instead of playing a run of silence.
+    // Re-buffering after a stall (nextSeq still names the frame that stalled),
+    // a burst is the backlog arriving at once: keep its newest target + 1, not
+    // 4 x target behind live speech. A fresh start keeps its first frames.
+    const cap =
+      this.buffering && this.nextSeq !== null
+        ? Math.min(this.targetDelay + 1, this.maxBuffer)
+        : this.maxBuffer;
+    while (this.entries.length > cap) {
       this.entries.shift();
-      this.nextSeq = this.entries.length ? this.entries[0].seq : null;
+      // Buffering starts from the oldest kept anyway; moving nextSeq here would
+      // read a reordered packet of the same burst as lateness
+      if (!this.buffering) this.nextSeq = this.entries.length ? this.entries[0].seq : null;
     }
   }
 
   /** Float32Array when the next frame is available, LOST for a gap, null while buffering/idle. */
   pop() {
+    this.stretched = false;
     if (this.buffering) {
       if (this.entries.length >= this.targetDelay) {
         this.buffering = false;
+        this.owe = 0;
         this.nextSeq = this.entries[0].seq;
       } else {
         return null;
@@ -625,6 +719,14 @@ export class JitterBuffer {
     }
     const next = this.nextSeq;
     if (next === null) return null;
+    this.decayRunning();
+    if (!this.conceals) this.owe = 0;
+    if (this.owe > 0 && this.entries.length > 0) {
+      // The depth follows a target that grew: one concealed frame, nextSeq kept
+      this.owe--;
+      this.stretched = true;
+      return LOST;
+    }
 
     const idx = this.entries.findIndex((e) => e.seq === next);
     if (idx >= 0) {
@@ -636,10 +738,12 @@ export class JitterBuffer {
       }
       const [e] = this.entries.splice(idx, 1);
       this.nextSeq = wrapAdd1(next);
-      this.deepPops = this.entries.length > this.targetDelay + SHED_MARGIN ? this.deepPops + 1 : 0;
+      this.deepPops =
+        this.entries.length > this.targetDelay + this.shedMargin() ? this.deepPops + 1 : 0;
       return e.pcm;
     }
     if (this.entries.length > 0) {
+      if (this.plcRun > 0) this.noteLossStall();
       this.plcRun = 0;
       const smallest = this.entries[0].seq;
       if (wrapSub(smallest, next) > MAX_PLC_RUN) {
@@ -665,11 +769,23 @@ export class JitterBuffer {
     // This is the end of a phrase just like an end-of-transmission, and
     // streams that never send one (screen audio, always-on voice) only ever
     // end here, so the delay decays here too (see maybeDecay).
-    // Mirrors crates/voipc-audio/src/jitter.rs.
+    // Mirrors l4f-audio/src/jitter.rs.
     this.plcRun = 0;
     this.buffering = true;
     this.maybeDecay();
     return null;
+  }
+
+  /**
+   * A running stream's decay (the phrase-end one never comes to a talker who never
+   * stops): once per DECAY_QUIET, the target steps down as maybeDecay would. The
+   * depth follows it through the quiet shed margin.
+   */
+  decayRunning() {
+    if (this.decayCheck === null) this.decayCheck = currentTime;
+    if (currentTime - this.decayCheck < DECAY_QUIET) return;
+    this.decayCheck = currentTime;
+    this.maybeDecay();
   }
 
   /** The entry for the frame after a lost one, if it is here (jitter.rs peek_next). */
@@ -700,6 +816,7 @@ export class JitterBuffer {
     this.lateDiscards = 0;
     this.plcRun = 0;
     this.deepPops = 0;
+    this.owe = 0;
     this.maybeDecay();
   }
 
@@ -709,7 +826,7 @@ export class JitterBuffer {
 }
 
 class MixerProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
     /** source key -> { jitter, eotReceived, lastActivity } */
     this.sources = new Map();
@@ -735,13 +852,108 @@ class MixerProcessor extends AudioWorkletProcessor {
     this.mixPos = FRAME; // nothing buffered yet
     this.framesPlayed = 0;
     this.framesLost = 0;
+    /** The voice lanes' counts (countVoice): [frames, concealed, network-lost] for the
+     *  connection bars, then [FEC-rebuilt, stall] for the call's stats panel. */
+    this.voiceCounts = [0, 0, 0, 0, 0];
+    /** The deepest voice lane's target when the stats were last sent, in frames. */
+    this.lastJitter = 0;
     // The output limiter's envelope and hold (see the end of `mix`)
     this.limitEnv = 0;
     this.limitHold = 0;
     this.lastReported = [0, 0];
     this.pullsSinceReport = 0;
     this.levelFrames = 0;
+    /** The voice bench's tap (`bench-tap`), null unless a self-test switched it on. */
+    this.tap = null;
+    /**
+     * Whether `bench-tap` is obeyed at all: only when the node was built with
+     * `processorOptions.benchTap`, which only selftest-bench.ts sets (it exists only in a
+     * VOIPC_SELFTEST build). The app's own node (audio.ts) passes no processorOptions, so in
+     * a release bundle the tap can never switch on and no audio leaves this worklet by it.
+     */
+    this.tapAllowed = options?.processorOptions?.benchTap === true;
     this.port.onmessage = (e) => this.onMessage(e.data);
+  }
+
+  // ── Voice bench tap (self-test only) ───────────────────────────────────
+  // Nothing in the app sends `bench-tap`: only selftest.ts's bench mode (?selftest=1&bench=1,
+  // a VOIPC_SELFTEST build) does, and the worklet obeys it only on a node built with
+  // `processorOptions.benchTap` (`tapAllowed`), which only that bench mode passes. Off, the
+  // cost is one null check per frame and per quantum.
+
+  /** On: copy what this worklet outputs (after the limiter, before the master gain) to the
+   *  main thread in 1 s chunks, with frame counters. Off: send the rest, marked done. */
+  benchTap(on) {
+    if (on && !this.tap) {
+      this.tap = {
+        buf: new Float32Array(sampleRate), pos: 0, frame: 0, wall: 0,
+        // decoded: packets played; fec: lost frames rebuilt from the next packet's FEC;
+        // plc: concealed; stallPlc: of fec+plc, frames bridged with the buffer empty (late or
+        // lost head); silentLost: lost with nothing to conceal with; gaps: a playing lane
+        // went silent (a phrase end, or a stall past the bridge); eotEnds: of those, ends of
+        // transmission; sheds: surplus frames dropped
+        decoded: 0, fec: 0, plc: 0, stallPlc: 0, silentLost: 0, gaps: 0, eotEnds: 0, sheds: 0,
+        maxTarget: 0, chunkTarget: 0, depthSum: 0, depthN: 0,
+      };
+    } else if (!on && this.tap) {
+      this.tapFlush(true);
+      this.tap = null;
+    }
+  }
+
+  tapCount(src, popped, r, fecNext, drained) {
+    const t = this.tap;
+    if (popped === LOST) {
+      if (src.jitter.isEmpty) t.stallPlc++;
+      if (r === null || r === LOST) t.silentLost++;
+      else if (fecNext) t.fec++;
+      else t.plc++;
+    } else if (popped === null) {
+      if (!src.gap) {
+        t.gaps++;
+        if (drained) t.eotEnds++;
+      }
+    } else {
+      t.decoded++;
+    }
+    const target = src.jitter.targetDelay;
+    if (target > t.maxTarget) t.maxTarget = target;
+    if (target > t.chunkTarget) t.chunkTarget = target;
+    t.depthSum += src.jitter.entries.length;
+    t.depthN++;
+  }
+
+  tapOut(left, right) {
+    const t = this.tap;
+    for (let i = 0; i < left.length; i++) {
+      if (t.pos === 0) {
+        t.frame = currentFrame + i;
+        t.wall = Date.now();
+      }
+      t.buf[t.pos++] = right ? 0.5 * (left[i] + right[i]) : left[i];
+      if (t.pos === t.buf.length) this.tapFlush(false);
+    }
+  }
+
+  tapFlush(done) {
+    const t = this.tap;
+    const pcm = t.buf.slice(0, t.pos);
+    const counters = {
+      decoded: t.decoded, fec: t.fec, plc: t.plc, stallPlc: t.stallPlc, silentLost: t.silentLost,
+      gaps: t.gaps, eotEnds: t.eotEnds, sheds: t.sheds, maxTarget: t.maxTarget,
+      played: this.framesPlayed, lost: this.framesLost,
+    };
+    this.port.postMessage(
+      {
+        type: "bench-tap", frame: t.frame, wall: t.wall, sampleRate, pcm, counters, done,
+        target: t.chunkTarget, depth: t.depthN ? t.depthSum / t.depthN : 0,
+      },
+      [pcm.buffer],
+    );
+    t.pos = 0;
+    t.chunkTarget = 0;
+    t.depthSum = 0;
+    t.depthN = 0;
   }
 
   onMessage(m) {
@@ -770,18 +982,48 @@ class MixerProcessor extends AudioWorkletProcessor {
             gap: true,
             // This voice's slot in the wasm decoder (0: none yet)
             opus: 0,
+            // Where the talker's next phrase starts, from the last end of
+            // transmission that said so, and the newest sequence pushed
+            // (voice_mix.rs Lane: the ordering of ends and voice)
+            phraseEnd: null,
+            newest: null,
+            // The pending end said where the next phrase starts: only then
+            // is what waits for a cushion known to be its own phrase's
+            eotSequenced: false,
           };
+          src.jitter.conceals = !!this.opusWasm;
           this.sources.set(m.source, src);
         }
-        src.jitter.push(m.sequence, m.type === "packet" ? m.opus : m.pcm);
-        src.eotReceived = false;
         src.lastActivity = currentTime;
+        const seq = m.sequence >>> 0;
+        // A packet older than the last end is that phrase's own: it plays with
+        // it while the drain is pending, and is dropped once it has drained
+        // rather than left to play in front of the next phrase
+        if (src.phraseEnd !== null && src.phraseEnd !== seq && atOrAfter(src.phraseEnd, seq)) {
+          if (!src.eotReceived) break;
+        } else {
+          src.eotReceived = false;
+        }
+        if (src.newest === null || atOrAfter(seq, src.newest) || !atOrAfter(src.newest, seq)) {
+          src.newest = seq;
+        }
+        src.jitter.push(seq, m.type === "packet" ? m.opus : m.pcm);
         break;
       }
       case "eot": {
-        // Reset happens once the buffered tail has drained (see pullFrame)
+        // Reset happens once the buffered tail has drained (see pullFrame). A
+        // sequenced end is taken once: a repeat, or a copy older than voice
+        // already here, must not cut the next phrase (voice_mix.rs
+        // end_of_transmission_at). 0 is a sender that did not say.
         const src = this.sources.get(m.source);
-        if (src) src.eotReceived = true;
+        if (!src) break;
+        const seq = (m.sequence ?? 0) >>> 0;
+        if (seq !== 0) {
+          if (src.phraseEnd === seq || (src.newest !== null && atOrAfter(src.newest, seq))) break;
+          src.phraseEnd = seq;
+        }
+        src.eotReceived = true;
+        src.eotSequenced = seq !== 0;
         break;
       }
       case "user-volume":
@@ -829,6 +1071,10 @@ class MixerProcessor extends AudioWorkletProcessor {
         this.dropSources();
         this.spatial.clear();
         break;
+      // The voice bench (self-test only): see benchTap
+      case "bench-tap":
+        if (this.tapAllowed) this.benchTap(!!m.on);
+        break;
       case "reset":
         this.dropSources();
         this.userVolumes.clear();
@@ -836,7 +1082,9 @@ class MixerProcessor extends AudioWorkletProcessor {
         this.spatial.clear();
         this.framesPlayed = 0;
         this.framesLost = 0;
+        this.voiceCounts = [0, 0, 0, 0, 0];
         this.lastReported = [0, 0];
+        this.lastJitter = 0;
         break;
     }
   }
@@ -851,7 +1099,8 @@ class MixerProcessor extends AudioWorkletProcessor {
       return this.opusDecode(src, r, OPUS_PACKET) ?? this.opusDecode(src, null, OPUS_CONCEAL) ?? LOST;
     }
     if (r === LOST && this.opusWasm) {
-      const next = src.jitter.peekNext();
+      // A stretch frame's next packet is the frame itself, not a lost one's FEC
+      const next = src.jitter.stretched ? null : src.jitter.peekNext();
       return (
         (next instanceof Uint8Array ? this.opusDecode(src, next, OPUS_FEC) : null) ??
         this.opusDecode(src, null, OPUS_CONCEAL) ??
@@ -859,6 +1108,38 @@ class MixerProcessor extends AudioWorkletProcessor {
       );
     }
     return r;
+  }
+
+  /**
+   * The connection bars' counts (1.15.0), as network.rs `VoiceQuality`: every frame a voice lane
+   * plays; of those the `concealed` ones (heard as a repair: Opus PLC or silence, not rebuilt
+   * from the next packet's FEC), and the ones whose packet the network lost, rebuilt or not.
+   * `popLost`: the jitter buffer gave this frame as lost. Called right after the frame was
+   * decoded (decoding reads the buffer, never moves it), so a later packet waiting there means
+   * the network lost this one, not that it is still on its way. A frame the buffer adds while
+   * its depth follows a grown target (`stretched`, the 1.15.0 depth rule; absent in a buffer
+   * without it) is a repair, not a lost packet. Screen-share audio is not the call.
+   * For the stats panel (T5.1), a lost frame is also either rebuilt (the next packet's FEC)
+   * or concealed, and of the concealed ones a stall is one with nothing buffered behind it
+   * (the tap's `stallPlc`). Counts only: nothing here changes what plays.
+   */
+  countVoice(src, isScreenAudio, popLost, concealed) {
+    if (isScreenAudio) return;
+    const c = this.voiceCounts;
+    c[0]++;
+    if (concealed) c[1]++;
+    if (popLost && !src.jitter.isEmpty && src.jitter.stretched !== true) c[2]++;
+    if (popLost && !concealed) c[3]++;
+    if (popLost && concealed && src.jitter.isEmpty) c[4]++;
+  }
+
+  /** The deepest jitter buffer target of the voice lanes, in frames (the stats panel). */
+  voiceJitter() {
+    let deepest = 0;
+    for (const [key, src] of this.sources) {
+      if ((key & 0x80000000) === 0 && src.jitter.targetDelay > deepest) deepest = src.jitter.targetDelay;
+    }
+    return deepest;
   }
 
   /** One frame from the wasm decoder, or null. A trap ends the decoder for good. */
@@ -878,6 +1159,7 @@ class MixerProcessor extends AudioWorkletProcessor {
         new Uint8Array(w.memory.buffer, w.opus_input(src.opus), len).set(bytes.subarray(0, len));
       }
       if (w.opus_decode(src.opus, len, mode) !== FRAME) return null;
+      src.opusMode = mode; // what made the last frame: the bars count an FEC rebuild as heard
       return new Float32Array(w.memory.buffer, w.opus_output(src.opus), FRAME).slice();
     } catch (e) {
       // A panic in the decoder is a trap, and its memory is not to be trusted
@@ -928,6 +1210,11 @@ class MixerProcessor extends AudioWorkletProcessor {
       // Nothing to play: a radio closes its squelch, at once on an
       // end-of-transmission and after a pause otherwise. Without this a
       // browser radio would squelch open once and never close.
+      // Nothing follows a sequenced end: what waits for a full cushion plays
+      // now. An unsequenced one (a 1.14 desktop talker) can land after the
+      // next phrase's first packet, which must keep its cushion.
+      if (src.eotReceived && src.eotSequenced) src.jitter.endBuffering();
+      src.jitter.conceals = !!this.opusWasm;
       const drained = src.eotReceived && src.jitter.isEmpty;
       if (drained) {
         src.jitter.reset();
@@ -935,10 +1222,16 @@ class MixerProcessor extends AudioWorkletProcessor {
       }
       const popped = drained ? null : src.jitter.pop();
       const concealed = popped === LOST;
+      const fecNext =
+        this.tap !== null && concealed && !src.jitter.stretched && src.jitter.peekNext() instanceof Uint8Array;
       let r = this.decoded(src, popped);
+      if (this.tap) this.tapCount(src, popped, r, fecNext, drained);
       if (r === null || r === LOST) {
         src.shed = null; // nothing it could fade into follows
-        if (r === LOST) this.framesLost++; // silence: no wasm decoder to conceal with
+        if (r === LOST) {
+          this.framesLost++; // silence: no wasm decoder to conceal with
+          this.countVoice(src, isScreenAudio, concealed, true);
+        }
         const wasPlaying = !src.gap;
         src.gap = true;
         // A lost packet is not a pause: the speaker is still talking, we simply
@@ -966,7 +1259,7 @@ class MixerProcessor extends AudioWorkletProcessor {
         // the settings. A lane sitting at reverb 6 with nobody talking has an
         // empty bank, and asking the settings ran four combs and a 27 kB wipe
         // per lane per frame for as long as the source lived. Same rule as
-        // `SourceChain::stop` in crates/voipc-audio/src/mixer.rs.
+        // `SourceChain::stop` in l4f-audio/src/mixer.rs.
         if (owed > 0 || src.room.tail > 0) {
           const tail = this.laneScratch;
           tail.fill(0);
@@ -984,6 +1277,7 @@ class MixerProcessor extends AudioWorkletProcessor {
       }
       if (concealed) this.framesLost++;
       else this.framesPlayed++;
+      this.countVoice(src, isScreenAudio, concealed, concealed && src.opusMode !== OPUS_FEC);
       if (src.shed) {
         crossfadeInto(src.shed, r);
         src.shed = null;
@@ -993,6 +1287,7 @@ class MixerProcessor extends AudioWorkletProcessor {
       // take_surplus). Faded from the frame that would have played, as the
       // desktop mixer does: at once, or at the start of the frame after.
       if (src.jitter.takeSurplus()) {
+        if (this.tap) this.tap.sheds++;
         // Decoded even when dropped, so the Opus state runs on
         const popNext = src.jitter.pop();
         const next = this.decoded(src, popNext);
@@ -1095,9 +1390,19 @@ class MixerProcessor extends AudioWorkletProcessor {
     }
     if (++this.pullsSinceReport >= STATS_INTERVAL_FRAMES) {
       this.pullsSinceReport = 0;
-      if (this.lastReported[0] !== this.framesPlayed || this.lastReported[1] !== this.framesLost) {
+      const jitter = this.voiceJitter();
+      if (
+        this.lastReported[0] !== this.framesPlayed ||
+        this.lastReported[1] !== this.framesLost ||
+        this.lastJitter !== jitter
+      ) {
         this.lastReported = [this.framesPlayed, this.framesLost];
-        this.port.postMessage({ type: "stats", played: this.framesPlayed, lost: this.framesLost });
+        this.lastJitter = jitter;
+        const [voiceFrames, voiceConcealed, voiceNetLost, voiceFec, voiceStall] = this.voiceCounts;
+        this.port.postMessage({
+          type: "stats", played: this.framesPlayed, lost: this.framesLost, voiceFrames, voiceConcealed, voiceNetLost,
+          voiceFec, voiceStall, jitter,
+        });
       }
     }
   }
@@ -1130,6 +1435,7 @@ class MixerProcessor extends AudioWorkletProcessor {
     for (let c = 2; c < out.length; c++) {
       for (let i = 0; i < left.length; i++) out[c][i] = 0.5 * (left[i] + right[i]);
     }
+    if (this.tap) this.tapOut(left, right);
     return true;
   }
 }

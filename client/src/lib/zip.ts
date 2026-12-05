@@ -1,6 +1,6 @@
 // A .zip of whole files, stored as they are (no deflate): what an emote pack
 // is exported as. Pictures are compressed already, and any unzip, and this
-// app's own importer (crates/voipc-media `read_pack`), reads this layout.
+// app's own importer (l4f-media `read_pack`), reads this layout.
 // Pure, so zip.test.ts runs it under Node's own test runner.
 
 const TABLE = Array.from({ length: 256 }, (_, n) => {

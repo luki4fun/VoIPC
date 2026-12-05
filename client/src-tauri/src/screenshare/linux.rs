@@ -141,14 +141,17 @@ async fn request_screencast_restoring(
     restore: Option<String>,
     parent: Option<u64>,
 ) -> Result<(CaptureSession, Option<String>), String> {
-    use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
-    use ashpd::desktop::PersistMode;
+    use ashpd::desktop::screencast::{
+        CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
+        StartCastOptions,
+    };
+    use ashpd::desktop::{CreateSessionOptions, PersistMode};
     use ashpd::WindowIdentifier;
 
     let portal_source_type = match source_type {
-        "display" => SourceType::Monitor.into(),
-        "window" => SourceType::Window.into(),
-        _ => SourceType::Monitor | SourceType::Window,
+        "display" => SourceType::MONITOR,
+        "window" => SourceType::WINDOW,
+        _ => SourceType::MONITOR | SourceType::WINDOW,
     };
 
     let (result_tx, result_rx) =
@@ -162,12 +165,12 @@ async fn request_screencast_restoring(
                 .map_err(|e| format!("Failed to create ScreenCast proxy: {e}"))?;
 
             let session = proxy
-                .create_session()
+                .create_session(CreateSessionOptions::default())
                 .await
                 .map_err(|e| format!("Failed to create session: {e}"))?;
 
             // Version 4 keeps a choice for a token; before it there is nothing to remember
-            let keeps = proxy.get_property::<u32>("version").await.unwrap_or(1) >= 4;
+            let keeps = proxy.version() >= 4;
             let persist = if keeps {
                 PersistMode::ExplicitlyRevoked
             } else {
@@ -177,20 +180,19 @@ async fn request_screencast_restoring(
             proxy
                 .select_sources(
                     &session,
-                    CursorMode::Embedded,
-                    portal_source_type,
-                    false,
-                    restore,
-                    persist,
+                    SelectSourcesOptions::default()
+                        .set_cursor_mode(CursorMode::EMBEDDED)
+                        .set_sources(portal_source_type)
+                        .set_multiple(false)
+                        .set_restore_token(restore)
+                        .set_persist_mode(persist),
                 )
                 .await
                 .map_err(|e| format!("Failed to select sources: {e}"))?;
 
-            let parent = parent
-                .map(|xid| WindowIdentifier::from_xid(xid as std::os::raw::c_ulong))
-                .unwrap_or_default();
+            let parent = parent.map(|xid| WindowIdentifier::from_xid(xid as std::os::raw::c_ulong));
             let response = proxy
-                .start(&session, &parent)
+                .start(&session, parent.as_ref(), StartCastOptions::default())
                 .await
                 .map_err(|e| format!("Portal start failed (user cancelled?): {e}"))?
                 .response()
@@ -204,7 +206,7 @@ async fn request_screencast_restoring(
             let token = response.restore_token().map(str::to_owned);
 
             let fd = proxy
-                .open_pipe_wire_remote(&session)
+                .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
                 .await
                 .map_err(|e| format!("Failed to open PipeWire remote: {e}"))?;
 
@@ -390,12 +392,13 @@ fn run_pipewire_capture(
     // ── Create encoder + processor upfront (like Windows) ────────────────
     // At the ladder's start level, which the first watched frame starts from
     let (start_kbps, start_fps) = level_rate(bitrate, target_fps, START_LEVEL);
-    let encoder = voipc_video::encoder::Encoder::new(
-        codec,
+    let encoder = l4f_video::encoder::Encoder::new(
+        super::codec_of(codec),
         target_width,
         target_height,
         start_kbps,
         start_fps,
+        super::forced_encoder().as_deref(),
     )
     .map_err(|e| format!("Failed to create the {codec:?} encoder: {e}"))?;
 
@@ -630,7 +633,7 @@ fn run_pipewire_capture(
                     );
                 }
 
-                match voipc_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE) {
+                match l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE) {
                     Ok(enc) => {
                         user_data.borrow_mut().encoder = Some(enc);
                         info!(

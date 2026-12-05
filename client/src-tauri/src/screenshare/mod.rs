@@ -1,5 +1,7 @@
 #[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+// What the page asks of our share (its Tauri commands)
+pub(crate) mod control;
 #[cfg(not(target_os = "android"))]
 use std::sync::{Arc, PoisonError};
 #[cfg(not(target_os = "android"))]
@@ -12,11 +14,29 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 #[cfg(not(target_os = "android"))]
+use l4f_video::convert;
+#[cfg(not(target_os = "android"))]
 use tracing::info;
 #[cfg(not(target_os = "android"))]
 use voipc_protocol::video::{fragment_frame, ScreenShareAudioPacket};
+
+/// The video crate's copy of a share's codec.
+pub(crate) fn codec_of(codec: voipc_protocol::types::VideoCodec) -> l4f_video::Codec {
+    use voipc_protocol::types::VideoCodec;
+    match codec {
+        VideoCodec::H264 => l4f_video::Codec::H264,
+        VideoCodec::H265 => l4f_video::Codec::H265,
+        VideoCodec::Vp8 => l4f_video::Codec::Vp8,
+        VideoCodec::Vp9 => l4f_video::Codec::Vp9,
+    }
+}
+
+/// `VOIPC_VIDEO_ENCODER=<FFmpeg encoder name>`: the one encoder to try, for tests and support
+/// (`h264_qsv`, `h264_vaapi`, `libx264`, …).
 #[cfg(not(target_os = "android"))]
-use voipc_video::convert;
+pub(crate) fn forced_encoder() -> Option<String> {
+    std::env::var("VOIPC_VIDEO_ENCODER").ok()
+}
 
 // ── Platform-specific capture backends ───────────────────────────────────
 
@@ -210,7 +230,7 @@ fn encode_at(due: Instant, now: Instant, interval: Duration) -> Instant {
 #[cfg(not(target_os = "android"))]
 fn idr_due(last_idr: Option<Instant>) -> bool {
     last_idr.is_none_or(|t| {
-        t.elapsed() >= Duration::from_secs(voipc_video::KEYFRAME_INTERVAL_SECS as u64)
+        t.elapsed() >= Duration::from_secs(l4f_video::KEYFRAME_INTERVAL_SECS as u64)
     })
 }
 
@@ -508,7 +528,7 @@ mod ladder_tests {
 /// State for the encode → fragment → encrypt → send video pipeline.
 /// Used by both Linux (PipeWire) and Windows (WGC) capture backends.
 pub(crate) struct FrameProcessor {
-    pub encoder: voipc_video::encoder::Encoder,
+    pub encoder: l4f_video::encoder::Encoder,
     /// Codec of this share; the ladder rebuilds the encoder with it.
     pub codec: voipc_protocol::types::VideoCodec,
     pub i420_buf: Vec<u8>,
@@ -700,12 +720,13 @@ impl FrameProcessor {
             self.level_changed = Instant::now();
             return;
         }
-        match voipc_video::encoder::Encoder::new(
-            self.codec,
+        match l4f_video::encoder::Encoder::new(
+            codec_of(self.codec),
             self.target_width,
             self.target_height,
             kbps,
             fps,
+            forced_encoder().as_deref(),
         ) {
             Ok(encoder) => {
                 // The converter's output format follows the encoder (NV12 for QSV)
@@ -943,7 +964,7 @@ impl FrameProcessor {
     /// whole is owed again; the next frame or the idle tick retries.
     fn send_or_owe(
         &mut self,
-        encoded: anyhow::Result<Vec<voipc_video::encoder::EncodedFrame>>,
+        encoded: anyhow::Result<Vec<l4f_video::encoder::EncodedFrame>>,
         force_keyframe: bool,
         timestamp: u32,
     ) {
@@ -964,7 +985,7 @@ impl FrameProcessor {
     /// Returns whether a keyframe went out whole.
     fn send_encoded_frames(
         &mut self,
-        encoded_frames: Vec<voipc_video::encoder::EncodedFrame>,
+        encoded_frames: Vec<l4f_video::encoder::EncodedFrame>,
         timestamp: u32,
     ) -> bool {
         let mut total_bytes: u64 = 0;
@@ -1136,7 +1157,7 @@ impl FrameProcessor {
 #[cfg(not(target_os = "android"))]
 /// State for screen share audio: accumulate → Opus encode → encrypt → send.
 pub(crate) struct AudioProcessor {
-    pub encoder: Option<voipc_audio::encoder::Encoder>,
+    pub encoder: Option<l4f_audio::encoder::Encoder>,
     pub accumulator: Vec<f32>,
     pub sequence: u32,
     pub session_id: u32,
@@ -1152,7 +1173,7 @@ pub(crate) struct AudioProcessor {
     /// Device-rate → 48kHz resampler, lazily built when `sample_rate` isn't
     /// 48kHz (WASAPI loopback runs at the output device's rate). Keyed by the
     /// rate it was built for so a renegotiation rebuilds it.
-    pub resampler: Option<(u32, voipc_audio::resample::Resampler)>,
+    pub resampler: Option<(u32, l4f_audio::resample::Resampler)>,
     /// Scratch for the downmixed mono chunk before resampling.
     pub mono_buf: Vec<f32>,
     /// People watching; with none, capture runs for the video preview only
@@ -1201,7 +1222,7 @@ impl AudioProcessor {
                 self.mono_buf.push(sum / channels as f32);
             }
             if self.resampler.as_ref().is_none_or(|(r, _)| *r != rate) {
-                self.resampler = Some((rate, voipc_audio::resample::Resampler::new(rate, 48_000)));
+                self.resampler = Some((rate, l4f_audio::resample::Resampler::new(rate, 48_000)));
             }
             let (_, resampler) = self.resampler.as_mut().expect("just set");
             resampler.process(&self.mono_buf, &mut self.accumulator);
@@ -1332,12 +1353,12 @@ impl FrameDecodeBuffers {
 /// Render a decoded frame to the frontend as a base64 JPEG, in JPEG's own
 /// YCbCr: only the frame shown pays for that conversion.
 pub fn render_frame(
-    frame: &mut voipc_video::decoder::DecodedFrame,
+    frame: &mut l4f_video::decoder::DecodedFrame,
     app_handle: &tauri::AppHandle,
     buffers: &mut FrameDecodeBuffers,
 ) {
     let started = std::time::Instant::now();
-    voipc_video::to_jpeg_ycbcr(
+    l4f_video::to_jpeg_ycbcr(
         &mut frame.i420_data,
         frame.width as usize,
         frame.height as usize,
@@ -1606,7 +1627,7 @@ mod group_key_tests {
         let (audio_tx, mut audio_rx) = mpsc::channel(8);
         let mut share = AudioProcessor {
             encoder: Some(
-                voipc_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE).unwrap(),
+                l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE).unwrap(),
             ),
             accumulator: Vec::new(),
             sequence: 0,

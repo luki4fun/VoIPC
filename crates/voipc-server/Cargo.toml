@@ -17,6 +17,11 @@ test = true
 
 [dependencies]
 voipc-protocol = { workspace = true }
+voipc-relay-control = { workspace = true }
+voipc-relay-accounts = { workspace = true, features = ["clap"] }
+voipc-relay-files = { workspace = true }
+voipc-relay-gk = { workspace = true }
+voipc-relay-rate = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
@@ -26,19 +31,19 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 bytes = { workspace = true }
-dashmap = "6"
-rand = "0.8"
-clap = { version = "4", features = ["derive"] }
+dashmap = { workspace = true }
+rand = { workspace = true }
+clap = { workspace = true }
 toml = "0.8"
-serde_json = "1.0"
+serde_json = { workspace = true }
 zeroize = { version = "1", features = ["derive"] }
 socket2 = { version = "0.6.2", features = ["all"] }
 subtle = "2"
-sha2 = "0.11"
+sha2 = { workspace = true }
 # The TCP fallback's WebSocket handshake (Sec-WebSocket-Accept is base64 of a
 # SHA-1); both already come in through rustls and the client.
-ring = "0.17"
-base64 = "0.22"
+ring = { workspace = true }
+base64 = { workspace = true }
 
 # Web client: HTTP/2-only static page (no http1 feature, on purpose) and the
 # QUIC/WebTransport endpoint all clients use. wtransport stays on ring so the
@@ -50,35 +55,33 @@ wtransport = { version = "0.7", features = ["quinn"] }
 # deterministic-timestamps: the embedded files carry no mtime, so the binary
 # is reproducible (the server never reads last_modified).
 rust-embed = { version = "8", features = ["debug-embed", "mime-guess", "deterministic-timestamps"] }
-hex = "0.4"
-# The archive's search folds accents as the device's own search does. Already in the lock.
-unicode-normalization = "0.1"
+hex = { workspace = true }
 
 # Opt-in relay accounts (`[accounts]` in the config). SQLite for a small relay,
 # Postgres for a big one, chosen by the database URL; SQLite is bundled, so the
-# musl build stays static. Postgres speaks TLS through rustls on ring.
-# To build against a checkout of l4f-accounts next to this repo, add
-#   [patch."https://github.com/luki4fun/l4f-accounts.git"]
-#   l4f-accounts = { path = "../l4f-accounts" }
-# to the workspace Cargo.toml while you need it; commit neither that nor the
-# Cargo.lock it changes.
-l4f-accounts = { git = "https://github.com/luki4fun/l4f-accounts.git", tag = "v0.15.0", features = ["postgres", "sqlite", "oauth"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "sqlite", "migrate", "macros"] }
+# musl build stays static. Postgres speaks TLS through rustls on ring. The pin (and how to
+# build against a checkout) is in the workspace Cargo.toml.
+l4f-accounts = { workspace = true }
+sqlx = { workspace = true }
 
 # The self-update (`[update]`, update.rs), all already in the lock through the
 # client: the release feed over HTTPS on ring with the bundled roots (a static
 # binary may find no CA store), the updater key's minisign signature, and the
 # release versions.
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+reqwest = { workspace = true }
 webpki-roots = "1"
 minisign-verify = "0.3"
 semver = "1"
 
 # The recovery-key reset's proof: an identity signature (libsignal)
 voipc-crypto = { workspace = true }
-unicode-security = "0.1.2"
+unicode-security = { workspace = true }
 
 [dev-dependencies]
+voipc-relay-control = { workspace = true, features = ["test-support"] }
+voipc-relay-accounts = { workspace = true, features = ["clap", "test-support"] }
+voipc-relay-files = { workspace = true, features = ["test-support"] }
+voipc-relay-gk = { workspace = true, features = ["test-support"] }
 # The importer's own driver and its stand-in Discord, against the real relay: no socket to
 # Discord, and nothing of it in the relay's binary.
 voipc-import = { path = "../voipc-import", features = ["mock"] }

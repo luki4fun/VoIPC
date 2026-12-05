@@ -3,11 +3,24 @@
 // report any code that is dead everywhere.
 #![cfg_attr(target_os = "android", allow(dead_code))]
 
+// The audio engine and the wire describe one voice format in two crates.
+const _: () = {
+    use l4f_audio::format as audio;
+    use voipc_protocol::voice as wire;
+    assert!(audio::OPUS_SAMPLE_RATE == wire::OPUS_SAMPLE_RATE);
+    assert!(audio::OPUS_FRAME_SIZE == wire::OPUS_FRAME_SIZE);
+    assert!(audio::OPUS_BITRATE == wire::OPUS_BITRATE);
+    assert!(audio::OPUS_CBR_PACKET_BYTES == wire::OPUS_CBR_PACKET_BYTES);
+    assert!(l4f_audio::encoder::LOSSY_PERMILLE == wire::VOICE_LOSSY_PERMILLE);
+};
+
 mod account;
 mod app_state;
+mod chat_history;
 mod commands;
 mod config;
 mod crypto;
+mod device_tests;
 mod edge_view;
 mod emote_sources;
 mod emotes;
@@ -18,6 +31,7 @@ mod global_keys;
 mod import;
 mod media;
 mod mumblelink;
+mod native_confirm;
 mod network;
 mod screenshare;
 #[cfg(not(target_os = "android"))]
@@ -78,10 +92,10 @@ pub fn run() {
                 tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                     "warn,\
                  voipc_client_lib=info,\
-                 voipc_audio=info,\
+                 l4f_audio=info,\
                  voipc_crypto=info,\
                  voipc_protocol=info,\
-                 voipc_video=info"
+                 l4f_video=info"
                         .into()
                 });
             let _ = tracing_subscriber::registry()
@@ -98,6 +112,19 @@ pub fn run() {
                     .unwrap_or_else(|_| "voipc_client_lib=info".into()),
             )
             .init();
+    }
+
+    // The codec every call runs through: one pinned libopus, linked
+    // statically (1.15.0). Before, a stale target directory or a build host
+    // with its own libopus could put another one in without a word.
+    if l4f_audio::libopus::is_pinned() {
+        tracing::info!("Opus codec: {}", l4f_audio::libopus::version());
+    } else {
+        tracing::error!(
+            "Opus codec: {}, but this build pins {}: calls will not sound like a release build",
+            l4f_audio::libopus::version(),
+            l4f_audio::libopus::pinned()
+        );
     }
 
     // A binary built with a bare `cargo build` has no embedded front end: the
@@ -194,7 +221,7 @@ pub fn run() {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 state.sender_lane.store(
-                    voipc_audio::spatial::effect_from_str(&cfg.mic_effect) as u32
+                    l4f_audio::spatial::effect_from_str(&cfg.mic_effect) as u32
                         | (cfg.mic_muffle as u32) << 8
                         | (cfg.mic_reverb as u32) << 16
                         | (cfg.mic_water as u32) << 24,
@@ -204,14 +231,14 @@ pub fn run() {
                 *state.mute_binding.write().unwrap() = cfg
                     .mute_key
                     .as_deref()
-                    .and_then(commands::parse_ptt_binding);
+                    .and_then(crate::global_keys::parse_ptt_binding);
                 *state.deafen_binding.write().unwrap() = cfg
                     .deafen_key
                     .as_deref()
-                    .and_then(commands::parse_ptt_binding);
+                    .and_then(crate::global_keys::parse_ptt_binding);
 
                 // Apply PTT binding
-                if let Some(binding) = commands::parse_ptt_binding(&cfg.ptt_key) {
+                if let Some(binding) = crate::global_keys::parse_ptt_binding(&cfg.ptt_key) {
                     *state.ptt_binding.write().unwrap() = binding;
                 }
                 state
@@ -231,7 +258,7 @@ pub fn run() {
                 loop {
                     interval.tick().await;
                     let state = handle.state::<AppState>();
-                    commands::flush_chat_to_disk(&state).await;
+                    chat_history::flush_chat_to_disk(&state).await;
                 }
             });
 
@@ -402,27 +429,27 @@ pub fn run() {
             commands::disconnect_all,
             commands::join_channel,
             commands::leave_channel,
-            commands::join_text_channels,
-            commands::set_quiet,
-            commands::request_channel_page,
-            commands::request_lobby_page,
-            commands::lookup_users,
-            commands::watch_lobby,
+            crate::network::roster::join_text_channels,
+            crate::network::roster::set_quiet,
+            crate::network::roster::request_channel_page,
+            crate::network::roster::request_lobby_page,
+            crate::network::roster::lookup_users,
+            crate::network::roster::watch_lobby,
             commands::set_metered,
-            commands::key_job_answer,
-            commands::create_channel,
-            commands::set_channel_password,
-            commands::kick_user,
-            commands::request_channel_users,
-            commands::profiles_get,
-            commands::report_takers_get,
-            commands::profile_picture_get,
-            commands::send_invite,
-            commands::send_poke,
+            crate::network::e2e::key_job_answer,
+            crate::network::roster::create_channel,
+            crate::network::roster::set_channel_password,
+            network::moderation::kick_user,
+            crate::network::roster::request_channel_users,
+            crate::network::roster::profiles_get,
+            network::moderation::report_takers_get,
+            crate::network::roster::profile_picture_get,
+            crate::network::roster::send_invite,
+            network::messaging::send_poke,
             commands::accept_invite,
-            commands::decline_invite,
-            commands::send_channel_message,
-            commands::send_direct_message,
+            crate::network::roster::decline_invite,
+            network::messaging::send_channel_message,
+            network::messaging::send_direct_message,
             files::send_file,
             files::fetch_file,
             files::file_image,
@@ -456,111 +483,113 @@ pub fn run() {
             files::file_cache_remove,
             files::set_file_cache_mb,
             files::save_file,
-            commands::set_history_sharing,
-            commands::set_help_hold_keys,
-            commands::request_channel_history,
-            commands::start_transmit,
-            commands::stop_transmit,
-            commands::toggle_mute,
-            commands::toggle_deafen,
+            crate::network::messaging::set_history_sharing,
+            global_keys::set_help_hold_keys,
+            network::messaging::request_channel_history,
+            network::capture::start_transmit,
+            network::capture::stop_transmit,
+            network::capture::toggle_mute,
+            network::capture::set_mute,
+            network::capture::toggle_deafen,
             commands::ping,
             commands::get_input_devices,
             commands::get_output_devices,
             commands::set_input_device,
             commands::set_output_device,
             commands::set_volume,
-            commands::set_input_gain,
-            commands::get_voice_stats,
-            commands::report_view_timing,
-            commands::set_view_decoder,
-            commands::share_again_known,
-            commands::source_preview,
-            commands::forget_share_again,
-            commands::view_fallback,
-            commands::set_mute_key,
-            commands::set_deafen_key,
-            commands::set_chat_history_disabled,
+            network::capture::set_input_gain,
+            network::mixer::get_voice_stats,
+            network::mixer::get_call_stats,
+            network::share::report_view_timing,
+            network::share::set_view_decoder,
+            screenshare::control::share_again_known,
+            screenshare::control::source_preview,
+            screenshare::control::forget_share_again,
+            network::share::view_fallback,
+            global_keys::set_mute_key,
+            global_keys::set_deafen_key,
+            chat_history::set_chat_history_disabled,
             commands::set_ui_prefs,
             // Chat history (encrypted file)
-            commands::get_chat_history_status,
-            commands::unlock_chat_history,
-            commands::create_chat_history,
-            commands::move_chat_history_aside,
-            commands::save_chat_messages,
-            commands::log_read_saved,
-            commands::clear_chat_history,
-            commands::delete_chat_history,
-            commands::browse_chat_history_directory,
-            commands::set_chat_history_path,
-            commands::check_path_status,
+            chat_history::get_chat_history_status,
+            chat_history::unlock_chat_history,
+            chat_history::create_chat_history,
+            chat_history::move_chat_history_aside,
+            chat_history::save_chat_messages,
+            chat_history::log_read_saved,
+            chat_history::clear_chat_history,
+            chat_history::delete_chat_history,
+            chat_history::browse_chat_history_directory,
+            chat_history::set_chat_history_path,
+            chat_history::check_path_status,
             // Screen share
             commands::get_platform,
-            commands::enumerate_displays,
-            commands::enumerate_windows,
-            commands::start_screen_share,
-            commands::stop_screen_share,
-            commands::switch_screen_share_source,
-            commands::watch_screen_share,
-            commands::stop_watching_screen_share,
-            commands::start_screen_capture,
-            commands::stop_screen_capture,
-            commands::set_share_preview,
-            commands::set_screen_share_codec,
-            commands::toggle_screen_audio,
-            commands::get_screen_audio_status,
-            commands::get_screen_share_stats,
+            screenshare::control::enumerate_displays,
+            screenshare::control::enumerate_windows,
+            screenshare::control::start_screen_share,
+            screenshare::control::stop_screen_share,
+            screenshare::control::switch_screen_share_source,
+            network::share::watch_screen_share,
+            network::share::stop_watching_screen_share,
+            screenshare::control::start_screen_capture,
+            screenshare::control::stop_screen_capture,
+            screenshare::control::set_share_preview,
+            screenshare::control::set_screen_share_codec,
+            screenshare::control::toggle_screen_audio,
+            screenshare::control::get_screen_audio_status,
+            screenshare::control::get_screen_share_stats,
             // Global PTT key binding
-            commands::set_ptt_key,
-            commands::set_ptt_hold_mode,
+            global_keys::set_ptt_key,
+            global_keys::set_ptt_hold_mode,
             // Voice activation
-            commands::set_voice_mode,
-            commands::set_vad_threshold,
-            commands::get_audio_level,
+            network::capture::set_voice_mode,
+            network::capture::set_vad_threshold,
+            network::capture::get_audio_level,
             // Noise suppression
-            commands::toggle_noise_suppression,
+            network::capture::toggle_noise_suppression,
             // Per-user volume
-            commands::set_user_volume,
-            commands::get_user_volume,
+            network::mixer::set_user_volume,
+            network::mixer::get_user_volume,
             // Audio effects
-            commands::set_user_fx,
-            commands::get_user_fx,
-            commands::get_source_levels,
-            commands::set_mic_fx,
-            commands::set_channel_proximity,
-            commands::set_channel_options,
-            commands::set_user_position,
-            commands::set_own_position,
-            commands::set_position_sync,
-            commands::clear_positions,
-            commands::set_spatial_setting,
-            commands::start_spatial_test,
-            commands::stop_spatial_test,
+            network::mixer::set_user_fx,
+            network::mixer::get_user_fx,
+            network::mixer::get_source_levels,
+            network::mixer::set_mic_fx,
+            crate::network::roster::set_channel_proximity,
+            crate::network::roster::set_channel_options,
+            network::spatial::set_user_position,
+            network::spatial::set_own_position,
+            network::spatial::set_position_sync,
+            network::spatial::clear_positions,
+            network::spatial::set_spatial_setting,
+            network::spatial::start_spatial_test,
+            network::spatial::stop_spatial_test,
             commands::get_sdk_status,
             commands::set_sdk_config,
             // E2E Encryption
             commands::forget_server_pin,
-            commands::send_channel_history,
+            network::messaging::send_channel_history,
             // Moderation
-            commands::admin_login,
-            commands::admin_kick,
-            commands::admin_ban,
-            commands::admin_restrict,
-            commands::admin_unban,
-            commands::admin_ban_account,
-            commands::admin_list_bans,
-            commands::admin_load,
-            commands::admin_bans_page,
+            network::moderation::admin_login,
+            network::moderation::admin_kick,
+            network::moderation::admin_ban,
+            network::moderation::admin_restrict,
+            network::moderation::admin_unban,
+            network::moderation::admin_ban_account,
+            network::moderation::admin_list_bans,
+            network::moderation::admin_load,
+            network::moderation::admin_bans_page,
             // Persistent config
             commands::load_config,
             commands::save_connection_info,
             commands::save_server,
             commands::remove_server,
             commands::save_open_servers,
-            commands::start_mic_test,
-            commands::stop_mic_test,
-            commands::start_output_test,
-            commands::stop_output_test,
-            commands::request_microphone,
+            device_tests::start_mic_test,
+            device_tests::stop_mic_test,
+            device_tests::start_output_test,
+            device_tests::stop_output_test,
+            network::capture::request_microphone,
             commands::set_audio_setup_version,
             commands::reset_config,
             commands::set_config_bool,
@@ -571,7 +600,7 @@ pub fn run() {
             commands::set_sound_settings,
             commands::preview_sound,
             commands::quit_app,
-            commands::open_share_popout,
+            network::share::open_share_popout,
             updater::updates_supported,
             updater::pending_update,
             updater::check_for_update,
@@ -586,7 +615,7 @@ pub fn run() {
                 // not written yet, or the last seconds of chat are lost (H4-09)
                 if let tauri::RunEvent::Exit = event {
                     let state = app.state::<AppState>();
-                    tauri::async_runtime::block_on(commands::flush_chat_to_disk(&state));
+                    tauri::async_runtime::block_on(crate::chat_history::flush_chat_to_disk(&state));
                 }
             })
         })

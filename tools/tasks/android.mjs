@@ -168,9 +168,11 @@ function build(args) {
     ANDROID_NDK_HOME: ndk,
     NDK_HOME: ndk,
     JAVA_HOME: javaHome,
-    // CMake 4 removed compatibility with project files declaring < 3.5 (libopus).
+    // CMake 4 removed compatibility with project files declaring < 3.5, as
+    // CMake-built C libraries of crates may (the old vendored libopus did).
     CMAKE_POLICY_VERSION_MINIMUM: '3.5',
-    // Forces the correct ABI for Opus cross-compilation.
+    // Forces the correct ABI for CMake cross-compilation. The pinned libopus
+    // (l4f-audiopus-sys) takes the NDK's toolchain for the other ABIs.
     CMAKE_TOOLCHAIN_FILE_aarch64_linux_android: join(ROOT, 'ndk-arm64-toolchain.cmake'),
   };
 

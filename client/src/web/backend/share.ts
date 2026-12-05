@@ -41,9 +41,9 @@ const ENCODER_CANDIDATES: { codec: VideoCodec; webCodec: string }[] = [
   { codec: "Vp8", webCodec: "vp8" },
 ];
 
-/** Bitrate per resolution, kbps — voipc_video::Resolution::bitrate_kbps_at. */
+/** Bitrate per resolution, kbps — l4f_video::Resolution::bitrate_kbps_at. */
 const BITRATE_KBPS: Record<number, number> = { 480: 1500, 720: 3000, 1080: 5000 };
-/** voipc_video::Resolution: the width that goes with each share height. */
+/** l4f_video::Resolution: the width that goes with each share height. */
 const WIDTH_FOR_HEIGHT: Record<number, number> = { 480: 854, 720: 1280, 1080: 1920 };
 /**
  * Largest frame the wire format carries: 255 fragments of
@@ -244,7 +244,7 @@ export class ShareSender implements ShareApi {
     // system audio; Firefox is not even asked — see display-capture.ts — and
     // the UI shows "no signal").
     const audioTrack = stream.getAudioTracks()[0];
-    if (audioTrack && this.audioEnabled) audio.startScreenAudio(stream);
+    if (audioTrack && this.audioEnabled) audio.screenAudio.startScreenAudio(stream);
   }
 
   stop(): void {
@@ -255,7 +255,7 @@ export class ShareSender implements ShareApi {
     this.announced = false;
     this.audioEnabled = true;
     this.stopEncoding();
-    audio.stopScreenAudio();
+    audio.screenAudio.stopScreenAudio();
     if (this.stream) stopStream(this.stream);
     this.stream = null;
     this.ctx?.sendControl("StopScreenShare");
@@ -351,8 +351,8 @@ export class ShareSender implements ShareApi {
   toggleAudio(): boolean {
     this.audioEnabled = !this.audioEnabled;
     const track = this.stream?.getAudioTracks()[0];
-    if (this.audioEnabled && track && this._sharing) audio.startScreenAudio(this.stream!);
-    else audio.stopScreenAudio();
+    if (this.audioEnabled && track && this._sharing) audio.screenAudio.startScreenAudio(this.stream!);
+    else audio.screenAudio.stopScreenAudio();
     return this.audioEnabled;
   }
 

@@ -422,7 +422,8 @@ migrated, by design. Release candidates (`-rc.N`) are for testing on a relay you
 - **The account system's own lines** (target `accounts`): its warnings and errors are on by
   default, among them why a Discord sign-in failed (`outcome="oauth_failed"`) and database
   errors, with a hashed address and account ids. A `RUST_LOG` of your own replaces the default,
-  so add `accounts=warn` to it. `accounts=info` adds each sign-in's outcome, and names the first
+  so add `voipc_relay=info,accounts=warn` to it (`voipc_relay`: the relay's own parts, such as
+  its accounts database and group key). `accounts=info` adds each sign-in's outcome, and names the first
   admin account when it is made.
 - **The journal:** it keeps what the service prints. Set its retention to match the backup
   policy, e.g. `MaxRetentionSec=30day` in `journald.conf`.
@@ -443,7 +444,7 @@ The simplest way is a host directory that user 65532 owns:
     install -d -o 65532 -g 65532 -m 0700 /srv/voipc
     install -o 65532 -g 65532 -m 0600 server.toml cert.pem key.pem /srv/voipc/
     docker run -d --name voipc -v /srv/voipc:/data \
-      -p 9987:9987/tcp -p 9987:9987/udp ghcr.io/luki4fun/voipc-server:1.14.0
+      -p 9987:9987/tcp -p 9987:9987/udp ghcr.io/luki4fun/voipc-server:1.15.0-rc.1
     docker exec voipc /voipc-server --config /data/server.toml admin grant <name> admin
 
 With a named volume instead, copy the files in with a throwaway container first, then run the

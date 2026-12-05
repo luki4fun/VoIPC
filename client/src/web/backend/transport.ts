@@ -82,6 +82,17 @@ const TUNNEL_CONTROL_CHUNK = 16 * 1024;
 const TUNNEL_MAX_DELTA_BACKLOG = 64 * 1024;
 /** ...and a keyframe, which ends a drop, while a little more is. */
 const TUNNEL_MAX_KEY_BACKLOG = 512 * 1024;
+/**
+ * Our voice older than this is not sent on the TCP fallback (1.15.0): it is not queued behind a
+ * socket that has not moved for this long, since after a stall it would only reach listeners as
+ * speech a second late, or be evicted there (native: transport.rs TUNNEL_MEDIA_MAX_AGE).
+ * WebTransport is left alone on purpose: Chromium already drops a queued datagram after
+ * max(1.25 x min RTT, 4 ms) when `outgoingMaxAge` is unset (QUICHE QuicDatagramQueue), so setting
+ * it to this would let voice wait longer on every link under 160 ms RTT, not shorter.
+ */
+export const MEDIA_MAX_AGE_MS = 200;
+/** A media ping's packet type (voipc_protocol VoicePacketType::Ping). */
+const PING = 0x03;
 
 /**
  * Lets out what `letOut` has due now, and looks again on the pace clock until nothing waits:
@@ -638,12 +649,25 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
   ws.onclose = (ev) => finish(ev.code === 1000 ? "Server closed connection" : `Connection lost (code ${ev.code})`);
   armWatchdog();
 
+  /** The socket's backlog right after our last write, and when it was last seen to move: a
+   *  socket that took nothing for MEDIA_MAX_AGE_MS would only deliver our voice stale. */
+  let afterWrite = 0;
+  let movedAt = performance.now();
   const send = (data: Uint8Array) => {
     try {
-      ws.send(data);
+      // Frames are never over a SharedArrayBuffer; TypeScript 6 types send() for ArrayBuffer views only
+      ws.send(data as Uint8Array<ArrayBuffer>);
+      afterWrite = ws.bufferedAmount;
     } catch (e) {
       finish(`Write error: ${message(e)}`);
     }
+  };
+  /** Whether the socket has taken nothing for MEDIA_MAX_AGE_MS while holding a backlog. */
+  const stuck = (now: number): boolean => {
+    const backlog = ws.bufferedAmount;
+    if (backlog === 0 || backlog < afterWrite) movedAt = now;
+    afterWrite = Math.min(afterWrite, backlog);
+    return now - movedAt > MEDIA_MAX_AGE_MS;
   };
 
   return {
@@ -667,8 +691,14 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
     sendDatagram(bytes) {
       // A WebSocket cannot send voice ahead of the video queued before it,
       // so behind more than a delta's backlog it is dropped instead — late
-      // voice is lost voice, as on UDP
-      if (!closed && ws.bufferedAmount <= TUNNEL_MAX_DELTA_BACKLOG) send(bytes);
+      // voice is lost voice, as on UDP. So is voice behind a socket that has
+      // not moved for MEDIA_MAX_AGE_MS: a stalled link would otherwise hold
+      // seconds of it and play them late (the backlog bound alone is 8 s of
+      // voice when nothing else is sent)
+      if (closed || ws.bufferedAmount > TUNNEL_MAX_DELTA_BACKLOG) return;
+      // A ping goes anyway: it times the link, the stall included
+      if (bytes[0] !== PING && stuck(performance.now())) return;
+      send(bytes);
     },
     sendVideoFrame(body, key) {
       if (closed) return false;

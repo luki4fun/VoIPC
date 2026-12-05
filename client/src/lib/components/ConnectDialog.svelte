@@ -26,7 +26,7 @@
   import { availableUpdate, checkForUpdate, checkUpdates, installUpdate, updateBusy, updatesSupported } from "../stores/updates.js";
   import { updateFits } from "../update-rules.js";
   import { voice } from "../stores/channels.js";
-  import { chatUnlocked } from "../stores/chat.js";
+  import { chatUnlocked } from "../stores/chat-state.js";
   import { forgetEmotes } from "../stores/emotes.js";
 
   // Invite link pasted here: takes host/port from it and joins the channel

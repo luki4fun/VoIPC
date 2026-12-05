@@ -2,5 +2,5 @@
 #![no_main]
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-    voipc_audio::fuzz::fuzz_game(data);
+    voipc_game::fuzz::fuzz_game(data);
 });

@@ -114,10 +114,12 @@ pub const CONTROL_MSGS_PER_SEC: u32 = 50;
 ///      AccountRequest::SeatKeysPublish/SelfRowPut/EpochChainStart/EpochChainKeys/SelfRowsList/
 ///      RowMakers/KeptKemPublish and their AccountReply answers, AccountReply::KeptKems,
 ///      LoadReport.groups (types::GroupLoad)
+/// v27: voice protection — VoiceLossSummary (the relay's count of a talker's voice loss,
+///      to the talker, once a second while it is on air)
 ///
 /// A relay admits only its own protocol; an app speaks its own down to
 /// `compat::OLDEST_RELAY_PROTOCOL` (1.6).
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// Application version, read from Cargo.toml at compile time.
 /// Single source of truth: workspace root `Cargo.toml` `[workspace.package] version`.

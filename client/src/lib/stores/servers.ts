@@ -16,7 +16,7 @@
 import { writable } from "svelte/store";
 import { splitAddress } from "../invite.ts";
 import type { ConnectionState } from "./connection.js";
-import type { DmConversation } from "./chat.js";
+import type { DmConversation } from "./chat-state.js";
 import type { SavedServer } from "./settings.js";
 
 /** The open servers, in the order they were opened: connected, connecting or reconnecting. */

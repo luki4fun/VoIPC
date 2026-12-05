@@ -35,19 +35,18 @@
   import { markTitle } from "../../restrict-rules.js";
   import { showChatPane } from "../../stores/platform.js";
   import { lookUpNames } from "../../stores/lobby.js";
+  import { closeDmRow, openDm } from "../../stores/chat.js";
   import {
     activeDmUserId,
     activeDmUsername,
     activeTextChannelId,
     channelUnread,
     chatKey,
-    closeDmRow,
     dmList,
     joinedTextChannelIds,
-    openDm,
     unreadPerChannel,
     unseenChannels,
-  } from "../../stores/chat.js";
+  } from "../../stores/chat-state.js";
   import { channelRings } from "../../stores/marks.js";
   import { rowMark } from "../../marks-rules.js";
   import { ago, awayHint, liveIdOf, reach, writeToId } from "../../dm-rules.js";

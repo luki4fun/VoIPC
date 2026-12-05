@@ -290,12 +290,14 @@ function crates() {
     }
     for (const id of seen) {
       const p = byId.get(id);
-      if (!p.source) continue; // a path dependency: VoIPC's own
+      // A path dependency is VoIPC's own, unless it says it is third-party
+      // code kept in the repository (l4f-audiopus-sys: libopus)
+      if (!p.source && !p.metadata?.voipc?.['third-party']) continue;
       const key = `${p.name} ${p.version}`;
       if (out.has(key)) continue;
       const { files, bundled } = crateFiles(p);
       // A git dependency's source is that commit (libsignal's, for the AGPL)
-      const git = p.source.match(/^git\+([^?#]+)(?:\?[^#]*)?#([0-9a-f]+)$/);
+      const git = p.source?.match(/^git\+([^?#]+)(?:\?[^#]*)?#([0-9a-f]+)$/);
       out.set(key, {
         name: p.name,
         version: p.version,
@@ -393,6 +395,8 @@ function resolveTexts(pkg, problems) {
     const pick = own.length ? own : unread;
     if (pick.length) {
       for (const f of pick) texts.push({ label: f.name, text: f.text });
+    } else if (pkg.bundled.some((f) => f.kinds.includes(id))) {
+      // The C library a -sys crate carries brings this text (added below)
     } else if (TEMPLATE[id]) {
       const who = pkg.authors.length ? pkg.authors.join(', ') : `the ${pkg.name} authors`;
       const template = TEMPLATE[id] ?? TEMPLATE['BSD-3-Clause'];
@@ -458,12 +462,12 @@ first in its line; "offered" shows the package's own expression.`, '='));
   the app's emoji cut from Noto Color Emoji 2.055, Copyright 2021-2022
   Google Inc., under the SIL Open Font License 1.1. The licence text goes
   beside it, at fonts/OFL-NotoColorEmoji.txt.
-- The Windows installer carries FFmpeg (GPL), BtbN's gpl-shared build, with
-  x264 and x265 built in.
-- The AppImage carries the shared libraries the app links from Ubuntu 24.04:
-  FFmpeg, x264 and x265 (GPL), GTK, WebKitGTK and GLib (LGPL), PipeWire, ALSA
-  and the libraries under them, each under its own licence. Their source is
-  Ubuntu's: apt-get source <package>, or https://launchpad.net/ubuntu/noble.
+- The Windows installer, the AppImage and the .deb carry FFmpeg (GPL),
+  BtbN's gpl-shared build, with x264 and x265 built in.
+- The AppImage carries the other shared libraries the app links from Ubuntu
+  24.04: GTK, WebKitGTK and GLib (LGPL), PipeWire, ALSA and the libraries
+  under them, each under its own licence. Their source is Ubuntu's:
+  apt-get source <package>, or https://launchpad.net/ubuntu/noble.
   The .deb uses the system's own.
 - Each release's notes name the exact FFmpeg build and link its source, and
   libsignal's (AGPL-3.0-only, below).${android.length ? `
