@@ -819,3 +819,10 @@ pub async fn key_job_answer(
     }
     Ok(())
 }
+
+/// Whether someone listed in `channel` is asked for a bundle now. On the live path sessions
+/// open when there is something to say, and a list of General costs nothing: only a room
+/// we stand in has a key dance to do.
+pub(super) fn asks_bundles(live: bool, channel: u32, own_room: u32) -> bool {
+    !live || (channel == own_room && own_room != 0)
+}

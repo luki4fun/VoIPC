@@ -1,6 +1,7 @@
 //! How a connection ends: torn down on a disconnect or a loss, every one of them at a quit, and
-//! what it keeps for the next connection of the same account.
+//! what it keeps for the next connection of the same account (`kept.rs`).
 
+use super::kept::{keep_pins_and_floors, keep_sessions};
 use super::*;
 
 /// Close one connection for good: its microphone and screen capture, the
@@ -225,64 +226,5 @@ pub(super) fn tell_undelivered(
             "channel-undelivered",
             serde_json::json!({ "channel_id": channel_id, "expired": expired, "name": name }),
         );
-    }
-}
-
-/// An account's sessions and what was read, for its next connection to this server. They stay
-/// in memory, a week at most: a disconnect the person chose wipes them
-/// (`commands::disconnect`). Called once the connection's tasks stopped (`teardown`).
-pub(super) fn keep_sessions(
-    state: &AppState,
-    server: &str,
-    link: Option<&crate::account::AccountLink>,
-    proto: u32,
-    signal: &std::sync::Mutex<SignalState>,
-) {
-    let Some(link) = link else {
-        return;
-    };
-    if proto < LIVE_PATH_SINCE {
-        return;
-    }
-    let now = voipc_crypto::time::now_millis();
-    let mut sig = signal.lock().unwrap_or_else(PoisonError::into_inner);
-    let SignalState {
-        stores, channels, ..
-    } = &mut *sig;
-    let Some(stores) = stores.as_ref() else {
-        return;
-    };
-    let kept = channels.live_keep_sessions(stores, now);
-    let account = link.session().account_id();
-    state
-        .kept_sessions
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert((server.to_string(), account), kept);
-}
-
-/// An account's pins and group-key floors, for its next connection to this server, as
-/// `keep_sessions` keeps its sessions.
-pub(super) fn keep_pins_and_floors(state: &AppState, server: &str, connection: &ActiveConnection) {
-    let Some(link) = &connection.account else {
-        return;
-    };
-    if connection.tcp_tx.proto() < LIVE_PATH_SINCE {
-        return;
-    }
-    let account = link.session().account_id();
-    if let Some(pins) = link.session().keep_pins() {
-        state
-            .kept_pins
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert((server.to_string(), account), pins);
-    }
-    if let Some(floors) = link.session().keep_gk() {
-        state
-            .kept_gk
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert((server.to_string(), account), floors);
     }
 }

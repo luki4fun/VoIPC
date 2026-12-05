@@ -45,7 +45,7 @@ async function doConnect(address: string, username: string, account?: AccountArg
   const api = await loadWasm();
   const driver = account ? await AccountDriver.create(address, username, account) : null;
   // Fresh Signal identity per connection: ephemeral by design, and the
-  // server reassigns user ids on restart (network.rs connect_to_server). An
+  // server reassigns user ids on restart (network/connect.rs connect_to_server). An
   // account's identity replaces this one during its sign-in.
   const session = new Session(address, api.newSignalClient(), username);
   session.account = driver;
@@ -130,7 +130,7 @@ export async function askRelay(address: string, ask: unknown): Promise<unknown> 
   });
 }
 
-/** network.rs parse_address's rules: the port defaults to 9987. */
+/** network/connect.rs parse_address's rules: the port defaults to 9987. */
 function parseAddress(address: string): { host: string; port: number } {
   const parsed = parseHostPort(address);
   if (!parsed) throw new Error("Invalid address, expected host:port or [IPv6]:port");

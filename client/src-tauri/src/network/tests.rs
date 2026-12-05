@@ -157,8 +157,10 @@ fn a_quit_closes_every_microphone_takes_every_connection_and_loses_none() {
         include_str!("../network.rs"),
         include_str!("capture.rs"),
         include_str!("compat.rs"),
+        include_str!("connect.rs"),
         include_str!("control.rs"),
         include_str!("e2e.rs"),
+        include_str!("kept.rs"),
         include_str!("lifecycle.rs"),
         include_str!("live.rs"),
         include_str!("messaging.rs"),
@@ -169,6 +171,7 @@ fn a_quit_closes_every_microphone_takes_every_connection_and_loses_none() {
         include_str!("seat.rs"),
         include_str!("send.rs"),
         include_str!("share.rs"),
+        include_str!("spatial.rs"),
     ]
     .concat();
     let code = code.as_str();

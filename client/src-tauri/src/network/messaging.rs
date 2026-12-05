@@ -1596,3 +1596,12 @@ pub async fn set_history_sharing(state: State<'_, AppState>, enabled: bool) -> R
     }
     Ok(())
 }
+
+/// Whether a history ask for a channel goes sealed, as a direct message (plan 2k: the
+/// history hand-off, DM path), where the new-member wait lets it: on the live path, in a text
+/// channel, and in a voice room under the group key (`gk_on`), where no sender key comes for
+/// the old ask to wait on and no bundle was asked at the join. Elsewhere plain frames ask.
+/// The browser's `historyAskSealed`.
+pub(super) fn history_goes_sealed(live: bool, text: bool, gk_on: bool) -> bool {
+    live && (text || gk_on)
+}
