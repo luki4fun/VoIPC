@@ -203,6 +203,31 @@ async fn the_first_viewer_and_the_last_to_go_are_told_at_once() {
     assert_eq!(counts(&drained(&mut alice).await), [0]);
 }
 
+fn keys_asked(seen: &[ServerMessage]) -> usize {
+    seen.iter()
+        .filter(|m| matches!(m, ServerMessage::KeyframeRequested))
+        .count()
+}
+
+/// 2.3: a share's first viewer starts its sharer's encoder, whose first frame is a keyframe by
+/// rule, so the relay asks for none (it was a second key at every start); a viewer who joins a
+/// share already running, or watches it again, is asked one.
+#[tokio::test]
+async fn a_shares_first_viewer_gets_no_extra_keyframe_asked_a_later_one_does() {
+    let state = admin_state();
+    let (mut alice, alice_uid, mut viewers) = a_share(&state, 2).await;
+    watch(&mut viewers[0], alice_uid).await;
+    assert_eq!(
+        keys_asked(&drained(&mut alice).await),
+        0,
+        "the first viewer starts the encoder on a key"
+    );
+    watch(&mut viewers[1], alice_uid).await;
+    assert_eq!(keys_asked(&drained(&mut alice).await), 1, "a running share");
+    watch(&mut viewers[0], alice_uid).await;
+    assert_eq!(keys_asked(&drained(&mut alice).await), 1, "watched again");
+}
+
 #[tokio::test]
 async fn past_8_viewers_three_lossy_reports_are_one_summary() {
     let state = admin_state();

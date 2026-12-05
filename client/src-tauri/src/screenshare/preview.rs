@@ -29,9 +29,9 @@ pub(crate) struct SharePreview {
     pub preview_jpeg: Option<turbojpeg::Compressor>,
     /// Last preview rendered; None while it is off, or not drawn yet.
     pub preview_at: Option<Instant>,
-    /// The stream's size, which the preview is drawn at.
-    pub target_width: u32,
-    pub target_height: u32,
+    /// The share's size tier: the preview is drawn at the size the stream goes out at
+    /// (`size::send_size`).
+    pub tier: (u32, u32),
 }
 
 impl Preview for SharePreview {
@@ -77,7 +77,7 @@ impl SharePreview {
         {
             self.preview_conv = None;
         }
-        let (tw, th) = (self.target_width, self.target_height);
+        let (tw, th) = voipc_share::size::send_size((src_w, src_h), self.tier);
         let conv = match &mut self.preview_conv {
             Some(c) => c,
             None => {

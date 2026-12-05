@@ -3,11 +3,12 @@
 // client/src-tauri/src/network.rs (the video arm of udp_receiver_task). Sharing our own screen
 // lives in share.ts, which fills in the sender half of getStats().
 
+import { gapHoldsForKey } from "../../lib/share-rules";
 import { probeCodec, VideoSink, type SinkHost } from "../../lib/video-sink";
 import { emit } from "./events";
 import { share } from "./share";
 import { wasm } from "./wasm";
-import type { VideoAssembler } from "./wasm";
+import type { AssembledFrame, VideoAssembler } from "./wasm";
 import type { SessionContext, VideoApi, VideoCodec } from "./types";
 
 /** What to tell the user when their browser has no decoder for this share. */
@@ -47,6 +48,10 @@ export class VideoViewer implements VideoApi, SinkHost {
   private windowDropped = 0;
   private windowReceived = 0;
   private lossReportTimer: ReturnType<typeof setInterval> | null = null;
+  /** Asks again each second while no keyframe came: a still share sends nothing to ask on. */
+  private keyAskTimer: ReturnType<typeof setInterval> | null = null;
+  /** Gives up a frame that is missing, when no fragment comes to do it (`assembler.deadline()`). */
+  private reorderTimer: ReturnType<typeof setTimeout> | null = null;
 
   attach(ctx: SessionContext): void {
     this.ctx = ctx;
@@ -79,8 +84,14 @@ export class VideoViewer implements VideoApi, SinkHost {
     this.windowReceived = 0;
     this.lossReportTimer = setInterval(() => this.sendLossReport(), LOSS_REPORT_INTERVAL_MS);
     // Ask at once rather than wait for the next periodic IDR, which is up to
-    // four seconds of a blank viewer.
+    // thirty seconds of a blank viewer. And again each second while none came:
+    // a request the relay's budget refused, or a key lost on the way, on a still
+    // screen would otherwise wait for that periodic one (the asks on each packet
+    // below need packets).
     this.requestKeyframe();
+    this.keyAskTimer = setInterval(() => {
+      if (this.sink?.waitingForKey) this.requestKeyframe();
+    }, KEYFRAME_REQUEST_INTERVAL_MS);
   }
 
   stopWatching(): void {
@@ -90,6 +101,14 @@ export class VideoViewer implements VideoApi, SinkHost {
     if (this.lossReportTimer !== null) {
       clearInterval(this.lossReportTimer);
       this.lossReportTimer = null;
+    }
+    if (this.keyAskTimer !== null) {
+      clearInterval(this.keyAskTimer);
+      this.keyAskTimer = null;
+    }
+    if (this.reorderTimer !== null) {
+      clearTimeout(this.reorderTimer);
+      this.reorderTimer = null;
     }
     this.windowDropped = 0;
     this.windowReceived = 0;
@@ -112,26 +131,49 @@ export class VideoViewer implements VideoApi, SinkHost {
     if (!c?.mediaKeys.hasChannel(c.channelId)) return; // no key: the fragment is dropped
     let r;
     try {
-      r = this.assembler.push(c.mediaKeys, c.channelId, bytes);
+      r = this.assembler.push(c.mediaKeys, c.channelId, bytes, performance.now());
     } catch (e) {
       console.warn("video decryption failed:", e);
       this.framesDropped++;
       return;
     }
-    if (r.frame_dropped) {
-      // Incomplete frame: hold rendering and ask the sharer for a keyframe
-      this.framesDropped++;
-      this.windowDropped++;
-      sink.lost();
-    }
-    // Asked before the early return: the assembler hides every delta until
+    for (const f of r.frames) this.onFrame(sink, f);
+    // Asked on every delta while waiting: the assembler hides every delta until
     // the first keyframe without flagging a drop, and the server rate-limits
     // keyframe relays and relies on the client asking again.
     if (sink.waitingForKey && !r.is_keyframe) this.requestKeyframe();
-    if (!r.frame) return;
+    this.armReorderTimer();
+  }
+
+  /** One whole frame, in frame id order. */
+  private onFrame(sink: VideoSink, f: AssembledFrame): void {
+    if (f.gap_before) {
+      // A frame went missing: it counts; hold rendering and ask the sharer for a keyframe,
+      // unless this one is a key (share-rules.ts gapHoldsForKey)
+      this.framesDropped++;
+      this.windowDropped++;
+      if (gapHoldsForKey(f.is_keyframe)) sink.lost();
+    }
     this.framesReceived++;
     this.windowReceived++;
-    sink.push(r.frame, r.is_keyframe, r.timestamp * 1000); // ms -> µs
+    // ms -> µs; the sharer's timestamp is also the playout clock's (a hint)
+    sink.push(f.frame, f.is_keyframe, f.timestamp * 1000, f.timestamp);
+  }
+
+  /** A whole frame waits for a missing one: give it up at the assembler's deadline if no
+   *  fragment comes first (a still screen sends nothing for seconds). */
+  private armReorderTimer(): void {
+    if (this.reorderTimer !== null) clearTimeout(this.reorderTimer);
+    this.reorderTimer = null;
+    const at = this.assembler?.deadline();
+    if (at === undefined) return;
+    this.reorderTimer = setTimeout(() => {
+      this.reorderTimer = null;
+      const sink = this.sink;
+      if (!this.watching || !sink || !this.assembler) return;
+      for (const f of this.assembler.poll(performance.now())) this.onFrame(sink, f);
+      this.armReorderTimer();
+    }, Math.max(0, at - performance.now()));
   }
 
   getStats(): [number, number, number, number, number, number] {

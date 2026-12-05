@@ -984,8 +984,10 @@ async function readVideoStreams(streams: ReadableStream, handlers: Pick<Transpor
     for (;;) {
       const { value, done } = await reader.read();
       if (done) return;
-      // Frames are read one after another so packets reach the assembler in order.
-      await readVideoFrame(value, handlers);
+      // Every frame stream is read as it comes, not after the one before it: the browser hands
+      // streams over as their first bytes arrive, which is not frame order, and the assembler
+      // puts frames back in order by id (it waits a bounded time for a missing one).
+      void readVideoFrame(value, handlers);
     }
   } catch {
     // Session closed; `closed` reports the reason.

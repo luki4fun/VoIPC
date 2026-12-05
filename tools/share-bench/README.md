@@ -60,6 +60,10 @@ row 35 s, a 1080p60 row 145 s (6 rows at a time). Results: `target/share-q/out/B
 `{decoded,native}.perframe.csv` (VMAF, PSNR Y/Cb/Cr, SSIM Y/U/V per frame), the libvmaf JSON and SSIM logs,
 `stills.json` (OCR, ΔE00, circle), two PNGs.
 
+A source whose shape is not the preset box's (1920x1200, 2560x1080) goes out in its own shape (1.16, voipc-share
+`size.rs`); the bench's viewer letterboxes it into the box as a viewer's CSS does (`viewer::fit_into`), and the row
+is scored against the `ideal` reference (read `VMAF ideal`, not `VMAF app`) with its stills as `--shape fit`.
+
 The bench binary alone: `target/release/examples/video_bench --src scene.mkv --src-size 1920x1080 --src-fps 30 --preset 720 --fps 30
 --encoder libx264 --level 0 --summary out.json` (the header of its `main.rs` lists every flag). The scorer alone:
 `score_picture.py stream|frames --help`.
@@ -76,6 +80,12 @@ SECS=25 SOUND=flash-beep tools/share-bench/lane_browser.sh clean flash-beep-1920
 - `lane_browser.sh <profile> <scene> <run-dir>`; env `SOUND` (none|flash-beep|stereo-test|film), `RES`
   (480|720|1080, default 1080), `SECS` (watch length, default 25), `PROBE=0`, `PIC_EVERY=N`, `TALK=0`, `HOLE_AT`
   (burst, default 12 s). Its header lists the profiles and everything else. A 25 s row takes 47-75 s.
+- `jitnr` is `jitter` without its reordering: `delay 40ms 25ms rate 1gbit` (with a rate netem sends each packet no
+  earlier than the one before it; 2000 UDP packets 1 ms apart: `jitter` swapped 964 pairs, `jitnr` 0).
+- `bneck` is a byte-limited bottleneck: `delay 20ms`, then `tbf rate 6mbit burst 15000 limit 75000` (a 75,000-byte
+  queue, 100 ms at 6 Mbit/s), with lo's MTU at 1500. `capped`'s netem `limit 100` counts skbs, and a GSO batch is one
+  skb, so its queue holds about twice the bytes of a 100-packet router buffer; tbf counts bytes. Both hops cross the
+  one class, as in `capped`.
 - `prep_assets.sh <scene> [sound]` makes `target/share-q/out/B2-assets/<scene>.webm` once (lossless VP9 4:4:4).
 - `matrix.sh` takes the lock per row; `ROWS="clean-code capped-av"` runs only those rows.
 - Scorers alone: `target/share-q/venv/bin/python -I tools/share-bench/score_timing.py RUN`, `score_sound.py RUN`,

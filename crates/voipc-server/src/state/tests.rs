@@ -2349,7 +2349,7 @@ async fn watch_screen_share_adds_viewer() {
         .await
         .unwrap();
     assert_eq!(watched.sharer_sid, sid);
-    assert_eq!(watched.new_count, 1);
+    assert!(watched.first_viewer, "bob is its first viewer");
     assert!(watched.edge.is_none(), "no pool, no edge");
     // The viewer is told what the sharer encodes with
     assert_eq!(watched.codec, VideoCodec::H265);

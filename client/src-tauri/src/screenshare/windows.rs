@@ -6,7 +6,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
-use voipc_share::codec::{codec_of, forced_encoder};
+use voipc_share::codec::ShareEncoder;
 use voipc_share::ladder::{level_rate, Change, START_LEVEL};
 use voipc_share::pacing::run_encode_loop;
 use voipc_share::sender::FrameProcessor;
@@ -280,7 +280,7 @@ pub fn spawn_capture_task(
     codec: voipc_protocol::types::VideoCodec,
     session_id: u32,
     active: Arc<AtomicBool>,
-    keyframe_requested: Arc<AtomicBool>,
+    keyframe_requests: Arc<AtomicU32>,
     loss_ms: Arc<AtomicU64>,
     video_tx: mpsc::Sender<Vec<u8>>,
     audio_tx: mpsc::Sender<Vec<u8>>,
@@ -311,7 +311,7 @@ pub fn spawn_capture_task(
             codec,
             session_id,
             active,
-            keyframe_requested,
+            keyframe_requests,
             loss_ms,
             video_tx,
             audio_tx,
@@ -376,7 +376,7 @@ fn run_capture_and_encode(
     codec: voipc_protocol::types::VideoCodec,
     session_id: u32,
     active: Arc<AtomicBool>,
-    keyframe_requested: Arc<AtomicBool>,
+    keyframe_requests: Arc<AtomicU32>,
     loss_ms: Arc<AtomicU64>,
     video_tx: mpsc::Sender<Vec<u8>>,
     audio_tx: mpsc::Sender<Vec<u8>>,
@@ -390,15 +390,20 @@ fn run_capture_and_encode(
     preview: Arc<AtomicBool>,
     viewers: Arc<AtomicU32>,
 ) -> Result<(), String> {
+    // The source's own shape within the tier's pixels (the source's size is known here)
+    let tier = (target_width, target_height);
+    let (target_width, target_height) =
+        voipc_share::size::send_size((src_w as u32, src_h as u32), tier);
     // At the ladder's start level, which the first watched frame starts from
     let (start_kbps, start_fps) = level_rate(bitrate, target_fps, START_LEVEL);
-    let encoder = l4f_video::encoder::Encoder::new(
-        codec_of(codec),
+    // Through the frame path's own open (the chain: the forced encoder or the hardware ones in
+    // order, then software), as every rebuild opens one
+    let encoder = <l4f_video::encoder::Encoder as ShareEncoder>::open(
+        codec,
         target_width,
         target_height,
         start_kbps,
         start_fps,
-        forced_encoder().as_deref(),
     )
     .map_err(|e| format!("Failed to create the {codec:?} encoder: {e}"))?;
 
@@ -452,12 +457,14 @@ fn run_capture_and_encode(
         i420_buf: Vec::new(),
         full_res_i420_buf: Vec::new(),
         converter: None,
-        last_idr: None,
+        keys: Default::default(),
         start_time,
         target_width,
         target_height,
+        tier,
+        resize: None,
         active: active.clone(),
-        keyframe_requested,
+        keyframe_requests,
         loss_ms,
         base_bitrate_kbps: bitrate,
         base_fps: target_fps,
@@ -482,8 +489,7 @@ fn run_capture_and_encode(
         preview_conv: None,
         preview_jpeg: None,
         preview_at: None,
-        target_width,
-        target_height,
+        tier,
     };
 
     run_encode_loop(&slot, processor, preview);
@@ -755,6 +761,7 @@ fn run_wgc_capture_loop(
                 height,
                 stride,
                 fmt: PixFmt::Bgra,
+                at: std::time::Instant::now(),
             };
 
             if let Some(old) = slot.put(captured) {

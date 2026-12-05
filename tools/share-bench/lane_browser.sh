@@ -23,6 +23,11 @@
 #   two      clean, and a second viewer bob2 whose own link is lossy5: he talks to the relay
 #            at 127.0.0.3, and a filter on that address gives him his own netem class
 #   delay100 delay 100ms, nothing else (the skeptic's latency control: +200 ms glass to glass)
+#   jitnr    delay 40ms 25ms rate 1gbit: jitter's delays without its reordering (with a rate netem
+#            sends in order: each packet leaves no earlier than the one before it, as a real queue)
+#   bneck    delay 20ms, then a byte-limited bottleneck: tbf rate 6mbit burst 15000 limit 75000 (a
+#            75,000-byte queue, 100 ms at 6 Mbit/s, counted in bytes, so a GSO batch is not one
+#            "packet" as in capped's netem limit); lo's MTU is 1500 in this profile, as on a real path
 #
 # Environment:
 #   SOUND      none | flash-beep | stereo-test | film   the display's audio track (default:
@@ -69,7 +74,17 @@ qdisc_of() {
     jitter) echo "delay 40ms 25ms" ;;
     burst) echo "delay 0ms" ;;
     delay100) echo "delay 100ms" ;;
+    jitnr) echo "delay 40ms 25ms rate 1gbit" ;;
+    bneck) echo "delay 20ms" ;;
     *) return 1 ;;
+  esac
+}
+
+# A queue behind the profile's netem (netem's class 10:1), for the profiles that need one
+child_of() {
+  case "$1" in
+    bneck) echo "tbf rate 6mbit burst 15000 limit 75000" ;;
+    *) echo "" ;;
   esac
 }
 
@@ -96,6 +111,13 @@ if [ "${1:-}" = --inner ]; then
   if [ -n "$QDISC" ]; then
     # shellcheck disable=SC2086
     tc qdisc add dev lo parent 1:1 handle 10: netem $QDISC
+  fi
+  CHILD="$(child_of "$PROFILE")"
+  if [ -n "$CHILD" ]; then
+    # A 64 KB loopback segment would never fit the bottleneck's burst: real packet sizes
+    ip link set lo mtu 1500
+    # shellcheck disable=SC2086
+    tc qdisc add dev lo parent 10:1 handle 11: $CHILD
   fi
   if [ "$PROFILE" = two ]; then
     tc qdisc add dev lo parent 1:2 handle 20: netem delay 40ms 20ms loss 5%
@@ -230,7 +252,7 @@ PROFILE="${1:-}"
 SCENE="${2:-}"
 RUN="${3:-}"
 if ! qdisc_of "$PROFILE" > /dev/null 2>&1 || [ -z "$SCENE" ] || [ -z "$RUN" ]; then
-  sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
 fi
 RUN="$(realpath -m "$RUN")"
@@ -299,7 +321,7 @@ ALICE_Q="selftest=1&$SCENE_Q$AUDIO_Q$PIC_Q$CTL_Q&channel=bench&name=alice&role=t
 BOB_Q="selftest=1&$SCENE_Q$PIC_Q&channel=bench&role=listener&watch=1&trace=1&duration=$DURATION&watch_delay_ms=$WATCH_DELAY$([ "${PROBE:-1}" = 0 ] && echo '&probe=0' || true)"
 export CHROME PORT DURATION ALICE_Q BOB_Q BENCH_ASSETS HOLE_AT
 cat > "$RUN/run.json" <<JSON
-{"profile":"$PROFILE","qdisc":"$(qdisc_of "$PROFILE")","scene":"$SCENE","scene_w":$SW,"scene_h":$SH,"scene_fps":$SFPS,
+{"profile":"$PROFILE","qdisc":"$(qdisc_of "$PROFILE")","queue":"$(child_of "$PROFILE")","scene":"$SCENE","scene_w":$SW,"scene_h":$SH,"scene_fps":$SFPS,
  "sound":"$SOUND","res":$RES,"secs":$SECS,"probe":${PROBE:-1},"pic_every":${PIC_EVERY:-0},"talk":$TALK,
  "watch_delay_ms":$WATCH_DELAY,"duration_ms":$DURATION,"pace":"${PACE:-auto}","judder_ms":${JUDDER_MS:-0},
  "stall_ms":${STALL_MS:-0},"stall_at_ms":${STALL_AT_MS:-12000},"av_offset_ms":$AV_OFFSET_MS,"mono":$MONO,"chrome":"$("$CHROME" --version 2>/dev/null || echo unknown)",

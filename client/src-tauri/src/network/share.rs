@@ -112,7 +112,7 @@ pub(super) fn on_viewer_count_changed(cx: &ConnCtx, viewer_count: u32) {
 pub(super) async fn on_keyframe_requested(cx: &ConnCtx) {
     let app_handle = &cx.app;
     let server: &str = &cx.server;
-    // A viewer needs an IDR now: the capture loop reads the flag
+    // A viewer needs an IDR now: the capture loop takes the count (voipc_share::keys::Keys)
     if let Some(c) = app_handle
         .state::<AppState>()
         .connections
@@ -120,7 +120,7 @@ pub(super) async fn on_keyframe_requested(cx: &ConnCtx) {
         .await
         .get(server)
     {
-        c.screen.keyframe_requested.store(true, Ordering::Relaxed);
+        c.screen.keyframe_requests.fetch_add(1, Ordering::Relaxed);
     }
 }
 

@@ -11,12 +11,13 @@ use tracing::{info, warn};
 use voipc_protocol::video::fragment_frame;
 
 use crate::codec::ShareEncoder;
+use crate::keys::Keys;
 use crate::ladder::{epoch_ms, level_rate, next_level, Change, LEVELS, START_LEVEL};
-use crate::pacing::idr_due_at;
+use crate::size;
 use crate::slot::{CapturedFrame, PixFmt};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Where the sender's sealed fragments go: the connection's video channel in the app.
 pub trait VideoSink {
@@ -103,6 +104,10 @@ static SHARE_FRAME_ID: AtomicU32 = AtomicU32::new(0);
 /// open one again: each try holds the encode thread for the whole chain's opens.
 pub const REOPEN_AFTER: Duration = Duration::from_secs(3);
 
+/// How long the source holds a new size before the encoder follows it (unless a key is owed
+/// anyway): a window being dragged changes size on every frame, and each reopen sends a key.
+pub const RESIZE_SETTLE: Duration = Duration::from_millis(300);
+
 /// A frame id no packet has gone under yet: the next of [`SHARE_FRAME_ID`].
 fn next_frame_id() -> u32 {
     SHARE_FRAME_ID.fetch_add(1, Ordering::Relaxed)
@@ -120,13 +125,21 @@ pub struct FrameProcessor<S, E = l4f_video::encoder::Encoder> {
     pub full_res_i420_buf: Vec<u8>,
     /// SIMD-accelerated BGRA/RGBA → YUV420P converter (lazy-initialized on first frame).
     pub converter: Option<convert::FrameConverter>,
-    /// When a keyframe last went out whole; the periodic IDR is timed from it.
-    pub last_idr: Option<Instant>,
+    /// The keyframe policy's bookkeeping: what is owed, when the last key went out.
+    pub keys: Keys,
     pub start_time: Instant,
+    /// The size the encoder is open at and the converter makes: the source's own shape within
+    /// `tier` ([`size::send_size`]), which follows the source (`follow_source`).
     pub target_width: u32,
     pub target_height: u32,
+    /// The size tier's box (the preset's, 1920x1080 at 1080p): its pixels are the picture's
+    /// budget, its rate `base_bitrate_kbps`.
+    pub tier: (u32, u32),
+    /// A size the source asks for that the encoder is not at yet, and since when.
+    pub resize: Option<((u32, u32), Instant)>,
     pub active: Arc<AtomicBool>,
-    pub keyframe_requested: Arc<AtomicBool>,
+    /// Requests from outside, counted: a viewer's, the relay's (`ShareHandles::keyframe_requests`).
+    pub keyframe_requests: Arc<AtomicU32>,
     /// Epoch ms of the last loss signal (viewer report or local
     /// backpressure), 0 = none. See `next_level`.
     pub loss_ms: Arc<AtomicU64>,
@@ -220,18 +233,8 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
             self.level_changed = (self.clock)();
             return;
         }
-        // Closed before the new one opens: with both open for a moment, NVENC
-        // (driver 620.73.04) crashed the process in libnvcuvid's worker thread
-        // on 8 of 9 ladder runs; closed first, on 0 of 7
-        let closed_format = self.encoder.take().map(|old| old.pixel_format());
-        match E::open(self.codec, self.target_width, self.target_height, kbps, fps) {
-            Ok(encoder) => {
-                // The converter's output format follows the encoder (NV12 for QSV)
-                if closed_format != Some(encoder.pixel_format()) {
-                    self.converter = None;
-                }
-                self.encoder = Some(encoder);
-                self.keyframe_requested.store(true, Ordering::Relaxed);
+        match self.reopen(kbps, fps) {
+            Ok(()) => {
                 info!(
                     from = self.level,
                     to = next,
@@ -252,13 +255,72 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
         self.level_changed = (self.clock)();
     }
 
+    /// Opens the encoder again at the target size and `kbps`/`fps`, the old one closed first:
+    /// with both open for a moment, NVENC (driver 620.73.04) crashed the process in libnvcuvid's
+    /// worker thread on 8 of 9 ladder runs; closed first, on 0 of 7. The new encoder owes a key.
+    /// On an error the share has no encoder.
+    fn reopen(&mut self, kbps: u32, fps: u32) -> anyhow::Result<()> {
+        let closed_format = self.encoder.take().map(|old| old.pixel_format());
+        let encoder = E::open(self.codec, self.target_width, self.target_height, kbps, fps)?;
+        // The converter's output format follows the encoder (NV12 for QSV)
+        if closed_format != Some(encoder.pixel_format()) {
+            self.converter = None;
+        }
+        self.encoder = Some(encoder);
+        self.keys.owe();
+        Ok(())
+    }
+
+    /// Follows the source's size: the encoder reopens at the size it asks for
+    /// ([`size::send_size`]) at once while a key is owed anyway (a watch's first frame, a ladder
+    /// step, a viewer's ask), else once the source has held it for [`RESIZE_SETTLE`]. Until then
+    /// its frames are scaled into the old size. If no encoder opens, `adapt` tries again.
+    fn follow_source(&mut self, src: (u32, u32)) {
+        let want = size::send_size(src, self.tier);
+        if want == (self.target_width, self.target_height) {
+            self.resize = None;
+            return;
+        }
+        let now = (self.clock)();
+        if self.resize.is_none_or(|(asked, _)| asked != want) {
+            self.resize = Some((want, now));
+        }
+        let held = self.resize.map_or(Duration::ZERO, |(_, since)| {
+            now.saturating_duration_since(since)
+        });
+        if !self.keys.owed() && held < RESIZE_SETTLE {
+            return;
+        }
+        self.resize = None;
+        (self.target_width, self.target_height) = want;
+        self.converter = None;
+        let (kbps, fps) = level_rate(self.base_bitrate_kbps, self.base_fps, self.level);
+        match self.reopen(kbps, fps) {
+            Ok(()) => info!(
+                width = want.0,
+                height = want.1,
+                "screen share size follows the source"
+            ),
+            Err(e) => {
+                warn!(
+                    "no encoder opened at {}x{}: {e}; nothing is encoded until one does",
+                    want.0, want.1
+                );
+                // As a failed ladder step: tried again after REOPEN_AFTER
+                self.last_change = Change::Down;
+                self.level_changed = now;
+            }
+        }
+    }
+
     /// Time between two encodes at the current ladder level.
     pub fn frame_interval(&self) -> Duration {
         Duration::from_secs(LEVELS[self.level as usize].1 as u64) / self.base_fps.max(1)
     }
 
-    /// Process a single captured frame: convert → encode → fragment → encrypt → send.
-    pub fn process(&mut self, frame: &CapturedFrame) {
+    /// Process a single captured frame: convert → encode → fragment → encrypt → send. `fresh`:
+    /// a frame not encoded before (the idle tick encodes the last one again).
+    pub fn process(&mut self, frame: &CapturedFrame, fresh: bool) {
         // Nobody watching: capture runs for the sharer's preview alone. Before
         // the ladder, the media key and the keyframe swap, so an owed keyframe
         // stays owed; and the first watched frame is one, since a viewer
@@ -266,7 +328,7 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
         // the server's keyframe relay is rate-limited.
         let watched = self.viewers.load(Ordering::Relaxed) > 0;
         if watched && !self.watched {
-            self.keyframe_requested.store(true, Ordering::Relaxed);
+            self.keys.watch_started();
             // Its video starts one level low and climbs once the link carries
             // it (`next_level`); a level the ladder stepped below that stays, and
             // its quiet counts again from now: time with nobody watching tells
@@ -288,21 +350,25 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
         // Congestion control first: a new level rebuilds the encoder and owes
         // an IDR; its fps divisor is paced by time in `run_encode_loop`.
         self.adapt();
-        if let Some(encoded) = self.encode(frame) {
+        if let Some(encoded) = self.encode(frame, fresh) {
             self.send_or_owe(encoded);
         }
     }
 
     /// Convert and encode one frame at the current level: what `send_or_owe` sends. None when
-    /// nothing was encoded, and then no frame id was taken.
-    pub fn encode(&mut self, frame: &CapturedFrame) -> Option<Encoded> {
+    /// nothing was encoded, and then no frame id was taken. `fresh`: a frame not encoded before;
+    /// only such a one takes the periodic key.
+    pub fn encode(&mut self, frame: &CapturedFrame, fresh: bool) -> Option<Encoded> {
         let CapturedFrame {
             pixels: ref frame_bytes,
             width: src_w,
             height: src_h,
             stride,
             fmt,
+            at,
         } = *frame;
+        // Stamped at capture (a re-encode of a held frame keeps its stamp)
+        let timestamp = at.saturating_duration_since(self.start_time).as_millis() as u32;
 
         // No media key yet: spend neither an encode nor a frame id, and an
         // owed IDR stays owed
@@ -310,11 +376,14 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .current()?;
+        self.follow_source((src_w as u32, src_h as u32));
         // No encoder (a rebuild found none to open): the same
         let enc_pf = self.encoder.as_ref()?.pixel_format();
 
         let tw = self.target_width;
         let th = self.target_height;
+        // What of the source the converter reads: an odd one sent 1:1 is cropped to even
+        let (cw, ch) = size::converter_source((src_w as u32, src_h as u32), (tw, th));
 
         let ffmpeg_fmt = match fmt {
             PixFmt::Bgra | PixFmt::Bgrx => convert::Pixel::BGRA,
@@ -325,9 +394,11 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
         // Rebuild the converter if the source changed size or pixel format
         // (portal renegotiation, window resize) — a stale SwsContext would read
         // with the old stride, or swap red and blue.
-        if self.converter.as_ref().is_some_and(|c| {
-            c.src_dims() != (src_w as u32, src_h as u32) || c.input_format() != ffmpeg_fmt
-        }) {
+        if self
+            .converter
+            .as_ref()
+            .is_some_and(|c| c.src_dims() != (cw, ch) || c.input_format() != ffmpeg_fmt)
+        {
             info!(
                 "source format changed to {}x{} {:?} — rebuilding converter",
                 src_w, src_h, fmt
@@ -341,14 +412,7 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
             None => {
                 // Output format must match what the encoder was opened with
                 // (NV12 for QSV, YUV420P otherwise).
-                match convert::FrameConverter::new(
-                    ffmpeg_fmt,
-                    src_w as u32,
-                    src_h as u32,
-                    tw,
-                    th,
-                    enc_pf,
-                ) {
+                match convert::FrameConverter::new(ffmpeg_fmt, cw, ch, tw, th, enc_pf) {
                     Ok(c) => {
                         info!(
                             "FrameConverter: initialized SwsContext ({}x{} {:?} → {}x{} {:?})",
@@ -359,7 +423,15 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
                     }
                     Err(e) => {
                         warn!("FrameConverter init failed: {} — falling back to scalar", e);
-                        return self.encode_scalar(frame_bytes, src_w, src_h, stride, fmt);
+                        return self.encode_scalar(
+                            frame_bytes,
+                            src_w,
+                            src_h,
+                            stride,
+                            fmt,
+                            timestamp,
+                            fresh,
+                        );
                     }
                 }
             }
@@ -373,22 +445,28 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
             Err(e) => {
                 warn!("FrameConverter error: {} — falling back to scalar", e);
                 self.converter = None;
-                return self.encode_scalar(frame_bytes, src_w, src_h, stride, fmt);
+                return self.encode_scalar(
+                    frame_bytes,
+                    src_w,
+                    src_h,
+                    stride,
+                    fmt,
+                    timestamp,
+                    fresh,
+                );
             }
         };
         self.times.convert = started.elapsed();
 
         let encoder = self.encoder.as_mut()?;
         let frame_id = next_frame_id();
-        let force_keyframe = self.keyframe_requested.swap(false, Ordering::Relaxed)
-            || idr_due_at(self.last_idr, (self.clock)());
+        let now = (self.clock)();
+        let force_keyframe = self.keys.force(&self.keyframe_requests, now, fresh);
 
-        let timestamp = (self.clock)()
-            .saturating_duration_since(self.start_time)
-            .as_millis() as u32;
         let started = Instant::now();
         let packets = encoder.encode_video_frame(yuv_frame, force_keyframe);
         self.times.encode = started.elapsed();
+        self.keys.encoded(now, fresh, force_keyframe);
         Some(Encoded {
             packets,
             frame_id,
@@ -399,6 +477,7 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
 
     /// Fallback: process using the naive scalar BGRA→I420 conversion.
     /// Only used if FrameConverter initialization or conversion fails.
+    #[allow(clippy::too_many_arguments)]
     fn encode_scalar(
         &mut self,
         frame_bytes: &[u8],
@@ -406,6 +485,8 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
         src_h: usize,
         stride: usize,
         fmt: PixFmt,
+        timestamp: u32,
+        fresh: bool,
     ) -> Option<Encoded> {
         let tw = self.target_width as usize;
         let th = self.target_height as usize;
@@ -462,13 +543,11 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
 
         let encoder = self.encoder.as_mut()?;
         let frame_id = next_frame_id();
-        let force_keyframe = self.keyframe_requested.swap(false, Ordering::Relaxed)
-            || idr_due_at(self.last_idr, (self.clock)());
+        let now = (self.clock)();
+        let force_keyframe = self.keys.force(&self.keyframe_requests, now, fresh);
 
-        let timestamp = (self.clock)()
-            .saturating_duration_since(self.start_time)
-            .as_millis() as u32;
         let packets = encoder.encode(&self.i420_buf, frame_id as i64, force_keyframe);
+        self.keys.encoded(now, fresh, force_keyframe);
         Some(Encoded {
             packets,
             frame_id,
@@ -494,7 +573,7 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
             }
         };
         if force_keyframe && !sent_key {
-            self.keyframe_requested.store(true, Ordering::Relaxed);
+            self.keys.owe();
         }
     }
 
@@ -557,7 +636,7 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
                         fragment_count,
                         frame_id
                     );
-                    self.keyframe_requested.store(true, Ordering::Relaxed);
+                    self.keys.owe();
                     // Our own uplink is the bottleneck: counts as loss for the ladder
                     self.loss_ms.store(epoch_ms(), Ordering::Relaxed);
                     break;
@@ -637,7 +716,7 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
                         }
                         Err(Refused::Full(_)) => {
                             warn!("unexpected channel full during frame {} send", frame_id);
-                            self.keyframe_requested.store(true, Ordering::Relaxed);
+                            self.keys.owe();
                             // Our own uplink is the bottleneck: counts as loss for the ladder
                             self.loss_ms.store(epoch_ms(), Ordering::Relaxed);
                             send_failed = true;
@@ -655,7 +734,7 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
             }
             if ef.is_keyframe && whole {
                 sent_key = true;
-                self.last_idr = Some((self.clock)());
+                self.keys.sent((self.clock)());
             }
         }
 

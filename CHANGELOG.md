@@ -7,10 +7,47 @@ All notable changes to VoIPC are documented here.
 Screen share quality: a share should look good, sound good and never stutter or lag, all inside the end-to-end
 encryption (picture and sound are still plaintext only on the sharing and the watching device).
 
+### Changed
+- **A share's picture moves as evenly as it was captured.** Viewers in the browser and on Android used to draw each
+  frame the moment it was decoded, so every bit of delay on the way showed as uneven motion. They now draw frames at
+  the spacing the sharer captured them at, holding each a little (at most 120 ms, adapting to the link), and the
+  desktop sharer stamps frames when they are captured. On the share bench's clean link the uneven steps between
+  frames fall from 15-16 ms to 10-13 ms at 30 fps and from 9 ms to 5 ms at 60 fps; the picture is 5-16 ms later. On a
+  busy capped link it holds more, up to its 120 ms, and buys no smoother motion there: a moving share's picture
+  comes about 20 ms later at the median and about 40 ms later at the slowest than without the hold (latency p95
+  302-448 ms against 309-329 ms; 278-287 ms in 1.15).
+- **A share sends a keyframe only when a viewer needs one.** Both sharers forced one every 4 s, the largest thing a
+  share sends: on a small link the picture stopped for a quarter second each time, and the sharer's voice arrived late
+  behind it. The periodic one is now a 30 s safety net; viewers ask when they start watching, when they lose a frame
+  and again each second while they wait, and the relay asks when it drops video. A watch starts with one keyframe
+  instead of two or three. A still screen is no longer sent keyframe after keyframe, each coarser than the last: the
+  desktop sharer sharpens it with a few small frames, and both sharers then send one small frame a second. On the
+  share bench's capped link a text share no longer freezes (7 freezes over 200 ms in 25 s before), sends 1 keyframe
+  instead of 9 and 45 % fewer bits, and the sharer's voice is late (over 60 ms) 2-3 times instead of 56-63; a still
+  screen from the desktop app keeps VMAF 84-85 where it decayed to 50-76.
+- **A desktop share keeps the shape of what you share, and starts at 1080p.** The desktop app bent every screen
+  and window into the 16:9 box of its quality setting (a 16:10 screen came out 11 % too wide, an ultrawide 25 % too
+  narrow) and scaled small windows up. It now sends the source in its own shape: as it is when it fits the setting's
+  pixels (a 1080p or 1920x1200 screen, any smaller window), scaled down evenly when it is larger. The setting now
+  starts at 1080p instead of 720p in the desktop app and the browser, so most screens go out at their own size; 720p
+  and 480p stay as choices.
+- **The desktop sharer's own preview no longer holds up its frames.** The preview of your share (scaled, compressed
+  and handed to the window, about 4 ms at 1080p, on up to 10 frames a second) was made before each frame was
+  encoded; it is now made after the frame went out.
+
 ### Fixed
+- **A share no longer stutters when its frames arrive out of order.** Frames that overtook each other on the way
+  (QUIC hands each frame's stream over in its own time) used to count as lost: the viewer froze until a keyframe and
+  told the sharer to lower its quality. Viewers now put frames back in order and wait a moment for a late one. A
+  viewer's decoder also takes a burst of frames whole instead of dropping it. On the share bench, a 30 fps text share
+  now draws 30 fps on the capped link instead of 15.7 (with the keyframe change above, which took away the rest of
+  its freezes), and 30 fps instead of 16 with jitter alone or with 100 ms of delay.
 - **Sharing from the desktop app on an NVIDIA GPU no longer crashes the app when the share changes quality.** The old
   encoder is now closed before the new one opens. If the new one will not open, the share moves to the next encoder,
   at worst the CPU's for the rest of that share, instead of ending.
+- **A browser share whose video encoder keeps failing tries the next one before it gives up.** After three failures
+  in a row the share ended; it now falls to the next encoder the browser offers for the same codec (H.264 High to
+  H.264 Main), and ends only when none is left. Viewers keep watching: the codec they were told stays the same.
 - **A browser share no longer drops a frame of about 317 KB silently.** The size limit counted a 17-byte packet header
   where the wire has 21, so such a frame failed to encrypt and viewers kept a broken picture until the next keyframe.
   The limit now matches the wire, and a frame that cannot be encrypted asks for a keyframe like any other lost frame.

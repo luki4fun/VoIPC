@@ -198,10 +198,19 @@ pub(crate) fn hears(
 ///
 /// Through the share's `Fan`, with no `channels` lock: the fan-out list is the two `Arc`s
 /// cloned under the map's shard guard, which is dropped before anything is sent.
+///
+/// A video packet the relay drops itself (over the sender's budget, or a viewer's queue full)
+/// breaks its frame, and on a still screen nothing may follow to show a viewer the gap: the
+/// relay asks the sharer for the keyframe that ends it, within the share's keyframe budget, as
+/// `pump_media_out` does for its admission drops.
 async fn handle_video_packet(session_id: SessionId, data: Bytes, state: &ServerState) {
+    let video = data[0] != VideoPacketType::EncryptedScreenShareAudio as u8;
     let allowed = state.spend(session_id, |s| &mut s.video_rate);
     if !allowed {
         trace!(session_id, "video rate limit exceeded, dropping packet");
+        if video {
+            state.relay_keyframe_request(session_id);
+        }
         return;
     }
 
@@ -214,7 +223,6 @@ async fn handle_video_packet(session_id: SessionId, data: Bytes, state: &ServerS
         return;
     }
 
-    let video = data[0] != VideoPacketType::EncryptedScreenShareAudio as u8;
     let Some((local, feeds)) = state.share_fans.get(&sharer_user_id).and_then(|fan| {
         (fan.channel_id == channel_id).then(|| {
             if video {
@@ -226,9 +234,16 @@ async fn handle_video_packet(session_id: SessionId, data: Bytes, state: &ServerS
     }) else {
         return;
     };
+    let mut dropped = false;
     for tx in local.iter().chain(feeds.iter()) {
         // A full queue drops the packet, as UDP would.
-        let _ = tx.try_send(data.clone());
+        dropped |= matches!(
+            tx.try_send(data.clone()),
+            Err(mpsc::error::TrySendError::Full(_))
+        );
+    }
+    if dropped && video {
+        state.relay_keyframe_request(session_id);
     }
 }
 

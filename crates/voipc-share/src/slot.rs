@@ -22,6 +22,36 @@ pub struct CapturedFrame {
     pub height: usize,
     pub stride: usize,
     pub fmt: PixFmt,
+    /// When it was captured, on the share's clock: its timestamp, so the viewer's playout
+    /// clock sees the capture spacing, not the conversion's jitter.
+    pub at: std::time::Instant,
+}
+
+/// Where the encode loop takes its captured frames from and waits: the capture thread's
+/// [`FrameSlot`] on the real clock in the app, a scene on a virtual clock in the bench.
+pub trait FrameSource {
+    /// The newest captured frame, waiting up to `timeout` for one (`Duration::ZERO` just
+    /// looks). `None` on a timeout, or once the share ends.
+    fn take_timeout(&self, timeout: Duration) -> Option<CapturedFrame>;
+    /// Wait `wait`, then the newest frame captured by then, if one came.
+    fn newest_after(&self, wait: Duration) -> Option<CapturedFrame>;
+    /// Hand a consumed frame's buffer back for reuse.
+    fn recycle(&self, buf: Vec<u8>);
+}
+
+impl FrameSource for FrameSlot {
+    fn take_timeout(&self, timeout: Duration) -> Option<CapturedFrame> {
+        FrameSlot::take_timeout(self, timeout)
+    }
+
+    fn newest_after(&self, wait: Duration) -> Option<CapturedFrame> {
+        std::thread::sleep(wait);
+        FrameSlot::take_timeout(self, Duration::ZERO)
+    }
+
+    fn recycle(&self, buf: Vec<u8>) {
+        FrameSlot::recycle(self, buf)
+    }
 }
 
 /// Single-slot buffer for passing the latest captured frame to the encode thread.

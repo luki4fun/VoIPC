@@ -7,6 +7,9 @@
 //!   (`client/src-tauri/src/screenshare/mod.rs`, which emits over Tauri): `to_jpeg_ycbcr` in
 //!   place, TurboJPEG q90 4:2:0 from the YUV planes; then the JPEG decoded the way an `<img>`
 //!   shows it (libjpeg-turbo, fancy upsampling, ISLOW DCT: TurboJPEG's defaults).
+//!
+//! A picture of another shape than the preset's box (the sharer keeps the source's shape) is shown
+//! as a viewer's CSS shows it (`object-fit: contain`): scaled to fit, letterboxed ([`fit_into`]).
 
 use l4f_video::decoder::DecodedFrame;
 use std::time::Instant;
@@ -80,6 +83,56 @@ impl Native {
     }
 }
 
+/// `rgb` (`w` x `h`, RGB24) as a viewer shows it in a `bw` x `bh` box: scaled to fit with its shape
+/// kept (lanczos, as the scorer's `ideal` reference), centred on black. The same picture when it
+/// is the box's size.
+pub fn fit_into(rgb: Vec<u8>, w: u32, h: u32, bw: u32, bh: u32) -> Result<Vec<u8>, String> {
+    use ffmpeg_next::software::scaling;
+    use ffmpeg_next::util::format::Pixel;
+    use ffmpeg_next::util::frame::video::Video;
+    if (w, h) == (bw, bh) {
+        return Ok(rgb);
+    }
+    // As ffmpeg's force_original_aspect_ratio=decrease: the side that limits takes the box's
+    let (fw, fh) = if w as u64 * bh as u64 > h as u64 * bw as u64 {
+        (
+            bw,
+            ((h as u64 * bw as u64) as f64 / w as f64).round() as u32,
+        )
+    } else {
+        (
+            ((w as u64 * bh as u64) as f64 / h as f64).round() as u32,
+            bh,
+        )
+    };
+    let mut ctx = scaling::Context::get(
+        Pixel::RGB24,
+        w,
+        h,
+        Pixel::RGB24,
+        fw,
+        fh,
+        scaling::Flags::LANCZOS | scaling::Flags::ACCURATE_RND,
+    )
+    .map_err(|e| format!("fit scaler: {e}"))?;
+    let mut src = Video::new(Pixel::RGB24, w, h);
+    let stride = src.stride(0);
+    for (row, line) in rgb.chunks_exact(w as usize * 3).enumerate() {
+        src.data_mut(0)[row * stride..row * stride + line.len()].copy_from_slice(line);
+    }
+    let mut dst = Video::new(Pixel::RGB24, fw, fh);
+    ctx.run(&src, &mut dst).map_err(|e| format!("fit: {e}"))?;
+    let mut out = vec![0u8; bw as usize * bh as usize * 3];
+    let (ox, oy) = (((bw - fw) / 2) as usize, ((bh - fh) / 2) as usize);
+    let ds = dst.stride(0);
+    for row in 0..fh as usize {
+        let at = ((oy + row) * bw as usize + ox) * 3;
+        out[at..at + fw as usize * 3]
+            .copy_from_slice(&dst.data(0)[row * ds..row * ds + fw as usize * 3]);
+    }
+    Ok(out)
+}
+
 /// The decoded frame as RGB24 by its own tags (BT.601 or BT.709 matrix, limited or full range).
 pub fn decoded_rgb(frame: &DecodedFrame, rgb: &mut Vec<u8>) {
     let (w, h) = (frame.width as usize, frame.height as usize);
@@ -151,6 +204,26 @@ mod tests {
             full_range,
             bt709,
         }
+    }
+
+    /// A picture of another shape fills the box as `object-fit: contain` shows it: a white 16x8
+    /// in a 16x16 box is 16x8 of white between two black bars of 4 rows; one of the box's size is
+    /// the same picture.
+    #[test]
+    fn a_picture_of_another_shape_is_letterboxed_into_the_box() {
+        let white = vec![255u8; 16 * 8 * 3];
+        let out = fit_into(white.clone(), 16, 8, 16, 16).expect("fits");
+        assert_eq!(out.len(), 16 * 16 * 3);
+        let row = |r: usize| &out[r * 16 * 3..(r + 1) * 16 * 3];
+        assert!(
+            (0..4).chain(12..16).all(|r| row(r).iter().all(|&c| c == 0)),
+            "bars"
+        );
+        assert!(
+            (5..11).all(|r| row(r).iter().all(|&c| c >= 250)),
+            "the picture"
+        );
+        assert_eq!(fit_into(white.clone(), 16, 8, 16, 8).expect("same"), white);
     }
 
     #[test]

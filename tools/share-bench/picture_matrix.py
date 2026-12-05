@@ -140,6 +140,13 @@ def fresh_stats(d):
     return out
 
 
+def shape_of(r, out_w):
+    """How the shown picture holds the scene: the desktop sharer keeps the source's shape (1.16, voipc-share
+    size.rs) and the bench's viewer letterboxes it into the preset's box, so a source whose shape is not the
+    box's (beyond rounding) is scored as `fit`; a 16:9 source fills the box (`stretch` = the box itself)."""
+    return "fit" if abs(r["src_w"] / r["src_h"] - out_w / r["preset"]) > 0.01 * out_w / r["preset"] else "stretch"
+
+
 def run_row(r, out, frames, threads):
     d = os.path.join(out, r["id"])
     shutil.rmtree(d, ignore_errors=True)
@@ -226,7 +233,7 @@ def run_row(r, out, frames, threads):
     if r["truth"] and frame_args:
         cache = os.path.join(out, "_refcache", r["src"])
         sc = subprocess.run([PY, "-I", SCORER, "frames", "--truth", r["truth"], "--ref", r["path"], "--out-size",
-                             out_size, "--ref-cache", cache, "--shape", r.get("shape", "stretch")] + frame_args,
+                             out_size, "--ref-cache", cache, "--shape", r.get("shape", shape_of(r, out_w))] + frame_args,
                             capture_output=True, text=True)
         if sc.returncode != 0:
             return {"id": r["id"], "error": "frames: " + sc.stderr[-800:]}

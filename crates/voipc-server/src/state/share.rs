@@ -195,14 +195,13 @@ impl ServerState {
                 }
             }
         }
-        share.viewers.insert(viewer_user_id);
-        let new_count = share.viewers.len() as u32;
+        let first_viewer = share.viewers.insert(viewer_user_id) && share.viewers.len() == 1;
         // Again on a watch of the same share too: it is the list, so nobody is in it twice
         self.refan(channel_id, share);
 
         Ok(Watched {
             sharer_sid: share.sharer_session_id,
-            new_count,
+            first_viewer,
             codec: share.codec,
             edge,
         })
@@ -777,8 +776,8 @@ pub(crate) fn video_egress_kbps(channels: &HashMap<ChannelId, Channel>) -> u64 {
 #[derive(Debug)]
 pub struct Watched {
     pub sharer_sid: SessionId,
-    /// How many watch the share now.
-    pub new_count: u32,
+    /// This watch is the share's first viewer: its sharer starts encoding for it, on a keyframe.
+    pub first_viewer: bool,
     pub codec: VideoCodec,
     /// Where the viewer fetches the share, when an edge serves it: `ServerMessage::WatchAt`'s
     /// placement and edge, to go right after `WatchingScreenShare`.

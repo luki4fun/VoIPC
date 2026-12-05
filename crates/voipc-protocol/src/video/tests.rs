@@ -39,6 +39,21 @@ fn packet_too_short() {
     assert!(result.is_err());
 }
 
+/// One fragment at `now` ms.
+fn add(a: &mut FrameAssembler, p: &VideoPacket, now: u64) -> Vec<AssembledFrame> {
+    a.add_fragment(p, now)
+}
+
+/// A whole one-fragment frame `id` of sender 1, its payload the id's low byte.
+fn whole(key: bool, id: u32) -> VideoPacket {
+    VideoPacket::fragment(key, 1, id, 0, 1, id.wrapping_mul(33), vec![id as u8])
+}
+
+/// The ids given back, each with its gap flag.
+fn ids(frames: &[AssembledFrame]) -> Vec<(u8, bool)> {
+    frames.iter().map(|f| (f.data[0], f.gap_before)).collect()
+}
+
 #[test]
 fn fragment_and_reassemble() {
     // Create a frame larger than one fragment
@@ -49,58 +64,273 @@ fn fragment_and_reassemble() {
     assert_eq!(packets[0].fragment_count, packets.len() as u8);
 
     let mut assembler = FrameAssembler::new();
-    let mut result = FragmentResult {
-        frame: None,
-        frame_dropped: false,
-    };
+    let mut out = Vec::new();
     for pkt in &packets {
-        result = assembler.add_fragment(pkt);
+        assert!(out.is_empty(), "nothing before the last fragment");
+        out = add(&mut assembler, pkt, 0);
     }
-
-    assert!(!result.frame_dropped);
-    let (reassembled, is_keyframe) = result.frame.expect("frame should be complete");
-    assert!(is_keyframe);
-    assert_eq!(reassembled, frame_data);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].is_keyframe && !out[0].gap_before);
+    assert_eq!(out[0].timestamp, 500);
+    assert_eq!(out[0].data, frame_data);
 }
 
+/// An incomplete frame is waited for while a later one is whole, then given up: the later
+/// one carries the gap.
 #[test]
-fn assembler_discards_incomplete_on_new_frame() {
+fn an_incomplete_frame_is_given_up_after_the_reorder_wait() {
     let mut assembler = FrameAssembler::new();
+    assert_eq!(ids(&add(&mut assembler, &whole(true, 0), 0)), [(0, false)]);
 
-    // First, send a complete keyframe so has_received_keyframe is set
-    let pkt = VideoPacket::fragment(true, 1, 0, 0, 1, 0, vec![10, 20]);
-    let result = assembler.add_fragment(&pkt);
-    assert!(result.frame.is_some()); // keyframe completes
-    assert!(!result.frame_dropped);
+    // Only 1 of 2 fragments of frame 1, then frame 2 whole: 2 waits for 1
+    let half = VideoPacket::fragment(false, 1, 1, 0, 2, 100, vec![1, 2, 3]);
+    assert!(add(&mut assembler, &half, 0).is_empty());
+    assert!(add(&mut assembler, &whole(false, 2), 10).is_empty());
+    assert_eq!(assembler.deadline(), Some(10 + REORDER_WAIT_MIN_MS));
+    assert!(assembler.poll(10 + REORDER_WAIT_MIN_MS - 1).is_empty());
 
-    // Send only 1 of 2 fragments for frame 1 (incomplete delta)
-    let pkt = VideoPacket::fragment(false, 1, 1, 0, 2, 100, vec![1, 2, 3]);
-    let r = assembler.add_fragment(&pkt);
-    assert!(r.frame.is_none());
-    assert!(!r.frame_dropped);
-
-    // Now send a complete single-fragment frame 2 — should discard frame 1
-    let pkt = VideoPacket::fragment(false, 1, 2, 0, 1, 200, vec![4, 5, 6]);
-    let result = assembler.add_fragment(&pkt);
-    assert!(result.frame_dropped); // frame 1 was incomplete
-    let (data, is_kf) = result.frame.expect("frame 2 should complete");
-    assert!(!is_kf);
-    assert_eq!(data, vec![4, 5, 6]);
+    let out = assembler.poll(10 + REORDER_WAIT_MIN_MS);
+    assert_eq!(ids(&out), [(2, true)], "frame 1 is lost, 2 says so");
+    assert!(!out[0].is_keyframe);
+    assert_eq!(assembler.deadline(), None);
+    // Frame 1's other half, later: too late
+    let rest = VideoPacket::fragment(false, 1, 1, 1, 2, 100, vec![4]);
+    assert!(add(&mut assembler, &rest, 200).is_empty());
 }
 
 #[test]
 fn assembler_waits_for_keyframe() {
     let mut assembler = FrameAssembler::new();
 
-    // Send a delta frame first — should be silently dropped since no keyframe yet
-    let pkt = VideoPacket::fragment(false, 1, 0, 0, 1, 0, vec![1, 2, 3]);
-    let r = assembler.add_fragment(&pkt);
-    assert!(r.frame.is_none());
+    // Send a delta frame first: held back, since no keyframe came yet
+    assert!(add(&mut assembler, &whole(false, 0), 0).is_empty());
+    assert!(!assembler.has_keyframe());
 
-    // Now send a keyframe
-    let pkt = VideoPacket::fragment(true, 1, 1, 0, 1, 100, vec![4, 5, 6]);
-    let result = assembler.add_fragment(&pkt);
-    assert!(result.frame.is_some());
+    // Now a keyframe: given back, without a gap (nothing before it is needed)
+    assert_eq!(ids(&add(&mut assembler, &whole(true, 1), 0)), [(1, false)]);
+    assert!(assembler.has_keyframe());
+}
+
+/// Before the first keyframe nothing waits for anything: the keyframe is the start, and the
+/// whole frames after it follow it at once.
+#[test]
+fn frames_after_the_first_keyframe_that_came_before_it_follow_it() {
+    let mut assembler = FrameAssembler::new();
+    assert!(add(&mut assembler, &whole(false, 6), 0).is_empty());
+    assert!(add(&mut assembler, &whole(false, 4), 0).is_empty());
+    assert_eq!(
+        ids(&add(&mut assembler, &whole(true, 5), 0)),
+        [(5, false), (6, false)],
+        "4 is before the keyframe: never shown"
+    );
+}
+
+#[test]
+fn assembler_out_of_order() {
+    let mut assembler = FrameAssembler::new();
+    // 3-fragment keyframe, arrive out of order: 2, 0, 1
+    let pkt2 = VideoPacket::fragment(true, 1, 0, 2, 3, 0, vec![30]);
+    let pkt0 = VideoPacket::fragment(true, 1, 0, 0, 3, 0, vec![10]);
+    let pkt1 = VideoPacket::fragment(true, 1, 0, 1, 3, 0, vec![20]);
+
+    assert!(add(&mut assembler, &pkt2, 0).is_empty());
+    assert!(add(&mut assembler, &pkt0, 0).is_empty());
+    let out = add(&mut assembler, &pkt1, 0);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].is_keyframe);
+    assert_eq!(out[0].data, vec![10, 20, 30]); // reassembled in index order
+}
+
+#[test]
+fn assembler_duplicate_fragment() {
+    let mut assembler = FrameAssembler::new();
+    let pkt0 = VideoPacket::fragment(true, 1, 0, 0, 2, 0, vec![10]);
+    let pkt1 = VideoPacket::fragment(true, 1, 0, 1, 2, 0, vec![20]);
+
+    assert!(add(&mut assembler, &pkt0, 0).is_empty());
+    // Send pkt0 again: must not count twice
+    assert!(add(&mut assembler, &pkt0, 0).is_empty());
+    assert_eq!(add(&mut assembler, &pkt1, 0).len(), 1); // completes with 2 unique fragments
+}
+
+/// The floor: once frame 9 is shown, an older frame or 9 again (an edge's replay, or
+/// the relay's copy across a switch) is not, and 10 is.
+#[test]
+fn a_frame_behind_the_last_completed_is_dropped() {
+    let mut assembler = FrameAssembler::new();
+    assert_eq!(add(&mut assembler, &whole(true, 9), 0).len(), 1);
+
+    for late in [whole(false, 7), whole(true, 7), whole(true, 9)] {
+        assert!(
+            add(&mut assembler, &late, 0).is_empty(),
+            "frame {}",
+            late.frame_id
+        );
+    }
+    // Nor does an old frame of two fragments start being put together
+    let first = VideoPacket::fragment(false, 1, 8, 0, 2, 800, vec![1]);
+    let second = VideoPacket::fragment(false, 1, 8, 1, 2, 800, vec![2]);
+    assert!(add(&mut assembler, &first, 0).is_empty());
+    assert!(add(&mut assembler, &second, 0).is_empty());
+    assert_eq!(assembler.deadline(), None, "nothing waits for frame 8");
+
+    assert_eq!(
+        ids(&add(&mut assembler, &whole(false, 10), 0)),
+        [(10, false)]
+    );
+    // The floor is 1000 frames: one further back counts as ahead, waits like any frame after
+    // a gap, and shows stale content until the next keyframe (THREAT-MODEL, an edge's replay)
+    let mut assembler = FrameAssembler::new();
+    assert_eq!(add(&mut assembler, &whole(true, 1500), 0).len(), 1);
+    assert!(add(&mut assembler, &whole(false, 501), 0).is_empty());
+    assert!(add(&mut assembler, &whole(false, 500), 0).is_empty());
+    assert_eq!(assembler.poll(REORDER_WAIT_MAX_MS).len(), 1);
+}
+
+#[test]
+fn assembler_reset() {
+    let mut assembler = FrameAssembler::new();
+    // Send partial frame
+    let pkt = VideoPacket::fragment(true, 1, 0, 0, 2, 0, vec![10]);
+    add(&mut assembler, &pkt, 0);
+    assembler.reset();
+
+    // After reset, needs keyframe again
+    let pkt = VideoPacket::fragment(false, 1, 1, 0, 1, 0, vec![20]);
+    assert!(add(&mut assembler, &pkt, 0).is_empty()); // no keyframe yet
+
+    let pkt = VideoPacket::fragment(true, 1, 2, 0, 1, 0, vec![30]);
+    assert_eq!(add(&mut assembler, &pkt, 0).len(), 1); // keyframe works
+}
+
+#[test]
+fn assembler_detects_frame_id_gap() {
+    let mut assembler = FrameAssembler::new();
+    assert_eq!(ids(&add(&mut assembler, &whole(true, 0), 0)), [(0, false)]);
+    // Sequential: no gap
+    assert_eq!(ids(&add(&mut assembler, &whole(false, 1), 0)), [(1, false)]);
+    // Frame 2 is entirely lost (no fragments arrive at all): 3 waits, then carries the gap
+    assert!(add(&mut assembler, &whole(false, 3), 0).is_empty());
+    assert_eq!(ids(&assembler.poll(REORDER_WAIT_MIN_MS)), [(3, true)]);
+}
+
+/// Frames 10 (key), 12, 11, every byte there, 11 a moment after 12, as a WebTransport
+/// endpoint hands two frame streams over that came together (fa1-findings F2): both are
+/// given back, in order, and nothing is lost.
+#[test]
+fn a_frame_overtaken_by_the_next_is_put_back_in_order() {
+    let mut a = FrameAssembler::new();
+    assert_eq!(ids(&add(&mut a, &whole(true, 10), 0)), [(10, false)]);
+    assert!(
+        add(&mut a, &whole(false, 12), 5).is_empty(),
+        "12 waits for 11"
+    );
+    assert_eq!(
+        ids(&add(&mut a, &whole(false, 11), 6)),
+        [(11, false), (12, false)]
+    );
+    assert_eq!(ids(&add(&mut a, &whole(false, 13), 7)), [(13, false)]);
+    assert_eq!(a.deadline(), None);
+}
+
+/// Two frames' fragments interleaved, as when two frame streams are read at once: both are
+/// put together.
+#[test]
+fn fragments_of_two_frames_interleaved_both_complete() {
+    let mut a = FrameAssembler::new();
+    assert_eq!(add(&mut a, &whole(true, 10), 0).len(), 1);
+    let frag = |id: u32, idx: u8| VideoPacket::fragment(false, 1, id, idx, 2, id, vec![id as u8]);
+    assert!(add(&mut a, &frag(11, 0), 0).is_empty());
+    assert!(add(&mut a, &frag(12, 0), 0).is_empty());
+    assert_eq!(ids(&add(&mut a, &frag(11, 1), 0)), [(11, false)]);
+    assert_eq!(ids(&add(&mut a, &frag(12, 1), 0)), [(12, false)]);
+}
+
+/// The wait runs from the missing frame's last progress: a frame still arriving is waited
+/// for, one that stopped is given up.
+#[test]
+fn a_frame_still_arriving_is_waited_for() {
+    let mut a = FrameAssembler::new();
+    assert_eq!(add(&mut a, &whole(true, 10), 0).len(), 1);
+    let part = |idx: u8| VideoPacket::fragment(false, 1, 11, idx, 3, 11, vec![idx]);
+    assert!(add(&mut a, &part(0), 0).is_empty());
+    assert!(add(&mut a, &whole(false, 12), 10).is_empty());
+    assert_eq!(a.deadline(), Some(10 + REORDER_WAIT_MIN_MS));
+    assert!(add(&mut a, &part(1), 100).is_empty());
+    assert_eq!(a.deadline(), Some(100 + REORDER_WAIT_MIN_MS));
+    assert!(a.poll(100 + REORDER_WAIT_MIN_MS - 1).is_empty());
+    assert_eq!(ids(&a.poll(100 + REORDER_WAIT_MIN_MS)), [(12, true)]);
+    assert!(add(&mut a, &part(2), 300).is_empty(), "11 is too late now");
+}
+
+/// A keyframe needs nothing before it: whole, it is given back at once, and the frames it
+/// skipped are a gap (counted as today), never waited for.
+#[test]
+fn a_keyframe_never_waits() {
+    let mut a = FrameAssembler::new();
+    assert_eq!(add(&mut a, &whole(true, 10), 0).len(), 1);
+    assert!(add(&mut a, &whole(false, 12), 0).is_empty());
+    let out = add(&mut a, &whole(true, 13), 1);
+    assert_eq!(ids(&out), [(13, true)]);
+    assert!(out[0].is_keyframe);
+    assert_eq!(a.deadline(), None);
+    assert!(
+        add(&mut a, &whole(false, 11), 2).is_empty(),
+        "11 and 12 are past"
+    );
+}
+
+/// The wait follows how late frames came lately: twice the longest, within its bounds.
+#[test]
+fn the_reorder_wait_follows_lateness_within_its_bounds() {
+    let mut a = FrameAssembler::new();
+    assert_eq!(a.reorder_wait(), REORDER_WAIT_MIN_MS);
+    assert_eq!(add(&mut a, &whole(true, 0), 0).len(), 1);
+    // 2 whole at 1000, 1 at 1100: 100 ms late
+    assert!(add(&mut a, &whole(false, 2), 1000).is_empty());
+    assert_eq!(add(&mut a, &whole(false, 1), 1100).len(), 2);
+    assert_eq!(a.reorder_wait(), 200);
+    // 4 at 2000, 3 at 2350: past the bound
+    assert!(add(&mut a, &whole(false, 4), 2000).is_empty());
+    assert_eq!(add(&mut a, &whole(false, 3), 2350).len(), 2);
+    assert_eq!(a.reorder_wait(), REORDER_WAIT_MAX_MS);
+}
+
+/// What waits is bounded: past `MAX_HELD_FRAMES` frames held, the missing one is given up.
+#[test]
+fn what_waits_is_bounded() {
+    let mut a = FrameAssembler::new();
+    assert_eq!(add(&mut a, &whole(true, 0), 0).len(), 1);
+    // Frame 1 never comes
+    let mut out = Vec::new();
+    for id in 2..2 + MAX_HELD_FRAMES as u32 {
+        assert!(add(&mut a, &whole(false, id), 0).is_empty());
+    }
+    out.extend(add(&mut a, &whole(false, 2 + MAX_HELD_FRAMES as u32), 0));
+    assert_eq!(out.len(), MAX_HELD_FRAMES + 1);
+    assert!(out[0].gap_before && out[1..].iter().all(|f| !f.gap_before));
+    assert!(a.held.is_empty() && a.held_bytes == 0);
+}
+
+/// One assembler is one sender's frames of one kind: another sender's start it over, and
+/// share audio is not a frame.
+#[test]
+fn another_sender_starts_the_assembler_over() {
+    let mut a = FrameAssembler::new();
+    assert_eq!(add(&mut a, &whole(true, 0), 0).len(), 1);
+    assert_eq!(a.sender(), Some(1));
+    let theirs = |key: bool, id: u32| VideoPacket::fragment(key, 2, id, 0, 1, 0, vec![id as u8]);
+    assert!(
+        add(&mut a, &theirs(false, 1), 0).is_empty(),
+        "waits for 2's keyframe"
+    );
+    assert_eq!(a.sender(), Some(2));
+    assert_eq!(ids(&add(&mut a, &theirs(true, 7), 0)), [(7, false)]);
+
+    let mut audio = whole(true, 8);
+    audio.packet_type = VideoPacketType::EncryptedScreenShareAudio;
+    assert!(add(&mut a, &audio, 0).is_empty());
+    assert_eq!(a.sender(), Some(2));
 }
 
 #[test]
@@ -140,125 +370,6 @@ fn fragment_frame_consistent_count() {
     for pkt in &packets {
         assert_eq!(pkt.fragment_count, expected_count);
     }
-}
-
-#[test]
-fn assembler_out_of_order() {
-    let mut assembler = FrameAssembler::new();
-    // 3-fragment keyframe, arrive out of order: 2, 0, 1
-    let pkt2 = VideoPacket::fragment(true, 1, 0, 2, 3, 0, vec![30]);
-    let pkt0 = VideoPacket::fragment(true, 1, 0, 0, 3, 0, vec![10]);
-    let pkt1 = VideoPacket::fragment(true, 1, 0, 1, 3, 0, vec![20]);
-
-    assert!(assembler.add_fragment(&pkt2).frame.is_none());
-    assert!(assembler.add_fragment(&pkt0).frame.is_none());
-    let result = assembler.add_fragment(&pkt1);
-    let (data, is_kf) = result.frame.expect("should complete");
-    assert!(is_kf);
-    assert_eq!(data, vec![10, 20, 30]); // reassembled in index order
-}
-
-#[test]
-fn assembler_duplicate_fragment() {
-    let mut assembler = FrameAssembler::new();
-    let pkt0 = VideoPacket::fragment(true, 1, 0, 0, 2, 0, vec![10]);
-    let pkt1 = VideoPacket::fragment(true, 1, 0, 1, 2, 0, vec![20]);
-
-    assert!(assembler.add_fragment(&pkt0).frame.is_none());
-    // Send pkt0 again — should not break received_count
-    assert!(assembler.add_fragment(&pkt0).frame.is_none());
-    let result = assembler.add_fragment(&pkt1);
-    assert!(result.frame.is_some()); // still completes with 2 unique fragments
-}
-
-#[test]
-fn assembler_old_frame_ignored() {
-    let mut assembler = FrameAssembler::new();
-    // Complete keyframe 0 to set has_received_keyframe
-    let pkt = VideoPacket::fragment(true, 1, 0, 0, 1, 0, vec![10]);
-    assert!(assembler.add_fragment(&pkt).frame.is_some());
-
-    // Start assembling frame 5 (partial — 1 of 2 fragments)
-    let pkt = VideoPacket::fragment(false, 1, 5, 0, 2, 0, vec![50]);
-    assert!(assembler.add_fragment(&pkt).frame.is_none());
-
-    // Now try frame 3 (older than current_frame_id=5) — should be ignored
-    let pkt = VideoPacket::fragment(false, 1, 3, 0, 1, 0, vec![30]);
-    let r = assembler.add_fragment(&pkt);
-    assert!(r.frame.is_none());
-    assert!(!r.frame_dropped); // old frame ignored, not a drop
-}
-
-/// The floor: once frame 9 is shown, an older frame or 9 again (an edge's replay, or
-/// the relay's copy across a switch) is not, and 10 is.
-#[test]
-fn a_frame_behind_the_last_completed_is_dropped() {
-    let mut assembler = FrameAssembler::new();
-    let frame =
-        |id: u32, key: bool| VideoPacket::fragment(key, 1, id, 0, 1, id * 100, vec![id as u8]);
-    assert!(assembler.add_fragment(&frame(9, true)).frame.is_some());
-
-    for late in [frame(7, false), frame(7, true), frame(9, true)] {
-        let r = assembler.add_fragment(&late);
-        assert!(r.frame.is_none(), "frame {}", late.frame_id);
-        assert!(!r.frame_dropped);
-    }
-    // Nor does an old frame of two fragments start being put together
-    let first = VideoPacket::fragment(false, 1, 8, 0, 2, 800, vec![1]);
-    let second = VideoPacket::fragment(false, 1, 8, 1, 2, 800, vec![2]);
-    assert!(assembler.add_fragment(&first).frame.is_none());
-    assert!(assembler.add_fragment(&second).frame.is_none());
-
-    let r = assembler.add_fragment(&frame(10, false));
-    assert_eq!(r.frame, Some((vec![10], false)));
-    assert!(!r.frame_dropped);
-    // The window is 1000 frames, as for `current_frame_id`: one further back passes,
-    // and shows stale content until the next keyframe (THREAT-MODEL, an edge's replay)
-    let mut assembler = FrameAssembler::new();
-    assert!(assembler.add_fragment(&frame(1500, true)).frame.is_some());
-    assert!(assembler.add_fragment(&frame(501, false)).frame.is_none());
-    assert!(assembler.add_fragment(&frame(500, false)).frame.is_some());
-}
-
-#[test]
-fn assembler_reset() {
-    let mut assembler = FrameAssembler::new();
-    // Send partial frame
-    let pkt = VideoPacket::fragment(true, 1, 0, 0, 2, 0, vec![10]);
-    assembler.add_fragment(&pkt);
-    assembler.reset();
-
-    // After reset, needs keyframe again
-    let pkt = VideoPacket::fragment(false, 1, 1, 0, 1, 0, vec![20]);
-    assert!(assembler.add_fragment(&pkt).frame.is_none()); // no keyframe yet
-
-    let pkt = VideoPacket::fragment(true, 1, 2, 0, 1, 0, vec![30]);
-    assert!(assembler.add_fragment(&pkt).frame.is_some()); // keyframe works
-}
-
-#[test]
-fn assembler_detects_frame_id_gap() {
-    let mut assembler = FrameAssembler::new();
-
-    // Complete keyframe frame 0
-    let pkt = VideoPacket::fragment(true, 1, 0, 0, 1, 0, vec![10]);
-    let r = assembler.add_fragment(&pkt);
-    assert!(r.frame.is_some());
-    assert!(!r.frame_dropped);
-
-    // Complete delta frame 1 (sequential — no gap)
-    let pkt = VideoPacket::fragment(false, 1, 1, 0, 1, 100, vec![20]);
-    let r = assembler.add_fragment(&pkt);
-    assert!(r.frame.is_some());
-    assert!(!r.frame_dropped); // frame 0→1, no gap
-
-    // Frame 2 is entirely lost (no fragments arrive at all)
-
-    // Complete delta frame 3 — should detect the gap (frame 2 missing)
-    let pkt = VideoPacket::fragment(false, 1, 3, 0, 1, 300, vec![40]);
-    let r = assembler.add_fragment(&pkt);
-    assert!(r.frame.is_some());
-    assert!(r.frame_dropped); // frame 1→3, gap detected
 }
 
 // ── FrameGrouper tests ──
@@ -580,56 +691,32 @@ fn assembler_rejects_zero_fragment_count() {
     let mut assembler = FrameAssembler::new();
     let mut pkt = VideoPacket::fragment(true, 1, 0, 0, 1, 0, vec![1]);
     pkt.fragment_count = 0;
-    let r = assembler.add_fragment(&pkt);
-    assert!(r.frame.is_none());
-    assert!(!r.frame_dropped);
+    assert!(add(&mut assembler, &pkt, 0).is_empty());
+    assert!(assembler.held.is_empty());
 }
 
 #[test]
 fn assembler_frame_id_wraparound_gap_detection() {
     let mut assembler = FrameAssembler::new();
-
-    // Complete keyframe at frame_id = u32::MAX - 1
-    let pkt = VideoPacket::fragment(true, 1, u32::MAX - 1, 0, 1, 0, vec![10]);
-    let r = assembler.add_fragment(&pkt);
-    assert!(r.frame.is_some());
-
-    // Complete frame at u32::MAX (sequential, no gap)
-    let pkt = VideoPacket::fragment(false, 1, u32::MAX, 0, 1, 100, vec![20]);
-    let r = assembler.add_fragment(&pkt);
-    assert!(r.frame.is_some());
-    assert!(!r.frame_dropped);
-
-    // Complete frame at 0 (wrapped, sequential, no gap)
-    let pkt = VideoPacket::fragment(false, 1, 0, 0, 1, 200, vec![30]);
-    let r = assembler.add_fragment(&pkt);
-    assert!(r.frame.is_some());
-    assert!(!r.frame_dropped);
-
-    // Complete frame at 2 (gap: frame 1 missing)
-    let pkt = VideoPacket::fragment(false, 1, 2, 0, 1, 400, vec![50]);
-    let r = assembler.add_fragment(&pkt);
-    assert!(r.frame.is_some());
-    assert!(r.frame_dropped);
+    assert_eq!(add(&mut assembler, &whole(true, u32::MAX - 1), 0).len(), 1);
+    // Sequential across the wrap: no gap
+    assert_eq!(
+        ids(&add(&mut assembler, &whole(false, u32::MAX), 0)),
+        [(255, false)]
+    );
+    assert_eq!(ids(&add(&mut assembler, &whole(false, 0), 0)), [(0, false)]);
+    // Frame 1 missing: 2 waits, then carries the gap
+    assert!(add(&mut assembler, &whole(false, 2), 0).is_empty());
+    assert_eq!(ids(&assembler.poll(REORDER_WAIT_MIN_MS)), [(2, true)]);
 }
 
 #[test]
 fn assembler_old_frame_wraparound() {
     let mut assembler = FrameAssembler::new();
-
-    // Complete keyframe at frame_id 5
-    let pkt = VideoPacket::fragment(true, 1, 5, 0, 1, 0, vec![10]);
-    assert!(assembler.add_fragment(&pkt).frame.is_some());
-
-    // Start assembling frame 10
-    let pkt = VideoPacket::fragment(false, 1, 10, 0, 2, 100, vec![20]);
-    assert!(assembler.add_fragment(&pkt).frame.is_none());
-
-    // Frame u32::MAX arrives (behind by 11 in wrapping terms) — should be ignored as old
-    let pkt = VideoPacket::fragment(false, 1, u32::MAX, 0, 1, 50, vec![99]);
-    let r = assembler.add_fragment(&pkt);
-    assert!(r.frame.is_none());
-    assert!(!r.frame_dropped);
+    assert_eq!(add(&mut assembler, &whole(true, 5), 0).len(), 1);
+    // Frame u32::MAX (7 behind the next one, 6, in wrapping terms): old, ignored
+    assert!(add(&mut assembler, &whole(false, u32::MAX), 0).is_empty());
+    assert!(assembler.held.is_empty());
 }
 
 #[test]

@@ -19,7 +19,7 @@ const PACKET_BYTES: usize = voipc_protocol::video::MAX_ENCRYPTED_VIDEO_PAYLOAD_S
 
 /// Every sealed fragment the sender hands over, in order.
 #[derive(Clone, Default)]
-struct Wire(Rc<RefCell<Vec<Vec<u8>>>>);
+pub(crate) struct Wire(pub(crate) Rc<RefCell<Vec<Vec<u8>>>>);
 
 impl VideoSink for Wire {
     fn capacity(&self) -> usize {
@@ -91,14 +91,16 @@ thread_local! {
     static OPENED: Cell<u32> = const { Cell::new(0) };
     static REFUSE: Cell<u32> = const { Cell::new(0) };
     static FORMAT: Cell<Pixel> = const { Cell::new(Pixel::YUV420P) };
+    /// The size each scripted encoder opened at, in order.
+    static OPENED_AT: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The sender's clock in these tests: still until `advance` moves it.
-fn test_now() -> Instant {
+pub(crate) fn test_now() -> Instant {
     ORIGIN.with(|origin| *origin) + ELAPSED.get()
 }
 
-fn advance(by: Duration) {
+pub(crate) fn advance(by: Duration) {
     ELAPSED.set(ELAPSED.get() + by);
 }
 
@@ -111,22 +113,23 @@ fn events() -> Vec<String> {
 /// numbered, in the pixel format `FORMAT` says, or is refused while `REFUSE` counts (the whole
 /// chain refused). Each encoder logs when it closes. None takes a new rate in place (as NVENC
 /// and VAAPI: a ladder step rebuilds), and each gives back one packet per call, refusing a
-/// frame converted for another pixel format.
-struct Scripted {
+/// frame converted for another pixel format or size.
+pub(crate) struct Scripted {
     n: u32,
     format: Pixel,
+    size: (u32, u32),
 }
 
 impl Scripted {
     /// One opened at `level`'s rate, as linux.rs opens a share's first encoder.
-    fn at(level: u8) -> Scripted {
+    pub(crate) fn at(level: u8) -> Scripted {
         let (kbps, fps) = level_rate(3000, 30, level);
         Scripted::open(VideoCodec::H264, SIZE, SIZE, kbps, fps).expect("the first encoder")
     }
 }
 
 impl ShareEncoder for Scripted {
-    fn open(_: VideoCodec, _: u32, _: u32, kbps: u32, _: u32) -> anyhow::Result<Self> {
+    fn open(_: VideoCodec, w: u32, h: u32, kbps: u32, _: u32) -> anyhow::Result<Self> {
         if REFUSE.get() > 0 {
             REFUSE.set(REFUSE.get() - 1);
             EVENTS.with_borrow_mut(|e| e.push(format!("refused at {kbps}")));
@@ -135,9 +138,11 @@ impl ShareEncoder for Scripted {
         let n = OPENED.get() + 1;
         OPENED.set(n);
         EVENTS.with_borrow_mut(|e| e.push(format!("open {n} at {kbps}")));
+        OPENED_AT.with_borrow_mut(|o| o.push((w, h)));
         Ok(Scripted {
             n,
             format: FORMAT.get(),
+            size: (w, h),
         })
     }
 
@@ -159,6 +164,13 @@ impl ShareEncoder for Scripted {
             "a {:?} frame for a {:?} encoder",
             frame.format(),
             self.format
+        );
+        anyhow::ensure!(
+            (frame.width(), frame.height()) == self.size,
+            "a {}x{} frame for a {:?} encoder",
+            frame.width(),
+            frame.height(),
+            self.size
         );
         self.encode(&[], 0, force_keyframe)
     }
@@ -185,12 +197,12 @@ impl Drop for Scripted {
 }
 
 /// The packet type of each sealed fragment, in order.
-fn types(wire: &Wire) -> Vec<u8> {
+pub(crate) fn types(wire: &Wire) -> Vec<u8> {
     wire.0.take().iter().map(|bytes| bytes[0]).collect()
 }
 
-const DELTA: u8 = 0x13;
-const KEY: u8 = 0x14;
+pub(crate) const DELTA: u8 = 0x13;
+pub(crate) const KEY: u8 = 0x14;
 
 /// The channel's media key, as the sharer and a viewer both hold it.
 fn keys() -> MediaKeyRing {
@@ -200,19 +212,21 @@ fn keys() -> MediaKeyRing {
 }
 
 /// A sharer with one viewer and the channel's key, as linux.rs builds one, around `encoder`.
-fn processor<E: ShareEncoder>(encoder: E, wire: Wire) -> FrameProcessor<Wire, E> {
+pub(crate) fn processor<E: ShareEncoder>(encoder: E, wire: Wire) -> FrameProcessor<Wire, E> {
     FrameProcessor {
         encoder: Some(encoder),
         codec: VideoCodec::H264,
         i420_buf: Vec::new(),
         full_res_i420_buf: Vec::new(),
         converter: None,
-        last_idr: None,
+        keys: Default::default(),
         start_time: test_now(),
         target_width: SIZE,
         target_height: SIZE,
+        tier: (SIZE, SIZE),
+        resize: None,
         active: Arc::new(AtomicBool::new(true)),
-        keyframe_requested: Arc::default(),
+        keyframe_requests: Arc::default(),
         loss_ms: Arc::default(),
         base_bitrate_kbps: 3000,
         base_fps: 30,
@@ -234,14 +248,103 @@ fn processor<E: ShareEncoder>(encoder: E, wire: Wire) -> FrameProcessor<Wire, E>
 }
 
 /// A grey BGRA capture at the share's size.
-fn captured() -> CapturedFrame {
+pub(crate) fn captured() -> CapturedFrame {
+    captured_at(SIZE, SIZE)
+}
+
+/// A grey BGRA capture of `w` x `h`.
+fn captured_at(w: u32, h: u32) -> CapturedFrame {
     CapturedFrame {
-        pixels: vec![0x80; (SIZE * SIZE * 4) as usize],
-        width: SIZE as usize,
-        height: SIZE as usize,
-        stride: (SIZE * 4) as usize,
+        pixels: vec![0x80; (w * h * 4) as usize],
+        width: w as usize,
+        height: h as usize,
+        stride: (w * 4) as usize,
         fmt: PixFmt::Bgra,
+        at: test_now(),
     }
+}
+
+/// The sizes the scripted encoders opened at since the last look.
+fn opened_at() -> Vec<(u32, u32)> {
+    OPENED_AT.take()
+}
+
+/// FA-2 F9: a source of another shape than the tier's box (a 16:10 screen, a window) goes out in
+/// its own shape, never bent into the box: the watch's first frame owes a key anyway, so the
+/// encoder opens again at the source's size at once, and every frame is converted to it.
+#[test]
+fn a_source_of_another_shape_goes_out_in_its_own_shape_from_the_first_frame() {
+    let wire = Wire::default();
+    let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
+    assert_eq!(opened_at(), [(SIZE, SIZE)], "opened at the tier's box");
+    // 64x40 within the 64x64 box's pixels: sent 1:1
+    p.process(&captured_at(64, 40), true);
+    assert_eq!(opened_at(), [(64, 40)]);
+    assert_eq!((p.target_width, p.target_height), (64, 40));
+    assert_eq!(
+        types(&wire),
+        [KEY],
+        "one key, from the encoder at the source's size"
+    );
+    p.process(&captured_at(64, 40), true);
+    assert_eq!(types(&wire), [DELTA]);
+    assert!(opened_at().is_empty());
+}
+
+/// A size change mid-share (a window being dragged changes size on every frame) waits until the
+/// source has held the new size for RESIZE_SETTLE: each reopen sends a key. Meanwhile its frames
+/// are scaled into the old size; a size that changes again starts the wait over.
+#[test]
+fn a_size_change_mid_share_waits_until_the_source_holds_it() {
+    let wire = Wire::default();
+    let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
+    p.process(&captured(), true);
+    assert_eq!(types(&wire), [KEY]);
+    opened_at();
+
+    p.process(&captured_at(48, 40), true);
+    advance(RESIZE_SETTLE / 2);
+    p.process(&captured_at(50, 40), true);
+    advance(RESIZE_SETTLE / 2);
+    p.process(&captured_at(50, 40), true);
+    assert!(opened_at().is_empty(), "still dragging: no reopen");
+    assert_eq!(
+        types(&wire),
+        [DELTA, DELTA, DELTA],
+        "scaled into 64x64, no key"
+    );
+
+    advance(RESIZE_SETTLE / 2);
+    p.process(&captured_at(50, 40), true);
+    assert_eq!(
+        opened_at(),
+        [(50, 40)],
+        "held for RESIZE_SETTLE: the encoder follows"
+    );
+    assert_eq!(types(&wire), [KEY]);
+    p.process(&captured_at(50, 40), true);
+    assert_eq!(types(&wire), [DELTA]);
+}
+
+/// An odd source sent 1:1 is cropped to even (4:2:0), its last column and row left out, rather
+/// than every pixel resampled by a hair; a larger one is scaled to the tier's pixels in its shape.
+#[test]
+fn an_odd_source_is_cropped_to_even_and_a_larger_one_scaled_in_its_shape() {
+    let wire = Wire::default();
+    let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
+    opened_at();
+    p.process(&captured_at(61, 41), true);
+    assert_eq!(opened_at(), [(60, 40)]);
+    assert_eq!(p.converter.as_ref().map(|c| c.src_dims()), Some((60, 40)));
+    assert_eq!(types(&wire), [KEY]);
+
+    // 128x80 is 2.5x the box's pixels: scaled by sqrt(1 / 2.5) to 80x50, after RESIZE_SETTLE
+    p.process(&captured_at(128, 80), true);
+    advance(RESIZE_SETTLE);
+    p.process(&captured_at(128, 80), true);
+    assert_eq!(opened_at(), [(80, 50)]);
+    assert_eq!(p.converter.as_ref().map(|c| c.src_dims()), Some((128, 80)));
+    assert_eq!(types(&wire), [DELTA, KEY]);
 }
 
 /// D1: an encoder that gives back two packets for one captured frame. Each packet goes under
@@ -252,8 +355,8 @@ fn every_packet_of_one_encode_goes_under_a_frame_id_of_its_own() {
     let wire = Wire::default();
     let mut p = processor(TwoPackets, wire.clone());
     // The first watched frame forces a key (a key and a delta), the second does not (two deltas)
-    p.process(&captured());
-    p.process(&captured());
+    p.process(&captured(), true);
+    p.process(&captured(), true);
 
     let sealed = wire.0.take();
     assert_eq!(
@@ -311,15 +414,15 @@ fn every_packet_of_one_encode_goes_under_a_frame_id_of_its_own() {
 fn a_rebuild_closes_the_old_encoder_before_it_opens_the_new_one() {
     let wire = Wire::default();
     let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
-    p.process(&captured());
+    p.process(&captured(), true);
     assert_eq!(types(&wire), [KEY]);
 
     p.set_level(2, Change::Down);
     assert_eq!(events(), ["open 1 at 1800", "close 1", "open 2 at 1200"]);
     assert_eq!(p.level, 2);
-    p.process(&captured());
+    p.process(&captured(), true);
     assert_eq!(types(&wire), [KEY], "a new encoder starts on a key");
-    p.process(&captured());
+    p.process(&captured(), true);
     assert_eq!(types(&wire), [DELTA]);
 }
 
@@ -330,13 +433,13 @@ fn a_rebuild_closes_the_old_encoder_before_it_opens_the_new_one() {
 fn a_rebuild_onto_another_encoder_converts_for_it_and_starts_on_a_key() {
     let wire = Wire::default();
     let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
-    p.process(&captured());
+    p.process(&captured(), true);
     assert_eq!(types(&wire), [KEY]);
 
     FORMAT.set(Pixel::NV12);
     p.set_level(2, Change::Down);
     assert_eq!(events(), ["open 1 at 1800", "close 1", "open 2 at 1200"]);
-    p.process(&captured());
+    p.process(&captured(), true);
     assert_eq!(
         types(&wire),
         [KEY],
@@ -351,7 +454,7 @@ fn a_rebuild_onto_another_encoder_converts_for_it_and_starts_on_a_key() {
 fn with_no_encoder_open_nothing_is_encoded_until_a_later_try_opens_one() {
     let wire = Wire::default();
     let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
-    p.process(&captured());
+    p.process(&captured(), true);
     assert_eq!(types(&wire), [KEY]);
 
     REFUSE.set(1);
@@ -361,24 +464,46 @@ fn with_no_encoder_open_nothing_is_encoded_until_a_later_try_opens_one() {
     assert_eq!(p.level, START_LEVEL);
 
     // A viewer asks for a key meanwhile
-    p.keyframe_requested.store(true, Ordering::Relaxed);
+    p.keyframe_requests.fetch_add(1, Ordering::Relaxed);
     advance(REOPEN_AFTER - Duration::from_millis(1));
-    p.process(&captured());
+    p.process(&captured(), true);
     assert!(types(&wire).is_empty());
     assert!(events().is_empty(), "no try before REOPEN_AFTER");
     // A frame id is taken only with the `Encoded` it goes into
     assert!(
-        p.encode(&captured()).is_none(),
+        p.encode(&captured(), true).is_none(),
         "nothing encoded, no frame id spent"
     );
     assert!(
-        p.keyframe_requested.load(Ordering::Relaxed),
+        p.keyframe_requests.load(Ordering::Relaxed) > 0,
         "the key stays owed"
     );
 
     advance(Duration::from_millis(1));
-    p.process(&captured());
+    p.process(&captured(), true);
     assert_eq!(events(), ["open 2 at 1800"], "again, at the share's level");
     assert_eq!(types(&wire), [KEY]);
     assert_eq!(p.level, START_LEVEL);
+}
+
+/// 2.5: a frame is stamped when it was captured, not when it was encoded: the conversion's and
+/// the pacing's wait are not in the timestamps, so a viewer's playout clock sees the capture
+/// spacing.
+#[test]
+fn a_frame_is_stamped_at_capture() {
+    let wire = Wire::default();
+    let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
+    advance(Duration::from_millis(100));
+    let frame = captured();
+    advance(Duration::from_millis(25)); // the slot's wait and the conversion
+    p.process(&frame, true);
+    let sent = wire.0.take();
+    assert!(!sent.is_empty());
+    for bytes in &sent {
+        let packet = VideoPacket::from_bytes(bytes).unwrap();
+        assert_eq!(
+            packet.timestamp, 100,
+            "captured 100 ms into the share, sent at 125"
+        );
+    }
 }

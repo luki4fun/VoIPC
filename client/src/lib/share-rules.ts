@@ -2,10 +2,135 @@
 // (web/backend/video.ts), here so Node can test them. Each mirrors the native
 // side: crates/voipc-share (the desktop sharer's frame path), or l4f-video.
 
-/** l4f_video::KEYFRAME_INTERVAL_SECS, in ms: the periodic IDR, a safety net. */
-export const KEYFRAME_INTERVAL_MS = 4000;
+/**
+ * voipc-share keys.rs PERIODIC_KEY, in ms: the periodic IDR, a safety net only. A viewer asks
+ * when it starts watching and when it loses a frame (and again each second while it waits), the
+ * relay asks when it drops video; nothing else needs a key, and each one is the share's largest
+ * burst: a freeze on a small link, and voice late behind it (every 4 s until 1.16). Fresh frames
+ * only: a still screen gets none (`tickEncode`).
+ */
+export const KEYFRAME_INTERVAL_MS = 30_000;
 /** Least time between two keyframes forced into an uplink that is backed up. */
 const FORCED_KEY_SPACING_MS = 1000;
+
+/**
+ * voipc-share keys.rs START_GRACE: a share's first viewer starts the encoder, whose first frame
+ * is a key. That start causes one request of its own: the viewer's, once it watches (the relay
+ * asks for every later viewer, not for the first). It comes before the key went out, or after it
+ * from a viewer further from the relay than the encoder takes to start; within this after the
+ * key, the first request is taken as that one and the key answers it (it was a second 60-70 KB
+ * key at every start: FA-1 F10, FA-3 F2). Every other request is a later viewer's or a loss.
+ */
+export const START_KEY_GRACE_MS = 1000;
+
+/**
+ * Which keyframe requests a watch's start key answers (voipc-share keys.rs Keys, its start
+ * half): every one while that key is still to go out (whoever asked watched before it went
+ * out), and after it went out only the start's own, the first request within
+ * START_KEY_GRACE_MS. Any other gets its key.
+ */
+export class StartKey {
+  private owed = false;
+  /** The request the start causes (its viewer's own) has not come yet. */
+  private askPending = false;
+  private sentAt = -Infinity;
+
+  /** A watch starts the encoder: its first frame is a key. */
+  watchStarted(): void {
+    this.owed = true;
+    this.askPending = true;
+    this.sentAt = -Infinity;
+  }
+
+  /** A key went out at `nowMs`. */
+  sent(nowMs: number): void {
+    if (!this.owed) return;
+    this.owed = false;
+    this.sentAt = nowMs;
+  }
+
+  /** Whether a request at `nowMs` is answered by the start's key (and counts no more). */
+  answers(nowMs: number): boolean {
+    if (this.owed) {
+      this.askPending = false;
+      return true;
+    }
+    if (!this.askPending) return false;
+    this.askPending = false;
+    return nowMs - this.sentAt < START_KEY_GRACE_MS;
+  }
+}
+
+/** voipc-share pacing.rs IDLE_TICK: how long the source is quiet before the screen counts as still. */
+export const IDLE_MS = 200;
+/** voipc-share keys.rs TOP_UPS: idle re-encodes after the last fresh frame (or key), IDLE_MS apart. */
+export const TOP_UPS = 10;
+/** voipc-share keys.rs HEARTBEAT: then one this often while the screen stays still. */
+export const HEARTBEAT_MS = 1000;
+
+/** What the sharer's tick does with the newest frame when nothing newer came. */
+export type TickEncode = "none" | "held" | "key" | "refine";
+
+/**
+ * The tick's rule (voipc-share keys.rs Keys::idle, the native idle tick's):
+ * - "held": the newest frame was held back by pacing and never encoded: after one interval.
+ * - "key": a keyframe is wanted (asked or owed, `shouldForceKey`): once the source has been quiet
+ *   for two intervals. A source a few ms late against the tick's clock is not still; a key on the
+ *   tick then sent its last frame again, and the fresh one followed as a delta (M8).
+ * - "refine": a still screen: the held frame again as a delta on TOP_UPS ticks IDLE_MS apart
+ *   (the encoder sees cheap frames and sharpens the picture), then one every HEARTBEAT_MS (its
+ *   new frame id shows a viewer that lost the frame before it; the edge's silence timer and the
+ *   relay's last-packet clock see the share alive). Never a periodic key while still.
+ * `idleEncodes`: refines since the last fresh frame or key; `sinceEncodeMs`: since the last
+ * encode of any kind.
+ */
+export function tickEncode(s: {
+  encoded: boolean;
+  keyWanted: boolean;
+  quietMs: number;
+  intervalMs: number;
+  idleEncodes: number;
+  sinceEncodeMs: number;
+}): TickEncode {
+  if (!s.encoded) return s.quietMs >= s.intervalMs ? "held" : "none";
+  if (s.keyWanted) return s.quietMs >= 2 * s.intervalMs ? "key" : "none";
+  if (s.quietMs < IDLE_MS) return "none";
+  const spacing = s.idleEncodes < TOP_UPS ? IDLE_MS : HEARTBEAT_MS;
+  return s.sinceEncodeMs >= spacing ? "refine" : "none";
+}
+
+/** Why the sharer did not send an encoded frame. */
+export type Refusal = "no-media-key" | "too-large" | "seal-failed" | "not-sent";
+
+/**
+ * What a frame that does not go out costs (voipc-share sender.rs owes the same). Every delta
+ * after it references a frame no viewer got, so deltas are dropped until the next keyframe,
+ * which is owed: always. A full uplink and a frame over the wire's limit also count as loss for
+ * the ladder, and the oversized one steps down at once (WebCodecs has no VBV). A missing media
+ * key or a failed seal is no link loss.
+ */
+export function refusedFrame(why: Refusal): { oweKey: boolean; loss: boolean; stepDown: boolean } {
+  return {
+    oweKey: true,
+    loss: why === "too-large" || why === "not-sent",
+    stepDown: why === "too-large",
+  };
+}
+
+/**
+ * The encoder a share falls to when its own keeps failing (3.3): the next of the probe list after
+ * `current` that puts the same codec on the wire, or null, and the share ends. Not another codec:
+ * a viewer learnt the share's codec once, when it started watching (`WatchingScreenShare`), and
+ * would read VP9 as H.264.
+ */
+export function nextEncoder<T extends { codec: string; webCodec: string }>(
+  candidates: readonly T[],
+  current: string,
+): T | null {
+  const at = candidates.findIndex((c) => c.webCodec === current);
+  if (at < 0) return null;
+  return candidates.slice(at + 1).find((c) => c.codec === candidates[at].codec) ?? null;
+}
 
 /**
  * Pacing on the capture clock (voipc-share pacing.rs encode_at): the deadline a frame stamped
@@ -23,7 +148,8 @@ export function paceFrame(dueUs: number, tsUs: number, intervalUs: number): numb
 
 /**
  * Whether the next frame is encoded as a keyframe: asked for, or the periodic
- * one is due. An IDR is the largest thing we send, and one per frame into a
+ * one is due (pass 0 for `sinceKeyMs` on a frame encoded again: no periodic key while still).
+ * An IDR is the largest thing we send, and one per frame into a
  * full uplink is a keyframe storm, so while frames are backed up keys are
  * spaced out (native: must_block makes a key wait).
  */
@@ -131,6 +257,52 @@ export function frameTooLarge(f: {
   return f.codedWidth * f.codedHeight > MAX_DECODE_PIXELS || f.displayWidth * f.displayHeight > MAX_DECODE_PIXELS;
 }
 
+/**
+ * A whole frame came after one that was lost (`gap_before`): the loss counts (the loss report the
+ * sharer's ladder reads) either way, and unless the frame is a keyframe, which needs nothing before
+ * it, the picture holds and a keyframe is asked for (native network/receive.rs Watched::frame).
+ * Asking after a key too made each key that came after a loss ask for the next one, on a link where
+ * a key takes longer than the second between two asks (2.3: every key after the start answers a
+ * request; review R10).
+ */
+export function gapHoldsForKey(isKeyframe: boolean): boolean {
+  return !isKeyframe;
+}
+
+/** Chunks a viewer's decoder may hold before it counts as behind: 2 s at 30 fps, 1 s at 60. */
+export const MAX_DECODE_QUEUE = 60;
+/** How long a chunk may wait in the decoder before the decoder counts as behind. */
+export const MAX_DECODE_WAIT_MS = 500;
+
+/**
+ * Whether a viewer's decoder is behind, judged on this device's clock only (the sender's
+ * timestamps are unauthenticated hints): the oldest chunk it still holds was submitted over
+ * MAX_DECODE_WAIT_MS ago, or MAX_DECODE_QUEUE chunks wait. A burst (the frames queued behind a
+ * slow keyframe, given back at once) is fed whole: the queue reads 0, 1, 2, ... within one task
+ * on any decoder, and a real one clears thirteen 1080p chunks in 17 ms.
+ */
+export class DecodeBacklog {
+  /** Submit times (ms) of the chunks the decoder still holds, oldest first. */
+  private waiting: number[] = [];
+
+  /** `queued`: the decoder's decodeQueueSize now (chunks it has not taken yet). */
+  behind(queued: number, nowMs: number): boolean {
+    // The oldest ones were taken: the decoder takes chunks in order
+    if (this.waiting.length > queued) this.waiting.splice(0, this.waiting.length - queued);
+    return queued >= MAX_DECODE_QUEUE || (this.waiting.length > 0 && nowMs - this.waiting[0] > MAX_DECODE_WAIT_MS);
+  }
+
+  /** A chunk went into the decoder at `nowMs`. */
+  submitted(nowMs: number): void {
+    this.waiting.push(nowMs);
+  }
+
+  /** The decoder was reset or replaced: it holds nothing. */
+  clear(): void {
+    this.waiting = [];
+  }
+}
+
 // ── Watching through a media edge (protocol 26, 1.15) ──────────────────────
 // The relay may send a viewer to an edge for a big share (ServerMessage::WatchAt).
 // Native mirror: client/src-tauri/src/edge_view.rs.
@@ -138,7 +310,8 @@ export function frameTooLarge(f: {
 /**
  * How long a viewer on an edge waits for a complete, decrypted frame of the share
  * before it tells the relay the edge failed (`EdgeFailed`). A still screen still
- * sends a keyframe every KEYFRAME_INTERVAL_MS, so this is more than two of them.
+ * sends a frame every HEARTBEAT_MS (an older sharer, a keyframe every 4 s), so this
+ * is more than two of them.
  */
 export const EDGE_SILENT_MS = 10_000;
 /** voipc_protocol::pool::MAX_CERT_HASHES: an edge's certificate and those it rotates to. */

@@ -160,16 +160,17 @@ pub(super) async fn handle_watch_screen_share(
                 return Ok(());
             }
 
-            // Get the newcomer a keyframe: it would otherwise wait up to 4 s for
-            // the periodic one. Capped per share like viewer requests (a burst of
-            // joiners is one IDR per second, not one each). The guard is dropped
+            // Get the newcomer a keyframe: it would otherwise wait for the periodic
+            // one. Capped per share like viewer requests (a burst of joiners is one
+            // IDR per second, not one each). Not for a share's first viewer: its
+            // sharer starts encoding for it, and the first frame is a keyframe by
+            // rule; asked too, it was a second one (FA-3 F2). The guard is dropped
             // before awaiting.
-            let sharer = state
-                .sessions
-                .get_mut(&watched.sharer_sid)
+            let sharer = (!watched.first_viewer)
+                .then(|| state.sessions.get_mut(&watched.sharer_sid))
+                .flatten()
                 .and_then(|mut session| {
-                    let want_keyframe =
-                        watched.new_count > 0 && session.keyframe_relay_rate.try_consume();
+                    let want_keyframe = session.keyframe_relay_rate.try_consume();
                     want_keyframe.then(|| session.control_tx.clone())
                 });
             if let Some(sharer_tx) = sharer {

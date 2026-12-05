@@ -1,39 +1,50 @@
-//! A viewer's frame path: fragments to whole frames for the share being watched, held to a rate
-//! no share sends past, and decoded in arrival order with the reference chain judged, so only an
-//! intact picture is shown.
+//! A viewer's frame path: fragments to whole frames for the share being watched, in frame id
+//! order and held to a rate no share sends past, and decoded in that order with the reference
+//! chain judged, so only an intact picture is shown.
 
 use l4f_video::decoder::{DecodedFrame, Decoder};
 use tracing::info;
 use voipc_protocol::types::VideoCodec;
-use voipc_protocol::video::{FragmentResult, FrameAssembler, VideoPacket};
+use voipc_protocol::video::{AssembledFrame, FrameAssembler, VideoPacket};
 
 use crate::codec::codec_of;
 
 #[cfg(test)]
 mod tests;
 
-/// The watched share's frames, put together from its opened fragments. A different sharer
-/// starts it over (the old sharer's audio source just goes idle and is pruned).
+/// The watched share's frames, put together from its opened fragments and given back in frame
+/// id order (`FrameAssembler`: a frame that overtook one before it waits for it, up to the
+/// reorder wait). A different sharer starts it over (the old sharer's audio source just goes
+/// idle and is pruned).
 #[derive(Default)]
 pub struct Assembly {
     assembler: FrameAssembler,
-    session: Option<u32>,
 }
 
 impl Assembly {
-    /// One fragment, already opened, in arrival order.
-    pub fn add(&mut self, packet: &VideoPacket) -> FragmentResult {
-        // Detect sharer change — reset assembler
-        if self.session != Some(packet.session_id) {
-            self.assembler.reset();
-            self.session = Some(packet.session_id);
-        }
-        self.assembler.add_fragment(packet)
+    /// One fragment, already opened, at `now_ms` (a monotonic clock): the frames it made whole.
+    pub fn add(&mut self, packet: &VideoPacket, now_ms: u64) -> Vec<AssembledFrame> {
+        self.assembler.add_fragment(packet, now_ms)
+    }
+
+    /// The frames that waited past the reorder wait by `now_ms`; due at `deadline()`.
+    pub fn poll(&mut self, now_ms: u64) -> Vec<AssembledFrame> {
+        self.assembler.poll(now_ms)
+    }
+
+    /// When `poll` has frames to give up waiting for.
+    pub fn deadline(&self) -> Option<u64> {
+        self.assembler.deadline()
     }
 
     /// Whether a keyframe came since the assembler started (`FrameAssembler::has_keyframe`).
     pub fn has_keyframe(&self) -> bool {
         self.assembler.has_keyframe()
+    }
+
+    /// The sharer whose frames these are.
+    pub fn sender(&self) -> Option<u32> {
+        self.assembler.sender()
     }
 }
 

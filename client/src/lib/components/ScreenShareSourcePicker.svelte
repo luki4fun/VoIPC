@@ -10,6 +10,7 @@
     pickerSwitchMode,
     isSharingScreen,
     shareResolution,
+    DEFAULT_SHARE_RESOLUTION,
     shareFps,
     currentSourceType,
     currentSourceId,
@@ -35,7 +36,7 @@
   let displays = $state<DisplayInfo[]>([]);
   let windows = $state<WindowInfo[]>([]);
   let selectedId = $state<string | null>(null);
-  let resolution = $state<number>(720);
+  let resolution = $state<number>(DEFAULT_SHARE_RESOLUTION);
   let fps = $state<number>(30);
   let starting = $state(false);
   let loading = $state(true);

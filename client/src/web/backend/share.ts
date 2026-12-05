@@ -27,6 +27,11 @@ import {
   nextLevel,
   paceFrame,
   shouldForceKey,
+  StartKey,
+  tickEncode,
+  refusedFrame,
+  nextEncoder,
+  type Refusal,
   type LadderChange,
 } from "../../lib/share-rules";
 import type { SessionContext, ShareApi, VideoCodec } from "./types";
@@ -108,7 +113,15 @@ export class ShareSender implements ShareApi {
   private lastKeyForcedAt = -Infinity;
   /** A frame was dropped: every delta until the next keyframe references it. */
   private dropDeltasUntilKey = false;
+  /** Which requests a watch's start key answers (share-rules.ts StartKey). */
+  private readonly startKey = new StartKey();
+  /** When a frame last went into the encoder, fresh or again. */
+  private lastEncodeAt = -Infinity;
+  /** Frames encoded again by the tick since the last fresh frame or key (share-rules.ts tickEncode). */
+  private idleEncodes = 0;
   private encoderFailures = 0;
+  /** The share is asking the browser for the next encoder of the probe list (fallToNext). */
+  private fallingBack = false;
   /** Timestamp of the first encoded chunk; wire timestamps are relative to it. */
   private firstChunkUs: number | null = null;
 
@@ -280,6 +293,9 @@ export class ShareSender implements ShareApi {
 
     this.encoding = true;
     this.keyframeRequested = true; // the first frame of a share is always an IDR
+    this.startKey.watchStarted();
+    this.lastEncodeAt = -Infinity;
+    this.idleEncodes = 0;
     this.lastFrame?.close();
     this.lastFrame = null;
     this.lastFrameEncoded = true;
@@ -332,6 +348,8 @@ export class ShareSender implements ShareApi {
   }
 
   requestKeyframe(): void {
+    // The start's own request (its viewer's, a round trip after the start) is answered by its key
+    if (this.startKey.answers(performance.now())) return;
     this.keyframeRequested = true;
   }
 
@@ -413,10 +431,10 @@ export class ShareSender implements ShareApi {
 
   /**
    * One worker tick. Firefox: grab the current <video> frame and hand it on.
-   * Then, on either path, encode the newest frame again if it is owed and
-   * nothing newer came: Chromium's track is damage-driven, so a held-back
-   * frame, a keyframe request and the periodic IDR would otherwise wait for
-   * the next change on screen.
+   * Then, on either path, work on the newest frame when nothing newer came
+   * (share-rules.ts tickEncode): Chromium's track is damage-driven, so a
+   * held-back frame and a keyframe request would otherwise wait for the next
+   * change on screen, and a still screen is refined, then kept alive.
    */
   private onTick(): void {
     if (!this.encoding) return;
@@ -435,9 +453,18 @@ export class ShareSender implements ShareApi {
       if (frame) this.onFrame(frame);
     }
     const last = this.lastFrame;
-    const sinceArrival = performance.now() - this.lastArrivalAt;
-    if (!last || sinceArrival < 1000 / this.currentFps()) return;
-    if (this.lastFrameEncoded && !this.wantKey()) return;
+    if (!last) return;
+    const now = performance.now();
+    const sinceArrival = now - this.lastArrivalAt;
+    const what = tickEncode({
+      encoded: this.lastFrameEncoded,
+      keyWanted: this.wantKey(false),
+      quietMs: sinceArrival,
+      intervalMs: 1000 / this.currentFps(),
+      idleEncodes: this.idleEncodes,
+      sinceEncodeMs: now - this.lastEncodeAt,
+    });
+    if (what === "none") return;
     // Stamped as shown now: encoders pace their rate control on timestamps,
     // and some refuse one that does not move forward.
     let again: VideoFrame;
@@ -448,7 +475,8 @@ export class ShareSender implements ShareApi {
       return;
     }
     try {
-      this.encode(again);
+      // A held-back frame is still a fresh one: the periodic key may fall on it
+      this.encode(again, what === "held");
     } finally {
       again.close();
     }
@@ -473,8 +501,11 @@ export class ShareSender implements ShareApi {
     }
   }
 
-  /** Adapt, (re)open the encoder, encode `frame`. Does not close it. */
-  private encode(frame: VideoFrame): void {
+  /**
+   * Adapt, (re)open the encoder, encode `frame`. Does not close it. `fresh`: a frame not encoded
+   * before (only such a one takes the periodic key).
+   */
+  private encode(frame: VideoFrame, fresh = true): void {
     // No media key yet: nothing could be sent, so spend no encode on it and
     // leave an owed keyframe owed (voipc-share sender.rs does the same).
     const ctx = this.ctx;
@@ -510,10 +541,12 @@ export class ShareSender implements ShareApi {
       return;
     }
 
-    const keyFrame = this.wantKey();
+    const keyFrame = this.wantKey(fresh);
     try {
       encoder.encode(frame, { keyFrame });
       this.lastFrameEncoded = true;
+      this.lastEncodeAt = performance.now();
+      this.idleEncodes = fresh || keyFrame ? 0 : this.idleEncodes + 1;
       // Only a key that was forced answers the request: clearing it on every
       // frame would lose one the spacing held back.
       if (keyFrame) {
@@ -530,12 +563,13 @@ export class ShareSender implements ShareApi {
    * periodic IDR counts from a forced key too: its chunk is only sent after the
    * encoder is done with it, and a slow encoder would otherwise be told to make
    * a second one first. A forced key that is then dropped asks again anyway.
+   * `periodic`: whether the periodic key may fall on this frame (a fresh one).
    */
-  private wantKey(): boolean {
+  private wantKey(periodic: boolean): boolean {
     const now = performance.now();
     return shouldForceKey(
       this.keyframeRequested,
-      now - Math.max(this.lastKeyAt, this.lastKeyForcedAt),
+      periodic ? now - Math.max(this.lastKeyAt, this.lastKeyForcedAt) : 0,
       now - this.lastKeyForcedAt,
       this.ctx?.videoBacklog() ?? 0,
     );
@@ -565,6 +599,8 @@ export class ShareSender implements ShareApi {
   }
 
   private openEncoder(): void {
+    // Not while the next encoder is being asked for: its answer opens it
+    if (this.fallingBack) return;
     this.closeEncoder();
     const encoder = new VideoEncoder({
       output: (chunk) => this.onEncodedChunk(chunk),
@@ -582,15 +618,50 @@ export class ShareSender implements ShareApi {
 
   /**
    * A WebCodecs encoder is closed after an error. Rebuild it, like the native
-   * sharer rebuilds its encoder on every ladder step; give up (and tell the
-   * user) once it keeps failing, instead of leaving a share that sends nothing
-   * while the UI still says "Sharing".
+   * sharer rebuilds its encoder on every ladder step; once it keeps failing,
+   * fall to the next encoder of the probe list with the share's codec
+   * (share-rules nextEncoder); with none left, give up (and tell the user),
+   * instead of leaving a share that sends nothing while the UI still says
+   * "Sharing".
    */
   private onEncoderError(e: Error): void {
     console.warn("video encode error:", e.message);
     this.closeEncoder();
-    if (!this.encoding) return;
+    if (!this.encoding || this.fallingBack) return;
     if (++this.encoderFailures >= MAX_ENCODER_FAILURES) {
+      void this.fallToNext(e);
+      return;
+    }
+    this.openEncoder();
+  }
+
+  /**
+   * The next encoder of the probe list with the share's codec that the browser takes at the
+   * share's own size and rate, opened with a key; the share ends when none is left.
+   */
+  private async fallToNext(e: Error): Promise<void> {
+    this.fallingBack = true;
+    let next = nextEncoder(ENCODER_CANDIDATES, this.webCodec);
+    while (next) {
+      let supported = false;
+      try {
+        const support = await VideoEncoder.isConfigSupported({
+          ...this.encoderConfig(),
+          codec: next.webCodec,
+        });
+        supported = support.supported === true;
+      } catch {
+        // not this one
+      }
+      if (!this.encoding) {
+        this.fallingBack = false;
+        return;
+      }
+      if (supported) break;
+      next = nextEncoder(ENCODER_CANDIDATES, next.webCodec);
+    }
+    this.fallingBack = false;
+    if (!next) {
       const ctx = this.ctx;
       ctx?.emit("screenshare-error", {
         reason: `Screen sharing stopped: the video encoder failed (${e.message})`,
@@ -599,6 +670,9 @@ export class ShareSender implements ShareApi {
       ctx?.emit("screen-share-force-stopped");
       return;
     }
+    console.info(`video encoder ${this.webCodec} keeps failing: falling to ${next.webCodec}`);
+    this.webCodec = next.webCodec;
+    this.encoderFailures = 0;
     this.openEncoder();
   }
 
@@ -732,19 +806,14 @@ export class ShareSender implements ShareApi {
     if (this.dropDeltasUntilKey && !key) return;
     if (!ctx.mediaKeys.hasChannel(ctx.channelId)) {
       // Never send plaintext (voipc-share sender.rs)
-      this.dropDeltasUntilKey = true;
-      this.keyframeRequested = true;
-      return;
+      return this.refuse("no-media-key");
     }
 
     if (chunk.byteLength > MAX_FRAME_BYTES) {
       // No VBV in WebCodecs: this frame would need more fragments than the
       // wire format has. Drop it and encode the next one smaller.
       console.warn(`dropping a ${chunk.byteLength}-byte frame: over the fragment limit`);
-      this.lossAt = performance.now();
-      this.dropDeltasUntilKey = true;
-      this.lowerBitrate(); // asks for the keyframe
-      return;
+      return this.refuse("too-large");
     }
 
     const data = new Uint8Array(chunk.byteLength);
@@ -768,23 +837,19 @@ export class ShareSender implements ShareApi {
       // Not sent, like a frame refused anywhere else: every delta after it
       // references a frame no viewer got, so they wait for the next keyframe.
       console.warn(`video encryption failed (frame ${frameId}):`, e);
-      this.dropDeltasUntilKey = true;
-      this.keyframeRequested = true;
-      return;
+      return this.refuse("seal-failed");
     }
     const sent = ctx.sendVideoFrame(body, key);
     if (__SELFTEST__) traceFrame(body.length, key, this.level, sent, ctx.videoBacklog(), ctx.videoQueuedMs());
     if (!sent) {
       // Our uplink is the bottleneck: the ladder treats it as loss, like the
       // native sender's full video channel does.
-      this.lossAt = performance.now();
-      this.dropDeltasUntilKey = true;
-      this.keyframeRequested = true;
-      return;
+      return this.refuse("not-sent");
     }
     if (key) {
       this.lastKeyAt = performance.now();
       this.dropDeltasUntilKey = false;
+      this.startKey.sent(this.lastKeyAt);
     }
     // The first frame out since the video started: the first climb's quiet counts from here
     if (!this.sentSinceStart) {
@@ -793,6 +858,15 @@ export class ShareSender implements ShareApi {
     }
     this.framesSent++;
     this.bytesSent += body.length;
+  }
+
+  /** A frame that did not go out (share-rules.ts refusedFrame): the deltas after it wait for a key. */
+  private refuse(why: Refusal): void {
+    const r = refusedFrame(why);
+    this.dropDeltasUntilKey = true;
+    if (r.loss) this.lossAt = performance.now();
+    if (r.stepDown) this.lowerBitrate();
+    if (r.oweKey) this.keyframeRequested = true;
   }
 
   /** Emergency step down after an oversized frame (outside the ladder's timing). */

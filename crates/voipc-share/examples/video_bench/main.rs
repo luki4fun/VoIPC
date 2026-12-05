@@ -19,12 +19,13 @@
 //! capture glitch); each encoded frame cut to BYTES before it is sealed, as a smaller wire cap
 //! would cut it.
 //!
-//! What is the bench's own, not the app's: the virtual clock and the loop that drives it (the
-//! encode loop of `voipc_share::pacing::run_encode_loop` with its sleeps and slot waits taken on
-//! that clock, its decisions the engine's `encode_at`, `idr_due_at`, `IDLE_TICK` and
-//! `frame_interval`), the ladder's plan (fixed levels or a walk, in place of loss reports), the
-//! encoder opened at the row's start level closing the start level's encoder first, and the
-//! viewer's two pictures (`viewer.rs`; the app's JPEG step emits over Tauri). Dev only.
+//! The encode loop is the engine's (`voipc_share::pacing::encode_loop`, which the app's
+//! `run_encode_loop` runs too), with the scene as its frame source on the virtual clock.
+//! What is the bench's own, not the app's: the virtual clock and the scene's arrivals on it,
+//! each encode's step (the ladder's plan, fixed levels or a walk, in place of loss reports;
+//! then the engine's `encode` and `send_or_owe`, in place of `process`), the encoder opened at
+//! the row's start level closing the start level's encoder first, and the viewer's two
+//! pictures (`viewer.rs`; the app's JPEG step emits over Tauri). Dev only.
 
 mod logcap;
 mod plan;
@@ -36,7 +37,7 @@ use ffmpeg_next as ffmpeg;
 use l4f_video::encoder::Encoder;
 use l4f_video::Codec;
 use plan::LevelPlan;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::rc::Rc;
@@ -49,9 +50,9 @@ use voipc_protocol::video::{
     VideoPacket, MAX_ENCRYPTED_VIDEO_PAYLOAD_SIZE, MAX_FRAGMENTS_PER_FRAME,
 };
 use voipc_share::ladder::{level_rate, Change, LEVELS, START_LEVEL};
-use voipc_share::pacing::{encode_at, idr_due_at, IDLE_TICK};
+use voipc_share::pacing::{encode_loop, Preview};
 use voipc_share::sender::{FrameProcessor, Refused, VideoSink};
-use voipc_share::slot::{CapturedFrame, PixFmt};
+use voipc_share::slot::{CapturedFrame, FrameSource, PixFmt};
 use voipc_share::viewer::{Assembly, Decode};
 
 /// The largest frame that crosses the wire whole: 255 fragments of 1243 bytes = 316,965 bytes.
@@ -88,11 +89,6 @@ fn virtual_now() -> Instant {
 /// Virtual ns as an instant on the engine's clock.
 fn instant_at(ns: u64) -> Instant {
     origin() + Duration::from_nanos(ns)
-}
-
-/// An instant on the engine's clock as virtual ns.
-fn ns_of(t: Instant) -> u64 {
-    t.saturating_duration_since(origin()).as_nanos() as u64
 }
 
 /// What the sharer hands its sink: every sealed fragment, in order, for the viewer to open.
@@ -228,6 +224,148 @@ struct Arrival {
     frame: CapturedFrame,
 }
 
+/// The scene as the encode loop's frame source: each captured frame comes at its source
+/// instant on the virtual clock, and every wait moves that clock (processing takes no time).
+/// With `damage`, a frame identical to the one before is no capture at all (PipeWire
+/// screencast and WGC send nothing while nothing changes).
+struct Scene {
+    src: RefCell<source::Source>,
+    src_w: u32,
+    src_h: u32,
+    src_fps: u32,
+    damage: bool,
+    drop_every: Option<u64>,
+    peeked: RefCell<Option<Arrival>>,
+    spare: RefCell<Vec<u8>>,
+    previous_src: RefCell<Vec<u8>>,
+    /// Source frames read so far (captured or not).
+    src_frames: Cell<u64>,
+    /// Captured frames the encode loop took, fresh or replaced by a newer one.
+    arrivals: Cell<u64>,
+    /// The source index of the frame handed out last.
+    handed: Cell<u64>,
+    /// A source error, which ends the loop.
+    error: RefCell<Option<String>>,
+    /// The share's `active`: cleared at the scene's end.
+    active: Arc<AtomicBool>,
+}
+
+impl Scene {
+    fn t_of(&self, k: u64) -> u64 {
+        k * 1_000_000_000 / self.src_fps as u64
+    }
+
+    /// The next captured frame, read from the source.
+    fn read(&self) -> Result<Option<Arrival>, String> {
+        loop {
+            let mut buf = std::mem::take(&mut *self.spare.borrow_mut());
+            if !self.src.borrow_mut().next(&mut buf)? {
+                return Ok(None);
+            }
+            let idx = self.src_frames.get();
+            self.src_frames.set(idx + 1);
+            // Control: a capture glitch, this frame never reaches the encode thread
+            if self.drop_every.is_some_and(|n| idx % n == n - 1) {
+                *self.spare.borrow_mut() = buf;
+                continue;
+            }
+            let mut previous = self.previous_src.borrow_mut();
+            if self.damage && idx > 0 && buf == *previous {
+                *self.spare.borrow_mut() = buf;
+                continue;
+            }
+            previous.clear();
+            previous.extend_from_slice(&buf);
+            let t = self.t_of(idx);
+            let frame = CapturedFrame {
+                pixels: buf,
+                width: self.src_w as usize,
+                height: self.src_h as usize,
+                stride: self.src_w as usize * 4,
+                fmt: PixFmt::Bgra,
+                at: instant_at(t),
+            };
+            return Ok(Some(Arrival { idx, t, frame }));
+        }
+    }
+
+    /// When the next captured frame comes, if one does. A source error ends the share.
+    fn peek(&self) -> Option<u64> {
+        if self.peeked.borrow().is_none() {
+            match self.read() {
+                Ok(next) => *self.peeked.borrow_mut() = next,
+                Err(e) => {
+                    *self.error.borrow_mut() = Some(e);
+                    self.active.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+        self.peeked.borrow().as_ref().map(|p| p.t)
+    }
+
+    /// The peeked frame, taken by the encode loop.
+    fn hand(&self) -> Arrival {
+        let a = self.peeked.borrow_mut().take().expect("peeked");
+        self.arrivals.set(self.arrivals.get() + 1);
+        self.handed.set(a.idx);
+        a
+    }
+}
+
+impl FrameSource for Scene {
+    fn take_timeout(&self, timeout: Duration) -> Option<CapturedFrame> {
+        let now = VIRTUAL_NS.load(Ordering::Relaxed);
+        let until = now + timeout.as_nanos() as u64;
+        match self.peek() {
+            Some(t) if t <= until => {
+                VIRTUAL_NS.store(t.max(now), Ordering::Relaxed);
+                Some(self.hand().frame)
+            }
+            Some(_) => {
+                VIRTUAL_NS.store(until, Ordering::Relaxed);
+                None
+            }
+            // The scene's end: idle ticks up to it, then the share stops
+            None => {
+                if self.error.borrow().is_none() && self.t_of(self.src_frames.get()) > until {
+                    VIRTUAL_NS.store(until, Ordering::Relaxed);
+                } else {
+                    self.active.store(false, Ordering::Relaxed);
+                }
+                None
+            }
+        }
+    }
+
+    fn newest_after(&self, wait: Duration) -> Option<CapturedFrame> {
+        let at = VIRTUAL_NS.load(Ordering::Relaxed) + wait.as_nanos() as u64;
+        VIRTUAL_NS.store(at, Ordering::Relaxed);
+        // The newest frame by `at` (latest-wins slot)
+        let mut newest: Option<Arrival> = None;
+        while self.peek().is_some_and(|t| t <= at + WAKE_SLACK_NS) {
+            if let Some(older) = newest.replace(self.hand()) {
+                self.recycle(older.frame.pixels);
+            }
+        }
+        newest.map(|a| a.frame)
+    }
+
+    fn recycle(&self, buf: Vec<u8>) {
+        *self.spare.borrow_mut() = buf;
+    }
+}
+
+/// The sharer's preview: the bench has none.
+struct NoPreview;
+
+impl Preview for NoPreview {
+    fn drawn(&self) -> bool {
+        true
+    }
+
+    fn show(&mut self, _: &CapturedFrame) {}
+}
+
 /// What the viewer shows now, in both views.
 struct Shown {
     decoded: Vec<u8>,
@@ -264,10 +402,8 @@ struct Step {
     how: &'static str,
 }
 
-/// The sharer's half: the engine's `FrameProcessor`, and what the bench keeps of it.
+/// What the bench keeps of the sharer beside the engine's `FrameProcessor`.
 struct Sharer {
-    p: FrameProcessor<BenchSink>,
-    sink: BenchSink,
     encoder_opened: String,
     forced: String,
     steps: Vec<Step>,
@@ -322,8 +458,13 @@ impl Sharer {
     /// The engine's `set_level` (in place where the encoder can, else a rebuild that owes an
     /// IDR), at virtual time `t_ns`. A rebuild that failed, or opened another encoder than the
     /// forced one, ends the row: it would measure the wrong thing.
-    fn set_level(&mut self, next: u8, t_ns: u64) -> Result<(), String> {
-        let from = self.p.level;
+    fn set_level(
+        &mut self,
+        p: &mut FrameProcessor<BenchSink>,
+        next: u8,
+        t_ns: u64,
+    ) -> Result<(), String> {
+        let from = p.level;
         let change = if next < from {
             Change::Up
         } else {
@@ -331,9 +472,9 @@ impl Sharer {
         };
         logcap::take();
         VIRTUAL_NS.store(t_ns, Ordering::Relaxed);
-        self.p.set_level(next, change);
+        p.set_level(next, change);
         let log = logcap::take();
-        if self.p.level != next {
+        if p.level != next {
             return Err(format!(
                 "level {from} -> {next}: the encoder did not rebuild ({})",
                 log.join(" | ")
@@ -369,6 +510,8 @@ struct Viewer {
     native: viewer::Native,
     rgb: Vec<u8>,
     decode_errors: u64,
+    /// The preset's box, which every shown picture fills (`viewer::fit_into`).
+    out_size: (u32, u32),
 }
 
 impl Viewer {
@@ -393,14 +536,19 @@ impl Viewer {
                 &packet.payload,
             )
             .map_err(|e| format!("open a fragment: {e}"))?;
-            let result = self.assembly.add(&packet);
-            if result.frame_dropped {
-                return Err(format!(
-                    "frame {} dropped by the assembler",
-                    packet.frame_id
-                ));
+            // In order and whole: nothing waits, so the clock does not matter
+            for frame in self.assembly.add(&packet, 0) {
+                if frame.gap_before {
+                    return Err(format!(
+                        "a frame before {} dropped by the assembler",
+                        packet.frame_id
+                    ));
+                }
+                out.push((frame.data, frame.is_keyframe));
             }
-            out.extend(result.frame);
+        }
+        if self.assembly.deadline().is_some() {
+            return Err("a whole frame waits for one the sharer did not send".into());
         }
         Ok(out)
     }
@@ -468,20 +616,23 @@ fn run(a: Args) -> Result<(), String> {
     let mut viewer_keys = MediaKeyRing::default();
     viewer_keys.install(key, CHANNEL);
     let sink = BenchSink::default();
+    let active = Arc::new(AtomicBool::new(true));
     // As linux.rs and windows.rs build it, watched from the first frame
-    let p = FrameProcessor {
+    let mut p = FrameProcessor {
         encoder: Some(encoder),
         codec: VideoCodec::H264,
         i420_buf: Vec::new(),
         full_res_i420_buf: Vec::new(),
         converter: None,
-        last_idr: None,
+        keys: Default::default(),
         start_time: virtual_now(),
         target_width: w,
         target_height: h,
-        active: Arc::new(AtomicBool::new(true)),
+        tier: (w, h),
+        resize: None,
+        active: active.clone(),
         // The first watched frame is a forced IDR (FrameProcessor::process)
-        keyframe_requested: Arc::new(AtomicBool::new(true)),
+        keyframe_requests: Arc::new(AtomicU32::new(1)),
         loss_ms: Arc::new(AtomicU64::new(0)),
         base_bitrate_kbps: base_kbps,
         base_fps: a.fps,
@@ -501,8 +652,6 @@ fn run(a: Args) -> Result<(), String> {
         times: Default::default(),
     };
     let mut sh = Sharer {
-        p,
-        sink,
         encoder_opened: opened,
         forced: a.encoder.clone(),
         steps: start_steps,
@@ -515,12 +664,28 @@ fn run(a: Args) -> Result<(), String> {
         native: viewer::Native::new()?,
         rgb: Vec::new(),
         decode_errors: 0,
+        out_size: (w, h),
     };
     vw.view
         .open(SHARER, VideoCodec::H264)
         .map_err(|e| e.to_string())?;
 
-    let mut src = source::Source::open(&a.src, a.src_w, a.src_h, a.frames)?;
+    let scene = Scene {
+        src: RefCell::new(source::Source::open(&a.src, a.src_w, a.src_h, a.frames)?),
+        src_w: a.src_w,
+        src_h: a.src_h,
+        src_fps: a.src_fps,
+        damage: a.damage,
+        drop_every: a.drop_every,
+        peeked: RefCell::new(None),
+        spare: RefCell::new(Vec::new()),
+        previous_src: RefCell::new(Vec::new()),
+        src_frames: Cell::new(0),
+        arrivals: Cell::new(0),
+        handed: Cell::new(0),
+        error: RefCell::new(None),
+        active,
+    };
     let mut out_views = open_out(&a.out_views)?;
     let mut bitstream = open_out(&a.bitstream)?;
     let mut hash = stats::Fnv::new();
@@ -536,54 +701,7 @@ fn run(a: Args) -> Result<(), String> {
     let mut timeline: Vec<(u64, i64, i64, bool)> = Vec::new();
     let mut next_instant = 0u64;
     let mut rows: Vec<EncRow> = Vec::new();
-    let mut previous_src: Vec<u8> = Vec::new();
-    let mut src_frames = 0u64;
-    let mut arrivals = 0u64;
-    let mut peeked: Option<Arrival> = None;
-    let mut spare: Vec<u8> = Vec::new();
     let started = Instant::now();
-
-    // The next captured frame: with `damage`, a frame identical to the one before is no
-    // capture at all (PipeWire screencast and WGC send nothing while nothing changes).
-    let mut next_arrival = |peeked: &mut Option<Arrival>,
-                            spare: &mut Vec<u8>,
-                            src_frames: &mut u64|
-     -> Result<Option<Arrival>, String> {
-        if let Some(p) = peeked.take() {
-            return Ok(Some(p));
-        }
-        loop {
-            let mut buf = std::mem::take(spare);
-            if !src.next(&mut buf)? {
-                return Ok(None);
-            }
-            let idx = *src_frames;
-            *src_frames += 1;
-            // Control: a capture glitch, this frame never reaches the encode thread
-            if a.drop_every.is_some_and(|n| idx % n == n - 1) {
-                *spare = buf;
-                continue;
-            }
-            if a.damage && idx > 0 && buf == previous_src {
-                *spare = buf;
-                continue;
-            }
-            previous_src.clear();
-            previous_src.extend_from_slice(&buf);
-            let frame = CapturedFrame {
-                pixels: buf,
-                width: a.src_w as usize,
-                height: a.src_h as usize,
-                stride: a.src_w as usize * 4,
-                fmt: PixFmt::Bgra,
-            };
-            return Ok(Some(Arrival {
-                idx,
-                t: t_of(idx),
-                frame,
-            }));
-        }
-    };
 
     // Writes what the viewer shows at every source instant before `until` (exclusive).
     macro_rules! flush_until {
@@ -622,28 +740,30 @@ fn run(a: Args) -> Result<(), String> {
     // steps on loss reports), the engine's `encode` and `send_or_owe` (seal, the sink, a forced
     // IDR that did not go out owed again), then the viewer's half on what came out.
     let mut process = |sh: &mut Sharer,
+                       p: &mut FrameProcessor<BenchSink>,
                        vw: &mut Viewer,
-                       fr: &Arrival,
+                       frame: &CapturedFrame,
+                       idx: u64,
                        now: u64,
                        idle: bool,
                        rows: &mut Vec<EncRow>,
                        new_shown: &mut Option<(Vec<u8>, Vec<u8>)>|
      -> Result<(), String> {
         let want = a.plan.at(now);
-        if want != sh.p.level {
-            sh.set_level(want, now)?;
+        if want != p.level {
+            sh.set_level(p, want, now)?;
         }
         VIRTUAL_NS.store(now, Ordering::Relaxed);
-        let mut encoded =
-            sh.p.encode(&fr.frame)
-                .ok_or("the engine encoded nothing (no media key, or an unknown pixel format)")?;
+        let mut encoded = p
+            .encode(frame, !idle)
+            .ok_or("the engine encoded nothing (no media key, or an unknown pixel format)")?;
         let forced = encoded.forced();
         let frames = match encoded.packets.as_mut() {
             Ok(frames) => frames,
             Err(e) => return Err(format!("encode: {e:#}")),
         };
-        let conv_ms = sh.p.times.convert.as_secs_f64() * 1e3;
-        let enc_ms = sh.p.times.encode.as_secs_f64() * 1e3;
+        let conv_ms = p.times.convert.as_secs_f64() * 1e3;
+        let enc_ms = p.times.encode.as_secs_f64() * 1e3;
         if frames.len() > 1 {
             sh.multi_packet_calls += 1;
         }
@@ -659,8 +779,8 @@ fn run(a: Args) -> Result<(), String> {
                 ef.data.truncate(a.wire_cap);
             }
         }
-        sh.p.send_or_owe(encoded);
-        let sealed = std::mem::take(&mut *sh.sink.0.borrow_mut());
+        p.send_or_owe(encoded);
+        let sealed = std::mem::take(&mut *sink.0.borrow_mut());
         let wire = vw.assemble(sealed)?;
         if wire.len() != made.len() {
             return Err(format!(
@@ -690,21 +810,25 @@ fn run(a: Args) -> Result<(), String> {
                         viewer::decoded_rgb(&f, &mut vw.rgb);
                         let nat = vw.native.view(&f)?;
                         jpeg_ms += nat.jpeg_ms;
-                        *new_shown = Some((vw.rgb.clone(), nat.rgb));
+                        let (bw, bh) = vw.out_size;
+                        *new_shown = Some((
+                            viewer::fit_into(vw.rgb.clone(), f.width, f.height, bw, bh)?,
+                            viewer::fit_into(nat.rgb, f.width, f.height, bw, bh)?,
+                        ));
                         ok = true;
                     }
                 }
                 Ok(_) => {}
                 Err(e) => {
                     vw.decode_errors += 1;
-                    eprintln!("video_bench: decode error at {}: {e:#}", fr.idx);
+                    eprintln!("video_bench: decode error at {idx}: {e:#}");
                 }
             }
             rows.push(EncRow {
                 enc_idx: rows.len() as u64,
-                src_idx: fr.idx,
+                src_idx: idx,
                 t_ns: now,
-                level: sh.p.level,
+                level: p.level,
                 forced,
                 key,
                 bytes,
@@ -722,80 +846,46 @@ fn run(a: Args) -> Result<(), String> {
         Ok(())
     };
 
-    // `run_encode_loop` on the virtual clock (processing takes no time): its slot waits and its
-    // sleep are the clock's, its decisions the engine's
+    // The engine's encode loop on the scene and the virtual clock. Each encode is `process`
+    // above in place of `FrameProcessor::process`; an error ends the share, and nothing after
+    // the scene's end is encoded.
     let total_limit = a.frames.unwrap_or(u64::MAX);
-    let mut due = 0u64;
-    let mut wait_start = 0u64;
-    let mut last: Option<Arrival> = None;
-    loop {
-        let next = next_arrival(&mut peeked, &mut spare, &mut src_frames)?;
-        // Idle ticks while nothing arrives (up to the next capture, or the scene's end): the
-        // last frame again when a keyframe is owed or due
-        let until = next.as_ref().map_or_else(|| t_of(src_frames), |f| f.t);
-        let idle_tick = IDLE_TICK.as_nanos() as u64;
-        while until > wait_start + idle_tick {
-            let tick = wait_start + idle_tick;
-            if let Some(l) = &last {
-                if sh.p.keyframe_requested.load(Ordering::Relaxed)
-                    || idr_due_at(sh.p.last_idr, instant_at(tick))
-                {
-                    let mut ns = None;
-                    process(&mut sh, &mut vw, l, tick, true, &mut rows, &mut ns)?;
-                    if let Some((d, n)) = ns {
-                        flush_until!(tick, total_limit);
-                        shown = Shown {
-                            decoded: d,
-                            native: n,
-                            enc_idx: rows.len() as i64 - 1,
-                            src_idx: l.idx as i64,
-                        };
-                    }
-                }
-            }
-            wait_start = tick;
+    let mut failed: Option<String> = None;
+    let mut last_idx = 0u64;
+    encode_loop(&scene, &mut p, NoPreview, |p, frame, idle| {
+        if failed.is_some() || !p.active.load(Ordering::Relaxed) {
+            return;
         }
-        let Some(mut fr) = next else {
-            break;
+        if !idle {
+            last_idx = scene.handed.get();
+        }
+        let now = VIRTUAL_NS.load(Ordering::Relaxed);
+        let mut step = || -> Result<(), String> {
+            let mut ns = None;
+            process(
+                &mut sh, p, &mut vw, frame, last_idx, now, idle, &mut rows, &mut ns,
+            )?;
+            if let Some((d, n)) = ns {
+                flush_until!(now, total_limit);
+                shown = Shown {
+                    decoded: d,
+                    native: n,
+                    enc_idx: rows.len() as i64 - 1,
+                    src_idx: last_idx as i64,
+                };
+            }
+            Ok(())
         };
-        arrivals += 1;
-        let now = fr.t;
-        let interval = sh.p.frame_interval();
-        let at = ns_of(encode_at(instant_at(due), instant_at(now), interval));
-        let interval = interval.as_nanos() as u64;
-        if at > now {
-            // The newest frame by `at` (latest-wins slot)
-            loop {
-                match next_arrival(&mut peeked, &mut spare, &mut src_frames)? {
-                    Some(n) if n.t <= at + WAKE_SLACK_NS => {
-                        arrivals += 1;
-                        spare = std::mem::replace(&mut fr, n).frame.pixels;
-                    }
-                    other => {
-                        peeked = other;
-                        break;
-                    }
-                }
-            }
+        if let Err(e) = step() {
+            failed = Some(e);
+            p.active.store(false, Ordering::Relaxed);
         }
-        due = (due + interval).max(at);
-        let mut ns = None;
-        process(&mut sh, &mut vw, &fr, at, false, &mut rows, &mut ns)?;
-        if let Some((d, n)) = ns {
-            flush_until!(at, total_limit);
-            shown = Shown {
-                decoded: d,
-                native: n,
-                enc_idx: rows.len() as i64 - 1,
-                src_idx: fr.idx as i64,
-            };
-        }
-        wait_start = at;
-        if let Some(old) = last.replace(fr) {
-            spare = old.frame.pixels;
-        }
+    });
+    if let Some(e) = failed.or_else(|| scene.error.take()) {
+        return Err(e);
     }
-    let n_src = src_frames;
+    let arrivals = scene.arrivals.get();
+    let n_src = scene.src_frames.get();
     flush_until!(u64::MAX, n_src);
     for o in [out_views.as_mut(), bitstream.as_mut()]
         .into_iter()

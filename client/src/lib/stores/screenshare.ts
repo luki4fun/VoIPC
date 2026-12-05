@@ -76,8 +76,16 @@ isSharingScreen.subscribe((sharing) => {
   }
 });
 
+/**
+ * The share's size tier unless the sharer picks another (owner, 1.16): 1080p. Its pixels are a
+ * budget, not a box: the desktop sharer keeps the source's shape and never scales it up
+ * (voipc-share size.rs), so a 1080p or smaller screen or window goes out 1:1. 720p and 480p stay
+ * choices.
+ */
+export const DEFAULT_SHARE_RESOLUTION = 1080;
+
 // Settings chosen when starting share (needed for start_screen_capture later)
-export const shareResolution = writable<number>(720);
+export const shareResolution = writable<number>(DEFAULT_SHARE_RESOLUTION);
 export const shareFps = writable<number>(30);
 
 // Whether the source picker modal is open
@@ -133,7 +141,7 @@ export function resetScreenShareState() {
   currentFrame.set(null);
   previewFrame.set(null);
   previewStage.set(false);
-  shareResolution.set(720);
+  shareResolution.set(DEFAULT_SHARE_RESOLUTION);
   shareFps.set(30);
   showSourcePicker.set(false);
   pickerSwitchMode.set(false);

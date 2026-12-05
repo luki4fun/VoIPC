@@ -19,6 +19,18 @@ import {
   LEVELS,
   START_LEVEL,
   nextLevel,
+  DecodeBacklog,
+  gapHoldsForKey,
+  MAX_DECODE_QUEUE,
+  MAX_DECODE_WAIT_MS,
+  START_KEY_GRACE_MS,
+  StartKey,
+  tickEncode,
+  IDLE_MS,
+  TOP_UPS,
+  HEARTBEAT_MS,
+  refusedFrame,
+  nextEncoder,
 } from "./share-rules.ts";
 
 /** One frame at 60 fps, in µs. */
@@ -40,6 +52,101 @@ test("a backed-up uplink gets one keyframe a second, not one a frame", () => {
   assert.equal(shouldForceKey(true, 1000, 200, 12), false, "the storm");
   assert.equal(shouldForceKey(true, 1000, 1000, 12), true, "spaced out, still sent");
   assert.equal(shouldForceKey(false, KEYFRAME_INTERVAL_MS, 5000, 3), true, "the periodic IDR");
+});
+
+test("2.3: the periodic key is a 30 s safety net, and a frame encoded again never takes it", () => {
+  assert.equal(KEYFRAME_INTERVAL_MS, 30_000);
+  assert.equal(shouldForceKey(false, 4_000, 5000, 0), false, "no key every 4 s");
+  assert.equal(shouldForceKey(false, 0, 60_000, 0), false, "again: sinceKey 0");
+});
+
+test("2.3: one key at a watch's start: the request the start causes is answered by its key", () => {
+  const k = new StartKey();
+  assert.equal(k.answers(0), false, "no watch started: every request counts");
+  k.watchStarted();
+  assert.equal(k.answers(5), true, "the start's key is still owed");
+  k.sent(10);
+  assert.equal(k.answers(300), false, "the start's own came already: the next is a real one");
+
+  const far = new StartKey();
+  far.watchStarted();
+  far.sent(10);
+  assert.equal(far.answers(10 + START_KEY_GRACE_MS - 1), true, "the viewer's own, a round trip after the key");
+  const late = new StartKey();
+  late.watchStarted();
+  late.sent(10);
+  assert.equal(late.answers(10 + START_KEY_GRACE_MS), false, "past the grace: a real request");
+});
+
+test("R2: after the start key, only the start's own request is answered: a later viewer gets its key", () => {
+  const k = new StartKey();
+  k.watchStarted();
+  k.sent(0);
+  assert.equal(k.answers(250), true, "the first viewer's own, from far");
+  assert.equal(k.answers(400), false, "a viewer who started watching after the key went out");
+  assert.equal(k.answers(450), false, "and its relay's ask, or a loss: every one counts");
+});
+
+test("2.3: the tick encodes a wanted key only on a source quiet for two intervals (M8)", () => {
+  const base = { encoded: true, keyWanted: true, intervalMs: 33.3, idleEncodes: 0, sinceEncodeMs: 40 };
+  assert.equal(tickEncode({ ...base, quietMs: 40 }), "none", "a source a few ms late: its next frame takes the key");
+  assert.equal(tickEncode({ ...base, quietMs: 67 }), "key", "quiet: the held frame as a key");
+  assert.equal(tickEncode({ ...base, encoded: false, keyWanted: false, quietMs: 34 }), "held", "held back by pacing: after one interval");
+});
+
+test("2.3: a still screen is refined with deltas, then kept alive each second, and never sent a periodic key", () => {
+  // The source went quiet at 0; the tick runs every 33 ms; what goes out, and when
+  const out: [number, string][] = [];
+  let idle = 0;
+  let lastEncode = 0;
+  for (let t = 0; t <= 20_000; t += 33) {
+    const what = tickEncode({
+      encoded: true,
+      keyWanted: false,
+      quietMs: t,
+      intervalMs: 33.3,
+      idleEncodes: idle,
+      sinceEncodeMs: t - lastEncode,
+    });
+    if (what === "none") continue;
+    out.push([t, what]);
+    idle++;
+    lastEncode = t;
+  }
+  assert.ok(out.every(([, w]) => w === "refine"), "deltas only");
+  const at = out.map(([t]) => t);
+  assert.equal(at.slice(0, TOP_UPS).every((t, i) => i === 0 || t - at[i - 1] >= IDLE_MS && t - at[i - 1] < IDLE_MS + 34), true, `top-ups ${IDLE_MS} ms apart: ${at}`);
+  assert.ok(at[0] >= IDLE_MS && at[0] < IDLE_MS + 34, "the first once the screen counts as still");
+  const beats = at.slice(TOP_UPS);
+  assert.ok(beats.length >= 15 && beats.length <= 18, `then one a second: ${beats.length} in ~18 s`);
+  assert.ok(beats.every((t, i) => i === 0 || t - beats[i - 1] >= HEARTBEAT_MS), "a heartbeat each second");
+});
+
+test("W1-R3: a frame that does not go out owes a key; only a full uplink or an oversized frame is loss", () => {
+  assert.deepEqual(refusedFrame("seal-failed"), { oweKey: true, loss: false, stepDown: false });
+  assert.deepEqual(refusedFrame("no-media-key"), { oweKey: true, loss: false, stepDown: false });
+  assert.deepEqual(refusedFrame("not-sent"), { oweKey: true, loss: true, stepDown: false });
+  assert.deepEqual(refusedFrame("too-large"), { oweKey: true, loss: true, stepDown: true });
+});
+
+test("3.3: an encoder that keeps failing falls to the next of the probe list with the same codec", () => {
+  // web/backend/share.ts ENCODER_CANDIDATES
+  const list = [
+    { codec: "H264", webCodec: "avc1.640033" },
+    { codec: "H264", webCodec: "avc1.4d0033" },
+    { codec: "Vp9", webCodec: "vp09.00.10.08" },
+    { codec: "Vp8", webCodec: "vp8" },
+  ];
+  assert.equal(nextEncoder(list, "avc1.640033")?.webCodec, "avc1.4d0033", "High falls to Main");
+  // Viewers decode the codec they were told when they started watching: never another one
+  assert.equal(nextEncoder(list, "avc1.4d0033"), null);
+  assert.equal(nextEncoder(list, "vp09.00.10.08"), null);
+  assert.equal(nextEncoder(list, "vp8"), null);
+  assert.equal(nextEncoder(list, "av01.0.08M.08"), null, "not in the list");
+  // The probe list as share.ts has it: every fall stays on the share's codec
+  const src = readFileSync(new URL("../web/backend/share.ts", import.meta.url), "utf8");
+  const listed = [...src.matchAll(/\{ codec: "(\w+)", webCodec: "([^"]+)" \}/g)].map((m) => ({ codec: m[1], webCodec: m[2] }));
+  assert.deepEqual(listed, list, "share.ts's probe list");
 });
 
 test("the sharer's frame limit is the wire's: every larger frame would fail to seal", () => {
@@ -94,7 +201,8 @@ test("edgeFailedDue: 10 s without a whole frame, and again 10 s after the last w
   assert.equal(edgeFailedDue(told + EDGE_SILENT_MS - 1, told, true), false, "no more often than every 10 s");
   assert.equal(edgeFailedDue(told + EDGE_SILENT_MS, told, true), true, "the relay did not answer: again");
   assert.equal(edgeFailedDue(ready + 60_000, ready, false), false, "a connect has bounds of its own");
-  assert.ok(EDGE_SILENT_MS > 2 * KEYFRAME_INTERVAL_MS, "a still screen's keyframes keep a working edge quiet");
+  assert.ok(EDGE_SILENT_MS > 2 * HEARTBEAT_MS, "a still screen's heartbeats keep a working edge quiet");
+  assert.ok(EDGE_SILENT_MS > 2 * 4_000, "and an older sharer's 4 s keyframes");
 });
 
 /** An edge the app connects to: every field at a bound it may reach. */
@@ -228,4 +336,43 @@ test("nextLevel gives share-ladder-grid.txt, which the native sharer's next_leve
         for (const change of ["start", "up", "down"] as const) got += String(nextLevel(level, age, since, change));
   const want = readFileSync(new URL("./share-ladder-grid.txt", import.meta.url), "utf8").trim();
   assert.equal(got, want);
+});
+
+test("a burst of frames is decoded, not cut: the decoder is behind only when chunks wait too long", () => {
+  // A keyframe and the 12 frames queued behind it, given back at once: decodeQueueSize reads
+  // 0..12 before each decode() within one task (Chromium 158, fa1-findings F7)
+  const b = new DecodeBacklog();
+  for (let i = 0; i < 13; i++) {
+    assert.equal(b.behind(i, 1000), false, `chunk ${i} of the burst`);
+    b.submitted(1000);
+  }
+  // The decoder took them all 17 ms later: nothing waits
+  assert.equal(b.behind(0, 1017), false);
+  // A decoder slower than real time: 30 fps in, one out every 50 ms. The oldest chunk it
+  // holds ages until it is past the wait, about 1.5 s in
+  const slow = new DecodeBacklog();
+  let held = 0;
+  let firstBehind = -1;
+  for (let t = 0; t < 3000; t += 33) {
+    held = Math.max(0, held - (t % 50 < 33 ? 1 : 0));
+    if (slow.behind(held, t)) {
+      firstBehind = t;
+      break;
+    }
+    slow.submitted(t);
+    held++;
+  }
+  assert.ok(firstBehind > MAX_DECODE_WAIT_MS && firstBehind < 2500, `behind at ${firstBehind} ms`);
+  // A queue past its count is behind however fresh
+  const full = new DecodeBacklog();
+  assert.equal(full.behind(MAX_DECODE_QUEUE - 1, 0), false);
+  assert.equal(full.behind(MAX_DECODE_QUEUE, 0), true);
+  // A reset decoder holds nothing
+  slow.clear();
+  assert.equal(slow.behind(0, 10_000), false);
+});
+
+test("R10: a frame after a lost one holds the picture and asks for a key, unless it is a key", () => {
+  assert.equal(gapHoldsForKey(false), true, "a delta after a loss: its references are gone");
+  assert.equal(gapHoldsForKey(true), false, "a keyframe needs nothing before it: no other key asked");
 });

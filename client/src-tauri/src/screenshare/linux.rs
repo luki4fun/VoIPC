@@ -7,7 +7,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
-use voipc_share::codec::{codec_of, forced_encoder};
+use voipc_share::codec::ShareEncoder;
 use voipc_share::ladder::{level_rate, Change, START_LEVEL};
 use voipc_share::pacing::run_encode_loop;
 use voipc_share::sender::FrameProcessor;
@@ -272,7 +272,7 @@ pub fn spawn_capture_task(
     codec: voipc_protocol::types::VideoCodec,
     session_id: u32,
     active: Arc<AtomicBool>,
-    keyframe_requested: Arc<AtomicBool>,
+    keyframe_requests: Arc<AtomicU32>,
     loss_ms: Arc<AtomicU64>,
     video_tx: mpsc::Sender<Vec<u8>>,
     audio_tx: mpsc::Sender<Vec<u8>>,
@@ -303,7 +303,7 @@ pub fn spawn_capture_task(
             codec,
             session_id,
             active,
-            keyframe_requested,
+            keyframe_requests,
             loss_ms,
             video_tx,
             audio_tx,
@@ -334,7 +334,7 @@ fn run_pipewire_capture(
     codec: voipc_protocol::types::VideoCodec,
     session_id: u32,
     active: Arc<AtomicBool>,
-    keyframe_requested: Arc<AtomicBool>,
+    keyframe_requests: Arc<AtomicU32>,
     loss_ms: Arc<AtomicU64>,
     video_tx: mpsc::Sender<Vec<u8>>,
     audio_tx: mpsc::Sender<Vec<u8>>,
@@ -397,13 +397,14 @@ fn run_pipewire_capture(
     // ── Create encoder + processor upfront (like Windows) ────────────────
     // At the ladder's start level, which the first watched frame starts from
     let (start_kbps, start_fps) = level_rate(bitrate, target_fps, START_LEVEL);
-    let encoder = l4f_video::encoder::Encoder::new(
-        codec_of(codec),
+    // Through the frame path's own open (the chain: the forced encoder or the hardware ones in
+    // order, then software), as every rebuild opens one
+    let encoder = <l4f_video::encoder::Encoder as ShareEncoder>::open(
+        codec,
         target_width,
         target_height,
         start_kbps,
         start_fps,
-        forced_encoder().as_deref(),
     )
     .map_err(|e| format!("Failed to create the {codec:?} encoder: {e}"))?;
 
@@ -413,12 +414,15 @@ fn run_pipewire_capture(
         i420_buf: Vec::new(),
         full_res_i420_buf: Vec::new(),
         converter: None,
-        last_idr: None,
+        keys: Default::default(),
         start_time,
+        // The tier's box until the first watched frame tells the source's size (`follow_source`)
         target_width,
         target_height,
+        tier: (target_width, target_height),
+        resize: None,
         active: active.clone(),
-        keyframe_requested,
+        keyframe_requests,
         loss_ms: loss_ms.clone(),
         base_bitrate_kbps: bitrate,
         base_fps: target_fps,
@@ -443,8 +447,7 @@ fn run_pipewire_capture(
         preview_conv: None,
         preview_jpeg: None,
         preview_at: None,
-        target_width,
-        target_height,
+        tier: (target_width, target_height),
     };
 
     // ── Shared frame slot between PipeWire callback and encode thread ────
@@ -563,6 +566,7 @@ fn run_pipewire_capture(
                 height: state.negotiated_height as usize,
                 stride,
                 fmt: state.negotiated_format,
+                at: std::time::Instant::now(),
             };
 
             // Store latest frame; get back old buffer for reuse (zero-alloc steady state).

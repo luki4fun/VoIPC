@@ -1,0 +1,166 @@
+// A share viewer's playout clock: frames drawn at their capture spacing, a little later than
+// they arrive, with the sharer's timestamp a clamped hint.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { PLAYOUT_MAX_MS, PLAYOUT_MIN_MARGIN_MS, PLAYOUT_READY_FRAMES, PlayoutClock } from "./playout-rules.ts";
+
+/** A repeatable jitter in [0, span) ms. */
+function jitter(seed: number, span: number): () => number {
+  let x = seed;
+  return () => {
+    x = (x * 1103515245 + 12345) % 2147483648;
+    return (x / 2147483648) * span;
+  };
+}
+
+function sd(xs: number[]): number {
+  const m = xs.reduce((a, b) => a + b, 0) / xs.length;
+  return Math.sqrt(xs.reduce((a, b) => a + (b - m) ** 2, 0) / xs.length);
+}
+
+test("frames that arrive with jitter are drawn at their capture spacing, a little later", () => {
+  const clock = new PlayoutClock();
+  const j = jitter(7, 30);
+  const iv = 1000 / 30;
+  const ready: number[] = [];
+  const due: number[] = [];
+  for (let i = 0; i < 300; i++) {
+    const captured = 5000 + i * iv;
+    const at = captured + 40 + j(); // 40 ms on the way, and up to 30 ms of jitter
+    ready.push(at);
+    due.push(clock.due(captured, at));
+  }
+  const steps = (xs: number[]) => xs.slice(101).map((x, i) => x - xs[100 + i]);
+  assert.ok(sd(steps(ready)) > 8, `arrivals wobble: sd ${sd(steps(ready))}`);
+  assert.ok(sd(steps(due)) < 2, `draws keep the capture spacing: sd ${sd(steps(due))}`);
+  for (let i = 0; i < due.length; i++) {
+    assert.ok(due[i] >= ready[i] && due[i] <= ready[i] + PLAYOUT_MAX_MS, `frame ${i} held ${due[i] - ready[i]} ms`);
+  }
+  // What it costs: about the jitter, never more than the bound
+  const held = due.slice(100).map((d, i) => d - ready[100 + i]);
+  const mean = held.reduce((a, b) => a + b, 0) / held.length;
+  assert.ok(mean > 5 && mean < 30, `held ${mean.toFixed(1)} ms on average`);
+});
+
+test("on a steady link the hold is one display frame at most", () => {
+  const clock = new PlayoutClock();
+  let held = 0;
+  for (let i = 0; i < 100; i++) {
+    const captured = i * 33;
+    held = clock.due(captured, captured + 20) - (captured + 20);
+  }
+  assert.ok(held <= PLAYOUT_MIN_MARGIN_MS, `held ${held} ms`);
+});
+
+test("a frame later than its due time is drawn at once", () => {
+  const clock = new PlayoutClock();
+  for (let i = 0; i < 50; i++) clock.due(i * 33, i * 33 + 20);
+  const late = 50 * 33 + 20 + 200;
+  assert.equal(clock.due(50 * 33, late), late);
+});
+
+test("the sharer's timestamp is a hint: not rising, far off or missing, the frame goes as it comes", () => {
+  const clock = new PlayoutClock();
+  for (let i = 0; i < 50; i++) clock.due(1000 + i * 33, 1000 + i * 33 + 20);
+  const now = 1000 + 50 * 33 + 20;
+  assert.equal(clock.due(1000 + 10 * 33, now), now, "a timestamp that went back");
+  assert.equal(clock.due(undefined, now), now, "none");
+  assert.equal(clock.due(NaN, now), now, "not a number");
+  // One far ahead of the clock's estimate (a relay that lies, or a new share): never held past the bound
+  const lie = clock.due(now + 60_000, now);
+  assert.ok(lie >= now && lie <= now + PLAYOUT_MAX_MS, `held ${lie - now} ms`);
+  // A timestamp that claims to be just ahead is held, but never past the bound
+  const fresh = new PlayoutClock();
+  for (let i = 0; i < 50; i++) fresh.due(i * 33, i * 33 + 20);
+  const t = 50 * 33 + 20;
+  const ahead = fresh.due(50 * 33 + 1500, t);
+  assert.ok(ahead <= t + PLAYOUT_MAX_MS, `held ${ahead - t} ms`);
+});
+
+test("after a slow start (frames bunched behind a keyframe) the hold comes back down within 1.5 s", () => {
+  const clock = new PlayoutClock();
+  // The first keyframe takes 300 ms; the frames captured meanwhile arrive right behind it
+  const keyAt = 300;
+  clock.due(0, keyAt);
+  for (let i = 1; i <= 9; i++) clock.due(i * 33, keyAt + i * 2);
+  // Then the link is steady: 20 ms on the way
+  let held = 0;
+  for (let i = 10; i < 55; i++) {
+    const captured = i * 33;
+    held = clock.due(captured, captured + 20) - (captured + 20);
+  }
+  assert.ok(held <= PLAYOUT_MIN_MARGIN_MS, `still held ${held} ms after 1.5 s`);
+});
+
+test("one late frame in a while (a periodic keyframe) is drawn late, not every frame held for it", () => {
+  const clock = new PlayoutClock();
+  const holds: number[] = [];
+  for (let i = 0; i < 400; i++) {
+    const captured = i * 33;
+    const at = captured + 20 + (i % 120 < 3 ? 70 : 0); // the keyframe and two frames behind it
+    holds.push(clock.due(captured, at) - at);
+  }
+  const steady = holds.slice(200).filter((_, k) => (200 + k) % 120 >= 3);
+  const most = Math.max(...steady);
+  assert.ok(most <= 40, `frames between keyframes held up to ${most} ms`);
+});
+
+/** Holds (due - ready) of `n` frames at 30 fps with jitter, captured from `from`, ready `transit` ms later. */
+function run(clock: PlayoutClock, from: number, readyFrom: number, n: number, j: () => number): number[] {
+  const held: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const at = readyFrom + i * 33 + j();
+    held.push(clock.due(from + i * 33, at) - at);
+  }
+  return held;
+}
+
+test("R8: a sharer clock that goes back, or one stamp far ahead, starts the clock over: frames are held again", () => {
+  const inBound = (h: number[]) => h.every((x) => x >= 0 && x <= PLAYOUT_MAX_MS);
+  const clock = new PlayoutClock();
+  const j = jitter(3, 30);
+  const before = run(clock, 50_000, 50_040, 60, j);
+  assert.ok(before.slice(30).some((h) => h > 0), "jitter: frames are held");
+  // The sharer's clock restarts 10 s lower while this sink lives
+  const back = run(clock, 40_000, 52_100, 60, j);
+  assert.ok(back.slice(30).some((h) => h > 0), "held again after the clock went back");
+  assert.ok(inBound(back));
+  // One stamp an hour ahead (a relay that lies): bounded, and forgotten at the next honest frame
+  const at = 52_100 + 60 * 33;
+  const lie = clock.due(40_000 + 3_600_000, at) - at;
+  assert.ok(lie >= 0 && lie <= PLAYOUT_MAX_MS, `the lie held ${lie} ms`);
+  const after = run(clock, 40_000 + 60 * 33, at + 33, 60, j);
+  assert.ok(after.slice(30).some((h) => h > 0), "held again after the lie");
+  assert.ok(inBound(after));
+  // A frame encoded again keeps its capture time: drawn as it comes, the clock untouched
+  const same = clock.due(40_000 + 119 * 33, at + 34 * 60);
+  assert.equal(same, at + 34 * 60);
+});
+
+test("R12: at 60 fps the sink's ready queue holds every frame the clock may hold", () => {
+  // The sink (video-sink.ts) in small: frames in order (the assembler's), an animation frame
+  // every 16.7 ms draws the newest that is due (8 ms slack) and passes over the older ones.
+  const x = jitter(11, 1);
+  const clock = new PlayoutClock();
+  const iv = 1000 / 60;
+  const ready: number[] = [];
+  let last = 0;
+  let raf = 0;
+  let most = 0;
+  for (let i = 0; i < 3000; i++) {
+    const captured = 10_000 + i * iv;
+    // A skewed link: most frames on time, one in ten 100 ms late (behind a burst)
+    const at = Math.max(last, captured + 30 + x() * 5 + (x() < 0.1 ? 100 : 0));
+    last = at;
+    for (; raf <= at; raf += iv) {
+      let k = -1;
+      while (k + 1 < ready.length && ready[k + 1] <= raf + 8) k++;
+      ready.splice(0, k + 1);
+    }
+    ready.push(clock.due(captured, at));
+    most = Math.max(most, ready.length);
+  }
+  assert.ok(most > 6, `the clock holds ${most} frames here (the old queue kept 6)`);
+  assert.ok(most <= PLAYOUT_READY_FRAMES, `${most} frames wait, the queue keeps ${PLAYOUT_READY_FRAMES}`);
+});

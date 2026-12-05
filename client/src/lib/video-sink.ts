@@ -7,8 +7,12 @@
 // Render suppression, as in network.rs: after a loss or a decode error the reference chain
 // is broken, so the last good picture stays until a keyframe submitted after that point
 // comes out of the decoder.
+//
+// Playout: a decoded frame is drawn when the playout clock says (playout-rules.ts), at the
+// spacing the sharer captured the frames at, a little later than it is ready.
 
-import { frameTooLarge } from "./share-rules.js";
+import { PLAYOUT_READY_FRAMES, PlayoutClock } from "./playout-rules.js";
+import { DecodeBacklog, frameTooLarge } from "./share-rules.js";
 
 export type ShareCodec = "H264" | "H265" | "Vp8" | "Vp9";
 
@@ -26,10 +30,15 @@ const CODEC_CANDIDATES: Record<ShareCodec, string[]> = {
   Vp9: ["vp09.00.51.08", "vp09.00.10.08"],
 };
 
-/** Chunks the decoder may hold before deltas stop going in: about 130 ms at 30 fps. */
-const MAX_DECODE_QUEUE = 4;
 /** Decode errors in a row, with no frame in between, before giving up. */
 const MAX_DECODE_FAILURES = 3;
+/** Decoded frames waiting for their time (every one the playout clock may hold at 60 fps); past
+ *  it the clock is behind (a hidden page draws nothing) and starts over. */
+const MAX_READY = PLAYOUT_READY_FRAMES;
+/** A frame due within this much of an animation frame is drawn at it: half a 60 Hz frame. */
+const DRAW_SLACK_MS = 8;
+/** Capture times kept for chunks in the decoder: far past any decode queue. */
+const MAX_HINTS = 128;
 
 /** The codec string this WebView decodes `share` with, or null. */
 export async function probeCodec(share: ShareCodec): Promise<string | null> {
@@ -69,8 +78,14 @@ export class VideoSink {
   private suppressRender = false;
   private resumeAtTimestamp = Infinity;
   private decodeFailures = 0;
-  /** The latest decoded picture, for the next animation frame. */
-  private pendingFrame: VideoFrame | null = null;
+  /** What the decoder holds, by when it went in (share-rules.ts). */
+  private readonly backlog = new DecodeBacklog();
+  /** Decoded pictures waiting for their time, oldest first. */
+  private ready: { frame: VideoFrame; due: number }[] = [];
+  /** When each decoded picture is drawn. */
+  private readonly playout = new PlayoutClock();
+  /** The sharer's capture time (ms) of each chunk in the decoder, by its chunk timestamp. */
+  private readonly captured = new Map<number, number>();
   private rafScheduled = false;
   private closed = false;
   /** (width << 16) | height of the last picture decoded. */
@@ -90,7 +105,7 @@ export class VideoSink {
 
   setCanvas(canvas: HTMLCanvasElement | null): void {
     this.canvas = canvas;
-    if (canvas && this.pendingFrame) this.scheduleDraw();
+    if (canvas && this.ready.length > 0) this.scheduleDraw();
   }
 
   /** A frame went missing before the next one: hold the picture until a keyframe. */
@@ -99,8 +114,11 @@ export class VideoSink {
     this.host.requestKeyframe();
   }
 
-  /** One whole frame, in order. `timestamp` in µs, rising. */
-  push(data: AllowSharedBufferSource, key: boolean, timestamp: number): void {
+  /**
+   * One whole frame, in order. `timestamp` in µs, rising; `capturedMs`, the sharer's capture
+   * time (its own clock, a hint), when the feeder has it: the playout clock's input.
+   */
+  push(data: AllowSharedBufferSource, key: boolean, timestamp: number, capturedMs?: number): void {
     const dec = this.decoder;
     if (this.closed || !dec) return;
     if (this.needKeyframe && !key) {
@@ -109,8 +127,9 @@ export class VideoSink {
     }
     // A decoder at or below real time otherwise grows its queue forever and the picture
     // drifts seconds behind the voice. A delta waits for a keyframe; a keyframe starts over
-    // on an empty queue.
-    if (dec.decodeQueueSize > MAX_DECODE_QUEUE) {
+    // on an empty queue. Judged by how long chunks wait, not how many: a burst is decoded.
+    const now = performance.now();
+    if (this.backlog.behind(dec.decodeQueueSize, now)) {
       if (!key) {
         this.suppress();
         this.needKeyframe = true;
@@ -119,9 +138,17 @@ export class VideoSink {
       }
       dec.reset();
       dec.configure({ codec: this.codec, optimizeForLatency: true });
+      this.backlog.clear();
+      this.captured.clear();
     }
     try {
       dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp, data }));
+      this.backlog.submitted(now);
+      if (capturedMs !== undefined) {
+        this.captured.set(timestamp, capturedMs);
+        // A chunk that never comes out (a decode that gives nothing) is forgotten in time
+        if (this.captured.size > MAX_HINTS) this.captured.delete(this.captured.keys().next().value!);
+      }
       if (key) {
         this.needKeyframe = false;
         if (this.suppressRender) this.resumeAtTimestamp = timestamp;
@@ -134,8 +161,9 @@ export class VideoSink {
   close(): void {
     this.closed = true;
     this.closeDecoder();
-    this.pendingFrame?.close();
-    this.pendingFrame = null;
+    for (const r of this.ready) r.frame.close();
+    this.ready = [];
+    this.captured.clear();
     const c = this.canvas?.getContext("2d");
     if (c && this.canvas) c.clearRect(0, 0, this.canvas.width, this.canvas.height);
   }
@@ -148,6 +176,9 @@ export class VideoSink {
     });
     dec.configure({ codec: this.codec, optimizeForLatency: true });
     this.decoder = dec;
+    this.backlog.clear();
+    this.captured.clear();
+    this.playout.reset();
     this.needKeyframe = true;
   }
 
@@ -211,8 +242,15 @@ export class VideoSink {
       console.info("render resumed after keyframe");
     }
     this.resolution = (((frame.displayWidth & 0xffff) << 16) | (frame.displayHeight & 0xffff)) >>> 0;
-    this.pendingFrame?.close();
-    this.pendingFrame = frame;
+    const captured = this.captured.get(frame.timestamp);
+    this.captured.delete(frame.timestamp);
+    this.ready.push({ frame, due: this.playout.due(captured, performance.now()) });
+    if (this.ready.length > MAX_READY) {
+      // Behind its own clock (or a page that draws nothing): the clock starts over from here
+      while (this.ready.length > 1) this.ready.shift()?.frame.close();
+      this.ready[0].due = performance.now();
+      this.playout.reset();
+    }
     this.scheduleDraw();
   }
 
@@ -226,10 +264,20 @@ export class VideoSink {
   }
 
   private drawPending(): void {
-    const frame = this.pendingFrame;
     const canvas = this.canvas;
-    if (!frame || !canvas) return;
-    this.pendingFrame = null;
+    if (!canvas || this.ready.length === 0) return;
+    // The newest picture that is due; the older ones are passed over
+    const now = performance.now() + DRAW_SLACK_MS;
+    let i = -1;
+    for (let k = 0; k < this.ready.length && this.ready[k].due <= now; k++) i = k;
+    if (i < 0) {
+      this.scheduleDraw();
+      return;
+    }
+    const passed = this.ready.splice(0, i + 1);
+    for (const r of passed.slice(0, -1)) r.frame.close();
+    const frame = passed[passed.length - 1].frame;
+    if (this.ready.length > 0) this.scheduleDraw();
     try {
       const w = frame.displayWidth;
       const h = frame.displayHeight;

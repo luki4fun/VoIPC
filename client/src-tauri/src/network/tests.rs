@@ -1195,6 +1195,128 @@ async fn only_a_frame_that_decrypts_feeds_the_edge_watchdog() {
     );
 }
 
+/// R10: a keyframe that comes after a lost frame counts the loss but asks for no other key: it
+/// needs nothing before it. Asking anyway made each key that came after a loss ask for the next
+/// one (2.3: every key after the start answers a request), on a link where a key takes longer
+/// than the second between two asks.
+#[tokio::test]
+async fn a_keyframe_after_a_gap_counts_the_loss_and_asks_for_no_other_key() {
+    const CHANNEL: u32 = 3;
+    const SHARER: u32 = 7;
+    let key = MediaKey::new(CHANNEL, 1, SHARER, [5; 32]);
+    let frame = |frame_id: u32| {
+        let aad = voipc_crypto::build_aad(CHANNEL, 0x14, SHARER);
+        let sealed =
+            voipc_crypto::media_encrypt(&key, 11, frame_id, 0, &aad, b"a keyframe").unwrap();
+        VideoPacket::encrypted_fragment(true, SHARER, frame_id, 0, 1, 0, 1, 11, sealed).to_bytes()
+    };
+    let mut ring = MediaKeyRing::default();
+    assert!(ring.install(key.clone(), CHANNEL));
+    let watching = Arc::new(AtomicU32::new(SHARER));
+    let edge_view::Pipes {
+        out, gen, video_in, ..
+    } = edge_view::Pipes::new(watching.clone());
+    let dropped = Arc::new(AtomicU32::new(0));
+    let (_core, core_rx) = mpsc::channel(8);
+    let (decode_tx, mut decode_rx) = mpsc::channel(8);
+    let (tx, mut control) = mpsc::unbounded_channel();
+    tokio::spawn(video_stream_receiver_task(
+        VideoIn::Tunnel(core_rx),
+        video_in,
+        Arc::default(),
+        decode_tx,
+        Arc::new(std::sync::Mutex::new(ring)),
+        Arc::new(AtomicU32::new(CHANNEL)),
+        Arc::default(),
+        dropped.clone(),
+        Arc::default(),
+        ControlTx::new(tx, PROTOCOL_VERSION),
+        watching,
+        Arc::default(),
+    ));
+    gen.store(1, Ordering::Release);
+    let is_ask = |frame: Vec<u8>| {
+        matches!(
+            voipc_protocol::codec::decode_client_msg(&frame[4..]).unwrap(),
+            ClientMessage::RequestKeyframe { .. }
+        )
+    };
+
+    out.video.send((1, vec![frame(1)])).await.unwrap();
+    let (_, key_1, gap_1) = decode_rx.recv().await.unwrap();
+    assert!(key_1 && !gap_1);
+    // Past the second between two asks: an ask the gap made would go out at once
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    while let Ok(frame) = control.try_recv() {
+        assert!(is_ask(frame), "only the watch's own ask so far");
+    }
+
+    out.video.send((1, vec![frame(3)])).await.unwrap(); // frame 2 lost on the way
+    let (_, key_3, gap_3) = decode_rx.recv().await.unwrap();
+    assert!(key_3 && gap_3, "handed on as a key after a gap");
+    assert_eq!(dropped.load(Ordering::Relaxed), 1, "the lost frame counts");
+    let asked = tokio::time::timeout(Duration::from_millis(300), async {
+        while let Some(frame) = control.recv().await {
+            if is_ask(frame) {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(asked.is_err(), "no other key asked for after a key");
+}
+
+/// 2.3: a viewer that waits for a keyframe asks at once and again each second, also when no
+/// packet comes to ask on (a still share, whose periodic key is 30 s away): a request the
+/// relay's budget refused, or a key lost on the way, is not left to that key.
+#[tokio::test]
+async fn a_viewer_waiting_for_a_keyframe_asks_again_each_second_without_packets() {
+    const SHARER: u32 = 7;
+    let watching = Arc::new(AtomicU32::new(SHARER));
+    let pipes = edge_view::Pipes::new(watching.clone());
+    let (_core, core_rx) = mpsc::channel(8);
+    let (decode_tx, _decode_rx) = mpsc::channel(8);
+    let (tx, mut control) = mpsc::unbounded_channel();
+    tokio::spawn(video_stream_receiver_task(
+        VideoIn::Tunnel(core_rx),
+        pipes.video_in,
+        Arc::default(),
+        decode_tx,
+        Arc::new(std::sync::Mutex::new(MediaKeyRing::default())),
+        Arc::new(AtomicU32::new(3)),
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+        ControlTx::new(tx, PROTOCOL_VERSION),
+        watching,
+        Arc::default(),
+    ));
+    let started = std::time::Instant::now();
+    let mut asked = Vec::new();
+    while asked.len() < 2 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(3), control.recv())
+            .await
+            .expect("an ask within 3 s, with no packet coming")
+            .expect("the control channel");
+        if let ClientMessage::RequestKeyframe { sharer_user_id } =
+            voipc_protocol::codec::decode_client_msg(&frame[4..]).unwrap()
+        {
+            assert_eq!(sharer_user_id, SHARER);
+            asked.push(started.elapsed());
+        }
+    }
+    assert!(
+        asked[0] < std::time::Duration::from_millis(500),
+        "at once: {asked:?}"
+    );
+    let gap = asked[1] - asked[0];
+    assert!(
+        gap >= std::time::Duration::from_millis(990)
+            && gap < std::time::Duration::from_millis(1500),
+        "a second later, not sooner: {asked:?}"
+    );
+}
+
 // ── Voice under the group key (plan part 5) ──
 
 /// The room of the group-key tests.

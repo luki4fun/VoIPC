@@ -364,7 +364,7 @@ fn spawn_share_capture(
         connection.screen_share_codec,
         connection.session_id,
         connection.screen.active.clone(),
-        connection.screen.keyframe_requested.clone(),
+        connection.screen.keyframe_requests.clone(),
         connection.screen.loss_ms.clone(),
         connection.video_tx.clone(),
         connection.screen_audio_tx.clone(),

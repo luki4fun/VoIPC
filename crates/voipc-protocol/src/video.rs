@@ -1,3 +1,8 @@
+//! A screen share's media on the wire: its video and sound packets, how a frame is cut into
+//! them, and how a viewer puts them back together in frame order (`FrameAssembler`, a bounded
+//! reorder window on a local clock, which the desktop viewer and the browser's wasm both run;
+//! `voipc-share` holds the rest of the frame path but does not build for wasm).
+
 use crate::error::ProtocolError;
 
 /// Video packet types (0x10-0x1F range, separate from voice 0x01-0x05).
@@ -285,26 +290,109 @@ pub fn fragment_frame(
         .collect()
 }
 
-/// Result of feeding a video fragment into the assembler.
-pub struct FragmentResult {
-    /// Assembled frame data and keyframe flag, if a complete frame was assembled.
-    pub frame: Option<(Vec<u8>, bool)>,
-    /// Whether an incomplete previous frame was discarded to start assembling a new one.
-    /// When true, the caller should request a keyframe to recover decoder state.
-    pub frame_dropped: bool,
+/// What a video frame belongs to besides its sender: one sender's frames of one kind are one
+/// sequence of frame ids. Only the screen share's today; a camera gets its own packet types and
+/// its own kind, so its frames never mix with the share's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamKind {
+    Screen,
 }
 
-/// Reassembles video frame fragments back into complete encoded frames.
-pub struct FrameAssembler {
-    current_frame_id: Option<u32>,
+impl VideoPacketType {
+    /// The kind of frame a fragment type carries; `None` for share audio.
+    pub fn stream_kind(self) -> Option<StreamKind> {
+        match self {
+            Self::VideoFragment
+            | Self::VideoKeyframeFragment
+            | Self::EncryptedVideoFragment
+            | Self::EncryptedVideoKeyframeFragment => Some(StreamKind::Screen),
+            Self::ScreenShareAudio | Self::EncryptedScreenShareAudio => None,
+        }
+    }
+}
+
+/// A whole frame out of the assembler, in frame id order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssembledFrame {
+    pub data: Vec<u8>,
+    pub is_keyframe: bool,
+    /// The sender's timestamp: a hint only, not authenticated (THREAT-MODEL).
+    pub timestamp: u32,
+    /// Frames before this one were given up (lost, or later than the reorder wait): the
+    /// decoder's reference chain is broken here unless this is a keyframe.
+    pub gap_before: bool,
+}
+
+/// How long a missing frame is waited for when a later one is whole, before it counts as
+/// lost: twice the longest lateness seen lately, within these bounds. QUIC delivers every
+/// frame stream, but not in order: a WebTransport endpoint hands streams over as their headers
+/// are read, and a stream whose first packet is lost comes after the ones behind it (one
+/// resend, about a round trip).
+pub const REORDER_WAIT_MIN_MS: u64 = 150;
+pub const REORDER_WAIT_MAX_MS: u64 = 400;
+/// Lateness samples the wait follows.
+const LATENESS_SAMPLES: usize = 16;
+/// Frames held at once, whole or in part (2 s at 30 fps), and their bytes. Past either, the
+/// oldest missing frame is given up at once.
+pub const MAX_HELD_FRAMES: usize = 64;
+pub const MAX_HELD_BYTES: usize = 4 << 20;
+/// A frame this far behind the next one expected, or less, is late or a replay: dropped.
+const LATE_WINDOW: u32 = 1000;
+
+/// A frame being put together, or whole and waiting for the ones before it.
+struct Held {
+    frame_id: u32,
     fragments: Vec<Option<Vec<u8>>>,
-    fragment_count: u8,
-    received_count: u8,
+    received: usize,
+    bytes: usize,
     is_keyframe: bool,
-    has_received_keyframe: bool,
-    /// Tracks the last successfully completed frame_id so we can detect gaps
-    /// where entire frames were lost (no fragments arrived at all).
-    last_completed_frame_id: Option<u32>,
+    timestamp: u32,
+    /// When its last fragment came (ms, the caller's clock).
+    last_at: u64,
+}
+
+impl Held {
+    fn whole(&self) -> bool {
+        self.received == self.fragments.len()
+    }
+
+    fn take(self, gap_before: bool) -> AssembledFrame {
+        let mut data = Vec::with_capacity(self.bytes);
+        for part in self.fragments.into_iter().flatten() {
+            data.extend_from_slice(&part);
+        }
+        AssembledFrame {
+            data,
+            is_keyframe: self.is_keyframe,
+            timestamp: self.timestamp,
+            gap_before,
+        }
+    }
+}
+
+/// Reassembles one sender's frames of one kind from their opened fragments, and gives them back
+/// whole and in frame id order. Fragments of several frames may arrive interleaved and frames
+/// out of order: a frame that is whole while one before it is missing waits for it, up to the
+/// reorder wait after the missing one last made progress; then the missing one is given up and
+/// the next frame carries `gap_before`. A keyframe never waits: the frames before it are not
+/// needed. Nothing is given back before the first keyframe. The assembler belongs to the sender
+/// and kind of the first fragment it takes; a fragment of another starts it over.
+///
+/// Feed it opened fragments only: their frame id is bound into the nonce, so only the sender
+/// can place a frame in the window. `fragment_count` and `timestamp` are not authenticated,
+/// and bounded here (`MAX_HELD_FRAMES`, `MAX_HELD_BYTES`).
+pub struct FrameAssembler {
+    sequence: Option<(u32, StreamKind)>,
+    /// The frame id expected next, once the first keyframe was given back.
+    next: Option<u32>,
+    held: Vec<Held>,
+    held_bytes: usize,
+    /// Since when a whole frame waits for a missing one before it.
+    waiting_since: Option<u64>,
+    /// A frame was given up with nothing whole behind it yet: the next one given back says so.
+    gap_pending: bool,
+    lateness: [u64; LATENESS_SAMPLES],
+    lateness_at: usize,
 }
 
 impl Default for FrameAssembler {
@@ -316,140 +404,221 @@ impl Default for FrameAssembler {
 impl FrameAssembler {
     pub fn new() -> Self {
         Self {
-            current_frame_id: None,
-            fragments: Vec::new(),
-            fragment_count: 0,
-            received_count: 0,
-            is_keyframe: false,
-            has_received_keyframe: false,
-            last_completed_frame_id: None,
+            sequence: None,
+            next: None,
+            held: Vec::new(),
+            held_bytes: 0,
+            waiting_since: None,
+            gap_pending: false,
+            lateness: [0; LATENESS_SAMPLES],
+            lateness_at: 0,
         }
     }
 
-    /// Feed a video packet into the assembler.
-    /// Returns a `FragmentResult` indicating whether a complete frame is ready
-    /// and whether an incomplete frame was discarded (signaling potential decoder corruption).
-    pub fn add_fragment(&mut self, packet: &VideoPacket) -> FragmentResult {
-        let frame_id = packet.frame_id;
-        let mut frame_dropped = false;
-
-        // Reject zero-fragment packets — they'd produce empty frames
+    /// One opened fragment, arrived at `now_ms` (any monotonic millisecond clock, the same for
+    /// every call). Gives back the frames it made whole and in order: usually none or one,
+    /// several when it filled a gap.
+    pub fn add_fragment(&mut self, packet: &VideoPacket, now_ms: u64) -> Vec<AssembledFrame> {
+        let Some(kind) = packet.packet_type.stream_kind() else {
+            return Vec::new();
+        };
+        // Reject zero-fragment packets: they'd produce empty frames
         if packet.fragment_count == 0 {
-            return FragmentResult {
-                frame: None,
-                frame_dropped: false,
-            };
+            return Vec::new();
         }
-
-        // New frame arrived — discard any incomplete previous frame
-        if self.current_frame_id != Some(frame_id) {
-            // A frame at or within 1000 behind the last one completed comes too late, or
-            // twice: from the relay and an edge across a switch between them, or replayed
-            // by an edge. Its id is the sharer's nonce counter, which never goes back, so
-            // nothing the sharer sends is lost here. `current_frame_id` alone would not
-            // catch it, being cleared once a frame completes.
-            if let Some(last) = self.last_completed_frame_id {
-                if last.wrapping_sub(frame_id) < 1000 {
-                    return FragmentResult {
-                        frame: None,
-                        frame_dropped: false,
-                    };
-                }
-            }
-            if let Some(cur) = self.current_frame_id {
-                // Wraparound-safe: treat frames within 1000 behind current as old
-                let behind = cur.wrapping_sub(frame_id);
-                if behind > 0 && behind < 1000 {
-                    // Old/out-of-order frame, ignore
-                    return FragmentResult {
-                        frame: None,
-                        frame_dropped: false,
-                    };
-                }
-                // We were assembling a frame that never completed — signal loss
-                if self.received_count > 0 && self.received_count < self.fragment_count {
-                    frame_dropped = true;
-                }
-            }
-            self.current_frame_id = Some(frame_id);
-            self.fragment_count = packet.fragment_count;
-            self.received_count = 0;
-            self.is_keyframe = packet.packet_type.is_keyframe();
-            self.fragments.clear();
-            self.fragments.resize(packet.fragment_count as usize, None);
+        if self.sequence != Some((packet.session_id, kind)) {
+            self.reset();
+            self.sequence = Some((packet.session_id, kind));
         }
-
+        let frame_id = packet.frame_id;
+        // A frame at or within 1000 behind the next one expected comes too late, or twice:
+        // from the relay and an edge across a switch between them, or replayed by an edge.
+        // Its id is the sharer's nonce counter, which never goes back, so nothing the sharer
+        // sends in order is lost here.
+        if let Some(next) = self.next {
+            if next.wrapping_sub(frame_id).wrapping_sub(1) < LATE_WINDOW {
+                return Vec::new();
+            }
+        }
+        let i = match self.held.iter().position(|h| h.frame_id == frame_id) {
+            Some(i) => i,
+            None => {
+                self.held.push(Held {
+                    frame_id,
+                    fragments: vec![None; packet.fragment_count as usize],
+                    received: 0,
+                    bytes: 0,
+                    is_keyframe: false,
+                    timestamp: packet.timestamp,
+                    last_at: now_ms,
+                });
+                self.held.len() - 1
+            }
+        };
+        let h = &mut self.held[i];
         let idx = packet.fragment_index as usize;
-        if idx >= self.fragments.len() {
-            return FragmentResult {
-                frame: None,
-                frame_dropped,
-            };
+        if idx >= h.fragments.len() || h.whole() {
+            return Vec::new();
         }
-
-        // Don't double-count
-        if self.fragments[idx].is_none() {
-            self.received_count += 1;
+        if h.fragments[idx].is_none() {
+            h.received += 1;
+            h.bytes += packet.payload.len();
+            self.held_bytes += packet.payload.len();
+            h.fragments[idx] = Some(packet.payload.clone());
         }
-        self.fragments[idx] = Some(packet.payload.clone());
-
-        // Mark keyframe if any fragment says so
-        if packet.packet_type.is_keyframe() {
-            self.is_keyframe = true;
-        }
-
-        // Check if frame is complete
-        if self.received_count == self.fragment_count {
-            let mut frame_data = Vec::new();
-            for data in self.fragments.iter().flatten() {
-                frame_data.extend_from_slice(data);
-            }
-            let is_keyframe = self.is_keyframe;
-            if is_keyframe {
-                self.has_received_keyframe = true;
-            }
-
-            // Free fragment payloads immediately to avoid holding ~50-100KB
-            self.fragments.clear();
-
-            // Only emit if we've seen at least one keyframe
-            if self.has_received_keyframe {
-                // Detect frame_id gaps: if we skipped one or more frame_ids entirely
-                // (no fragments arrived at all), those frames were lost in transit.
-                if let Some(prev) = self.last_completed_frame_id {
-                    if frame_id.wrapping_sub(prev) > 1 {
-                        frame_dropped = true;
-                    }
+        h.last_at = now_ms;
+        // A keyframe if any fragment says so
+        h.is_keyframe |= packet.packet_type.is_keyframe();
+        let mut out = Vec::new();
+        if self.held[i].whole() {
+            if self.held[i].is_keyframe {
+                // Nothing before a keyframe is needed: give it back now
+                self.skip_to(frame_id);
+            } else if self.next == Some(frame_id) {
+                if let Some(since) = self.waiting_since {
+                    // It came late, behind a whole frame: the wait follows such lateness
+                    self.lateness[self.lateness_at] = now_ms.saturating_sub(since);
+                    self.lateness_at = (self.lateness_at + 1) % LATENESS_SAMPLES;
                 }
-                self.last_completed_frame_id = Some(frame_id);
-                self.current_frame_id = None;
-                return FragmentResult {
-                    frame: Some((frame_data, is_keyframe)),
-                    frame_dropped,
-                };
             }
         }
+        self.release(now_ms, &mut out);
+        // Bounded: the oldest missing frame goes first
+        while self.held.len() > MAX_HELD_FRAMES || self.held_bytes > MAX_HELD_BYTES {
+            self.give_up();
+            self.release(now_ms, &mut out);
+        }
+        out
+    }
 
-        FragmentResult {
-            frame: None,
-            frame_dropped,
+    /// The frames whose missing predecessors waited past the reorder wait by `now_ms`, given
+    /// up. Call it at `deadline()`: no fragment may come to do it.
+    pub fn poll(&mut self, now_ms: u64) -> Vec<AssembledFrame> {
+        let mut out = Vec::new();
+        while self.deadline().is_some_and(|at| at <= now_ms) {
+            self.give_up();
+            self.release(now_ms, &mut out);
+        }
+        out
+    }
+
+    /// When a whole frame stops waiting for a missing one before it (`poll` then).
+    pub fn deadline(&self) -> Option<u64> {
+        let since = self.waiting_since?;
+        let next = self.next?;
+        let progress = self
+            .held
+            .iter()
+            .find(|h| h.frame_id == next)
+            .map_or(since, |h| h.last_at.max(since));
+        Some(progress + self.reorder_wait())
+    }
+
+    /// The reorder wait now: twice the longest lateness of the last few late frames.
+    pub fn reorder_wait(&self) -> u64 {
+        let longest = self.lateness.iter().copied().max().unwrap_or(0);
+        (2 * longest).clamp(REORDER_WAIT_MIN_MS, REORDER_WAIT_MAX_MS)
+    }
+
+    /// Whether a keyframe was given back since the start (no frame is before one).
+    pub fn has_keyframe(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// The sender whose frames these are, once a fragment came.
+    pub fn sender(&self) -> Option<u32> {
+        self.sequence.map(|(sender, _)| sender)
+    }
+
+    /// Start over (e.g., when switching what we're watching): wait for a keyframe again.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Give up every frame before `frame_id` (a keyframe that is whole), which is next now.
+    fn skip_to(&mut self, frame_id: u32) {
+        let Some(next) = self.next else {
+            // The first keyframe: what came before it is not shown, and nothing is lost yet
+            self.drop_before(frame_id);
+            self.next = Some(frame_id);
+            return;
+        };
+        if next != frame_id {
+            self.drop_before(frame_id);
+            self.next = Some(frame_id);
+            self.gap_pending = true;
         }
     }
 
-    /// Whether a keyframe has completed since the last reset (no frame is emitted before one).
-    pub fn has_keyframe(&self) -> bool {
-        self.has_received_keyframe
+    /// Frames before `frame_id`, relative to the next one expected (or the newest held, before
+    /// the first keyframe), dropped.
+    fn drop_before(&mut self, frame_id: u32) {
+        let base = self.next.unwrap_or(frame_id.wrapping_sub(LATE_WINDOW));
+        let ahead = frame_id.wrapping_sub(base);
+        let mut bytes = 0;
+        self.held.retain(|h| {
+            let keep = h.frame_id.wrapping_sub(base) >= ahead;
+            if !keep {
+                bytes += h.bytes;
+            }
+            keep
+        });
+        self.held_bytes -= bytes;
     }
 
-    /// Reset the assembler state (e.g., when switching what we're watching).
-    pub fn reset(&mut self) {
-        self.current_frame_id = None;
-        self.fragments.clear();
-        self.fragment_count = 0;
-        self.received_count = 0;
-        self.is_keyframe = false;
-        self.has_received_keyframe = false;
-        self.last_completed_frame_id = None;
+    /// Give back the next frame and every whole one after it, in order; note when a whole frame
+    /// is left waiting for a missing one.
+    fn release(&mut self, now_ms: u64, out: &mut Vec<AssembledFrame>) {
+        while let Some(next) = self.next {
+            let Some(i) = self
+                .held
+                .iter()
+                .position(|h| h.frame_id == next && h.whole())
+            else {
+                break;
+            };
+            let h = self.held.swap_remove(i);
+            self.held_bytes -= h.bytes;
+            out.push(h.take(std::mem::take(&mut self.gap_pending)));
+            self.next = Some(next.wrapping_add(1));
+            self.waiting_since = None;
+        }
+        let blocked = self.next.is_some() && self.held.iter().any(Held::whole);
+        if !blocked {
+            self.waiting_since = None;
+        } else if self.waiting_since.is_none() {
+            self.waiting_since = Some(now_ms);
+        }
+    }
+
+    /// The oldest missing frame is lost: the next one expected becomes the first frame held
+    /// after it (a whole one if any), and the frame given back next carries the gap.
+    fn give_up(&mut self) {
+        let Some(next) = self.next else {
+            // Before the first keyframe: the frame that made no progress longest goes
+            let stalest = (0..self.held.len()).min_by_key(|&i| self.held[i].last_at);
+            if let Some(i) = stalest {
+                let h = self.held.swap_remove(i);
+                self.held_bytes -= h.bytes;
+            }
+            return;
+        };
+        let after = |h: &Held| h.frame_id.wrapping_sub(next);
+        let target = self
+            .held
+            .iter()
+            .filter(|h| h.whole())
+            .map(after)
+            .min()
+            .or_else(|| {
+                // Nothing whole: the oldest held frame after the missing one, or past it
+                self.held.iter().map(after).filter(|&d| d > 0).min()
+            })
+            .unwrap_or(1);
+        self.drop_before(next.wrapping_add(target));
+        self.next = Some(next.wrapping_add(target));
+        self.gap_pending = true;
+        self.waiting_since = None;
     }
 }
 

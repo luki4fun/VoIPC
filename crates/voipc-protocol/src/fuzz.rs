@@ -70,14 +70,18 @@ pub fn fuzz_video_assembly(data: &[u8]) {
             if let Ok(packet) = video::VideoPacket::from_bytes(&record) {
                 // Records, not packets, bound a fragment here: a peer's may
                 // be up to 1500 bytes, past the 1280 a sharer sends (S-049)
-                if let Some((frame, _)) = assembler.add_fragment(&packet).frame {
+                for frame in assembler.add_fragment(&packet, 0) {
                     assert!(
-                        frame.len()
+                        frame.data.len()
                             <= video::MAX_FRAGMENTS_PER_FRAME * video::MAX_STREAM_RECORD_SIZE
                     );
                 }
             }
         }
+    }
+    // What waited is given up in the end, within the same bound
+    for frame in assembler.poll(u64::MAX / 2) {
+        assert!(frame.data.len() <= video::MAX_FRAGMENTS_PER_FRAME * video::MAX_STREAM_RECORD_SIZE);
     }
 }
 

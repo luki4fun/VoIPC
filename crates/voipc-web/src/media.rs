@@ -12,8 +12,8 @@
 use anyhow::{bail, Context};
 use voipc_crypto::{build_aad, media_decrypt, media_encrypt, MediaKey, MediaKeyRing};
 use voipc_protocol::video::{
-    fragment_frame, FrameAssembler, ScreenShareAudioPacket, VideoPacket, VideoPacketType,
-    MAX_ENCRYPTED_VIDEO_PAYLOAD_SIZE, MAX_FRAGMENTS_PER_FRAME,
+    fragment_frame, AssembledFrame, FrameAssembler, ScreenShareAudioPacket, VideoPacket,
+    VideoPacketType, MAX_ENCRYPTED_VIDEO_PAYLOAD_SIZE, MAX_FRAGMENTS_PER_FRAME,
 };
 use voipc_protocol::voice::{PositionPayload, VoicePacket, VoicePacketType};
 
@@ -295,23 +295,17 @@ pub fn parse_screen_audio_packet(
 }
 
 pub struct VideoPush {
-    /// The reassembled frame when this fragment completed one.
-    pub frame: Option<Vec<u8>>,
-    /// The completed frame's flag, or the fragment's while still assembling.
+    /// The fragment's own flag (asking again for a keyframe on every delta while one is needed).
     pub is_keyframe: bool,
-    /// The fragment's timestamp: milliseconds since the share started.
-    pub timestamp: u32,
-    /// An earlier frame was lost (incomplete or missing entirely); the caller
-    /// should request a keyframe.
-    pub frame_dropped: bool,
+    /// The frames this fragment made whole, in frame id order.
+    pub frames: Vec<AssembledFrame>,
 }
 
-/// Reassembles encrypted video fragments (0x13/0x14) into whole frames.
+/// Reassembles encrypted video fragments (0x13/0x14) into whole frames, given back in frame id
+/// order (`FrameAssembler`).
 #[derive(Default)]
 pub struct VideoAssemblerCore {
     assembler: FrameAssembler,
-    /// Sharer session the fragments belong to; a change resets the assembler.
-    current_session: Option<u32>,
 }
 
 impl VideoAssemblerCore {
@@ -319,11 +313,13 @@ impl VideoAssemblerCore {
         Self::default()
     }
 
+    /// One fragment at `now_ms` (the page's monotonic clock).
     pub fn push(
         &mut self,
         keys: &mut MediaKeyRing,
         channel_id: u32,
         bytes: &[u8],
+        now_ms: u64,
     ) -> anyhow::Result<VideoPush> {
         let mut packet = VideoPacket::from_bytes(bytes)?;
         let packet_type = packet.packet_type;
@@ -358,27 +354,25 @@ impl VideoAssemblerCore {
             &packet.payload,
         )?;
 
-        if self.current_session != Some(packet.session_id) {
-            self.assembler.reset();
-            self.current_session = Some(packet.session_id);
-        }
-
-        let result = self.assembler.add_fragment(&packet);
-        let (frame, is_keyframe) = match result.frame {
-            Some((data, is_keyframe)) => (Some(data), is_keyframe),
-            None => (None, packet_type.is_keyframe()),
-        };
+        // Opened: the frame id is the sender's, so the window keys on it
         Ok(VideoPush {
-            frame,
-            is_keyframe,
-            timestamp: packet.timestamp,
-            frame_dropped: result.frame_dropped,
+            is_keyframe: packet_type.is_keyframe(),
+            frames: self.assembler.add_fragment(&packet, now_ms),
         })
+    }
+
+    /// The frames that waited past the reorder wait by `now_ms`; due at `deadline()`.
+    pub fn poll(&mut self, now_ms: u64) -> Vec<AssembledFrame> {
+        self.assembler.poll(now_ms)
+    }
+
+    /// When `poll` has frames to give up waiting for.
+    pub fn deadline(&self) -> Option<u64> {
+        self.assembler.deadline()
     }
 
     pub fn reset(&mut self) {
         self.assembler.reset();
-        self.current_session = None;
     }
 }
 
@@ -426,9 +420,15 @@ mod tests {
         let mut assembler = VideoAssemblerCore::new();
         let frame = stream_records(video)
             .into_iter()
-            .map(|r| assembler.push(ring, ROOM, r).ok().and_then(|p| p.frame))
+            .map(|r| {
+                assembler
+                    .push(ring, ROOM, r, 0)
+                    .ok()
+                    .and_then(|mut p| p.frames.pop())
+            })
             .last()
-            .flatten();
+            .flatten()
+            .map(|f| f.data);
         parse_voice_packet(Some(ring), ROOM, voice)
             .is_ok_and(|v| v.opus.as_deref() == Some(b"voice"))
             && parse_position_packet(ring, ROOM, position).is_ok_and(|p| (p.x, p.z) == (1.0, 3.0))

@@ -2,6 +2,7 @@
 //! decode and render of the share we watch.
 
 use super::*;
+use voipc_protocol::video::AssembledFrame;
 
 /// Server → client datagrams: voice (0x05), end-of-transmission (0x02) and
 /// screen-share audio (0x15), decrypted and fed to the mixer's per-source
@@ -377,10 +378,15 @@ pub(super) async fn datagram_receiver_task(
 
 /// Viewer loss reports to the sharer cover this window.
 pub(super) const LOSS_REPORT_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often a viewer that waits for a keyframe asks again (the browser's
+/// `KEYFRAME_REQUEST_INTERVAL_MS`).
+const KEYFRAME_REASK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Server → client video: the packets of every frame in arrival order
 /// (`VideoIn`: QUIC's per-frame streams or the tunnel's messages), fed to the
-/// assembler as they arrive.
+/// assembler as they arrive, which gives frames back in frame id order (a frame
+/// that overtook a missing one waits for it, up to the reorder wait; the task
+/// wakes at the assembler's deadline when no fragment comes first).
 /// Decrypts, reassembles, hands complete frames to the decode task, requests a
 /// keyframe on loss and keeps asking while there is nothing clean to show, and
 /// reports the loss to the sharer every 2 s so it can lower its bitrate/fps.
@@ -405,33 +411,65 @@ pub(super) async fn video_stream_receiver_task(
     needs_keyframe: Arc<AtomicBool>,
 ) {
     let mut video_assembler = Assembly::default();
-    let (mut key_log, mut decrypt_log, mut budget_log) = (None, None, None);
-    let mut last_keyframe_request = std::time::Instant::now() - std::time::Duration::from_secs(10);
-    // A frame went missing since the last one handed to the decode task
-    let mut gap = false;
-    let mut window_started = std::time::Instant::now();
-    let mut window_dropped: u32 = 0;
-    let mut window_received: u32 = 0;
-    let mut budget = FrameBudget::new(std::time::Instant::now());
-    // The frame being put together and when its first fragment came (`share view:`)
-    let mut first_fragment: Option<(u32, std::time::Instant)> = None;
-    // At most once a second, which is also all the server relays: a request
-    // that went unanswered (rate-limited, or its keyframe lost) is made again.
-    let request_keyframe = |last: &mut std::time::Instant| {
-        let sharer_id = watching_user_id.load(Ordering::Relaxed);
-        if sharer_id == 0 || last.elapsed() < std::time::Duration::from_secs(1) {
-            return;
-        }
-        let msg = ClientMessage::RequestKeyframe {
-            sharer_user_id: sharer_id,
+    let (mut key_log, mut decrypt_log) = (None, None);
+    let mut watch = Watched {
+        last_good_frame_ms: &last_good_frame_ms,
+        video_decode_tx: &video_decode_tx,
+        frames_received: &screen_video_frames_received,
+        frames_dropped: &screen_video_frames_dropped,
+        tcp_tx: &tcp_tx,
+        watching_user_id: &watching_user_id,
+        last_keyframe_request: std::time::Instant::now() - std::time::Duration::from_secs(10),
+        gap: false,
+        window_started: std::time::Instant::now(),
+        window_dropped: 0,
+        window_received: 0,
+        budget: FrameBudget::new(std::time::Instant::now()),
+        budget_log: None,
+        first_fragment: None,
+    };
+    // The assembler's clock
+    let started = tokio::time::Instant::now();
+    let now_ms = || started.elapsed().as_millis() as u64;
+    // Nothing clean to show: no keyframe yet, or the decoder (or a WebView that decodes the
+    // share, which says so in its pulls; the decode task's flag is not its) waits for one
+    let waiting = |assembler: &Assembly| {
+        let wants = if crate::view_queue::active() {
+            crate::view_queue::wants_key()
+        } else {
+            needs_keyframe.load(Ordering::Acquire)
         };
-        if tcp_tx.send(&msg).is_ok() {
-            info!("requested a keyframe from sharer {}", sharer_id);
-        }
-        *last = std::time::Instant::now();
+        wants || !assembler.has_keyframe()
     };
 
-    while let Some(records) = edge_view::merged(input.next(), &mut edge).await {
+    loop {
+        let next = edge_view::merged(input.next(), &mut edge);
+        // Wakes at the assembler's deadline, and to ask for a keyframe again while one is
+        // awaited: a still share sends nothing to ask on, and the server rate-limits
+        // keyframe relays, so the one a join or a loss triggered may never have come
+        let reorder = video_assembler
+            .deadline()
+            .map(|at| started + std::time::Duration::from_millis(at));
+        let reask = (watching_user_id.load(Ordering::Relaxed) != 0 && waiting(&video_assembler))
+            .then(|| tokio::time::Instant::from_std(watch.next_request_at()));
+        let records = match reorder.into_iter().chain(reask).min() {
+            None => next.await,
+            Some(at) => match tokio::time::timeout_at(at, next).await {
+                Ok(records) => records,
+                Err(_) => {
+                    // A missing frame waited out its time: what came after it goes on
+                    let sender = video_assembler.sender();
+                    for frame in video_assembler.poll(now_ms()) {
+                        watch.frame(frame, sender);
+                    }
+                    if waiting(&video_assembler) {
+                        watch.request_keyframe();
+                    }
+                    continue;
+                }
+            },
+        };
+        let Some(records) = records else { break };
         for packet_bytes in records {
             let n = packet_bytes.len();
             if n < VIDEO_HEADER_SIZE {
@@ -475,102 +513,159 @@ pub(super) async fn video_stream_receiver_task(
                 }
             }
 
-            if first_fragment.is_none_or(|(id, _)| id != packet.frame_id) {
-                first_fragment = Some((packet.frame_id, std::time::Instant::now()));
+            if watch
+                .first_fragment
+                .is_none_or(|(id, _)| id != packet.frame_id)
+            {
+                watch.first_fragment = Some((packet.frame_id, std::time::Instant::now()));
             }
-            let result = video_assembler.add(&packet);
-
-            // A frame was lost: the next one handed on carries the gap, and
-            // the decode task suppresses rendering from there
-            if result.frame_dropped {
-                screen_video_frames_dropped.fetch_add(1, Ordering::Relaxed);
-                window_dropped += 1;
-                gap = true;
-                request_keyframe(&mut last_keyframe_request);
+            for frame in video_assembler.add(&packet, now_ms()) {
+                watch.frame(frame, Some(packet.session_id));
             }
 
-            if let Some((frame_data, is_keyframe)) = result.frame {
-                if packet.session_id == watching_user_id.load(Ordering::Relaxed) {
-                    last_good_frame_ms.store(edge_view::now_ms(), Ordering::Relaxed);
+            // Keep asking while there is nothing clean to show (and on the timer above)
+            if waiting(&video_assembler) {
+                watch.request_keyframe();
+            }
+        }
+        watch.report_loss();
+    }
+}
+
+/// What the video receiver keeps between frames, and the handles it reports through.
+struct Watched<'a> {
+    last_good_frame_ms: &'a AtomicU64,
+    video_decode_tx: &'a mpsc::Sender<(Vec<u8>, bool, bool)>,
+    frames_received: &'a AtomicU32,
+    frames_dropped: &'a AtomicU32,
+    tcp_tx: &'a ControlTx,
+    watching_user_id: &'a AtomicU32,
+    last_keyframe_request: std::time::Instant,
+    /// A frame went missing since the last one handed to the decode task
+    gap: bool,
+    window_started: std::time::Instant,
+    window_dropped: u32,
+    window_received: u32,
+    budget: FrameBudget,
+    budget_log: Option<std::time::Instant>,
+    /// The frame being put together and when its first fragment came (`share view:`)
+    first_fragment: Option<(u32, std::time::Instant)>,
+}
+
+impl Watched<'_> {
+    /// At most once a second, which is also all the server relays: a request
+    /// that went unanswered (rate-limited, or its keyframe lost) is made again.
+    fn request_keyframe(&mut self) {
+        let sharer_id = self.watching_user_id.load(Ordering::Relaxed);
+        if sharer_id == 0 || std::time::Instant::now() < self.next_request_at() {
+            return;
+        }
+        let msg = ClientMessage::RequestKeyframe {
+            sharer_user_id: sharer_id,
+        };
+        if self.tcp_tx.send(&msg).is_ok() {
+            info!("requested a keyframe from sharer {}", sharer_id);
+        }
+        self.last_keyframe_request = std::time::Instant::now();
+    }
+
+    /// When a keyframe may be asked for again (`request_keyframe`).
+    fn next_request_at(&self) -> std::time::Instant {
+        self.last_keyframe_request + KEYFRAME_REASK
+    }
+
+    /// Something was lost before the next frame handed on, which carries the gap.
+    fn lost(&mut self) {
+        self.gap = true;
+        self.frames_dropped.fetch_add(1, Ordering::Relaxed);
+        self.window_dropped += 1;
+    }
+
+    /// One whole frame of `sender`, in frame id order, to the WebView or the decode task.
+    fn frame(&mut self, frame: AssembledFrame, sender: Option<u32>) {
+        // A frame was lost: this one carries the gap, and the decode task
+        // suppresses rendering from here. A keyframe needs nothing before it: the
+        // loss counts, but it asks for no other key (share-rules.ts gapHoldsForKey)
+        if frame.gap_before {
+            self.lost();
+            if !frame.is_keyframe {
+                self.request_keyframe();
+            }
+        }
+        if sender == Some(self.watching_user_id.load(Ordering::Relaxed)) {
+            self.last_good_frame_ms
+                .store(edge_view::now_ms(), Ordering::Relaxed);
+        }
+        self.frames_received.fetch_add(1, Ordering::Relaxed);
+        self.window_received += 1;
+        if let Some((_, at)) = self.first_fragment.take() {
+            crate::view_timing::assembled(at.elapsed());
+        }
+        // Past what any share sends: lost like on the wire (S-045)
+        if !self.budget.take(std::time::Instant::now()) {
+            self.lost();
+            if log_due(&mut self.budget_log) {
+                warn!("screen share sends more frames than any share does — dropping some");
+            }
+            self.request_keyframe();
+            return;
+        }
+        let (is_keyframe, gap) = (frame.is_keyframe, self.gap);
+        // To the WebView when it decodes this share, else to the decode task
+        match crate::view_queue::push(crate::view_queue::Whole {
+            data: frame.data,
+            key: is_keyframe,
+            gap,
+            captured_ms: frame.timestamp,
+        }) {
+            crate::view_queue::Pushed::Queued => self.gap = false,
+            crate::view_queue::Pushed::TooLarge => {
+                self.gap = true;
+                self.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                if log_due(&mut self.budget_log) {
+                    warn!("a share keyframe is larger than any viewer shows — dropped");
                 }
-                screen_video_frames_received.fetch_add(1, Ordering::Relaxed);
-                window_received += 1;
-                if let Some((_, at)) = first_fragment.take() {
-                    crate::view_timing::assembled(at.elapsed());
-                }
-                // Past what any share sends: lost like on the wire (S-045)
-                if !budget.take(std::time::Instant::now()) {
-                    gap = true;
-                    screen_video_frames_dropped.fetch_add(1, Ordering::Relaxed);
-                    window_dropped += 1;
-                    if log_due(&mut budget_log) {
-                        warn!("screen share sends more frames than any share does — dropping some");
-                    }
-                    request_keyframe(&mut last_keyframe_request);
-                    continue;
-                }
-                // To the WebView when it decodes this share, else to the decode task
-                match crate::view_queue::push(frame_data, is_keyframe, gap) {
-                    crate::view_queue::Pushed::Queued => gap = false,
-                    crate::view_queue::Pushed::TooLarge => {
-                        gap = true;
-                        screen_video_frames_dropped.fetch_add(1, Ordering::Relaxed);
-                        if log_due(&mut budget_log) {
-                            warn!("a share keyframe is larger than any viewer shows — dropped");
-                        }
-                    }
-                    // Send to decode task — drop if full to avoid stalling voice.
-                    // Lost here is lost like on the wire.
-                    crate::view_queue::Pushed::Native(frame_data) => {
-                        match video_decode_tx.try_send((frame_data, is_keyframe, gap)) {
-                            Ok(()) => gap = false,
-                            Err(_) => {
-                                gap = true;
-                                screen_video_frames_dropped.fetch_add(1, Ordering::Relaxed);
-                                window_dropped += 1;
-                                warn!("video decode channel full — dropping assembled frame");
-                                request_keyframe(&mut last_keyframe_request);
-                            }
-                        }
+            }
+            // Send to decode task — drop if full to avoid stalling voice.
+            // Lost here is lost like on the wire.
+            crate::view_queue::Pushed::Native(frame_data) => {
+                match self
+                    .video_decode_tx
+                    .try_send((frame_data, is_keyframe, gap))
+                {
+                    Ok(()) => self.gap = false,
+                    Err(_) => {
+                        self.lost();
+                        warn!("video decode channel full — dropping assembled frame");
+                        self.request_keyframe();
                     }
                 }
             }
+        }
+    }
 
-            // Keep asking while there is nothing clean to show: the server
-            // rate-limits keyframe relays, so the one a join or a loss
-            // triggered may never have come.
-            // (A WebView that decodes the share says so in its pulls; the decode task's flag
-            // is not its.)
-            let wants = if crate::view_queue::active() {
-                crate::view_queue::wants_key()
-            } else {
-                needs_keyframe.load(Ordering::Acquire)
+    /// Loss report: tell the sharer what this window lost so it can adapt.
+    fn report_loss(&mut self) {
+        if self.window_started.elapsed() < LOSS_REPORT_WINDOW {
+            return;
+        }
+        let sharer_id = self.watching_user_id.load(Ordering::Relaxed);
+        if self.window_dropped > 0 && sharer_id != 0 {
+            let msg = ClientMessage::VideoLossReport {
+                sharer_user_id: sharer_id,
+                frames_dropped: self.window_dropped,
+                frames_received: self.window_received,
             };
-            if wants || !video_assembler.has_keyframe() {
-                request_keyframe(&mut last_keyframe_request);
-            }
+            let _ = self.tcp_tx.send(&msg);
+            info!(
+                dropped = self.window_dropped,
+                received = self.window_received,
+                "reported frame loss to the sharer"
+            );
         }
-
-        // Loss report: tell the sharer what this window lost so it can adapt
-        if window_started.elapsed() >= LOSS_REPORT_WINDOW {
-            let sharer_id = watching_user_id.load(Ordering::Relaxed);
-            if window_dropped > 0 && sharer_id != 0 {
-                let msg = ClientMessage::VideoLossReport {
-                    sharer_user_id: sharer_id,
-                    frames_dropped: window_dropped,
-                    frames_received: window_received,
-                };
-                let _ = tcp_tx.send(&msg);
-                info!(
-                    dropped = window_dropped,
-                    received = window_received,
-                    "reported frame loss to the sharer"
-                );
-            }
-            window_started = std::time::Instant::now();
-            window_dropped = 0;
-            window_received = 0;
-        }
+        self.window_started = std::time::Instant::now();
+        self.window_dropped = 0;
+        self.window_received = 0;
     }
 }
 

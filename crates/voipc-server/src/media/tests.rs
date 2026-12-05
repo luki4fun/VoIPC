@@ -390,6 +390,37 @@ async fn a_held_channels_write_lock_does_not_hold_up_video() {
     assert_eq!(bob_media.try_recv().unwrap(), packet);
 }
 
+/// 2.3: a video fragment the relay drops for a viewer whose queue is full breaks that frame,
+/// and nothing after it may come to show the gap: the relay asks the sharer for a keyframe.
+#[tokio::test]
+async fn a_video_fragment_dropped_for_a_viewer_asks_the_sharer_for_a_keyframe() {
+    let state = make_state();
+    let (alice_sid, _bob_media) = alice_shares_to_bob(&state).await;
+    let (tx, mut alice_control) =
+        voipc_relay_control::control_queue(std::sync::Arc::new(tokio::sync::Notify::new()));
+    state.sessions.get_mut(&alice_sid).unwrap().control_tx = tx;
+    async fn asked(rx: &mut voipc_relay_control::ControlRx) -> usize {
+        let mut n = 0;
+        while let Ok(Some(f)) =
+            tokio::time::timeout(std::time::Duration::from_millis(20), rx.recv()).await
+        {
+            let m = voipc_protocol::codec::decode_server_msg(&f[4..]).expect("a message");
+            n += matches!(
+                m,
+                voipc_protocol::messages::ServerMessage::KeyframeRequested
+            ) as usize;
+        }
+        n
+    }
+    // Bob's queue holds 16: those go through, and nothing is asked
+    for _ in 0..16 {
+        handle_packet(alice_sid, video_fragment(alice_sid), &state).await;
+    }
+    assert_eq!(asked(&mut alice_control).await, 0);
+    handle_packet(alice_sid, video_fragment(alice_sid), &state).await;
+    assert_eq!(asked(&mut alice_control).await, 1, "the 17th was dropped");
+}
+
 #[tokio::test]
 async fn a_video_fragment_marks_when_the_share_last_sent() {
     let state = make_state();

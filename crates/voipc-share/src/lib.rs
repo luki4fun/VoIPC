@@ -5,8 +5,11 @@
 
 pub mod codec;
 pub mod ladder;
+pub mod size;
 pub mod viewer;
 
+#[cfg(not(target_os = "android"))]
+pub mod keys;
 #[cfg(not(target_os = "android"))]
 pub mod pacing;
 #[cfg(not(target_os = "android"))]

@@ -1020,8 +1020,9 @@ pub struct ShareHandles {
     // ── Our share ──
     /// Flag to signal the capture task to stop.
     pub active: Arc<AtomicBool>,
-    /// Flag set when a viewer requests a keyframe.
-    pub keyframe_requested: Arc<AtomicBool>,
+    /// Keyframe requests (a viewer's, the relay's) the capture loop has not taken yet
+    /// (`voipc_share::keys::Keys`, which tells the start's own apart).
+    pub keyframe_requests: Arc<AtomicU32>,
     /// Epoch ms of the last frame-loss signal for our screen share (a
     /// viewer's report, our own path stats or local send backpressure); the
     /// encoder steps its bitrate/fps down while these keep coming. 0 = none.
@@ -1069,7 +1070,7 @@ impl ShareHandles {
     pub fn new() -> Self {
         ShareHandles {
             active: Arc::new(AtomicBool::new(false)),
-            keyframe_requested: Arc::new(AtomicBool::new(false)),
+            keyframe_requests: Arc::new(AtomicU32::new(0)),
             loss_ms: Arc::new(AtomicU64::new(0)),
             loss_tally: Arc::new(std::sync::Mutex::new(LossTally::default())),
             viewers: Arc::new(AtomicU32::new(0)),
