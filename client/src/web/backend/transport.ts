@@ -90,7 +90,10 @@ const TUNNEL_MAX_KEY_BACKLOG = 512 * 1024;
  * speech a second late, or be evicted there (native: transport.rs TUNNEL_MEDIA_MAX_AGE).
  * WebTransport is left alone on purpose: Chromium already drops a queued datagram after
  * max(1.25 x min RTT, 4 ms) when `outgoingMaxAge` is unset (QUICHE QuicDatagramQueue), so setting
- * it to this would let voice wait longer on every link under 160 ms RTT, not shorter.
+ * it to this would let voice wait longer on every link under 160 ms RTT, not shorter. That age
+ * counts only once QUICHE has the datagram: before that, the writable keeps what the congestion
+ * window has not taken, without limit (a lossy uplink held 350 datagrams, 4 s, of a share's sound,
+ * P4b), which `datagramsPending` counts and a share's sound is not written behind (share-sound-rules.ts).
  */
 export const MEDIA_MAX_AGE_MS = 200;
 /** A media ping's packet type (voipc_protocol VoicePacketType::Ping). */
@@ -150,6 +153,12 @@ export interface Transport {
   /** Control frames not written out yet (only ever compared to 0). */
   controlBacklog(): number;
   sendDatagram(bytes: Uint8Array): void;
+  /**
+   * Datagrams written and not yet taken by the browser's connection (WebTransport: its writable
+   * holds them until the congestion window does, with no age limit); 0 on the TCP fallback, whose
+   * `sendDatagram` drops behind its own backlog.
+   */
+  datagramsPending(): number;
   /**
    * Write one encoded video frame on a unidirectional stream of its own, the
    * shape the server relays (see `pump_video_in` in voipc-server/src/web.rs).
@@ -338,6 +347,8 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
   }
   const controlWriter = (bidi.writable as WritableStream<Uint8Array>).getWriter();
   const datagramWriter = (wt.datagrams.writable as WritableStream<Uint8Array>).getWriter();
+  /** Datagrams written and not taken by the connection yet (`datagramsPending`). */
+  let datagramsPending = 0;
 
   let closed = false;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
@@ -465,10 +476,15 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
     controlBacklog: () => controlInFlight,
     sendDatagram(bytes) {
       if (closed) return;
-      datagramWriter.write(bytes).catch(() => {
-        // Dropped: datagrams are unreliable by design.
-      });
+      datagramsPending++;
+      datagramWriter
+        .write(bytes)
+        .catch(() => {
+          // Dropped: datagrams are unreliable by design.
+        })
+        .finally(() => datagramsPending--);
     },
+    datagramsPending: () => datagramsPending,
     sendVideoFrame(body, key) {
       if (closed) return false;
       // A frame goes out whole or not at all: a half-written frame would
@@ -718,6 +734,7 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
       pace();
       return true;
     },
+    datagramsPending: () => 0,
     videoBacklog: () => (ws.bufferedAmount > 0 || !pacer.empty() ? 1 : 0),
     videoQueuedMs: () => pacer.queuedMs(performance.now()) + socketWaitMs(performance.now()),
     uplinkQueuedAt: () => uplink.queuedAt,

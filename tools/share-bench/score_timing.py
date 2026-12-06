@@ -288,7 +288,7 @@ def main():
         return 1
     out["sharer"], caps = score_sharer(run, fps)
     out["viewers"] = []
-    for v in ("bob", "bob2"):
+    for v in ("bob", "bob2", "bob3"):
         if os.path.exists(os.path.join(run, v, "info.json")):
             out["viewers"].append(score_viewer(run, v, caps, fps, hole, meta.get("talk", 0) == 1))
     json.dump(out, open(os.path.join(run, "timing.json"), "w"), indent=1)

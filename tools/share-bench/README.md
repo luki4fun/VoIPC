@@ -86,6 +86,9 @@ SECS=25 SOUND=flash-beep tools/share-bench/lane_browser.sh clean flash-beep-1920
   queue, 100 ms at 6 Mbit/s), with lo's MTU at 1500. `capped`'s netem `limit 100` counts skbs, and a GSO batch is one
   skb, so its queue holds about twice the bytes of a 100-packet router buffer; tbf counts bytes. Both hops cross the
   one class, as in `capped`.
+- `twolossy` is `two` with a third viewer, bob3, on a lossy5 link of his own (127.0.0.4, through bob2's netem
+  class): a clean viewer and two lossy ones, so it shows what two bad links cost the share (its keyframes, the
+  clean viewer's level). `score_timing.py` scores bob3 as it scores bob2.
 - `prep_assets.sh <scene> [sound]` makes `target/share-q/out/B2-assets/<scene>.webm` once (lossless VP9 4:4:4).
 - `matrix.sh` takes the lock per row; `ROWS="clean-code capped-av"` runs only those rows.
 - Scorers alone: `target/share-q/venv/bin/python -I tools/share-bench/score_timing.py RUN`, `score_sound.py RUN`,
@@ -156,6 +159,7 @@ Read A/V changes on `av_added`, and a 60 fps row's drawn fps against `sharer.fps
 | B2 | viewer content jitter, step sd / p5..p95 | 1 / 1.5 ms clean, 2 / 14 ms capped | |
 | B2 | source content jitter step sd | 3 ms | 1.5-4.1 on clean-code |
 | B2 | audio latency | 15 ms | 53.3-68.5 over clean-stereo and the sound controls that do not touch it |
+| B2 | share sound delay (`share_sound_delay_ms`, the pages' own stamps) | none measured yet: read it with audio latency | the envelope match found 0-3 chunks on lossy5-stereo, so P4b reads the delay from the sharer's share clock and the viewer's heard stamps instead |
 | B2 | A/V: av_added | 25 ms | 28.4 / 35.5 (baseline, av120) and per-flash range 35-53 in one run |
 | B2 | A/V: av_view, av_src | 25 ms, and read them with av_added | the page starts the sound with a 15-20 ms jitter |
 | B2 | dropouts, clicks | one event | 0 on every clean row |

@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  PLAYOUT_BACKLOG_GAP_MS,
   PLAYOUT_MAX_MS,
   PLAYOUT_MIN_MARGIN_MS,
   PLAYOUT_QUEUE_MS,
@@ -131,6 +132,90 @@ test("one late frame in a while (a periodic keyframe) is drawn late, not every f
   const steady = holds.slice(200).filter((_, k) => (200 + k) % 120 >= 3);
   const most = Math.max(...steady);
   assert.ok(most <= 40, `frames between keyframes held up to ${most} ms`);
+});
+
+test("P4b: a hole's backlog is drawn as it comes, and the frames after it on time at once (30 and 60 fps)", () => {
+  // The share bench's burst row: 300 ms of 100 % loss. The frames captured in the hole come at once
+  // after it, 6 ms (30 fps) or 124 ms (60 fps: the sharer's resend timer) past its end, 1 ms apart
+  for (const [fps, resend] of [
+    [30, 6],
+    [60, 124],
+  ]) {
+    const iv = 1000 / fps;
+    const clock = new PlayoutClock();
+    const j = jitter(5, 4);
+    const hole = 10_000;
+    const end = hole + 300;
+    let backlog = 0;
+    const after: number[] = [];
+    let before = 0;
+    for (let i = 0; i < 20 * fps; i++) {
+      const captured = i * iv;
+      const at = captured < hole ? captured + 20 + j() : captured < end ? end + resend + backlog++ : captured + 20 + j();
+      const held = clock.due(captured, at) - at;
+      if (captured >= hole - 2000 && captured < hole) before = Math.max(before, held);
+      else if (captured >= hole && captured < end) assert.equal(held, 0, `${fps} fps: the backlog's frame ${captured} is drawn as it comes`);
+      else if (at > end + resend + 100 && at < end + 1500) after.push(held);
+    }
+    assert.ok(resend < PLAYOUT_BACKLOG_GAP_MS + 300);
+    // Before P4b the hold rose to the bound for the next second (96 ms over the steady hold at 30 fps)
+    const most = Math.max(...after);
+    assert.ok(most <= before + 4, `${fps} fps: frames after the hole held up to ${most.toFixed(1)} ms (before it ${before.toFixed(1)})`);
+  }
+});
+
+test("P4b: a clump after a gap shorter than the bound is still jitter, held for", () => {
+  // Every 10th frame comes 80 ms late and the two behind it right after it (a gap of 113 ms, under
+  // PLAYOUT_BACKLOG_GAP_MS): a jittery link's clump, which the hold covers as before
+  const clock = new PlayoutClock();
+  const iv = 1000 / 30;
+  const held: number[] = [];
+  for (let i = 0; i < 300; i++) {
+    const captured = i * iv;
+    const k = i % 10;
+    const at = k < 3 ? captured - k * iv + 20 + 80 + k : captured + 20;
+    const h = clock.due(captured, at) - at;
+    if (i >= 150 && k >= 3) held.push(h);
+  }
+  assert.ok(iv + 80 < PLAYOUT_BACKLOG_GAP_MS);
+  // The clumps' lateness is in the margin: the frames between them wait for it (a backlog would leave one display frame)
+  const mean = held.reduce((a, b) => a + b, 0) / held.length;
+  assert.ok(mean > PLAYOUT_MIN_MARGIN_MS + 20, `frames between the clumps held ${mean.toFixed(1)} ms on average`);
+});
+
+test("P4b review R1: a share's lowest rungs (10 and 5 fps) are no hole: their jitter is held for as at 30 fps", () => {
+  // A text share at 30 fps runs 10 fps on level 4 and 5 fps on level 5: frames 100-200 ms apart,
+  // over the bound by their spacing alone. 40 +-25 ms on the way, in order (the bench's jitnr link)
+  for (const fps of [10, 5]) {
+    const iv = 1000 / fps;
+    const clock = new PlayoutClock();
+    const j = jitter(13, 50);
+    const ready: number[] = [];
+    const due: number[] = [];
+    for (let i = 0; i < 200; i++) {
+      const captured = 5000 + i * iv;
+      const at = captured + 15 + j();
+      ready.push(at);
+      due.push(clock.due(captured, at));
+    }
+    const steps = (xs: number[]) => xs.slice(51).map((x, i) => x - xs[50 + i]);
+    assert.ok(sd(steps(ready)) > 8, `${fps} fps: arrivals wobble: sd ${sd(steps(ready)).toFixed(1)}`);
+    // Taken for a backlog, every frame (5 fps) or the late ones (10 fps) were drawn as they came: sd 20 / 4 ms
+    assert.ok(sd(steps(due)) < 2.5, `${fps} fps: draws keep the capture spacing: sd ${sd(steps(due)).toFixed(1)}`);
+    for (let i = 0; i < due.length; i++) assert.ok(due[i] >= ready[i] && due[i] <= ready[i] + PLAYOUT_MAX_MS);
+  }
+});
+
+test("P4b review N5: the first frame of a share, and the first after the clock starts over, are held by the clock", () => {
+  const clock = new PlayoutClock();
+  assert.equal(clock.due(0, 20), 20 + PLAYOUT_MIN_MARGIN_MS, "a share's first frame is no hole's backlog");
+  clock.due(33, 53);
+  // A hole: this frame comes 300 ms later than its spacing, a backlog, drawn as it comes...
+  assert.equal(clock.due(66, 386), 386);
+  assert.equal(clock.due(99, 387), 387);
+  // ...and the clock starts over within it (a new decoder): the next frame is the clock's first
+  clock.reset();
+  assert.equal(clock.due(132, 400), 400 + PLAYOUT_MIN_MARGIN_MS);
 });
 
 /** Holds (due - ready) of `n` frames at 30 fps with jitter, captured from `from`, ready `transit` ms later. */

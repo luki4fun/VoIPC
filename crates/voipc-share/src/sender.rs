@@ -231,8 +231,13 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
         } else {
             Change::Down
         };
-        self.climb_wait_ms =
-            climb_wait_after(self.climb_wait_ms, self.last_change, change, since_change);
+        self.climb_wait_ms = climb_wait_after(
+            self.climb_wait_ms,
+            self.level,
+            self.last_change,
+            change,
+            since_change,
+        );
         self.set_level(next, change);
     }
 

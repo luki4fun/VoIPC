@@ -1,4 +1,4 @@
-// What a share's sound is sent as: its encoder's settings. Pure; the browser sharer
+// What a share's sound is sent as: its encoder's settings, and when a packet goes out. Pure; the browser sharer
 // (web/backend/screen-audio.ts) applies them, the desktop sharer's are l4f-audio's
 // `Encoder::new_screen_audio` with the same numbers.
 
@@ -73,4 +73,22 @@ export const SOUND_COPIES_MS = 30_000;
  */
 export function soundCopies(now: number, lossAt: number): boolean {
   return now - lossAt < SOUND_COPIES_MS;
+}
+
+/**
+ * Datagrams the browser may still hold unsent before a share's sound packet (or its copy) is left
+ * out (P4b item 3). Chromium keeps a datagram written to `datagrams.writable` until the
+ * connection's congestion window takes it, with no age limit before QUICHE's own queue (whose
+ * 1.25 x min-RTT expiry the transport's comment counts on): on the share bench's lossy uplink a
+ * stereo share's sound and its copies (about 100 datagrams a second) backed up to 350 datagrams,
+ * and the sound reached its viewer 2-4 s late, later each second; the sharer's voice, written to
+ * the same queue, would have waited behind it. A packet left out takes no sequence: the viewer's
+ * buffer finds the next one late and plays concealment while it waits. Voice is always written.
+ * Four is 40-80 ms of the sound.
+ */
+export const SHARE_SOUND_PENDING_MOST = 4;
+
+/** Whether a share's sound packet goes out while `pending` datagrams are still unsent. */
+export function shareSoundFits(pending: number): boolean {
+  return pending < SHARE_SOUND_PENDING_MOST;
 }

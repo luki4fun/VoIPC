@@ -13,6 +13,7 @@ import { MAX_LEVEL, MAX_MUFFLE, muffleLpA } from "../../lib/spatial";
 import { FX_NONE, effectFromId, preset } from "./worklets/mixer-worklet.js";
 import { SAMPLE_RATE, FRAME_US } from "./capture";
 import type { AudioEngine } from "./audio";
+import { traceShareHeardAt } from "./share-trace";
 
 /** One scalable effect's level, rounded and clamped to its scale. */
 export const clamp10 = (v: number, max: number) => Math.min(Math.max(Math.round(v), 0), max);
@@ -176,6 +177,10 @@ export class Mixer implements MixerApi {
     if (e.data?.type === "share-playing") {
       const d = e.data as unknown as { source: number; ts: number; at: number };
       this.noteSharePlaying(mixer, d.source & 0x7fffffff, d.ts, d.at);
+      if (__SELFTEST__) {
+        const p = this.sharePlaying.get(d.source & 0x7fffffff);
+        if (p) traceShareHeardAt(p.offset);
+      }
       return;
     }
     if (e.data?.type === "stats") {

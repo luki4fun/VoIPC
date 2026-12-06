@@ -69,6 +69,32 @@ test("WebTransport: a control frame counts until the stream has taken it", async
   }
 });
 
+test("WebTransport: a datagram counts as pending until the browser's connection has taken it (P4b)", async () => {
+  const held: (() => void)[] = [];
+  class HeldTransport extends FakeWebTransport {
+    override datagrams = {
+      readable: new ReadableStream(),
+      writable: new WritableStream<Uint8Array>({ write: () => new Promise<void>((r) => void held.push(r)) }, { highWaterMark: 1 }),
+    };
+  }
+  const { link } = await open({ WebTransport: HeldTransport, search: "", tcp: false });
+  assert.equal(link.datagramsPending(), 0);
+  for (let i = 0; i < 5; i++) link.sendDatagram(new Uint8Array([0x15, i]));
+  assert.equal(link.datagramsPending(), 5, "the congestion window took none of them yet");
+  for (let i = 0; i < 5; i++) {
+    await settle();
+    held.shift()?.();
+  }
+  for (let i = 0; i < 3; i++) await settle();
+  assert.equal(link.datagramsPending(), 0);
+});
+
+test("the TCP fallback: no datagram is pending there (its sendDatagram drops behind its own backlog)", async () => {
+  const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true });
+  link.sendDatagram(new Uint8Array([0x15, 1]));
+  assert.equal(link.datagramsPending(), 0);
+});
+
 test("the TCP fallback: a control frame's backlog is what voice would not go behind", async () => {
   const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true });
   FakeSocket.last.bufferedAmount = 64 * 1024;

@@ -382,7 +382,7 @@ export async function simulate(o: SimOptions): Promise<SimState & { timeline: Ti
 
   const currentFps = () => Math.max(1, Math.round(fps / LEVELS[level][1]));
   const setLevel = (l: number, change: LadderChange) => {
-    climbWait = change === "start" ? CLIMB_AFTER_MS : climbWaitAfter(climbWait, lastChange, change, clock - levelChangedAt);
+    climbWait = change === "start" ? CLIMB_AFTER_MS : climbWaitAfter(climbWait, level, lastChange, change, clock - levelChangedAt);
     level = l;
     s.level = l;
     lastChange = change;

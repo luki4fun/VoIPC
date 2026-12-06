@@ -24,6 +24,19 @@ export const traceVoiceOut: number[][] = [];
 export const traceVoiceIn: number[][] = [];
 /** The main thread ran this late (ms, 25 and more) at: [at, late]. */
 export const traceLag: number[][] = [];
+/**
+ * The share's sound from capture to the viewer's mix (P4b, the bench's share_sound_delay_ms): the
+ * sharer's share clock, [the wall clock of its share ms 0], and the viewer's share sound as it
+ * leaves the mix, every fifth frame: [at, the wall clock it is heard at minus its sender ms].
+ * Both pages read one machine's wall clock, so heard - sender ms - origin is the delay.
+ */
+export const traceShareClock: number[][] = [];
+export const traceShareHeard: number[][] = [];
+
+/** The sharer's row, at its share's start (`performance.now()` ms), and the viewer's, with its offset (heard page ms - sender ms). */
+export const traceShareClockStart = (startedAt: number) => push(traceShareClock, [Math.round((performance.timeOrigin + startedAt) * 10) / 10]);
+export const traceShareHeardAt = (offset: number) =>
+  push(traceShareHeard, [Math.round(traceNow()), Math.round((performance.timeOrigin + offset) * 10) / 10]);
 
 const push = (rows: number[][], row: number[]) => {
   if (rows.length < MOST) rows.push(row);

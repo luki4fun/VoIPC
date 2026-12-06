@@ -589,6 +589,66 @@ fn over_the_tunnel_a_share_starts_one_level_lower() {
     assert_eq!(p.last_change, Change::Start);
 }
 
+/// P4b item 1: over the TCP fallback a share on a link with room reaches full quality 7 s in:
+/// the tunnel's start climbs once the path showed room (`ladder::ROOM_SHOWN_MS` without loss),
+/// and the climb after it comes 5 s later, as the plain start's first; before, that one waited
+/// `CLIMB_AFTER_MS` (level 0 at 20 s on the share bench).
+#[test]
+fn over_the_tunnel_a_share_with_room_reaches_full_quality_seven_seconds_in() {
+    use crate::ladder::{start_level, FIRST_CLIMB_MS, ROOM_SHOWN_MS};
+    let wire = Wire::default();
+    let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
+    p.start_level = start_level(true);
+    p.process(&captured(), true);
+    assert_eq!(p.level, START_LEVEL + 1);
+    advance(Duration::from_millis(ROOM_SHOWN_MS - 1));
+    p.process(&captured(), true);
+    assert_eq!(p.level, START_LEVEL + 1, "not before the path showed room");
+    advance(Duration::from_millis(1));
+    p.process(&captured(), true);
+    assert_eq!(
+        (p.level, p.last_change, p.climb_wait_ms),
+        (START_LEVEL, Change::Up, FIRST_CLIMB_MS),
+        "2 s without loss: a climb, the next one 5 s after it"
+    );
+    advance(Duration::from_millis(4_999));
+    p.process(&captured(), true);
+    assert_eq!(p.level, START_LEVEL);
+    advance(Duration::from_millis(1));
+    p.process(&captured(), true);
+    assert_eq!(
+        (p.level, p.last_change),
+        (0, Change::Up),
+        "full quality 7 s in"
+    );
+    assert!(!types(&wire).is_empty());
+}
+
+/// Review R2: the climb that ends the tunnel's start is a climb. A loss 100 ms after it (a
+/// viewer's report, or a delta skipped for want of room, which counts as loss) steps the share
+/// back at once, not after the start's 3 s hold, and the next try waits twice the wait after a
+/// step down, as before P4b.
+#[test]
+fn over_the_tunnel_a_loss_right_after_the_first_climb_steps_back_at_once() {
+    use crate::ladder::{start_level, CLIMB_AFTER_MS, ROOM_SHOWN_MS};
+    let wire = Wire::default();
+    let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
+    p.start_level = start_level(true);
+    p.process(&captured(), true);
+    advance(Duration::from_millis(ROOM_SHOWN_MS));
+    p.process(&captured(), true);
+    assert_eq!(p.level, START_LEVEL);
+    advance(Duration::from_millis(100));
+    p.loss_ms.store(epoch_ms(), Ordering::Relaxed);
+    p.process(&captured(), true);
+    assert_eq!(
+        (p.level, p.last_change, p.climb_wait_ms),
+        (START_LEVEL + 1, Change::Down, 2 * CLIMB_AFTER_MS),
+        "back within one adapt"
+    );
+    assert!(!types(&wire).is_empty());
+}
+
 /// A wire whose connection has not taken everything yet while `waiting` says so.
 struct Backed {
     wire: Wire,

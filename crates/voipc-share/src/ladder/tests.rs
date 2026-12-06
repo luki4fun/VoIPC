@@ -118,20 +118,24 @@ fn climbs_probe_doubling_on_a_failed_climb_and_reset_by_one_that_held() {
     assert_eq!(next_level(2, w0, w0 - 1, Down, w0), 2);
     // A climb that met congestion 2 s later: back at once, and the next waits twice as long
     assert_eq!(next_level(1, 100, 2_000, Up, w0), 2);
-    let w = climb_wait_after(w0, Up, Down, 2_000);
+    let w = climb_wait_after(w0, 1, Up, Down, 2_000);
     assert_eq!(w, 2 * w0);
     assert_eq!(next_level(2, w - 1, w - 1, Down, w), 2);
     assert_eq!(next_level(2, w, w, Down, w), 1);
     // ...and again, to CLIMB_MAX_MS and never more
-    let w = climb_wait_after(w, Up, Down, 5_000);
+    let w = climb_wait_after(w, 1, Up, Down, 5_000);
     assert_eq!(w, CLIMB_MAX_MS);
-    assert_eq!(climb_wait_after(w, Up, Down, 5_000), CLIMB_MAX_MS);
+    assert_eq!(climb_wait_after(w, 1, Up, Down, 5_000), CLIMB_MAX_MS);
     // A climb that held its wait starts it over, whatever came next
-    assert_eq!(climb_wait_after(CLIMB_MAX_MS, Up, Down, CLIMB_MAX_MS), w0);
-    assert_eq!(climb_wait_after(2 * w0, Up, Up, 2 * w0), w0);
-    // A step down after a step down, or after the start, keeps it
-    assert_eq!(climb_wait_after(2 * w0, Down, Down, 3_000), 2 * w0);
-    assert_eq!(climb_wait_after(2 * w0, Start, Down, 1_000), 2 * w0);
+    assert_eq!(
+        climb_wait_after(CLIMB_MAX_MS, 0, Up, Down, CLIMB_MAX_MS),
+        w0
+    );
+    assert_eq!(climb_wait_after(2 * w0, 1, Up, Up, 2 * w0), w0);
+    // A step down after a step down, or after the start, keeps it; so does the plain start's climb
+    assert_eq!(climb_wait_after(2 * w0, 2, Down, Down, 3_000), 2 * w0);
+    assert_eq!(climb_wait_after(2 * w0, 1, Start, Down, 1_000), 2 * w0);
+    assert_eq!(climb_wait_after(w0, START_LEVEL, Start, Up, 5_000), w0);
 }
 
 /// Row 4.3: two rungs under 25 %. Text & slides keeps its size and drops frames (10 and 5 fps at
@@ -158,4 +162,77 @@ fn rungs_below_a_quarter_text_keeps_its_size_and_video_its_frames() {
     assert_eq!(Content::from_name("video"), Content::Video);
     assert_eq!(Content::from_name("text"), Content::Text);
     assert_eq!(Content::from_name("anything"), Content::Text);
+}
+
+/// P4b item 1 (share-rules.test.ts the same cases): the TCP fallback's start ([`start_level`])
+/// climbs to the plain start once the path showed room ([`ROOM_SHOWN_MS`] without loss, a held
+/// frame being loss), and the climb after it waits the plain start's [`FIRST_CLIMB_MS`], not
+/// [`CLIMB_AFTER_MS`] (full quality at 20 s on the share bench). That climb is a climb: a loss
+/// right after it steps back at once, and a climb that failed so doubles the wait (review R2).
+#[test]
+fn the_tunnels_start_climbs_once_the_path_showed_room_and_then_as_the_plain_start() {
+    use Change::*;
+    let tunnel = start_level(true);
+    let never = u64::MAX;
+    assert_eq!(
+        next_level(tunnel, never, ROOM_SHOWN_MS - 1, Start, CLIMB_AFTER_MS),
+        tunnel,
+        "not before the path showed room"
+    );
+    assert_eq!(
+        next_level(tunnel, never, ROOM_SHOWN_MS, Start, CLIMB_AFTER_MS),
+        START_LEVEL
+    );
+    // A frame refused right after the start key is no reason to wait the 15 s quiet
+    assert_eq!(
+        next_level(
+            tunnel,
+            ROOM_SHOWN_MS - 4,
+            ROOM_SHOWN_MS - 4,
+            Start,
+            CLIMB_AFTER_MS
+        ),
+        tunnel
+    );
+    assert_eq!(
+        next_level(
+            tunnel,
+            ROOM_SHOWN_MS,
+            ROOM_SHOWN_MS + 4,
+            Start,
+            CLIMB_AFTER_MS
+        ),
+        START_LEVEL
+    );
+    // Loss at the tunnel's start steps it down with the hold, as at any start
+    assert_eq!(
+        next_level(tunnel, 100, 1_000, Start, CLIMB_AFTER_MS),
+        tunnel
+    );
+    assert_eq!(
+        next_level(tunnel, 100, 3_000, Start, CLIMB_AFTER_MS),
+        tunnel + 1
+    );
+    // After that climb the next one comes as the plain start's first: 5 s later
+    let wait = climb_wait_after(CLIMB_AFTER_MS, tunnel, Start, Up, ROOM_SHOWN_MS);
+    assert_eq!(wait, FIRST_CLIMB_MS);
+    assert_eq!(next_level(START_LEVEL, never, 4_999, Up, wait), START_LEVEL);
+    assert_eq!(next_level(START_LEVEL, never, 5_000, Up, wait), 0);
+    // ...which held, so the wait starts over at CLIMB_AFTER_MS, as after the plain start's
+    assert_eq!(
+        climb_wait_after(wait, START_LEVEL, Up, Up, 5_000),
+        CLIMB_AFTER_MS
+    );
+    // A loss 100 ms after that climb: back at once, not 3 s later (review R2) ...
+    assert_eq!(next_level(START_LEVEL, 100, 100, Up, wait), tunnel);
+    // ... and the next try waits twice the wait after a step down, as before P4b
+    assert_eq!(
+        climb_wait_after(wait, START_LEVEL, Up, Down, 100),
+        2 * CLIMB_AFTER_MS
+    );
+    // The climb after a step down still waits CLIMB_AFTER_MS
+    assert_eq!(
+        next_level(tunnel, never, 5_000, Down, CLIMB_AFTER_MS),
+        tunnel
+    );
 }

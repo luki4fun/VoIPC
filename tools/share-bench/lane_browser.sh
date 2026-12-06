@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Share bench, browser live lane (B2): glass to glass. alice shares a known scene from a
-# headless Chromium, bob (and bob2) watch it from their own, over the real relay with real E2E,
+# headless Chromium, bob (and bob2, bob3) watch it from their own, over the real relay with real E2E,
 # in a private network namespace (unshare --user --net, no sudo) with the profile's netem.
 #
 #   tools/share-bench/lane_browser.sh <profile> <scene> <run-dir>
@@ -22,6 +22,8 @@
 #   late     clean, bob watches 10 s after the share started
 #   two      clean, and a second viewer bob2 whose own link is lossy5: he talks to the relay
 #            at 127.0.0.3, and a filter on that address gives him his own netem class
+#   twolossy two, and a third viewer bob3 on a lossy5 link too (127.0.0.4, bob2's netem class):
+#            two lossy viewers and a clean one, what two bad links cost the share (P4a)
 #   delay100 delay 100ms, nothing else (the skeptic's latency control: +200 ms glass to glass)
 #   jitnr    delay 40ms 25ms rate 1gbit: jitter's delays without its reordering (with a rate netem
 #            sends in order: each packet leaves no earlier than the one before it, as a real queue)
@@ -48,7 +50,7 @@
 #   AV_OFFSET_MS=120            the scene's sound starts 120 ms late (a delayed copy of its WAV)
 #   MONO=1                      stereo-test.wav downmixed to mono (both channels the same)
 #
-# Writes <run-dir>/: alice/ bob/ [bob2/] (info.json, rec-*.f32, pics/), lane/ (SELFTEST lines,
+# Writes <run-dir>/: alice/ bob/ [bob2/ bob3/] (info.json, rec-*.f32, pics/), lane/ (SELFTEST lines,
 # relay log, qdisc stats, events.json with the hole's times), run.json, then the scorers'
 # timing.json and sound.json (score_timing.py, score_sound.py).
 #
@@ -68,7 +70,7 @@ APORT=$((PORT + 1))
 
 qdisc_of() {
   case "$1" in
-    clean | tcp | late | two) echo "" ;;
+    clean | tcp | late | two | twolossy) echo "" ;;
     capped) echo "rate 6mbit delay 20ms limit 100" ;;
     lossy5) echo "delay 40ms 20ms loss 5%" ;;
     jitter) echo "delay 40ms 25ms" ;;
@@ -106,7 +108,15 @@ if [ "${1:-}" = --inner ]; then
   trap cleanup EXIT
   ip link set lo up
   ip addr add 127.0.0.3/8 dev lo 2>/dev/null || true
-  # The relay's traffic (its port, either way) through class 1:1; bob2's (127.0.0.3) through 1:2
+  ip addr add 127.0.0.4/8 dev lo 2>/dev/null || true
+  # The viewers on a lossy link of their own, each at its address
+  declare -A lossy_at=()
+  case "$PROFILE" in
+    two) lossy_at=([bob2]=127.0.0.3) ;;
+    twolossy) lossy_at=([bob2]=127.0.0.3 [bob3]=127.0.0.4) ;;
+  esac
+  # The relay's traffic (its port, either way) through class 1:1; the lossy viewers' (bob2 at
+  # 127.0.0.3, bob3 at 127.0.0.4) through 1:2
   tc qdisc add dev lo root handle 1: prio bands 3 priomap 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2
   if [ -n "$QDISC" ]; then
     # shellcheck disable=SC2086
@@ -119,10 +129,12 @@ if [ "${1:-}" = --inner ]; then
     # shellcheck disable=SC2086
     tc qdisc add dev lo parent 10:1 handle 11: $CHILD
   fi
-  if [ "$PROFILE" = two ]; then
+  if [ "${#lossy_at[@]}" -gt 0 ]; then
     tc qdisc add dev lo parent 1:2 handle 20: netem delay 40ms 20ms loss 5%
-    tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip dst 127.0.0.3/32 flowid 1:2
-    tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip src 127.0.0.3/32 flowid 1:2
+    for addr in "${lossy_at[@]}"; do
+      tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip dst "$addr/32" flowid 1:2
+      tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip src "$addr/32" flowid 1:2
+    done
   fi
   tc filter add dev lo parent 1: protocol ip prio 2 u32 match ip dport "$PORT" 0xffff flowid 1:1
   tc filter add dev lo parent 1: protocol ip prio 2 u32 match ip sport "$PORT" 0xffff flowid 1:1
@@ -140,12 +152,12 @@ if [ "${1:-}" = --inner ]; then
     -keyout "$WORK/server.key" -out "$WORK/server.csr" -nodes -subj "/CN=voipc-bench" 2>/dev/null
   openssl x509 -req -in "$WORK/server.csr" -CA "$WORK/ca.crt" -CAkey "$WORK/ca.key" \
     -CAcreateserial -out "$WORK/leaf.crt" -days 2 \
-    -extfile <(printf "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:127.0.0.3\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n") 2>/dev/null
+    -extfile <(printf "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:127.0.0.3,IP:127.0.0.4\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n") 2>/dev/null
   cat "$WORK/leaf.crt" "$WORK/ca.crt" > "$WORK/server.crt"
   printf '[\n  { "name": "lobby-chat", "text": true, "auto_join": true }\n]\n' > "$WORK/channels.json"
   printf 'cert_path = "server.crt"\nkey_path = "server.key"\n' > "$WORK/server.toml"
   # The relay's defaults otherwise (group key on), with the TCP fallback as test-web.sh runs it.
-  # Bound to every address of the namespace: bob2 reaches it at 127.0.0.3
+  # Bound to every address of the namespace: bob2 reaches it at 127.0.0.3, bob3 at 127.0.0.4
   (cd "$WORK" && exec "$ROOT/target/release/voipc-server" --config server.toml --host 0.0.0.0 \
     --tcp-port "$PORT" --udp-port "$PORT" --cert server.crt --key server.key --channels channels.json \
     --tcp-fallback > "$LANE/server.log" 2>&1) &
@@ -176,10 +188,12 @@ if [ "${1:-}" = --inner ]; then
     cdp[$name]=$port
   }
   viewers=(bob)
-  [ "$PROFILE" = two ] && viewers+=(bob2)
+  [ "${#lossy_at[@]}" -gt 0 ] && viewers+=(bob2)
+  [ "$PROFILE" = twolossy ] && viewers+=(bob3)
   boot alice 9241
   boot bob 9242
-  [ "$PROFILE" = two ] && boot bob2 9243
+  [ -n "${lossy_at[bob2]:-}" ] && boot bob2 9243
+  [ -n "${lossy_at[bob3]:-}" ] && boot bob3 9244
   open_page() { # cdp-port url
     for _ in $(seq 1 150); do
       curl -sf "http://127.0.0.1:$1/json/version" > /dev/null 2>&1 && break
@@ -206,7 +220,9 @@ if [ "${1:-}" = --inner ]; then
   wait_line "$WORK/alice.log" 'SELFTEST early-chat-sent' 90 ||
     { echo "alice never got into her channel"; grep -ao 'SELFTEST .*' "$WORK/alice.log" | tail -5; exit 1; }
   open_page "${cdp[bob]}" "https://127.0.0.1:$PORT/?$BOB_Q&name=bob"
-  [ "$PROFILE" = two ] && open_page "${cdp[bob2]}" "https://127.0.0.3:$PORT/?$BOB_Q&name=bob2"
+  for v in bob2 bob3; do
+    if [ -n "${lossy_at[$v]:-}" ]; then open_page "${cdp[$v]}" "https://${lossy_at[$v]}:$PORT/?$BOB_Q&name=$v"; fi
+  done
   t_bob=$(date +%s.%N)
   ok=1
   events="{}"

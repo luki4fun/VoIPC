@@ -280,7 +280,13 @@ const STEP_DOWN_HOLD_MS = 3_000;
 export const CLIMB_AFTER_MS = 15_000;
 export const CLIMB_MAX_MS = 60_000;
 /** Loss-free time from the start of a share's video before its first climb. */
-const FIRST_CLIMB_MS = 5_000;
+export const FIRST_CLIMB_MS = 5_000;
+/**
+ * How long a start above START_LEVEL (the TCP fallback's, startLevel) carries its frames with no
+ * loss before it climbs to START_LEVEL: the path showed room (voipc-share ladder.rs ROOM_SHOWN_MS).
+ * A frame held back blocks that climb as long again (climbHeld).
+ */
+export const ROOM_SHOWN_MS = HELD_BLOCKS_CLIMB_MS;
 
 /** The ladder's last change: the share's video starting, a climb, or a step down. */
 export type LadderChange = "start" | "up" | "down";
@@ -291,10 +297,12 @@ export type LadderChange = "start" | "up" | "down";
  * first loss report came back, and voice lost frames meanwhile (capped-link
  * lane, 2026-11-23). The first climb comes once the link has carried the start
  * FIRST_CLIMB_MS with no loss at all (the sharers count that from the first
- * frame out). Once a loss came after the start, climbs wait `climbWaitMs` of
- * quiet (climbWaitAfter), as every later climb does. A climb that meets loss goes back at
- * once, without the hold, so a link too small for the level above pays one loss
- * report for trying it.
+ * frame out). A start above it (the TCP fallback's extra level, startLevel) is no step down: it
+ * climbs to START_LEVEL as soon as the path shows room, ROOM_SHOWN_MS without loss (and none held
+ * back, climbHeld), and the climb after that one waits FIRST_CLIMB_MS, as the plain start's first
+ * does (climbWaitAfter). Once a loss came after the start, climbs wait `climbWaitMs` of quiet
+ * (climbWaitAfter), as every later climb does. A climb that meets loss goes back at once, without
+ * the hold, so a link too small for the level above pays one loss report for trying it.
  */
 export function nextLevel(
   level: number,
@@ -309,6 +317,10 @@ export function nextLevel(
     return last === "up" || sinceChangeMs >= STEP_DOWN_HOLD_MS ? level + 1 : level;
   }
   if (level === 0) return level;
+  if (last === "start" && level > START_LEVEL) {
+    // The carrier's extra start level: down to the plain start once the path showed room
+    return lossAgeMs >= ROOM_SHOWN_MS && sinceChangeMs >= ROOM_SHOWN_MS ? level - 1 : level;
+  }
   if (last === "start" && lossAgeMs >= sinceChangeMs) {
     // No loss since the video started (any loss is older than the start)
     return sinceChangeMs >= FIRST_CLIMB_MS ? level - 1 : level;
@@ -317,16 +329,27 @@ export function nextLevel(
 }
 
 /**
- * How long climbs wait after the ladder changes from `last` to `next`, `sinceChangeMs` after
- * `last` (voipc-share ladder.rs climb_wait_after): a step down right after a climb, within the
- * wait, is a climb that failed: the wait doubles, to CLIMB_MAX_MS at most. A climb, or a step
- * down, after a climb that held for the wait starts it over at CLIMB_AFTER_MS. Anything else
+ * How long climbs wait after the ladder changes from `last` to `next`, leaving `from`,
+ * `sinceChangeMs` after `last` (voipc-share ladder.rs climb_wait_after). The climb that ends a
+ * start above START_LEVEL (the TCP fallback's, startLevel) leaves the next climb the plain start's
+ * wait, FIRST_CLIMB_MS: that start was no step down. It is a climb all the same: a loss right after
+ * it steps back at once (nextLevel), not after the start's hold, which is there for the start key's
+ * own loss reports (review R2). A step down right after a climb, within the wait, is a climb that
+ * failed: the wait doubles, from CLIMB_AFTER_MS at least, to CLIMB_MAX_MS at most. A climb, or a
+ * step down, after a climb that held for the wait starts it over at CLIMB_AFTER_MS. Anything else
  * keeps it.
  */
-export function climbWaitAfter(waitMs: number, last: LadderChange, next: LadderChange, sinceChangeMs: number): number {
+export function climbWaitAfter(
+  waitMs: number,
+  from: number,
+  last: LadderChange,
+  next: LadderChange,
+  sinceChangeMs: number,
+): number {
+  if (last === "start" && next === "up" && from > START_LEVEL) return FIRST_CLIMB_MS;
   if (last !== "up") return waitMs;
   if (sinceChangeMs >= waitMs) return CLIMB_AFTER_MS;
-  return next === "down" ? Math.min(2 * waitMs, CLIMB_MAX_MS) : waitMs;
+  return next === "down" ? Math.min(2 * Math.max(waitMs, CLIMB_AFTER_MS), CLIMB_MAX_MS) : waitMs;
 }
 
 /**

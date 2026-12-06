@@ -16,7 +16,8 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   the encoder 1:1 (bench: code-scroll 1080p VMAF 91.4 -> 96.5, colour chart 82.8 -> 96.1, same bitrate).
 - **A desktop share without a hardware encoder sends text with 40-70 % fewer bits.** The software encoder no longer
   spends spare bitrate refining a picture nobody can see change: a code share at 1080p takes 1.3 Mbit/s instead of
-  2.2, slides 0.26 instead of 0.80, the picture the same.
+  2.2, slides 0.26 instead of 0.80, the picture the same at 1080p. At 720p text comes out a little softer: luma
+  0.2-0.6 dB lower on slides and the colour chart, VMAF within the bench's floor (96.0 -> 95.7).
 - **A share's picture waits for its sound in the browser.** A sharer's sound and picture are now stamped on one
   clock (both apps say so to their viewers), and a browser viewer draws each frame no earlier than its sound leaves
   the mix, never holding the sound back. On the share bench the picture-to-sound offset (a run's median) stays
@@ -45,8 +46,19 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   two of three runs lose more sound to dropouts (1.6-1.7 s, before 0.4-1.3 s); whether that is the stereo sound or
   the bench scoring both sides as one is not known yet. It goes out in stereo only towards a
   relay on protocol 28 (every viewer there decodes it; an older browser viewer concealed a lost stereo frame about
-  15 dB too quiet). The cost is 64 kbps more per viewer. Desktop sharers and viewers follow with their next
-  l4f-audio update; until then a desktop viewer hears a browser's stereo share as mono, as before.
+  15 dB too quiet). The cost is 64 kbps more per viewer. On a lossy uplink the stereo sound and its copies (about 100
+  packets a second) are more than the link carries beside the video, and the browser kept what it could not send yet
+  without a limit: the sound fell 1.5-3.7 s behind over a 25 s run, with the sharer's voice in the same queue. The
+  browser sharer now leaves a packet of the share's sound out while four packets still wait to leave (the viewer
+  conceals the gap), never the voice. On the share bench's lossy row (3 runs) the sound reaches the viewer 0.26-0.28 s
+  after its capture at the median and 0.26-0.36 s at the run's end, by the pages' own stamps (by the envelope match
+  the bench used for 1.15, 0.43-0.45 s against 1.15's 0.31 s in its one run); 9-12 % of its frames are concealed
+  (before 9-14 %), with 16-20 clicks and 14-20 dropouts in 25 s (before 10-15 and 10-17; 18 and 14 in 1.15). While the
+  sharer talks on such a link about half of the share's sound is left out (one run): the voice goes first, 0.27 s late
+  at the 95th percentile as without the share's sound (0.21-0.29 s), but 0.17 s at the median instead of 0.12-0.14 and
+  0.53 s at worst instead of 0.28-0.48, with 15 % of it lost in the viewer's mixer instead of 11-14 %. Desktop sharers
+  and viewers follow with their next l4f-audio update; until then a desktop viewer hears a browser's stereo share as
+  mono, as before.
 - **A share's picture moves as evenly as it was captured.** Viewers in the browser and on Android used to draw each
   frame the moment it was decoded, so every bit of delay on the way showed as uneven motion. They now draw frames at
   the spacing the sharer captured them at, holding each a little (at most 120 ms, adapting to the link), and the
@@ -55,7 +67,13 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   busy capped link the hold leaves the link's own queue out (it covers how much later a frame comes than the frames
   around it, not how full the queue is), so a moving share there is no longer held up to 120 ms: latency p95
   306-335 ms, against 287-385 ms with the full hold and 309-329 ms without (278-287 ms in 1.15). It keeps part of
-  its smoothing there (uneven steps 18-19 ms, 14-16 with the full hold, 21-25 without).
+  its smoothing there (uneven steps 18-19 ms, 14-16 with the full hold, 21-25 without). The frames a short break in
+  the link held back, which then come at once, are drawn as they come and no longer raise the hold: after the
+  bench's 300 ms break a 30 fps share is on time again 18-52 ms after it, as in 1.15 (0.04 s in its one bench run);
+  at 60 fps it takes 0.12-0.35 s (0.07 s in 1.15's one run), until the keyframe that replaces the frames the break
+  kept the sharer from sending. Such a break on a moving share also makes some of the sharer's voice later than in
+  1.15: on that row 0.6-1.0 % of it reaches the viewer more than 60 ms late (0.3 % in 1.15) and at worst 0.20-0.30 s
+  late (0.12 s), while less of it is lost on the way (0.4-0.5 %, 0.8 %): voice the break used to lose now comes late.
 - **A share sends a keyframe only when a viewer needs one.** Both sharers forced one every 4 s, the largest thing a
   share sends: on a small link the picture stopped for a quarter second each time, and the sharer's voice arrived late
   behind it. The periodic one is now a 30 s safety net; viewers ask when they start watching, when they lose a frame
@@ -66,7 +84,12 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   instead of 9 and 45 % fewer bits, and the sharer's voice is late (over 60 ms) 2-3 times instead of 56-63; a still
   screen from the desktop app keeps VMAF 84-85 where it decayed to 50-76. A keyframe also no longer leaves in one
   burst: both sharers spread it over two of the link's round trips (at most 0.1 s), the frames behind it after it,
-  voice never behind it (on the capped link voice stays on time: late 0.2 %).
+  voice never behind it (on the capped link voice stays on time: late 0.2 %). The cost: with fewer bits on the
+  quarter-bitrate level and at 720p, colour there is a little less exact (the colour chart's error at NVENC's
+  quarter-bitrate 1080p level 0.30 -> 0.54 ΔE00, where a person notices about 1-2; chroma 0.2-0.8 dB lower on that
+  level of a moving share and of NVENC's code and dragged-window rows, and 4.3-6.5 dB lower on NVENC's typed document
+  there, which still scores 51.7-54.6 dB; one coloured text label 2-8 characters in 100 more often misread), while
+  VMAF is the same or higher on every row the bench scores.
 - **A desktop share keeps the shape of what you share, and starts at 1080p.** The desktop app bent every screen
   and window into the 16:9 box of its quality setting (a 16:10 screen came out 11 % too wide, an ultrawide 25 % too
   narrow) and scaled small windows up. It now sends the source in its own shape: as it is when it fits the setting's
@@ -97,8 +120,10 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   only viewer is on a lossy link sends it the keyframes it asks for (6 runs), 6-11 in 25 s instead of 2-3 (311-509
   kbps instead of 197-278 for a code share), and that viewer is no better off for them: frozen at most 3.2-5.7 s at a
   time (1.6-7.3 s with the one gap), its picture 0.25-2.4 s behind (0.23-2.8 s). Each viewer on a lossy link with
-  room may cost the share one keyframe in 2 s, so two of them may cost it one a second, the share's own limit (no run
-  had two).
+  room may cost the share one keyframe in 2 s, so two of them may cost it one a second, the share's own limit: with
+  two viewers on lossy links and one clean (3 runs) the share sent 10-13 keyframes in 25 s (428-508 kbps for a code
+  share), each lossy viewer was frozen at most 1.7-3.3 s at a time, and the clean one kept 30 frames a second (in
+  one run the share stepped down a level for everybody 18 s in, where text keeps 30 frames a second).
 - **A share on a link far too small for it still moves, and you choose what it gives up.** The quality ladder ended
   at a quarter of the share's bitrate; under that the share turned into a few keyframes a second. It now has two
   more steps, and the share dialog asks what you share: "Text & slides" (the default) keeps the picture sharp and
@@ -109,12 +134,18 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   app's half has unit tests only: no bench lane runs the desktop sharer). On the share bench, a link that drops from
   20 to 3 Mbit/s reaches the new steps in the run's last seconds, where it sends 10 small frames a second instead of
   2-5 keyframes; the choice is made on your device and is not sent anywhere.
-- **A share over the TCP fallback no longer holds the call's voice back at its start.** Where UDP is blocked, voice and
+- **A share over the TCP fallback holds the call's voice back less at its start.** Where UDP is blocked, voice and
   video share one TCP connection, and a share started one level below its quality and climbed while its frames were
   being held back for a full link. It now starts one level lower there, and no share climbs within 2 s of a frame
-  held back. On the share bench's capped TCP link the sharer's voice is at most 265-312 ms late instead of 434-847
-  ms (p95 181-197 ms instead of 254-667), and the picture's latency p95 is 318-384 ms instead of 450-766. The cost:
-  a share over TCP on a fast link reaches full quality a few seconds later.
+  held back. On the share bench's capped TCP link (6 runs) the sharer's voice is at most 261-362 ms late in the
+  share's first 5 s instead of 413-446 ms (3 runs before this change), and at most 261-431 ms over the run instead of
+  434-847; its 95th percentile (148-344 ms, before 254-667) and the picture's latency p95 (366-470 ms, before
+  450-766) overlap what they were. That lower start climbs as soon as the link has carried it for 2 s with no frame
+  lost or held back, and the next climb comes 5 s later, as a share's first climb from its start does; a loss right
+  after that first climb steps it back at once, as after any climb. The cost: over TCP on a fast link a share spends
+  its first 2 s one level lower (a text share at 15 frames a second) and reaches full quality 7.5 s after it starts
+  instead of 5.5 s; on the share bench a code share draws 28.9 frames a second over the run instead of 30, a moving
+  one 53-55 of 55-57.
 - **One viewer's losses no longer lower the share's quality for everybody.** The browser sharer stepped its picture
   down on any one viewer's report of a lost frame, the desktop sharer when one of two viewers reported one, and both
   climbed back one level per 30 s. Now more than half of the viewers must report losses; a share's only viewer

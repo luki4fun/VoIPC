@@ -18,6 +18,8 @@ import {
   BOTTOM_LEVEL,
   CLIMB_AFTER_MS,
   HELD_BLOCKS_CLIMB_MS,
+  ROOM_SHOWN_MS,
+  FIRST_CLIMB_MS,
   climbHeld,
   startLevel,
   CLIMB_MAX_MS,
@@ -381,17 +383,18 @@ test("row 4.1: climbs probe: doubling on a failed climb to CLIMB_MAX_MS, started
   assert.equal(nextLevel(2, w0, w0, "down", w0), 1);
   assert.equal(nextLevel(2, w0 - 1, w0, "down", w0), 2);
   assert.equal(nextLevel(1, 100, 2_000, "up", w0), 2, "a climb that met loss: back at once");
-  let w = climbWaitAfter(w0, "up", "down", 2_000);
+  let w = climbWaitAfter(w0, 1, "up", "down", 2_000);
   assert.equal(w, 2 * w0);
   assert.equal(nextLevel(2, w - 1, w - 1, "down", w), 2);
   assert.equal(nextLevel(2, w, w, "down", w), 1);
-  w = climbWaitAfter(w, "up", "down", 5_000);
+  w = climbWaitAfter(w, 1, "up", "down", 5_000);
   assert.equal(w, CLIMB_MAX_MS);
-  assert.equal(climbWaitAfter(w, "up", "down", 5_000), CLIMB_MAX_MS);
-  assert.equal(climbWaitAfter(CLIMB_MAX_MS, "up", "down", CLIMB_MAX_MS), w0);
-  assert.equal(climbWaitAfter(2 * w0, "up", "up", 2 * w0), w0);
-  assert.equal(climbWaitAfter(2 * w0, "down", "down", 3_000), 2 * w0);
-  assert.equal(climbWaitAfter(2 * w0, "start", "down", 1_000), 2 * w0);
+  assert.equal(climbWaitAfter(w, 1, "up", "down", 5_000), CLIMB_MAX_MS);
+  assert.equal(climbWaitAfter(CLIMB_MAX_MS, 0, "up", "down", CLIMB_MAX_MS), w0);
+  assert.equal(climbWaitAfter(2 * w0, 1, "up", "up", 2 * w0), w0);
+  assert.equal(climbWaitAfter(2 * w0, 2, "down", "down", 3_000), 2 * w0);
+  assert.equal(climbWaitAfter(2 * w0, 1, "start", "down", 1_000), 2 * w0);
+  assert.equal(climbWaitAfter(w0, START_LEVEL, "start", "up", 5_000), w0, "the plain start's climb keeps it");
 });
 
 test("row 4.3: two rungs under 25 %: text keeps its size and drops frames, video keeps its frames and shrinks (ladder.rs the same)", () => {
@@ -423,6 +426,33 @@ test("row 4.4: frames held back block a climb for 2 s; the TCP fallback starts a
   assert.equal(climbHeld(1, 2, 0), false, "a step down never waits");
   assert.equal(climbHeld(2, 2, 0), false);
   assert.equal(climbHeld(2, 1, Infinity), false, "nothing held back yet");
+});
+
+test("item 1 (P4b): the TCP fallback's start climbs to the plain start once the path showed room, the next climb 5 s later; that climb is a climb (review R2; ladder.rs the same)", () => {
+  const tunnel = startLevel(true);
+  const never = Number.MAX_SAFE_INTEGER;
+  assert.equal(ROOM_SHOWN_MS, HELD_BLOCKS_CLIMB_MS);
+  assert.equal(nextLevel(tunnel, never, ROOM_SHOWN_MS - 1, "start", CLIMB_AFTER_MS), tunnel, "not before the path showed room");
+  assert.equal(nextLevel(tunnel, never, ROOM_SHOWN_MS, "start", CLIMB_AFTER_MS), START_LEVEL, "2 s of frames out without loss");
+  // A delta refused right after the start key (4 ms in) is no reason to wait the 15 s quiet
+  assert.equal(nextLevel(tunnel, ROOM_SHOWN_MS - 4, ROOM_SHOWN_MS - 4, "start", CLIMB_AFTER_MS), tunnel);
+  assert.equal(nextLevel(tunnel, ROOM_SHOWN_MS, ROOM_SHOWN_MS + 4, "start", CLIMB_AFTER_MS), START_LEVEL);
+  // Loss at the tunnel's start steps it down with the hold, as at any start
+  assert.equal(nextLevel(tunnel, 100, 1_000, "start", CLIMB_AFTER_MS), tunnel);
+  assert.equal(nextLevel(tunnel, 100, 3_000, "start", CLIMB_AFTER_MS), tunnel + 1);
+  // After that climb the next one comes as the plain start's first: 5 s later, not CLIMB_AFTER_MS
+  const wait = climbWaitAfter(CLIMB_AFTER_MS, tunnel, "start", "up", ROOM_SHOWN_MS);
+  assert.equal(wait, FIRST_CLIMB_MS);
+  assert.equal(nextLevel(START_LEVEL, never, 4_999, "up", wait), START_LEVEL);
+  assert.equal(nextLevel(START_LEVEL, never, 5_000, "up", wait), 0, "full quality 7 s in, not 20 s");
+  // ...which held, so the wait starts over at CLIMB_AFTER_MS, as after the plain start's
+  assert.equal(climbWaitAfter(wait, START_LEVEL, "up", "up", 5_000), CLIMB_AFTER_MS);
+  // A loss 100 ms after that climb: back at once, not after the start's 3 s hold (review R2)...
+  assert.equal(nextLevel(START_LEVEL, 100, 100, "up", wait), tunnel);
+  // ...and the next try waits twice the wait after a step down, as before P4b
+  assert.equal(climbWaitAfter(wait, START_LEVEL, "up", "down", 100), 2 * CLIMB_AFTER_MS);
+  // A step down below the tunnel's start is no start: climbs from there wait the quiet
+  assert.equal(nextLevel(tunnel, never, 5_000, "down", CLIMB_AFTER_MS), tunnel);
 });
 
 test("a burst of frames is decoded, not cut: the decoder is behind only when chunks wait too long", () => {

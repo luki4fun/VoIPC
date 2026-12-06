@@ -40,6 +40,19 @@ export const PLAYOUT_COVER = 0.9;
  */
 export const PLAYOUT_QUEUE_FRAMES = 8;
 export const PLAYOUT_QUEUE_MS = 20;
+/**
+ * A hole's backlog is not jitter (P4b). When a frame comes later after the last one than it was
+ * captured after it, by more than the clock can hold (PLAYOUT_MAX_MS: a link that went dead for a
+ * moment, a decoder that stalled), it and the frames that then come faster than they were captured
+ * are that hole's backlog, resent or released at once: one event, which a hold cannot smooth.
+ * Counted as samples, a 300 ms hole's frames clamped the margin at its bound and held every frame
+ * after it 96 ms late for a second (the share bench's burst row); they are drawn as they come and
+ * the clock takes no sample from them. Lateness under the bound (a jittery link's clumps) is
+ * counted as before. The gap is counted past the frame's own capture spacing, so a share's lowest
+ * rungs (10 and 5 fps, 100-200 ms apart) are no hole (review R1: a fixed 120 ms gap took every
+ * 5 fps frame for one and drew them as they came).
+ */
+export const PLAYOUT_BACKLOG_GAP_MS = PLAYOUT_MAX_MS;
 /** How fast the delay comes down once arrivals are steadier, per frame... */
 export const PLAYOUT_EASE_MS = 2;
 /** ...and past this much above where it should be (the slow frames of a start), at once. */
@@ -77,8 +90,9 @@ export function heldToSound(
  * the offset is the fastest recent transit (ready here minus captured there, on two clocks)
  * plus a margin of how much later than that most frames (PLAYOUT_COVER) came, at least one
  * display frame and at most PLAYOUT_MAX_MS; a frame that came in a queue (PLAYOUT_QUEUE_MS)
- * counts only how much later than its neighbours. The offset rises at once (a frame drawn late
- * is the stutter this removes) and comes down gently, or at once from far above.
+ * counts only how much later than its neighbours, and a hole's backlog (PLAYOUT_BACKLOG_GAP_MS)
+ * not at all. The offset rises at once (a frame drawn late is the stutter this removes) and comes
+ * down gently, or at once from far above.
  */
 export class PlayoutClock {
   /** Recent transits (ready - captured), oldest first... */
@@ -87,6 +101,9 @@ export class PlayoutClock {
   private floors: number[] = [];
   private offset: number | null = null;
   private lastCapture = -Infinity;
+  /** When the last new frame was ready here (this device's clock), and whether a hole's backlog is coming in. */
+  private lastReady = -Infinity;
+  private inBacklog = false;
 
   /**
    * When to draw a frame captured at `captureMs` (the sharer's clock) that is ready at
@@ -107,7 +124,12 @@ export class PlayoutClock {
       // Another clock (a new share, a sharer restarted) or a lie: start over from this frame
       this.reset();
     }
+    const backlog = this.backlog(captureMs, nowMs);
     this.lastCapture = captureMs;
+    if (backlog) {
+      // As it comes (it is late), the clock untouched
+      return this.offset === null ? nowMs : Math.min(nowMs + PLAYOUT_MAX_MS, Math.max(nowMs, captureMs + this.offset));
+    }
     this.transit.push(t);
     this.floors.push(Math.min(...this.transit.slice(-PLAYOUT_QUEUE_FRAMES)));
     if (this.transit.length > PLAYOUT_SAMPLES) {
@@ -126,11 +148,31 @@ export class PlayoutClock {
     return Math.min(nowMs + PLAYOUT_MAX_MS, Math.max(nowMs, captureMs + this.offset));
   }
 
+  /**
+   * Whether a new frame captured at `captureMs` and ready at `nowMs` is a hole's backlog
+   * (PLAYOUT_BACKLOG_GAP_MS): it starts with a frame that came that much later after the last one
+   * than its capture spacing, and lasts while frames come in faster than half their capture
+   * spacing. The first frame (of a share, or since the clock started over) has no last one and
+   * starts none. The sharer's stamps are a hint: a lie moves only whether a frame is sampled, and
+   * every hold stays within PLAYOUT_MAX_MS.
+   */
+  private backlog(captureMs: number, nowMs: number): boolean {
+    const gap = nowMs - this.lastReady;
+    const spacing = captureMs - this.lastCapture;
+    this.lastReady = nowMs;
+    if (!Number.isFinite(spacing)) this.inBacklog = false;
+    else if (gap - spacing > PLAYOUT_BACKLOG_GAP_MS) this.inBacklog = true;
+    else if (this.inBacklog && 2 * gap >= spacing) this.inBacklog = false;
+    return this.inBacklog;
+  }
+
   /** Forget the clock: a new decoder, a new share. */
   reset(): void {
     this.transit = [];
     this.floors = [];
     this.offset = null;
     this.lastCapture = -Infinity;
+    this.lastReady = -Infinity;
+    this.inBacklog = false;
   }
 }

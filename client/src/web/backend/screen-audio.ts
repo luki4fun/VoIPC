@@ -7,6 +7,7 @@ import type { AudioEngine } from "./audio";
 import { SAMPLE_RATE, FRAME_US, type CaptureFrame, Capture } from "./capture";
 import {
   shareSoundEncoderConfig,
+  shareSoundFits,
   shareSoundGoesOut,
   shareSoundStereo,
   soundCopies,
@@ -167,6 +168,9 @@ export class ScreenAudio implements ScreenAudioApi {
     // Nobody watches: the encoder keeps running, nothing is sent and no sequence is taken
     if (!shareSoundGoesOut(this.viewers)) return;
     if (!ctx.mediaKeys.hasChannel(ctx.channelId)) return; // never send plaintext
+    // Not behind datagrams the connection has not taken yet (P4b): it would be heard that late,
+    // and our voice would wait behind it
+    if (!shareSoundFits(ctx.datagramsPending())) return;
     // The sequence never restarts within a connection (AES-GCM nonce)
     const sequence = ctx.nextScreenAudioSequence();
     const opus = new Uint8Array(chunk.byteLength);
@@ -184,7 +188,7 @@ export class ScreenAudio implements ScreenAudioApi {
       // The previous packet again, one frame late, while a viewer reports loss: the same
       // sealed bytes (a retransmission, never a second encryption under a nonce)
       const copies = soundCopies(performance.now(), this.lossAt);
-      if (copies && this.lastSent) ctx.sendDatagram(this.lastSent);
+      if (copies && this.lastSent && shareSoundFits(ctx.datagramsPending())) ctx.sendDatagram(this.lastSent);
       this.lastSent = copies ? packet : null;
     } catch (e) {
       console.warn(`screen audio encryption failed (seq ${sequence}):`, e);

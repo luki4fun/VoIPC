@@ -51,7 +51,7 @@ import type { SessionContext, ShareApi, VideoCodec } from "./types";
 import type { ShareStats } from "../../lib/share-stats";
 import { audio } from "./audio";
 import { PACE_GATE_MS } from "../../lib/video-pacer";
-import { traceFrame } from "./share-trace";
+import { traceFrame, traceShareClockStart } from "./share-trace";
 
 /** Encoder candidates in preference order: first one that really encodes wins. */
 const ENCODER_CANDIDATES: { codec: VideoCodec; webCodec: string }[] = [
@@ -265,6 +265,7 @@ export class ShareSender implements ShareApi {
     this.announced = true;
     this.startedAt = performance.now();
     this.clock = new ShareClock(this.startedAt);
+    if (__SELFTEST__) traceShareClockStart(this.startedAt);
     this.framesSent = 0;
     this.bytesSent = 0;
     this.level = START_LEVEL;
@@ -860,7 +861,9 @@ export class ShareSender implements ShareApi {
 
   private setLevel(level: number, change: LadderChange): void {
     this.climbWait =
-      change === "start" ? CLIMB_AFTER_MS : climbWaitAfter(this.climbWait, this.lastChange, change, performance.now() - this.levelChangedAt);
+      change === "start"
+        ? CLIMB_AFTER_MS
+        : climbWaitAfter(this.climbWait, this.level, this.lastChange, change, performance.now() - this.levelChangedAt);
     this.level = level;
     this.lastChange = change;
     this.levelChangedAt = performance.now();

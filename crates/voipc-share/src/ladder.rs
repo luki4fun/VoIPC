@@ -120,7 +120,12 @@ pub struct Plan {
     pub start: u8,
 }
 /// Loss-free time from the start of a share's video before its first climb.
-const FIRST_CLIMB_MS: u64 = 5_000;
+pub const FIRST_CLIMB_MS: u64 = 5_000;
+/// How long a start above [`START_LEVEL`] (the TCP fallback's, [`start_level`]) carries its
+/// frames with no loss before it climbs to [`START_LEVEL`]: the path showed room. A frame held
+/// back for want of room is loss here (sender.rs), and the browser sharer's own wait after one
+/// is as long (share-rules.ts ROOM_SHOWN_MS = HELD_BLOCKS_CLIMB_MS).
+pub const ROOM_SHOWN_MS: u64 = 2_000;
 
 /// The ladder's last change: the share's video starting, a climb, or a step down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,10 +141,13 @@ pub enum Change {
 /// video starts at [`START_LEVEL`]: started at full quality, it overloaded a small uplink for
 /// the seconds before the first loss report came back, and voice lost frames meanwhile
 /// (capped-link lane, 2026-11-23). The first climb comes once the link has carried the start
-/// [`FIRST_CLIMB_MS`] with no loss at all (counted from the first frame out). Once a loss came
-/// after the start, climbs wait `climb_wait_ms` of quiet, as every later climb does. A climb
-/// that meets loss goes back at once, without the hold, so a link too small for the level
-/// above pays one loss report for trying it.
+/// [`FIRST_CLIMB_MS`] with no loss at all (counted from the first frame out). A start above
+/// it (the TCP fallback's extra level, [`start_level`]) is no step down: it climbs to
+/// [`START_LEVEL`] as soon as the path shows room, [`ROOM_SHOWN_MS`] without loss, and the
+/// climb after that one waits [`FIRST_CLIMB_MS`], as the plain start's first does
+/// ([`climb_wait_after`]). Once a loss came after the start, climbs wait `climb_wait_ms` of
+/// quiet, as every later climb does. A climb that meets loss goes back at once, without the
+/// hold, so a link too small for the level above pays one loss report for trying it.
 pub fn next_level(
     level: u8,
     loss_age_ms: u64,
@@ -156,6 +164,13 @@ pub fn next_level(
         }
     } else if level == 0 {
         level
+    } else if last == Change::Start && level > START_LEVEL {
+        // The carrier's extra start level: down to the plain start once the path showed room
+        if loss_age_ms >= ROOM_SHOWN_MS && since_change_ms >= ROOM_SHOWN_MS {
+            level - 1
+        } else {
+            level
+        }
     } else if last == Change::Start && loss_age_ms >= since_change_ms {
         // No loss since the video started (any loss is older than the start)
         if since_change_ms >= FIRST_CLIMB_MS {
@@ -170,19 +185,32 @@ pub fn next_level(
     }
 }
 
-/// How long climbs wait after the ladder changes from `last` to `next`, `since_change_ms`
-/// after `last` (share-rules.ts climbWaitAfter): a step down right after a climb, within the
-/// wait, is a climb that failed: the wait doubles, to [`CLIMB_MAX_MS`] at most. A climb, or a
-/// step down, after a climb that held for the wait starts it over at [`CLIMB_AFTER_MS`].
-/// Anything else keeps it.
-pub fn climb_wait_after(wait_ms: u64, last: Change, next: Change, since_change_ms: u64) -> u64 {
+/// How long climbs wait after the ladder changes from `last` to `next`, leaving `from`,
+/// `since_change_ms` after `last` (share-rules.ts climbWaitAfter). The climb that ends a start
+/// above [`START_LEVEL`] (the TCP fallback's, [`start_level`]) leaves the next climb the plain
+/// start's wait, [`FIRST_CLIMB_MS`]: that start was no step down. It is a climb all the same: a
+/// loss right after it steps back at once ([`next_level`]), not after the start's hold, which is
+/// there for the start key's own loss reports (review R2). A step down right after a climb,
+/// within the wait, is a climb that failed: the wait doubles, from [`CLIMB_AFTER_MS`] at least,
+/// to [`CLIMB_MAX_MS`] at most. A climb, or a step down, after a climb that held for the wait
+/// starts it over at [`CLIMB_AFTER_MS`]. Anything else keeps it.
+pub fn climb_wait_after(
+    wait_ms: u64,
+    from: u8,
+    last: Change,
+    next: Change,
+    since_change_ms: u64,
+) -> u64 {
+    if last == Change::Start && next == Change::Up && from > START_LEVEL {
+        return FIRST_CLIMB_MS;
+    }
     if last != Change::Up {
         return wait_ms;
     }
     if since_change_ms >= wait_ms {
         CLIMB_AFTER_MS
     } else if next == Change::Down {
-        (wait_ms * 2).min(CLIMB_MAX_MS)
+        (wait_ms.max(CLIMB_AFTER_MS) * 2).min(CLIMB_MAX_MS)
     } else {
         wait_ms
     }

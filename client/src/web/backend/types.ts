@@ -89,6 +89,8 @@ export interface SessionContext {
   nextScreenAudioSequence(): number;
   /** Send one raw media packet as a QUIC datagram. No-op when not connected. */
   sendDatagram(bytes: Uint8Array): void;
+  /** Datagrams sent and not yet taken by the connection (0 when not connected; Transport.datagramsPending). */
+  datagramsPending(): number;
   /**
    * Send one encoded video frame on a stream of its own; false = dropped,
    * uplink full. A keyframe (`key`) may use a few slots a delta may not.

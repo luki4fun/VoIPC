@@ -201,6 +201,10 @@ export class Session implements SessionContext, AccountHost {
     return this.transport?.sendVideoFrame(body, key) ?? false;
   }
 
+  datagramsPending(): number {
+    return this.transport?.datagramsPending() ?? 0;
+  }
+
   videoBacklog(): number {
     return this.transport?.videoBacklog() ?? 0;
   }

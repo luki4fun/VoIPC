@@ -32,6 +32,12 @@ Metrics:
   of quiet out are one).
 - bandwidth: the frequency under which 99 % (and 95 %) of the energy lies, out against the
   reference, over the active span; level: RMS dB of out minus the reference over that span.
+- share_sound_delay_ms (P4b): the share's sound from its capture to bob's mix, from the pages' own
+  stamps, not from matching (which a lossy run's stereo test defeats: 0-2 chunks): alice's
+  trace-share-clock line (the wall clock of her share's ms 0) and bob's trace-share-heard rows
+  (every fifth frame: the wall clock it leaves his mix minus its sender ms), so each row is a
+  frame's delay; p50, p95, max over the watch and p50 over its last 5 s (a delay that grows).
+  Bob's output latency is not in it (out_latency_ms is).
 """
 import json
 import os
@@ -207,11 +213,42 @@ def onset_near(e, sr, a, b, floor=0.02):
     return a + k
 
 
+def selftest_rows(run, side, name):
+    """The rows of every `SELFTEST <name> [...] @epoch` line in lane/<side>.txt, joined."""
+    rows = []
+    path = os.path.join(run, "lane", f"{side}.txt")
+    if not os.path.exists(path):
+        return rows
+    head = f"SELFTEST {name} "
+    with open(path, errors="replace") as fh:
+        for line in fh:
+            if line.startswith(head):
+                try:
+                    rows += json.loads(line[len(head):].rsplit(" @", 1)[0])
+                except json.JSONDecodeError:
+                    pass
+    return rows
+
+
+def share_sound_delay(run):
+    """share_sound_delay_ms: capture to bob's mix per reported frame (module doc), or None."""
+    origin = selftest_rows(run, "alice", "trace-share-clock")
+    heard = selftest_rows(run, "bob", "trace-share-heard")
+    if not origin or not heard:
+        return None
+    d = np.array([h[1] - origin[0][0] for h in heard], float)
+    at = np.array([h[0] for h in heard], float)
+    end = d[at >= at[-1] - 5000]
+    return {"p50": round(float(np.median(d)), 1), "p95": round(float(np.percentile(d, 95)), 1),
+            "max": round(float(d.max()), 1), "end_p50": round(float(np.median(end)), 1), "n": int(len(d))}
+
+
 def main():
     run = sys.argv[1]
     quiet = "--quiet" in sys.argv
     meta = json.load(open(os.path.join(run, "run.json")))
     out = {"run": os.path.basename(os.path.normpath(run)), "sound": meta.get("sound")}
+    out["share_sound_delay_ms"] = share_sound_delay(run)
     src = load_rec(run, "alice", "share-in")
     dst = load_rec(run, "bob", "mixer-out")
     if src is None or dst is None:
@@ -414,7 +451,8 @@ def main():
         out["av"]["rows"] = rows
     json.dump(out, open(os.path.join(run, "sound.json"), "w"), indent=1)
     if not quiet:
-        brief = {k: out.get(k) for k in ("audio_latency_ms", "clicks", "dropouts", "dropout_ms", "level_delta_db", "rolloff99_hz")}
+        brief = {k: out.get(k) for k in ("audio_latency_ms", "share_sound_delay_ms", "clicks", "dropouts", "dropout_ms",
+                                         "level_delta_db", "rolloff99_hz")}
         if "stereo" in out:
             brief["stereo"] = out["stereo"]
         if "av" in out:

@@ -63,7 +63,16 @@ import { checkGoldenValues, testLabel, type ProximityMode } from "../lib/spatial
 import { share, type ShareSender } from "./backend/share";
 import { viewStats } from "../lib/share-view-stats";
 import type { ShareStats } from "../lib/share-stats";
-import { traceFrames, traceLag, traceLagStart, traceVoiceIn, traceVoiceOut, traceWrites } from "./backend/share-trace";
+import {
+  traceFrames,
+  traceLag,
+  traceLagStart,
+  traceShareClock,
+  traceShareHeard,
+  traceVoiceIn,
+  traceVoiceOut,
+  traceWrites,
+} from "./backend/share-trace";
 import { installBench } from "./selftest-bench";
 import { installShareBench } from "./selftest-share-bench";
 
@@ -845,6 +854,8 @@ export async function run(params: URLSearchParams): Promise<void> {
     dump("voice-in", traceVoiceIn);
     dump("lag", traceLag);
     dump("draws", drawTrace);
+    dump("share-clock", traceShareClock);
+    dump("share-heard", traceShareHeard);
   }
   if (doShare || doWatch) {
     try {

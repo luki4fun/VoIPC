@@ -4,9 +4,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   SHARE_SOUND_BITRATE,
+  SHARE_SOUND_PENDING_MOST,
   SHARE_SOUND_STEREO_BITRATE,
   SOUND_COPIES_MS,
   shareSoundEncoderConfig,
+  shareSoundFits,
   shareSoundGoesOut,
   shareSoundStereo,
   soundCopies,
@@ -51,4 +53,13 @@ test("row 5.4: the share's sound goes out twice only for a while after a viewer'
   assert.equal(soundCopies(10_000, 6_000), true);
   assert.equal(soundCopies(6_000 + SOUND_COPIES_MS - 1, 6_000), true);
   assert.equal(soundCopies(6_000 + SOUND_COPIES_MS, 6_000), false, "the hold over");
+});
+
+test("P4b item 3: a share's sound is not written behind datagrams the connection has not taken (40-80 ms of it at most)", () => {
+  assert.equal(shareSoundFits(0), true);
+  assert.equal(shareSoundFits(SHARE_SOUND_PENDING_MOST - 1), true);
+  assert.equal(shareSoundFits(SHARE_SOUND_PENDING_MOST), false, "the bench's lossy uplink held 350, 4 s of it");
+  assert.equal(shareSoundFits(350), false);
+  // Stereo with its copies is about 100 datagrams a second, without them 50: four wait 40-80 ms
+  assert.ok(SHARE_SOUND_PENDING_MOST * 10 <= 80 && SHARE_SOUND_PENDING_MOST * 20 >= 40);
 });
