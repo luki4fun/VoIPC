@@ -105,7 +105,7 @@ jobs:
       # is Node's own: room.test.ts and users.test.ts reach `svelte/store`
       # through room.ts and users.ts, and a fresh checkout has no node_modules
       # anywhere, so without this the step dies instantly on ERR_MODULE_NOT_FOUND.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -188,7 +188,7 @@ jobs:
             echo "::error::zune-jpeg is built with its SIMD (unsafe) features"; exit 1
           fi
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -311,7 +311,7 @@ jobs:
           pactl load-module module-null-sink sink_name=voipc-test
           pactl info   # fails the step here, not six checks later, if none of that worked
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -574,7 +574,7 @@ jobs:
           bash tools/ci-apt.sh \
             clang lld llvm ninja-build cmake nasm protobuf-compiler unzip curl pkg-config
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
