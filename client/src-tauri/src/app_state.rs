@@ -1039,6 +1039,9 @@ pub struct ShareHandles {
     /// dropped for or behind (protocol 28), 0 = none: one viewer's report steps the share
     /// down only with it (network/send.rs `reports_step_down`).
     pub link_ms: Arc<AtomicU64>,
+    /// Our video frames written into the connection and not yet delivered: the bottom rung's
+    /// yield to voice waits for them (row 4.3, `network::VideoInFlight`).
+    pub video_in_flight: Arc<crate::network::VideoInFlight>,
     /// How many people watch our share, as the server last said. Capture can
     /// run with none (the sharer's own preview); nothing is encoded or sent then.
     pub viewers: Arc<AtomicU32>,
@@ -1087,6 +1090,7 @@ impl ShareHandles {
             loss_ms: Arc::new(AtomicU64::new(0)),
             loss_tally: Arc::new(std::sync::Mutex::new(LossTally::default())),
             link_ms: Arc::new(AtomicU64::new(0)),
+            video_in_flight: Arc::default(),
             viewers: Arc::new(AtomicU32::new(0)),
             preview: Arc::new(AtomicBool::new(false)),
             audio_enabled: Arc::new(AtomicBool::new(true)),

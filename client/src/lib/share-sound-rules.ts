@@ -6,21 +6,39 @@
 export const SHARE_SOUND_RATE = 48_000;
 export const SHARE_SOUND_FRAME_US = 20_000;
 
-/** The share sound's bitrate: the desktop sharer's SCREEN_AUDIO_BITRATE (screenshare/mod.rs). */
+/** The share sound's bitrate in mono: the desktop sharer's SCREEN_AUDIO_BITRATE (screenshare/mod.rs). */
 export const SHARE_SOUND_BITRATE = 64_000;
+
+/** In stereo (row 5.3, owner's default): the desktop sharer's SCREEN_AUDIO_STEREO_BITRATE. */
+export const SHARE_SOUND_STEREO_BITRATE = 128_000;
+
+/** The protocol whose relays serve only viewers that decode a share's sound in stereo. */
+export const SHARE_SOUND_STEREO_PROTOCOL = 28;
+
+/**
+ * Whether a share's sound goes out in stereo (row 5.3): only towards a relay on protocol 28 or
+ * later. A relay admits only its own protocol, so everyone it serves is 1.16 or later and
+ * decodes a share's sound in stereo; an older browser viewer decoded a stereo packet on a mono
+ * decoder and concealed each lost frame 15-16 dB too quiet (skop F4). The desktop sharer, which
+ * talks to older relays too, asks the same of its connection's protocol.
+ */
+export function shareSoundStereo(relayProtocol: number): boolean {
+  return relayProtocol >= SHARE_SOUND_STEREO_PROTOCOL;
+}
 
 /**
  * The Opus encoder for a share's sound. Constant bitrate (row 5.2, op F2): every packet is
- * `SHARE_SOUND_BITRATE` x 20 ms long, sound or silence, as voice's are, so a packet's length
- * says nothing about the shared film, game or music. WebCodecs' default ("variable") gave a few
- * bytes for silence and a length that followed the content for each frame.
+ * the bitrate x 20 ms long, sound or silence, as voice's are, so a packet's length says
+ * nothing about the shared film, game or music. WebCodecs' default ("variable") gave a few
+ * bytes for silence and a length that followed the content for each frame. Stereo (row 5.3):
+ * two channels at `SHARE_SOUND_STEREO_BITRATE` (320-byte packets).
  */
-export function shareSoundEncoderConfig(): AudioEncoderConfig {
+export function shareSoundEncoderConfig(stereo = false): AudioEncoderConfig {
   return {
     codec: "opus",
     sampleRate: SHARE_SOUND_RATE,
-    numberOfChannels: 1,
-    bitrate: SHARE_SOUND_BITRATE,
+    numberOfChannels: stereo ? 2 : 1,
+    bitrate: stereo ? SHARE_SOUND_STEREO_BITRATE : SHARE_SOUND_BITRATE,
     bitrateMode: "constant",
     opus: { application: "audio", frameDuration: SHARE_SOUND_FRAME_US } as OpusEncoderConfig,
   };

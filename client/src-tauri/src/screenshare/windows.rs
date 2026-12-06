@@ -382,6 +382,7 @@ fn run_capture_and_encode(
         video_bytes_sent: bytes_sent,
         preview,
         viewers,
+        video_in_flight,
         ..
     } = share;
     // The source's own shape within the tier's pixels (the source's size is known here)
@@ -471,7 +472,10 @@ fn run_capture_and_encode(
         last_change: Change::Start,
         climb_wait_ms: CLIMB_AFTER_MS,
         sent_since_start: false,
-        video_tx: VideoTx(video_tx),
+        video_tx: VideoTx {
+            tx: video_tx,
+            in_flight: video_in_flight,
+        },
         session_id,
         media_key,
         channel_id,

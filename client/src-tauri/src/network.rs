@@ -109,7 +109,6 @@ use self::seat::{
 pub(crate) use self::seat::{ask_voice, leave_voice_now, release_holds, VoiceAsks};
 #[cfg(test)]
 use self::seat::{voice_ask_fresh, VOICE_ASK_TTL_MS};
-pub(crate) use self::send::open_media;
 #[cfg(test)]
 use self::send::{
     congested, fragment_due, key_spread, link_counts_step_down, majority_reached,
@@ -120,6 +119,7 @@ use self::send::{
     loss_summary_steps_down, position_beacon_task, reports_step_down, tunnel_datagram_task,
     tunnel_video_task, video_stream_sender_task, LOSS_REPORT_TTL_MS,
 };
+pub(crate) use self::send::{open_media, VideoInFlight};
 
 mod connect;
 mod kept;

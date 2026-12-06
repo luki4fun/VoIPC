@@ -340,6 +340,7 @@ fn run_pipewire_capture(
         video_bytes_sent: bytes_sent,
         preview,
         viewers,
+        video_in_flight,
         ..
     } = share;
     pipewire::init();
@@ -428,7 +429,10 @@ fn run_pipewire_capture(
         last_change: Change::Start,
         climb_wait_ms: CLIMB_AFTER_MS,
         sent_since_start: false,
-        video_tx: VideoTx(video_tx),
+        video_tx: VideoTx {
+            tx: video_tx,
+            in_flight: video_in_flight,
+        },
         session_id,
         media_key: media_key.clone(),
         channel_id: channel_id.clone(),

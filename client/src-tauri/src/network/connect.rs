@@ -234,7 +234,11 @@ pub async fn connect_to_server(
                 let connection = &quic.connection;
                 (
                     tokio::spawn(datagram_sender_task(connection.clone(), voice_rx)),
-                    tokio::spawn(video_stream_sender_task(connection.clone(), video_rx)),
+                    tokio::spawn(video_stream_sender_task(
+                        connection.clone(),
+                        video_rx,
+                        screen.video_in_flight.clone(),
+                    )),
                     tokio::spawn(datagram_sender_task(connection.clone(), screen_audio_rx)),
                     DatagramIn::Quic(connection.clone()),
                     VideoIn::quic(connection.clone()),

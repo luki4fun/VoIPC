@@ -1050,6 +1050,35 @@ fn a_keyframe_is_spread_over_two_round_trips_and_a_delta_goes_at_once() {
     assert!(fragment_due(10, 0, spread).is_zero());
 }
 
+/// W3f review R2: what of our video the connection took and has not delivered. A frame waits
+/// for the link once it is not delivered the least round trip and 50 ms after it was written;
+/// streams are acked on their own, so frames are reported in any order; one never reported is
+/// forgotten after 30 s, so a lost report cannot hold the bottom rung for ever.
+#[test]
+fn a_frame_not_delivered_a_round_trip_after_it_was_written_waits_for_the_link() {
+    let ms = Duration::from_millis;
+    let in_flight = VideoInFlight::default();
+    let t0 = std::time::Instant::now();
+    // The least round trip is kept
+    assert_eq!(in_flight.saw_rtt(ms(60)), ms(60));
+    assert_eq!(in_flight.saw_rtt(ms(40)), ms(40));
+    assert_eq!(in_flight.saw_rtt(ms(900)), ms(40));
+    assert!(!in_flight.waits(t0), "nothing written");
+    let first = in_flight.written(t0);
+    let second = in_flight.written(t0 + ms(30));
+    assert!(!in_flight.waits(t0 + ms(90)), "on its way: 40 + 50 ms");
+    assert!(in_flight.waits(t0 + ms(91)));
+    // The second one's stream is acked first: the first still waits
+    in_flight.delivered(second);
+    assert!(in_flight.waits(t0 + ms(91)));
+    in_flight.delivered(first);
+    assert!(!in_flight.waits(t0 + ms(91)));
+    // A frame never reported is forgotten
+    in_flight.written(t0 + ms(100));
+    assert!(in_flight.waits(t0 + Duration::from_secs(29)));
+    assert!(!in_flight.waits(t0 + ms(100) + Duration::from_secs(30)));
+}
+
 /// Past 8 viewers the relay counts the reports itself: the same majority steps the
 /// share down.
 #[test]

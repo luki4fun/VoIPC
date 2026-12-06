@@ -7,7 +7,10 @@ export const SAMPLE_RATE = 48_000;
 export const FRAME_US = 20_000;
 
 export interface CaptureFrame {
-  /** Transferred from the worklet, so always backed by a plain ArrayBuffer. */
+  /**
+   * Transferred from the worklet, so always backed by a plain ArrayBuffer. 960 samples, or 960
+   * interleaved pairs (left, right) from a stereo `fromStream`.
+   */
   pcm: Float32Array<ArrayBuffer>;
   levelDb: number;
   /** The graph time (AudioContext clock, s) of the frame's first sample. */
@@ -95,20 +98,25 @@ export class Capture {
   /**
    * Same 20 ms frames, but from a stream we already have: the desktop audio
    * getDisplayMedia handed us while sharing. The stream belongs to the caller,
-   * so `close()` leaves its tracks running.
+   * so `close()` leaves its tracks running. With `channels` 2 (a share's stereo sound, row
+   * 5.3) each frame is 960 interleaved pairs: the graph mixes the stream to two channels by
+   * the speaker rules (a 5.1 source's centre and surrounds into both sides, its LFE left out).
    */
   static fromStream(
     ac: AudioContext,
     stream: MediaStream,
     onFrame: (f: CaptureFrame) => void,
+    channels: 1 | 2 = 1,
   ): Capture {
     const source = ac.createMediaStreamSource(stream);
     const gainNode = ac.createGain();
     const node = new AudioWorkletNode(ac, "voipc-capture", {
       numberOfInputs: 1,
       numberOfOutputs: 1,
-      channelCount: 1,
+      channelCount: channels,
       channelCountMode: "explicit",
+      channelInterpretation: "speakers",
+      processorOptions: { channels },
     });
     source.connect(gainNode);
     gainNode.connect(node);

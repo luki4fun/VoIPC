@@ -214,6 +214,14 @@ fn keys() -> MediaKeyRing {
 
 /// A sharer with one viewer and the channel's key, as linux.rs builds one, around `encoder`.
 pub(crate) fn processor<E: ShareEncoder>(encoder: E, wire: Wire) -> FrameProcessor<Wire, E> {
+    processor_on(encoder, wire)
+}
+
+/// [`processor`] sending into any sink.
+pub(crate) fn processor_on<S: VideoSink, E: ShareEncoder>(
+    encoder: E,
+    wire: S,
+) -> FrameProcessor<S, E> {
     FrameProcessor {
         encoder: Some(encoder),
         codec: VideoCodec::H264,
@@ -578,4 +586,60 @@ fn over_the_tunnel_a_share_starts_one_level_lower() {
         "the watch's first frame at the tunnel's start"
     );
     assert_eq!(p.last_change, Change::Start);
+}
+
+/// A wire whose connection has not taken everything yet while `waiting` says so.
+struct Backed {
+    wire: Wire,
+    waiting: Rc<Cell<bool>>,
+}
+
+impl VideoSink for Backed {
+    fn capacity(&self) -> usize {
+        self.wire.capacity()
+    }
+
+    fn try_send(&self, packet: Vec<u8>) -> Result<(), Refused> {
+        self.wire.try_send(packet)
+    }
+
+    fn waiting(&self) -> bool {
+        self.waiting.get()
+    }
+}
+
+/// Row 4.3: on the bottom rung video yields to voice, as the browser sharer's gate at 0: while
+/// fragments of ours still wait to go out, a frame is not encoded (no frame id taken, an owed
+/// key stays owed); once none wait it goes. Above the bottom rung frames go as before.
+#[test]
+fn on_the_bottom_rung_a_frame_waits_until_nothing_of_ours_waits_to_go_out() {
+    use crate::ladder::{yields_to_voice, BOTTOM};
+    assert!(yields_to_voice(BOTTOM, true));
+    assert!(!yields_to_voice(BOTTOM, false));
+    assert!(!yields_to_voice(BOTTOM - 1, true));
+
+    let waiting = Rc::new(Cell::new(true));
+    let wire = Wire::default();
+    let sink = Backed {
+        wire: wire.clone(),
+        waiting: waiting.clone(),
+    };
+    let mut p = processor_on(Scripted::at(BOTTOM), sink);
+    p.level = BOTTOM;
+    p.start_level = START_LEVEL;
+    // The watch's first frame owes a key; something of ours still waits: nothing is encoded
+    p.process(&captured(), true);
+    p.process(&captured(), true);
+    assert!(types(&wire).is_empty(), "nothing encoded while ours wait");
+    assert_eq!(p.level, BOTTOM);
+    // The queue drained: the owed key goes, then deltas
+    waiting.set(false);
+    p.process(&captured(), true);
+    p.process(&captured(), true);
+    assert_eq!(types(&wire), vec![KEY, DELTA]);
+    // One rung up, a waiting queue does not hold a frame back
+    waiting.set(true);
+    p.level = BOTTOM - 1;
+    p.process(&captured(), true);
+    assert_eq!(types(&wire), vec![DELTA]);
 }

@@ -55,9 +55,7 @@ use wtransport::{
 
 use voipc_protocol::pool::POOL_PATH;
 use voipc_protocol::types::SessionId;
-use voipc_protocol::video::{
-    FrameGrouper, RecordReader, MAX_FRAGMENTS_PER_FRAME, VIDEO_HEADER_SIZE,
-};
+use voipc_protocol::video::{FrameGrouper, RecordReader};
 
 use crate::accounts::provider;
 use crate::config::ServerConfig;
@@ -83,8 +81,6 @@ use self::page::files;
 use self::page::{owned, plain};
 pub(crate) use self::page::{serve_h2, WtInfo};
 use self::pumps::pump_media_in;
-#[cfg(test)]
-pub(crate) use self::pumps::VideoAdmission;
 pub(crate) use self::pumps::{
     pump_media_out, pump_video_streams, DatagramSink, KeyframeHook, MAX_FRAME_STREAM_BYTES,
 };

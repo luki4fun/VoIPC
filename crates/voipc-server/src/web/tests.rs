@@ -20,7 +20,7 @@ use voipc_protocol::codec::{
     decode_server_msg, encode_client_msg, try_decode_frame, APP_VERSION, PROTOCOL_VERSION,
 };
 use voipc_protocol::messages::{ClientMessage, ServerMessage};
-use voipc_protocol::video::VideoPacket;
+use voipc_protocol::video::{VideoPacket, MAX_FRAGMENTS_PER_FRAME};
 use voipc_protocol::voice::{VoicePacket, VoicePacketType};
 
 use crate::settings::ServerSettings;
@@ -152,73 +152,6 @@ async fn connect_to(
     (endpoint, connection)
 }
 
-#[test]
-fn video_is_admitted_a_whole_frame_at_a_time() {
-    // Fragments as a sharer writes them, so the hand-read header offsets
-    // are checked against the real encoder.
-    let fragment = |key: bool, id: u32, index: u8, count: u8| {
-        VideoPacket::encrypted_fragment(key, 7, id, index, count, 0, 1, 0x5EED, vec![0; 16])
-            .to_bytes()
-    };
-    let plenty = 512;
-    let mut admission = VideoAdmission::default();
-
-    assert!(admission.admit(&fragment(false, 1, 0, 3), plenty, || false));
-    // A started frame is finished even when the queue has filled up
-    assert!(admission.admit(&fragment(false, 1, 1, 3), 0, || false));
-    assert!(admission.admit(&fragment(false, 1, 2, 3), 0, || false));
-
-    // A delta may not eat the room the next keyframe needs
-    assert!(!admission.admit(
-        &fragment(false, 2, 0, 3),
-        MAX_FRAGMENTS_PER_FRAME + 2,
-        || false
-    ));
-    // It is dropped whole, not per fragment, and so is every delta after
-    // it: none of them decode without it
-    assert!(!admission.admit(&fragment(false, 2, 1, 3), plenty, || false));
-    assert!(!admission.admit(&fragment(false, 3, 0, 3), plenty, || false));
-
-    // A keyframe needs room for all of itself, and a refused one keeps
-    // the drop going
-    assert!(!admission.admit(&fragment(true, 4, 0, 200), 199, || false));
-    assert!(!admission.admit(&fragment(false, 5, 0, 3), plenty, || false));
-    // One that fits ends it, even in a tight queue
-    assert!(admission.admit(&fragment(true, 6, 0, 200), 200, || false));
-    assert!(admission.admit(&fragment(false, 7, 0, 3), plenty, || false));
-}
-
-#[test]
-fn a_viewer_that_is_behind_is_refused_deltas_until_a_keyframe_while_it_is_not() {
-    // 1.16 row 4.2: by time, not only by room. A viewer whose link cannot carry the share
-    // loses frames instead of running seconds behind.
-    let fragment = |key: bool, id: u32, index: u8, count: u8| {
-        VideoPacket::encrypted_fragment(key, 7, id, index, count, 0, 1, 0x5EED, vec![0; 16])
-            .to_bytes()
-    };
-    let plenty = 512;
-    let mut admission = VideoAdmission::default();
-
-    assert!(admission.admit(&fragment(false, 1, 0, 2), plenty, || false));
-    // Behind: the next delta is refused with room to spare, and a frame already let in is
-    // finished, whatever the link says now
-    assert!(admission.admit(&fragment(false, 1, 1, 2), plenty, || true));
-    assert!(!admission.admit(&fragment(false, 2, 0, 2), plenty, || true));
-    // Caught up: the deltas still wait for the keyframe they all need
-    assert!(!admission.admit(&fragment(false, 3, 0, 2), plenty, || false));
-    // A keyframe is let in behind or not: it is what ends a drop
-    assert!(admission.admit(&fragment(true, 4, 0, 2), plenty, || true));
-    // ... and the deltas after it while the link is not behind
-    assert!(admission.admit(&fragment(false, 5, 0, 2), plenty, || false));
-    // `behind` is asked only for a delta that would be let in otherwise
-    let mut asked = false;
-    assert!(!admission.admit(&fragment(false, 6, 0, 2), 1, || {
-        asked = true;
-        false
-    }));
-    assert!(!asked, "a refusal for room asked the link too");
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_viewers_drops_ask_within_its_gap_and_its_time_admission_ends_at_its_keyframe() {
     // A viewer that is behind is refused a delta; the drop asks for its keyframe once, and a
@@ -263,8 +196,10 @@ async fn a_viewers_drops_ask_within_its_gap_and_its_time_admission_ends_at_its_k
     // Frame 1 waits 301 ms, 251 past the least round trip: behind
     tokio::time::advance(Duration::from_millis(201)).await;
     send(frame(false, 3, 1)).await;
-    // Delivered: no longer behind, but the deltas wait for a keyframe
-    link.delivered(2);
+    // Gone (given up: no rate sample, so no window, which these tiny frames would not tell
+    // anything): no longer behind, but the deltas wait for a keyframe
+    link.delivered(1, tokio::time::Instant::now(), false);
+    link.delivered(2, tokio::time::Instant::now(), false);
     send(frame(false, 4, 1)).await;
     send(frame(true, 5, 1)).await;
     send(frame(false, 6, 1)).await;
@@ -310,6 +245,301 @@ async fn a_feed_asks_on_every_drop_as_before_and_a_viewer_once_in_its_gap() {
     assert_eq!(asked, [7]);
 }
 
+/// A viewer's pump under its window (W3f), on a paused clock: what it handed to the stream
+/// writer (frame ids), what went out as datagrams, whom it asked.
+struct WindowRig {
+    link: Arc<ViewerLink>,
+    media_tx: mpsc::Sender<Bytes>,
+    video_rx: mpsc::Receiver<Bytes>,
+    lane_rx: mpsc::Receiver<(tokio::time::Instant, Bytes)>,
+    asked: Arc<Mutex<Vec<SessionId>>>,
+}
+
+impl WindowRig {
+    /// Its window: 1200 bytes (10 000 B/s over 2 x 50 ms + 20 ms), 300 ms the most a delta
+    /// waits (250 ms past 50) while more waits than the path delivered in that long. A frame of
+    /// 10 test fragments is 390 bytes.
+    fn new() -> Self {
+        let link = Arc::new(ViewerLink::default());
+        link.track_deliveries();
+        let t0 = tokio::time::Instant::now();
+        link.saw_rtt(Duration::from_millis(50), t0);
+        link.admitted(u32::MAX, 100, false, t0);
+        link.delivered(u32::MAX, t0 + Duration::from_millis(10), true);
+        link.saw_rtt(Duration::from_millis(120), t0);
+        assert_eq!(link.window(t0), Some(1_200));
+        let (media_tx, media_rx) = mpsc::channel(256);
+        let (video_tx, video_rx) = mpsc::channel(1024);
+        let (lane_tx, lane_rx) = crate::tunnel::DatagramLane::channel(16);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let hook = {
+            let asked = asked.clone();
+            KeyframeHook::Edge(Arc::new(move |sharer| asked.lock().unwrap().push(sharer)))
+        };
+        tokio::spawn(pump_media_out(
+            DatagramSink::Tunnel(lane_tx),
+            media_rx,
+            video_tx,
+            hook,
+            false,
+            Some(link.clone()),
+        ));
+        Self {
+            link,
+            media_tx,
+            video_rx,
+            lane_rx,
+            asked,
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Its path keeps showing a queue (120 ms against a least of 50): its window holds.
+    fn queued(&self) {
+        let now = tokio::time::Instant::now();
+        self.link.saw_rtt(Duration::from_millis(120), now);
+    }
+
+    async fn send(&self, packets: Vec<Bytes>) {
+        self.queued();
+        for packet in packets {
+            self.media_tx.send(packet).await.unwrap();
+        }
+        Self::settle().await;
+    }
+
+    /// The frames handed to the writer since the last look, one id per frame.
+    fn written(&mut self) -> Vec<u32> {
+        let mut frames: Vec<u32> = Vec::new();
+        while let Ok(packet) = self.video_rx.try_recv() {
+            let id = u32::from_be_bytes(packet[5..9].try_into().unwrap());
+            if frames.last() != Some(&id) {
+                frames.push(id);
+            }
+        }
+        frames
+    }
+
+    /// Frames 1 to `id` delivered now (those in flight).
+    async fn delivered(&self, id: u32) {
+        self.queued();
+        for id in 1..=id {
+            self.link.delivered(id, tokio::time::Instant::now(), true);
+        }
+        Self::settle().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_that_does_not_fit_its_viewers_window_waits_whole_and_goes_when_there_is_room() {
+    // W3f: the frames past a viewer's window wait at the relay, in order, not in its
+    // connection: its voice goes on meanwhile, and a delivery lets them go
+    let mut rig = WindowRig::new();
+    rig.send(frame(true, 1, 10)).await;
+    rig.send(frame(false, 2, 10)).await;
+    rig.send(frame(false, 3, 10)).await;
+    // 1170 bytes in flight: the next 390 do not fit
+    rig.send(frame(false, 4, 10)).await;
+    rig.send(frame(false, 5, 10)).await;
+    assert_eq!(rig.written(), [1, 2, 3]);
+    assert_eq!(rig.link.in_flight_bytes(), 1_170);
+    // Voice never waits behind them
+    rig.send(vec![Bytes::from_static(&[0x01, 0, 0, 0, 9])])
+        .await;
+    assert!(rig.lane_rx.try_recv().is_ok(), "voice waited behind video");
+    // Frame 1 delivered: room for frame 4, whole, and not yet for frame 5
+    rig.delivered(1).await;
+    assert_eq!(rig.written(), [4]);
+    assert_eq!(rig.video_rx.len(), 0);
+    rig.delivered(3).await;
+    assert_eq!(rig.written(), [5]);
+    assert!(rig.asked.lock().unwrap().is_empty());
+    assert!(!rig.link.dropped_lately(tokio::time::Instant::now()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_behind_a_waiting_one_waits_too_even_when_it_would_fit() {
+    // Frames reach the viewer in order: a small one never overtakes a large one that waits
+    let mut rig = WindowRig::new();
+    rig.send(frame(true, 1, 10)).await;
+    rig.send(frame(false, 2, 10)).await;
+    // 780 in flight: 780 more do not fit, 39 would
+    rig.send(frame(false, 3, 20)).await;
+    rig.send(frame(false, 4, 1)).await;
+    assert_eq!(rig.written(), [1, 2]);
+    rig.delivered(2).await;
+    assert_eq!(rig.written(), [3, 4]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delta_that_waits_too_long_is_dropped_with_what_waits_behind_it() {
+    // A viewer whose link cannot carry the share: its oldest waiting delta waits 300 ms
+    // (250 ms past its least round trip), then it and every frame behind it are dropped,
+    // deltas are refused until a keyframe, and the drop asks for one
+    let mut rig = WindowRig::new();
+    rig.send(frame(true, 1, 10)).await;
+    rig.delivered(1).await;
+    rig.send(frame(false, 2, 10)).await;
+    rig.send(frame(false, 3, 10)).await;
+    rig.send(frame(false, 4, 10)).await;
+    rig.send(frame(false, 5, 10)).await;
+    tokio::time::advance(Duration::from_millis(200)).await;
+    rig.send(frame(false, 6, 10)).await;
+    assert_eq!(rig.written(), [1, 2, 3, 4]);
+    assert!(rig.asked.lock().unwrap().is_empty());
+    // 300 ms after frame 5 began to wait, with nothing else coming
+    tokio::time::advance(Duration::from_millis(100)).await;
+    WindowRig::settle().await;
+    assert_eq!(*rig.asked.lock().unwrap(), [7]);
+    assert!(rig.link.dropped_lately(tokio::time::Instant::now()));
+    // Room again: nothing of the dropped frames goes, and deltas wait for the keyframe
+    rig.delivered(4).await;
+    rig.send(frame(false, 7, 10)).await;
+    assert_eq!(rig.written(), Vec::<u32>::new());
+    rig.send(frame(true, 8, 10)).await;
+    rig.send(frame(false, 9, 10)).await;
+    assert_eq!(rig.written(), [8, 9]);
+    assert_eq!(*rig.asked.lock().unwrap(), [7]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn deltas_behind_a_keyframe_in_flight_wait_for_it_and_their_wait_counts_from_its_delivery() {
+    // A link that carries the share may need longer for a keyframe than its window says (a
+    // lossy link's retransmissions): the deltas behind it wait at the relay, and dropping
+    // them would only cost the viewer another keyframe
+    let mut rig = WindowRig::new();
+    rig.send(frame(true, 1, 10)).await;
+    rig.send(frame(false, 2, 10)).await;
+    rig.send(frame(false, 3, 10)).await;
+    rig.send(frame(false, 4, 10)).await;
+    rig.send(frame(false, 5, 10)).await;
+    rig.send(frame(false, 6, 10)).await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    WindowRig::settle().await;
+    assert_eq!(rig.written(), [1, 2, 3]);
+    assert!(
+        rig.asked.lock().unwrap().is_empty(),
+        "dropped behind a keyframe"
+    );
+    // Delivered: frame 4 goes, and the wait of frames 5 and 6 (more than the path delivered
+    // lately) counts from now
+    rig.delivered(1).await;
+    assert_eq!(rig.written(), [4]);
+    tokio::time::advance(Duration::from_millis(299)).await;
+    WindowRig::settle().await;
+    assert!(rig.asked.lock().unwrap().is_empty());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    WindowRig::settle().await;
+    assert_eq!(*rig.asked.lock().unwrap(), [7]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_keyframe_waits_for_room_however_long_and_ends_the_wait_of_the_frames_before_it() {
+    let mut rig = WindowRig::new();
+    rig.send(frame(true, 1, 10)).await;
+    rig.send(frame(false, 2, 10)).await;
+    rig.send(frame(false, 3, 10)).await;
+    rig.send(frame(false, 4, 10)).await;
+    // A keyframe: frame 4 waits for nothing now; the keyframe waits for room
+    rig.send(frame(true, 5, 10)).await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    rig.send(frame(false, 6, 10)).await;
+    assert_eq!(rig.written(), [1, 2, 3]);
+    assert!(
+        rig.asked.lock().unwrap().is_empty(),
+        "a waiting keyframe dropped"
+    );
+    // Room: the keyframe whole, then the delta behind it
+    rig.delivered(3).await;
+    assert_eq!(rig.written(), [5, 6]);
+    assert_eq!(rig.link.in_flight_bytes(), 780);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_keyframe_keeps_waiting_alone_when_too_much_piles_up_behind_it() {
+    // Past two of the largest frames waiting, the deltas behind a waiting keyframe are
+    // dropped (and deltas refused until the next keyframe, which the drop asks for); the
+    // keyframe still goes when there is room
+    let mut rig = WindowRig::new();
+    rig.send(frame(true, 1, 10)).await;
+    rig.send(frame(false, 2, 10)).await;
+    rig.send(frame(false, 3, 10)).await;
+    rig.send(frame(true, 4, 10)).await;
+    rig.send(frame(false, 5, 255)).await;
+    assert!(rig.asked.lock().unwrap().is_empty());
+    rig.send(frame(false, 6, 255)).await;
+    assert_eq!(*rig.asked.lock().unwrap(), [7]);
+    rig.delivered(3).await;
+    rig.send(frame(false, 7, 1)).await;
+    assert_eq!(rig.written(), [1, 2, 3, 4]);
+    rig.delivered(4).await;
+    rig.send(frame(true, 8, 1)).await;
+    assert_eq!(rig.written(), [8]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_its_path_drains_soon_is_no_drop() {
+    // A delta that waited 300 ms behind frames whose acks are slow (a lossy link's
+    // retransmissions), while the path delivered more lately than waits: it goes once there
+    // is room, it is not dropped
+    let mut rig = WindowRig::new();
+    rig.send(frame(true, 1, 10)).await;
+    rig.delivered(1).await;
+    rig.send(frame(false, 2, 10)).await;
+    rig.send(frame(false, 3, 10)).await;
+    rig.send(frame(false, 4, 10)).await;
+    rig.send(frame(false, 5, 1)).await;
+    // 300 ms on: the keyframe's 390 bytes came lately, 39 wait
+    tokio::time::advance(Duration::from_millis(300)).await;
+    WindowRig::settle().await;
+    assert_eq!(rig.written(), [1, 2, 3, 4]);
+    assert!(
+        rig.asked.lock().unwrap().is_empty(),
+        "dropped what the path drains"
+    );
+    rig.delivered(2).await;
+    assert_eq!(rig.written(), [5]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_frame_is_reported_as_its_stream_completes() {
+    // A frame waiting for a retransmission does not hold the reports of the frames written
+    // after it, whose streams are acked
+    let link = Arc::new(ViewerLink::default());
+    link.track_deliveries();
+    let t0 = tokio::time::Instant::now();
+    link.admitted(1, 100, false, t0);
+    link.admitted(2, 200, false, t0);
+    let (done_tx, done_rx) = mpsc::channel::<super::pumps::Written>(8);
+    let (first_tx, first_rx) = oneshot::channel::<()>();
+    done_tx
+        .send((1, Some(Box::pin(async move { first_rx.await.is_ok() }))))
+        .await
+        .unwrap();
+    done_tx
+        .send((2, Some(Box::pin(async { true }))))
+        .await
+        .unwrap();
+    let watched = link.clone();
+    let reports =
+        tokio::spawn(async move { super::pumps::report_deliveries(done_rx, &watched).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        link.in_flight_bytes(),
+        100,
+        "frame 2's report waited for frame 1's"
+    );
+    first_tx.send(()).unwrap();
+    drop(done_tx);
+    reports.await.unwrap();
+    assert_eq!(link.in_flight_bytes(), 0);
+}
+
 #[tokio::test]
 async fn a_viewers_frames_are_in_flight_until_their_streams_are_acked() {
     // The writer reports each frame once the peer acked all of its stream, which is what
@@ -335,7 +565,7 @@ async fn a_viewers_frames_are_in_flight_until_their_streams_are_acked() {
         Some(link.clone()),
     ));
     for id in 1..=3 {
-        link.admitted(id, start);
+        link.admitted(id, 1000, id == 1, start);
         for packet in frame(id == 1, id, 2) {
             video_tx.send(packet).await.unwrap();
         }

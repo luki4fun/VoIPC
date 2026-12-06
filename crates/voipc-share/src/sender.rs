@@ -28,6 +28,12 @@ pub trait VideoSink {
     fn capacity(&self) -> usize;
     /// Hand one fragment over without waiting.
     fn try_send(&self, packet: Vec<u8>) -> Result<(), Refused>;
+    /// Fragments it took are still waiting to go out (the connection's sender has not taken
+    /// them yet): on the bottom rung a frame waits for none (`ladder::yields_to_voice`). A sink
+    /// that hands every fragment on at once never has any waiting.
+    fn waiting(&self) -> bool {
+        false
+    }
 }
 
 /// Why a sink did not take a fragment.
@@ -388,6 +394,11 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
         // Congestion control first: a new level rebuilds the encoder and owes
         // an IDR; its fps divisor is paced by time in `run_encode_loop`.
         self.adapt();
+        // On the bottom rung video yields to voice (row 4.3): skipped before its encode, so
+        // no frame id is taken and an owed key stays owed; the next frame or tick tries again
+        if crate::ladder::yields_to_voice(self.level, self.video_tx.waiting()) {
+            return;
+        }
         if let Some(encoded) = self.encode(frame, fresh) {
             self.send_or_owe(encoded);
         }

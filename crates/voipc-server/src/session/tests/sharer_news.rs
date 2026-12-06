@@ -310,12 +310,12 @@ async fn the_sharer_hears_its_viewers_link_counts_while_there_is_something_to_sa
     link.track_deliveries();
     link.saw_rtt(Duration::from_millis(10), now);
     link.saw_rtt(Duration::from_secs(1), now);
-    link.admitted(1, ago(2));
+    link.admitted(1, 1000, false, ago(2));
     state.share_tick();
     assert_eq!(link_counts(&drained(&mut alice).await), [(2, 1, 1)]);
     // Over: the drop is older than a second and the frame got there
     link.dropped(ago(2));
-    link.delivered(1);
+    link.delivered(1, now, true);
     state.share_tick();
     assert_eq!(
         link_counts(&drained(&mut alice).await),

@@ -531,6 +531,24 @@ function crossfadeInto(from, into) {
   }
 }
 
+/**
+ * `crossfadeInto` for a share's stereo frames (interleaved left, right; row 5.3): both sides of
+ * a pair take one weight, over SHED_XFADE pairs (mixer.rs `crossfade_frames`).
+ */
+function crossfadeFrames(from, into) {
+  const n = Math.min(SHED_XFADE, from.length >> 1, into.length >> 1);
+  for (let i = 0; i < n; i++) {
+    const w = i / n;
+    into[2 * i] = from[2 * i] * (1 - w) + into[2 * i] * w;
+    into[2 * i + 1] = from[2 * i + 1] * (1 - w) + into[2 * i + 1] * w;
+  }
+}
+
+/** A frame of a share's stereo sound: FRAME interleaved pairs (the wasm stereo slot's output). */
+function isStereo(pcm) {
+  return pcm.length === 2 * FRAME;
+}
+
 /** The output limiter's ceiling, release and hold: mixer.rs `Limiter` (H3-09). */
 const LIMIT_CEILING = 0.977;
 const LIMIT_RELEASE = 0.999583;
@@ -997,9 +1015,11 @@ class MixerProcessor extends AudioWorkletProcessor {
             fx: newFxState(),
             // This lane's own reverb and water, with its own delay lines
             room: new ReverbWater(),
-            // The lane's last output sample, and whether nothing played last
-            // frame: where a fade out starts, and whether a fade in is owed
+            // The lane's last output sample (and its right side's, for a stereo share), and
+            // whether nothing played last frame: where a fade out starts, and whether a fade
+            // in is owed
             last: 0,
+            lastR: 0,
             gap: true,
             // This voice's slot in the wasm decoder (0: none yet)
             opus: 0,
@@ -1013,6 +1033,8 @@ class MixerProcessor extends AudioWorkletProcessor {
             eotSequenced: false,
           };
           src.jitter.conceals = !!this.opusWasm;
+          // A screen share's sound (high bit): its own decoder, in stereo
+          src.share = (m.source & 0x80000000) !== 0;
           this.sources.set(m.source, src);
         }
         src.lastActivity = currentTime;
@@ -1178,8 +1200,11 @@ class MixerProcessor extends AudioWorkletProcessor {
     if (!w) return null;
     try {
       if (!src.opus) {
-        src.opus = w.opus_new();
+        // A share's sound decodes in stereo (row 5.3); a mono packet plays on both sides
+        const stereo = src.share && w.opus_new_stereo;
+        src.opus = stereo ? w.opus_new_stereo() : w.opus_new();
         if (!src.opus) return null;
+        src.channels = stereo ? 2 : 1;
       }
       // A packet over the limit is refused, never cut into a different one
       // (S-050): the frame is lost, and concealment covers it
@@ -1190,7 +1215,7 @@ class MixerProcessor extends AudioWorkletProcessor {
       }
       if (w.opus_decode(src.opus, len, mode) !== FRAME) return null;
       src.opusMode = mode; // what made the last frame: the bars count an FEC rebuild as heard
-      return new Float32Array(w.memory.buffer, w.opus_output(src.opus), FRAME).slice();
+      return new Float32Array(w.memory.buffer, w.opus_output(src.opus), FRAME * src.channels).slice();
     } catch (e) {
       // A panic in the decoder is a trap, and its memory is not to be trusted
       // after one: every voice falls back to the silence path.
@@ -1214,6 +1239,39 @@ class MixerProcessor extends AudioWorkletProcessor {
   dropSources() {
     for (const src of this.sources.values()) this.freeOpus(src);
     this.sources.clear();
+  }
+
+  /**
+   * One frame of a share's stereo sound (row 5.3: FRAME interleaved pairs) into the mix: its left
+   * side to the left times `targetL`, its right to the right times `targetR`, ramped across the
+   * frame, so a placement pans the pair as a balance and never folds it to mono. A share has no
+   * effect, room or muffle (l4f-audio `SourceChain::render_stereo`). After a gap it fades in pair
+   * by pair; its last pair is where a fade out starts.
+   */
+  renderStereo(src, r, targetL, targetR) {
+    const stepL = (targetL - src.gainL) / FRAME;
+    const stepR = (targetR - src.gainR) / FRAME;
+    let gl = src.gainL;
+    let gr = src.gainR;
+    const fadeIn = src.gap;
+    let sum = 0;
+    for (let i = 0; i < FRAME; i++) {
+      const w = fadeIn && i < FADE ? i / FADE : 1;
+      const l = r[2 * i] * w;
+      const rr = r[2 * i + 1] * w;
+      sum += 0.5 * (l * l + rr * rr);
+      this.mixL[i] += l * gl;
+      this.mixR[i] += rr * gr;
+      gl += stepL;
+      gr += stepR;
+    }
+    src.gap = false;
+    src.last = r[2 * FRAME - 2];
+    src.lastR = r[2 * FRAME - 1];
+    src.stereoLast = true;
+    src.fx.level = Math.sqrt(sum / FRAME);
+    src.gainL = targetL;
+    src.gainR = targetR;
   }
 
   /** Pull one 20 ms frame from every source and mix into this.mixL/mixR. */
@@ -1276,12 +1334,14 @@ class MixerProcessor extends AudioWorkletProcessor {
           src.fx.level = 0;
           continue;
         }
-        // The lane stops mid-waveform; a step to zero is a click.
-        if (wasPlaying && src.last !== 0) {
+        // The lane stops mid-waveform; a step to zero is a click. A stereo share's two sides
+        // each decay from their own last sample.
+        if (wasPlaying && (src.last !== 0 || src.lastR !== 0)) {
+          const lastR = src.stereoLast ? src.lastR : src.last;
           for (let i = 0; i < FADE; i++) {
-            const s = src.last * (1 - (i + 1) / FADE);
-            this.mixL[i] += s * src.gainL;
-            this.mixR[i] += s * src.gainR;
+            const g = 1 - (i + 1) / FADE;
+            this.mixL[i] += src.last * g * src.gainL;
+            this.mixR[i] += lastR * g * src.gainR;
           }
         }
         // A reverb tail outlives the voice that caused it, so the lane's room
@@ -1319,7 +1379,7 @@ class MixerProcessor extends AudioWorkletProcessor {
         }
       }
       if (src.shed) {
-        crossfadeInto(src.shed, r);
+        if (isStereo(src.shed) === isStereo(r)) (isStereo(r) ? crossfadeFrames : crossfadeInto)(src.shed, r);
         src.shed = null;
       }
       // A cushion that stayed deep for a second: play the louder of this frame
@@ -1337,7 +1397,7 @@ class MixerProcessor extends AudioWorkletProcessor {
         } else if (next) {
           if (popNext !== LOST) this.framesPlayed++;
           if (energy(next) > energy(r)) {
-            crossfadeInto(r, next);
+            if (isStereo(r) === isStereo(next)) (isStereo(r) ? crossfadeFrames : crossfadeInto)(r, next);
             r = next;
           } else {
             src.shed = next;
@@ -1364,12 +1424,16 @@ class MixerProcessor extends AudioWorkletProcessor {
       const makeup = fxp ? fxp.gain : 1;
       const targetL = targetL0 * makeup;
       const targetR = targetR0 * makeup;
-      const n = Math.min(r.length, FRAME);
       if (!src.primed) {
         src.gainL = targetL;
         src.gainR = targetR;
         src.primed = true;
       }
+      if (isStereo(r)) {
+        this.renderStereo(src, r, targetL, targetR);
+        continue;
+      }
+      const n = Math.min(r.length, FRAME);
       fxStart(src.fx, fx);
       const stepL = (targetL - src.gainL) / n;
       const stepR = (targetR - src.gainR) / n;
@@ -1386,6 +1450,7 @@ class MixerProcessor extends AudioWorkletProcessor {
       }
       src.gap = false;
       src.last = lane[n - 1];
+      src.stereoLast = false;
       let sum = 0;
       for (let i = 0; i < n; i++) {
         const s = lane[i];

@@ -31,20 +31,78 @@ pub use voipc_share::ladder::epoch_ms;
 
 /// The connection's video channel as the share's send sink: fragments go out without waiting.
 #[cfg(not(target_os = "android"))]
-pub(crate) struct VideoTx(pub mpsc::Sender<Vec<u8>>);
+pub(crate) struct VideoTx {
+    pub tx: mpsc::Sender<Vec<u8>>,
+    /// Our frames the connection took and has not delivered yet (`network::VideoInFlight`).
+    pub in_flight: Arc<crate::network::VideoInFlight>,
+}
 
 #[cfg(not(target_os = "android"))]
 impl voipc_share::sender::VideoSink for VideoTx {
     fn capacity(&self) -> usize {
-        self.0.capacity()
+        self.tx.capacity()
     }
 
     fn try_send(&self, packet: Vec<u8>) -> Result<(), voipc_share::sender::Refused> {
         use voipc_share::sender::Refused;
-        self.0.try_send(packet).map_err(|e| match e {
+        self.tx.try_send(packet).map_err(|e| match e {
             mpsc::error::TrySendError::Full(packet) => Refused::Full(packet),
             mpsc::error::TrySendError::Closed(_) => Refused::Closed,
         })
+    }
+
+    /// Fragments the video sender task (network/send.rs, which paces a key over two round
+    /// trips) has not taken yet, or a frame it wrote into the connection that is not delivered
+    /// a round trip and `WAITS_PAST_RTT` later: QUIC takes what its congestion window holds
+    /// back into its own buffer, so the channel alone shows nothing of a congested uplink.
+    fn waiting(&self) -> bool {
+        self.tx.capacity() < self.tx.max_capacity() || self.in_flight.waits(Instant::now())
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod video_tx_tests {
+    use super::*;
+    use std::time::Duration;
+    use voipc_share::sender::VideoSink;
+
+    /// Row 4.3: the video channel says fragments wait while the sender task has not taken
+    /// every one it was handed (what the bottom rung waits for).
+    #[test]
+    fn the_video_channel_says_when_fragments_wait_to_go_out() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let sink = VideoTx {
+            tx,
+            in_flight: Arc::default(),
+        };
+        assert!(!sink.waiting());
+        assert!(sink.try_send(vec![1]).is_ok());
+        assert!(sink.waiting());
+        assert_eq!(rx.try_recv().ok(), Some(vec![1]));
+        assert!(!sink.waiting());
+    }
+
+    /// W3f review R2: with the channel empty, a frame the connection took and has not delivered
+    /// a round trip and 50 ms after it was written waits for the link (QUIC buffered it behind
+    /// its congestion window, or it waits in a queue on the way), and the bottom rung waits too.
+    #[test]
+    fn a_frame_the_connection_has_not_delivered_a_round_trip_later_waits_for_the_link() {
+        let (tx, _rx) = mpsc::channel(4);
+        let sink = VideoTx {
+            tx,
+            in_flight: Arc::default(),
+        };
+        let ms = Duration::from_millis;
+        sink.in_flight.saw_rtt(ms(40));
+        // Written just now: on its way, not waiting
+        let fresh = sink.in_flight.written(Instant::now());
+        assert!(!sink.waiting());
+        sink.in_flight.delivered(fresh);
+        // Written a least round trip and 50 ms ago (and a bit), not yet delivered: waiting
+        let old = sink.in_flight.written(Instant::now() - ms(100));
+        assert!(sink.waiting());
+        sink.in_flight.delivered(old);
+        assert!(!sink.waiting());
     }
 }
 

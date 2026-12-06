@@ -9,7 +9,8 @@
 //! A raw C ABI rather than wasm-bindgen: an AudioWorklet has no glue to run,
 //! and the module stays small. One [`Slot`] per voice: the worklet writes a
 //! packet at [`opus_input`], calls [`opus_decode`], and reads the samples at
-//! [`opus_output`].
+//! [`opus_output`]. A share's sound gets a stereo slot ([`opus_new_stereo`],
+//! row 5.3), whose frames come out as interleaved pairs, left, right.
 
 use rusty_opus::OpusDecoder;
 
@@ -19,11 +20,14 @@ pub const FRAME: usize = 960;
 /// longer packet is refused as malformed rather than cut.
 pub const MAX_PACKET: usize = 1275;
 
-/// One voice's decoder and the buffers the worklet reads and writes.
+/// One stream's decoder and the buffers the worklet reads and writes.
 pub struct Slot {
     decoder: OpusDecoder,
+    /// 1, or 2 for a share's sound ([`opus_new_stereo`])
+    channels: usize,
     input: [u8; MAX_PACKET],
-    output: [f32; FRAME],
+    /// One frame: [`FRAME`] samples, or [`FRAME`] interleaved pairs on a stereo slot
+    output: [f32; 2 * FRAME],
 }
 
 /// What [`opus_decode`] does with the packet in the input buffer.
@@ -38,13 +42,14 @@ pub enum Mode {
     Conceal,
 }
 
-/// Decode into `out`; the number of samples written, or `None` when the
-/// packet is refused. Never more than [`FRAME`].
+/// Decode into `out` (one frame: [`FRAME`] samples per channel of the
+/// decoder, interleaved); the number of samples written per channel, or
+/// `None` when the packet is refused. Never more than [`FRAME`].
 pub fn decode(
     decoder: &mut OpusDecoder,
     packet: &[u8],
     mode: Mode,
-    out: &mut [f32; FRAME],
+    out: &mut [f32],
 ) -> Option<usize> {
     if packet.len() > MAX_PACKET {
         return None;
@@ -101,11 +106,24 @@ fn as_code_zero<'a>(packet: &[u8], buf: &'a mut [u8; MAX_PACKET]) -> Option<&'a 
 /// A new voice, or null if the decoder could not be made.
 #[no_mangle]
 pub extern "C" fn opus_new() -> *mut Slot {
-    match OpusDecoder::new(48_000, 1) {
+    new_slot(1)
+}
+
+/// A new share's sound in stereo (row 5.3): [`opus_decode`] writes [`FRAME`]
+/// interleaved pairs, left, right; a mono packet (an older sharer's) plays
+/// the same on both. Null if the decoder could not be made.
+#[no_mangle]
+pub extern "C" fn opus_new_stereo() -> *mut Slot {
+    new_slot(2)
+}
+
+fn new_slot(channels: usize) -> *mut Slot {
+    match OpusDecoder::new(48_000, channels) {
         Ok(decoder) => Box::into_raw(Box::new(Slot {
             decoder,
+            channels,
             input: [0; MAX_PACKET],
-            output: [0.0; FRAME],
+            output: [0.0; 2 * FRAME],
         })),
         Err(_) => std::ptr::null_mut(),
     }
@@ -131,7 +149,8 @@ pub unsafe extern "C" fn opus_input(slot: *mut Slot) -> *mut u8 {
     (*slot).input.as_mut_ptr()
 }
 
-/// Where the decoded samples are ([`FRAME`] f32s).
+/// Where the decoded samples are ([`FRAME`] f32s, or [`FRAME`] interleaved
+/// pairs on a stereo slot).
 ///
 /// # Safety
 /// `slot` came from [`opus_new`].
@@ -141,8 +160,8 @@ pub unsafe extern "C" fn opus_output(slot: *mut Slot) -> *const f32 {
 }
 
 /// Decode the `len` bytes at [`opus_input`]: `mode` 0 a packet, 1 FEC from
-/// the next packet, 2 concealment. The samples written, or -1 when the packet
-/// is refused (the output is then left as it was).
+/// the next packet, 2 concealment. The samples written per channel, or -1
+/// when the packet is refused (the output is then left as it was).
 ///
 /// # Safety
 /// `slot` came from [`opus_new`].
@@ -158,12 +177,8 @@ pub unsafe extern "C" fn opus_decode(slot: *mut Slot, len: usize, mode: u32) -> 
     if len > MAX_PACKET {
         return -1;
     }
-    match decode(
-        &mut slot.decoder,
-        &slot.input[..len],
-        mode,
-        &mut slot.output,
-    ) {
+    let out = &mut slot.output[..FRAME * slot.channels];
+    match decode(&mut slot.decoder, &slot.input[..len], mode, out) {
         Some(n) => n as i32,
         None => -1,
     }
@@ -171,11 +186,19 @@ pub unsafe extern "C" fn opus_decode(slot: *mut Slot, len: usize, mode: u32) -> 
 
 /// The fuzz target (fuzz/fuzz_targets/opus_decode.rs), and its replay on
 /// stable: arbitrary bytes, cut into packets, through every mode on one
-/// decoder, as a hostile peer would feed it.
+/// decoder, as a hostile peer would feed it; once on a mono decoder (a voice)
+/// and once on a stereo one (a share's sound).
 #[cfg(any(test, fuzzing))]
 pub fn fuzz_decode(data: &[u8]) {
-    let mut decoder = OpusDecoder::new(48_000, 1).expect("48 kHz mono");
-    let mut out = [0.0f32; FRAME];
+    fuzz_decode_on(data, 1);
+    fuzz_decode_on(data, 2);
+}
+
+#[cfg(any(test, fuzzing))]
+fn fuzz_decode_on(data: &[u8], channels: usize) {
+    let mut decoder = OpusDecoder::new(48_000, channels).expect("48 kHz");
+    let mut buf = [0.0f32; 2 * FRAME];
+    let out = &mut buf[..FRAME * channels];
     let mut rest = data;
     // Each record: a mode byte, a little-endian u16 length, the packet
     while let [mode, lo, hi, tail @ ..] = rest {
@@ -186,10 +209,10 @@ pub fn fuzz_decode(data: &[u8]) {
         };
         let len = (u16::from_le_bytes([*lo, *hi]) as usize).min(tail.len());
         let (packet, after) = tail.split_at(len);
-        if let Some(n) = decode(&mut decoder, packet, mode, &mut out) {
+        if let Some(n) = decode(&mut decoder, packet, mode, out) {
             assert!(n <= FRAME);
             assert!(
-                out[..n].iter().all(|s| s.is_finite()),
+                out[..n * channels].iter().all(|s| s.is_finite()),
                 "a decoded sample is not finite"
             );
         }
@@ -219,6 +242,119 @@ mod tests {
                 out
             })
             .collect()
+    }
+
+    /// A share's stereo sound as the sharers send it (row 5.3): 128 kbps
+    /// constant bitrate, a music-like tone, `left` and `right` times it.
+    fn stereo_packets(n: usize, left: f32, right: f32) -> Vec<Vec<u8>> {
+        let mut enc = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        enc.bitrate_bps = 128_000;
+        enc.use_cbr = true;
+        (0..n)
+            .map(|k| {
+                let pcm: Vec<f32> = (0..FRAME)
+                    .flat_map(|i| {
+                        let t = (k * FRAME + i) as f32 / 48_000.0;
+                        let s = 0.2 * (t * 2.0 * std::f32::consts::PI * 440.0).sin()
+                            + 0.1 * (t * 2.0 * std::f32::consts::PI * 1_250.0).sin();
+                        [s * left, s * right]
+                    })
+                    .collect();
+                let mut out = vec![0u8; MAX_PACKET];
+                let len = enc.encode(&pcm, FRAME, &mut out).unwrap();
+                out.truncate(len);
+                out
+            })
+            .collect()
+    }
+
+    /// Decode `packets` on a fresh slot made by `new`, concealing those in `lost`
+    /// (the worklet's FEC try first, from the packet after); each frame's samples.
+    fn play(
+        new: extern "C" fn() -> *mut Slot,
+        packets: &[Vec<u8>],
+        lost: &[usize],
+    ) -> Vec<Vec<f32>> {
+        let slot = new();
+        assert!(!slot.is_null());
+        let channels = unsafe { (*slot).channels };
+        let frames = packets
+            .iter()
+            .enumerate()
+            .map(|(k, p)| unsafe {
+                let (bytes, mode) = if lost.contains(&k) {
+                    (packets.get(k + 1).map_or(&[][..], |n| &n[..]), 1)
+                } else {
+                    (&p[..], 0)
+                };
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), opus_input(slot), bytes.len());
+                assert_eq!(
+                    opus_decode(slot, bytes.len(), mode),
+                    FRAME as i32,
+                    "frame {k}"
+                );
+                std::slice::from_raw_parts(opus_output(slot), FRAME * channels).to_vec()
+            })
+            .collect();
+        unsafe { opus_free(slot) };
+        frames
+    }
+
+    fn sides(frames: &[Vec<f32>]) -> (f64, f64) {
+        let (mut l, mut r) = (0.0f64, 0.0f64);
+        for f in frames {
+            for p in f.as_chunks::<2>().0 {
+                l += (p[0] as f64).powi(2);
+                r += (p[1] as f64).powi(2);
+            }
+        }
+        (l, r)
+    }
+
+    /// Row 5.3: a stereo slot keeps a share's two sides apart, plays a mono
+    /// packet (an older sharer's) the same on both, and conceals a lost stereo
+    /// frame at about its level. skop F4: a mono decoder concealed lost
+    /// stereo frames 15-16 dB too quiet (a near-dropout on every loss).
+    #[test]
+    fn a_stereo_slot_keeps_a_shares_sides_and_conceals_them_at_their_level() {
+        let left = play(opus_new_stereo, &stereo_packets(30, 1.0, 0.0), &[]);
+        let (l, r) = sides(&left[5..]);
+        assert!(
+            l > 1.0 && 10.0 * (l / r.max(1e-12)).log10() > 30.0,
+            "left only: {l} / {r}"
+        );
+        let right = play(opus_new_stereo, &stereo_packets(30, 0.0, 1.0), &[]);
+        let (l, r) = sides(&right[5..]);
+        assert!(
+            r > 1.0 && 10.0 * (r / l.max(1e-12)).log10() > 30.0,
+            "right only: {l} / {r}"
+        );
+        // An older sharer's mono packets
+        let mono = play(opus_new_stereo, &packets(10), &[]);
+        for f in &mono[2..] {
+            assert!(f
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|p| (p[0] - p[1]).abs() < 1e-4));
+        }
+        // Lost frames, concealed, against the same frames decoded whole
+        let both = stereo_packets(60, 0.8, 0.6);
+        let lost = [12usize, 23, 31, 44, 52];
+        let whole = play(opus_new_stereo, &both, &[]);
+        let concealed = play(opus_new_stereo, &both, &lost);
+        let (mut got, mut want) = (0.0f64, 0.0f64);
+        for &k in &lost {
+            let (gl, gr) = sides(&concealed[k..=k]);
+            let (wl, wr) = sides(&whole[k..=k]);
+            got += gl + gr;
+            want += wl + wr;
+        }
+        let level = 10.0 * (got / want).log10();
+        assert!(
+            level > -6.0,
+            "concealed frames {level:.1} dB against whole ones"
+        );
     }
 
     #[test]

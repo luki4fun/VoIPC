@@ -1,6 +1,6 @@
 //! Media out: voice and video onto QUIC datagrams and streams (or the TCP tunnel), a keyframe
-//! spread over two round trips on its way, the position beacon, the share's loss reports and
-//! congestion watch, and the latency ping.
+//! spread over two round trips on its way, which of our frames are not yet delivered, the
+//! position beacon, the share's loss reports and congestion watch, and the latency ping.
 
 use super::*;
 
@@ -187,18 +187,115 @@ pub(super) fn fragment_due(
     spread.mul_f64(f64::from(index) / f64::from(count))
 }
 
+/// A frame of ours waits for the link when its stream is not delivered this long past the
+/// connection's least round trip after all of it was written: the relay's `QUEUE_SHOWS`, a
+/// queue the path shows (it covers QUIC's ack delay, 25 ms at most, and a small frame's own time
+/// on a slow uplink).
+pub(crate) const WAITS_PAST_RTT: std::time::Duration = std::time::Duration::from_millis(50);
+/// Frames `VideoInFlight` keeps at most, and how long one never reported is kept (a guard:
+/// each stream's watch ends, acked, stopped or with its connection, at QUIC's idle timeout).
+const IN_FLIGHT_MOST: usize = 1024;
+const IN_FLIGHT_FORGOTTEN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Our video frames written into the connection and not yet delivered (row 4.3, W3f review R2):
+/// what the bottom rung's yield to voice reads (`screenshare::VideoTx`). QUIC takes a frame into
+/// its own buffer as soon as the relay's flow control allows (2 MiB), so the video channel
+/// shows nothing of what waits for a congested uplink: there a frame is delivered (its stream
+/// fully acked) well after a round trip, having waited behind QUIC's congestion window or in a
+/// queue on the path.
+#[derive(Default)]
+pub(crate) struct VideoInFlight {
+    inner: std::sync::Mutex<InFlight>,
+}
+
+#[derive(Default)]
+struct InFlight {
+    /// Each frame written and not yet delivered, oldest first: its number, and when the last
+    /// of it was written.
+    frames: std::collections::VecDeque<(u64, std::time::Instant)>,
+    /// The next frame's number.
+    next: u64,
+    /// The least round trip the connection showed.
+    least_rtt: Option<std::time::Duration>,
+}
+
+impl InFlight {
+    /// Forget frames never reported (`IN_FLIGHT_FORGOTTEN`).
+    fn prune(&mut self, now: std::time::Instant) {
+        while self
+            .frames
+            .front()
+            .is_some_and(|&(_, at)| now.saturating_duration_since(at) >= IN_FLIGHT_FORGOTTEN)
+        {
+            self.frames.pop_front();
+        }
+    }
+}
+
+impl VideoInFlight {
+    fn lock(&self) -> std::sync::MutexGuard<'_, InFlight> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The connection's round trip now (QUIC's smoothed one): the least it showed, kept.
+    pub(crate) fn saw_rtt(&self, rtt: std::time::Duration) -> std::time::Duration {
+        let mut inner = self.lock();
+        let least = inner.least_rtt.map_or(rtt, |least| least.min(rtt));
+        inner.least_rtt = Some(least);
+        least
+    }
+
+    /// All of a frame was written at `now`: in flight until `delivered` with its number.
+    pub(crate) fn written(&self, now: std::time::Instant) -> u64 {
+        let mut inner = self.lock();
+        inner.prune(now);
+        if inner.frames.len() >= IN_FLIGHT_MOST {
+            inner.frames.pop_front();
+        }
+        let frame = inner.next;
+        inner.next += 1;
+        inner.frames.push_back((frame, now));
+        frame
+    }
+
+    /// A frame's stream was fully acked, stopped by the relay, or its connection is gone.
+    /// Streams are acked on their own, so frames are reported in any order.
+    pub(crate) fn delivered(&self, frame: u64) {
+        let mut inner = self.lock();
+        if let Some(at) = inner.frames.iter().position(|&(id, _)| id == frame) {
+            inner.frames.remove(at);
+        }
+    }
+
+    /// Whether a frame of ours waits for the link at `now`: the oldest not yet delivered was
+    /// written longer ago than the least round trip and `WAITS_PAST_RTT`.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn waits(&self, now: std::time::Instant) -> bool {
+        let mut inner = self.lock();
+        inner.prune(now);
+        let bound = inner.least_rtt.unwrap_or_default() + WAITS_PAST_RTT;
+        inner
+            .frames
+            .front()
+            .is_some_and(|&(_, at)| now.saturating_duration_since(at) > bound)
+    }
+}
+
 /// Video fragments → one unidirectional stream per frame, each fragment
 /// prefixed with its u16-BE length (fragments exceed the datagram MTU).
 /// Mirror of the server's stream writer. A keyframe's fragments are spread over two of the
 /// path's round trips (`key_spread`; QUIC's least smoothed RTT seen here), the frames behind it
-/// after it; voice is its own task's datagrams and never waits behind it.
+/// after it; voice is its own task's datagrams and never waits behind it. Each frame is in
+/// `in_flight` from its stream's FIN until all of it is acked.
 pub(super) async fn video_stream_sender_task(
     connection: Connection,
     mut rx: mpsc::Receiver<Vec<u8>>,
+    in_flight: Arc<VideoInFlight>,
 ) {
     let mut grouper = FrameGrouper::default();
     let mut stream: Option<SendStream> = None;
-    let mut least_rtt: Option<std::time::Duration> = None;
     // The frame being written: when its first fragment went, its spread, its fragments so far
     let mut frame_at = tokio::time::Instant::now();
     let mut spread = std::time::Duration::ZERO;
@@ -208,8 +305,7 @@ pub(super) async fn video_stream_sender_task(
             continue;
         };
         if place.new_frame {
-            let rtt = connection.quic_connection().rtt();
-            least_rtt = Some(least_rtt.map_or(rtt, |least| least.min(rtt)));
+            let least_rtt = Some(in_flight.saw_rtt(connection.quic_connection().rtt()));
             spread = if packet[0]
                 == voipc_protocol::video::VideoPacketType::EncryptedVideoKeyframeFragment as u8
             {
@@ -226,7 +322,7 @@ pub(super) async fn video_stream_sender_task(
             tokio::time::sleep_until(frame_at + due).await;
         }
         if place.new_frame {
-            finish_frame(stream.take()).await;
+            finish_frame(stream.take(), &in_flight).await;
             stream = match connection.open_uni().await {
                 Ok(opening) => match opening.await {
                     Ok(stream) => Some(stream),
@@ -252,16 +348,25 @@ pub(super) async fn video_stream_sender_task(
             continue;
         }
         if place.last {
-            finish_frame(stream.take()).await;
+            finish_frame(stream.take(), &in_flight).await;
         }
     }
 }
 
 /// FIN a frame stream without waiting for the peer's ack (`shutdown` is
-/// quinn's synchronous finish; wtransport's `finish` would cost one RTT per frame).
-pub(super) async fn finish_frame(stream: Option<SendStream>) {
+/// quinn's synchronous finish; wtransport's `finish` would cost one RTT per frame), and keep
+/// the frame in `in_flight` until its stream is acked (`stopped` ends then, when the relay
+/// stops it, or with the connection).
+pub(super) async fn finish_frame(stream: Option<SendStream>, in_flight: &Arc<VideoInFlight>) {
     if let Some(mut stream) = stream {
+        let stopped = stream.quic_stream().stopped();
         let _ = stream.shutdown().await;
+        let frame = in_flight.written(std::time::Instant::now());
+        let in_flight = in_flight.clone();
+        tokio::spawn(async move {
+            let _ = stopped.await;
+            in_flight.delivered(frame);
+        });
     }
 }
 

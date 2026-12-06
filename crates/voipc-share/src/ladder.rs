@@ -70,6 +70,15 @@ pub const VIDEO_LEVELS: [(f32, u32, f32); 6] = [
 /// The bottom rung, the same for both.
 pub const BOTTOM: u8 = (LEVELS.len() - 1) as u8;
 
+/// Whether a frame waits instead of being encoded (row 4.3): on the bottom rung video yields
+/// to voice, so a frame goes only once nothing of ours waits to go out (`waiting`: the video
+/// sink still holds fragments its connection has not sent on). Above it the share's own pacing
+/// and the sink's room decide, as before. The browser sharer's gate is the same rule (share.ts:
+/// the pacer's queue must be empty on `BOTTOM_LEVEL`).
+pub fn yields_to_voice(level: u8, waiting: bool) -> bool {
+    level >= BOTTOM && waiting
+}
+
 /// `level`'s rung for `content`: (bitrate scale, fps divisor, share of the tier's sides).
 pub fn rung(content: Content, level: u8) -> (f32, u32, f32) {
     let table = match content {

@@ -5,7 +5,12 @@ import { wasm } from "./wasm";
 import type { ScreenAudioApi } from "./types";
 import type { AudioEngine } from "./audio";
 import { SAMPLE_RATE, FRAME_US, type CaptureFrame, Capture } from "./capture";
-import { shareSoundEncoderConfig, shareSoundGoesOut, soundCopies } from "../../lib/share-sound-rules";
+import {
+  shareSoundEncoderConfig,
+  shareSoundGoesOut,
+  shareSoundStereo,
+  soundCopies,
+} from "../../lib/share-sound-rules";
 import type { ShareClock } from "../../lib/share-clock";
 
 export class ScreenAudio implements ScreenAudioApi {
@@ -30,6 +35,9 @@ export class ScreenAudio implements ScreenAudioApi {
 
   /** The share's clock (share.ts): the sound is stamped on the picture's clock (row 5.6). */
   private clock: ShareClock | null = null;
+
+  /** Channels this share's sound is captured and sent in (row 5.3: 2 towards a protocol-28 relay). */
+  private channels: 1 | 2 = 1;
 
   /** How many watch our share (share.ts, from the relay's count): the sound goes out only to someone. */
   private viewers = 0;
@@ -67,7 +75,9 @@ export class ScreenAudio implements ScreenAudioApi {
         this.screenEncodeTimestampUs = 0;
         this.clock = clock;
         this.screenEncoderFailed = false;
-        this.screenCapture = Capture.fromStream(ac, stream, (f) => this.onScreenAudioFrame(f));
+        // This page's relay is its own protocol: stereo on 28 and later (row 5.3)
+        this.channels = shareSoundStereo(wasm().protocolVersion()) ? 2 : 1;
+        this.screenCapture = Capture.fromStream(ac, stream, (f) => this.onScreenAudioFrame(f), this.channels);
         this.screenCapture.onended = () => this.stopScreenAudio();
       })
       .catch((e) => console.warn("screen audio capture failed:", e))
@@ -107,8 +117,8 @@ export class ScreenAudio implements ScreenAudioApi {
     const data = new AudioData({
       format: "f32",
       sampleRate: SAMPLE_RATE,
-      numberOfFrames: pcm.length,
-      numberOfChannels: 1,
+      numberOfFrames: pcm.length / this.channels,
+      numberOfChannels: this.channels,
       timestamp: timestampUs,
       data: pcm,
     });
@@ -130,7 +140,7 @@ export class ScreenAudio implements ScreenAudioApi {
       error: (e) => this.onScreenEncoderError(e.message),
     });
     try {
-      enc.configure(shareSoundEncoderConfig());
+      enc.configure(shareSoundEncoderConfig(this.channels === 2));
     } catch (e) {
       this.onScreenEncoderError(e instanceof Error ? e.message : String(e));
       return null;

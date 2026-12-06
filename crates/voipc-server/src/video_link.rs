@@ -11,7 +11,7 @@
 //!   its connection's round trip. A viewer is behind when its path is queued (its round trip
 //!   `QUEUED_OVER` over the least it had in the last `LEAST_RTT_WINDOW`) and its oldest such
 //!   frame waits longer than `BEHIND_AFTER` past that least: its admission
-//!   (`web::VideoAdmission`) refuses deltas until it is not, and the keyframe after the drop
+//!   (`video_admission::VideoAdmission`) refuses deltas until it is not, and the keyframe after the drop
 //!   starts it again. Both, because a frame
 //!   alone can wait for other reasons a drop does not cure: a lossy link's retransmissions
 //!   and a keyframe's own transfer on a link that carries the share (a drop there costs a
@@ -27,6 +27,20 @@
 //! - **dropped lately**: when the relay last refused or dropped a frame for the viewer.
 //!   With "behind", what its sharer is told of its viewers' links once a second (row 4.6,
 //!   `ShareLinkSummary`): counts, never who.
+//! - **window** (W3f): while the viewer's path shows a queue (`QUEUE_SHOWS`, and `HELD_FOR`
+//!   after, or through a drop that came then until its keyframe is delivered: `DropHold`),
+//!   the video bytes handed to its connection and not yet delivered stay within what
+//!   the path carries in two least round trips plus `WINDOW_MARGIN` (`window`, `fits`). What
+//!   it carries is measured from the same deliveries: each frame's bytes, and its delivery
+//!   rate as TCP's rate sample takes it (the bytes delivered from just before all of the
+//!   frame was handed over (`complete`) until its stream was acked, over that time), the most
+//!   of the last `RATE_WINDOW`; each frame is reported as its own stream completes. A frame
+//!   that does not fit waits at the relay, not in the connection, where the viewer's voice
+//!   would queue behind it (`web::pump_media_out`); a delta that waited `BEHIND_AFTER` past
+//!   the least round trip while more waits than the path delivered in that long is dropped
+//!   (`wait_ends`, `cannot_carry`). Only where the writer reports deliveries (QUIC; the TCP
+//!   tunnel's writer has no per-frame acks, and its kernel keeps at most `TCP_NOTSENT_LOWAT`
+//!   unsent).
 //!
 //! The trade, said out loud: a viewer on a bad link waits 4-16 s for its next keyframe after a
 //! loss instead of ~1 s, and a viewer whose link cannot carry the share sees a keyframe and
@@ -36,12 +50,16 @@
 //! waits for a keyframe the sharer sends anyway (another viewer's ask, its 30 s safety net),
 //! which keeps that link free for the viewer's voice: asking again once the gap opened gave
 //! such a viewer twice the frames on the share bench and twice the late voice (each keyframe's
-//! deltas fill its link before it shows as queued, W3 review R1).
+//! deltas fill its link before it shows as queued, W3 review R1). With the window (held through
+//! its drops: on the bench's slow viewer 3-6 % of its voice late, 24 % before) the same re-ask
+//! and a 2 s gap ended its freezes (17 s to 2.5 s) but its late voice went to 34-41 % (a
+//! keyframe every 2 s, each one whole into its link: W3f, saved for the lead).
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use voipc_protocol::types::SessionId;
 
@@ -69,6 +87,22 @@ const KEPT_ASKING: Duration = Duration::from_secs(2);
 pub const DROPPED_LATELY: Duration = Duration::from_secs(1);
 /// Frames in flight tracked at most: a guard, the bound above keeps far fewer.
 const MAX_IN_FLIGHT: usize = 1024;
+/// A frame in flight that was never reported delivered (its report lost: more than
+/// `web::MAX_UNREPORTED` frames waited for their acks) is forgotten this long after it went,
+/// the relay's QUIC idle timeout.
+const FORGET_AFTER: Duration = Duration::from_secs(30);
+/// The window's margin over two least round trips at the path's rate: what a viewer's voice
+/// may wait behind its video in its path's queue at most, once the window is full.
+pub const WINDOW_MARGIN: Duration = Duration::from_millis(20);
+/// A path shows a queue when its round trip is this much over its least: the share's video
+/// waits in it (on the bench's slow viewer, a window's worth is about 65 ms) ...
+pub const QUEUE_SHOWS: Duration = Duration::from_millis(50);
+/// ... and its window holds for this long after it last did (keys and a full window show it
+/// again well within it on a path that cannot carry the share).
+pub const HELD_FOR: Duration = Duration::from_secs(2);
+/// The path's rate is the most it delivered over this long (TCP BBR's 10 round trips, at
+/// least): a keyframe's delivery measures it best, and keys come every few seconds at least.
+pub const RATE_WINDOW: Duration = Duration::from_secs(10);
 
 /// One viewer's video link. Shared by its connection's media pumps (`web::pump_media_out`
 /// admits and asks, `web::pump_video_streams` says what was delivered) and, for a viewer of
@@ -78,6 +112,8 @@ pub struct ViewerLink {
     inner: Mutex<Inner>,
     /// Whose link: set once the connection's session is known.
     viewer: OnceLock<SessionId>,
+    /// Woken on each delivery: a frame waiting for room may fit now.
+    room: Notify,
 }
 
 #[derive(Default)]
@@ -85,14 +121,85 @@ struct Inner {
     /// The stream writer reports deliveries (QUIC): only then are frames tracked and is the
     /// viewer ever behind. The TCP tunnel's writer has no per-frame acks.
     tracked: bool,
-    /// Frames admitted and not yet delivered, oldest first: (frame id, admitted at).
-    in_flight: VecDeque<(u32, Instant)>,
+    /// Frames admitted and not yet delivered, oldest first.
+    in_flight: VecDeque<InFlight>,
+    /// Their bytes.
+    in_flight_bytes: u64,
+    /// When the last keyframe handed over was delivered.
+    key_delivered_at: Option<Instant>,
+    /// The bytes delivered so far, and when the last were (or when a frame went into an
+    /// empty path: the interval of a rate sample starts there).
+    delivered: u64,
+    delivered_at: Option<Instant>,
+    /// The most the path delivered lately, in bytes a second.
+    rate: Option<MostRate>,
+    /// When the path last showed a queue (round trip `QUEUE_SHOWS` over its least).
+    queued_at: Option<Instant>,
+    /// A drop that came while the path was held, until the keyframe that ends it is delivered.
+    drop_hold: DropHold,
+    /// Acked frames lately: (when, bytes), oldest first (`cannot_carry`).
+    recent: VecDeque<(Instant, u64)>,
     /// The least round trip its connection had lately, and its latest.
     least_rtt: Option<LeastRtt>,
     rtt: Option<Duration>,
     /// When the relay last refused or dropped a frame for the viewer.
     dropped_at: Option<Instant>,
     keys: KeyAsks,
+}
+
+impl Inner {
+    /// The least round trip lately, or none known.
+    fn least(&self) -> Duration {
+        self.least_rtt
+            .as_ref()
+            .map_or(Duration::ZERO, LeastRtt::least)
+    }
+
+    /// Whether the path is held to its window: it showed a queue in the last `HELD_FOR`, or a
+    /// drop that came while it was held goes on (`DropHold`).
+    fn held(&self, now: Instant) -> bool {
+        self.drop_hold != DropHold::Off
+            || self
+                .queued_at
+                .is_some_and(|at| now.saturating_duration_since(at) < HELD_FOR)
+    }
+
+    /// A frame left the flight without being acked (stopped, given up, forgotten): if it was
+    /// the keyframe a drop's hold waits for, the hold waits for the next one.
+    fn lost(&mut self, frame_id: u32) {
+        if self.drop_hold == DropHold::Key(frame_id) {
+            self.drop_hold = DropHold::Dropped;
+        }
+    }
+}
+
+/// A drop that came while the viewer's path was held to its window keeps it held until the
+/// keyframe that ends the drop is delivered, and `HELD_FOR` after (W3f review R1). In the drop
+/// nothing flows to the viewer, its path drains and shows no queue, and a hold that lapsed then
+/// let that keyframe and every delta behind it into the connection unbounded: on the bench's
+/// slow viewer the sharer's voice came late 12-14 % of the time, all of it in the seconds after
+/// those keyframes.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum DropHold {
+    /// No drop holds the path.
+    #[default]
+    Off,
+    /// A drop goes on: no keyframe was handed over since it began.
+    Dropped,
+    /// The keyframe that ends it is in flight.
+    Key(u32),
+}
+
+/// A frame handed to the viewer's connection and not yet delivered.
+struct InFlight {
+    id: u32,
+    key: bool,
+    /// When it was handed over, on the relay's clock.
+    at: Instant,
+    bytes: u64,
+    /// `Inner::delivered` and `delivered_at` when it was handed over: its rate sample.
+    delivered: u64,
+    delivered_at: Instant,
 }
 
 impl ViewerLink {
@@ -124,6 +231,9 @@ impl ViewerLink {
             None => inner.least_rtt = Some(LeastRtt::new(rtt, now)),
         }
         inner.rtt = Some(rtt);
+        if rtt > inner.least() + QUEUE_SHOWS {
+            inner.queued_at = Some(now);
+        }
     }
 
     /// Whether the path is queued (round trip `QUEUED_OVER` over its least) and the oldest
@@ -139,12 +249,18 @@ impl ViewerLink {
             && inner
                 .in_flight
                 .front()
-                .is_some_and(|&(_, at)| now.saturating_duration_since(at) > BEHIND_AFTER + least)
+                .is_some_and(|frame| now.saturating_duration_since(frame.at) > BEHIND_AFTER + least)
     }
 
-    /// The relay refused or dropped a frame for the viewer.
+    /// The relay refused or dropped a frame for the viewer. While its path is held to its
+    /// window the drop keeps it held until the keyframe that ends the drop is delivered
+    /// (`DropHold`).
     pub fn dropped(&self, now: Instant) {
-        self.lock().dropped_at = Some(now);
+        let mut inner = self.lock();
+        inner.dropped_at = Some(now);
+        if inner.tracked && inner.held(now) {
+            inner.drop_hold = DropHold::Dropped;
+        }
     }
 
     /// Whether it did so in the last `DROPPED_LATELY`.
@@ -154,25 +270,201 @@ impl ViewerLink {
             .is_some_and(|at| now.saturating_duration_since(at) < DROPPED_LATELY)
     }
 
-    /// A frame was admitted for the viewer: it is in flight until `delivered`.
-    pub fn admitted(&self, frame_id: u32, now: Instant) {
+    /// A frame (`key`: a keyframe) of `bytes` was handed to the viewer's connection: it is in
+    /// flight until `delivered`.
+    pub fn admitted(&self, frame_id: u32, bytes: u64, key: bool, now: Instant) {
         let mut inner = self.lock();
         if !inner.tracked {
             return;
         }
         if inner.in_flight.len() >= MAX_IN_FLIGHT {
-            inner.in_flight.pop_front();
+            if let Some(gone) = inner.in_flight.pop_front() {
+                inner.in_flight_bytes -= gone.bytes;
+                inner.lost(gone.id);
+            }
         }
-        inner.in_flight.push_back((frame_id, now));
+        // The keyframe a drop's hold waits for
+        if key && inner.drop_hold == DropHold::Dropped {
+            inner.drop_hold = DropHold::Key(frame_id);
+        }
+        // Into an empty path: its rate sample starts now, not at the last delivery
+        if inner.in_flight.is_empty() {
+            inner.delivered_at = Some(now);
+        }
+        let frame = InFlight {
+            id: frame_id,
+            key,
+            at: now,
+            bytes,
+            delivered: inner.delivered,
+            delivered_at: inner.delivered_at.unwrap_or(now),
+        };
+        inner.in_flight_bytes += bytes;
+        inner.in_flight.push_back(frame);
     }
 
-    /// A frame's stream was fully acked, or given up: it and every frame admitted before it
-    /// are no longer in flight (the writer reports in order; one it never reported is gone).
-    pub fn delivered(&self, frame_id: u32) {
+    /// All of a frame admitted earlier has been handed over now (its last fragment came from
+    /// its sharer): its time in flight, and its rate sample, start here. Before, it waited
+    /// for its sharer, not for the viewer's path (a sharer on a capped link sends a frame over
+    /// tens of milliseconds).
+    pub fn complete(&self, frame_id: u32, now: Instant) {
         let mut inner = self.lock();
-        if let Some(at) = inner.in_flight.iter().position(|&(id, _)| id == frame_id) {
-            inner.in_flight.drain(..=at);
+        let alone = inner.in_flight.len() == 1;
+        let (delivered, delivered_at) = (inner.delivered, inner.delivered_at);
+        if let Some(frame) = inner
+            .in_flight
+            .iter_mut()
+            .find(|frame| frame.id == frame_id)
+        {
+            frame.at = now;
+            frame.delivered = delivered;
+            frame.delivered_at = if alone {
+                now
+            } else {
+                delivered_at.unwrap_or(now)
+            };
         }
+        if alone {
+            inner.delivered_at = Some(now);
+        }
+    }
+
+    /// A frame's stream was fully acked (`acked`), or given up: it is no longer in flight.
+    /// Each frame is its own QUIC stream, acked on its own, so frames are reported as their
+    /// streams complete, not in the order written (a lost packet of one does not hold the
+    /// others); a frame never reported is forgotten `FORGET_AFTER` after it went. An acked
+    /// frame is a rate sample: the bytes delivered since just before it was handed over, over
+    /// that time.
+    pub fn delivered(&self, frame_id: u32, now: Instant, acked: bool) {
+        let mut inner = self.lock();
+        let forget = now.checked_sub(FORGET_AFTER);
+        let mut changed = false;
+        while let Some(old) = inner
+            .in_flight
+            .front()
+            .filter(|frame| forget.is_some_and(|forget| frame.at < forget))
+        {
+            let (id, bytes) = (old.id, old.bytes);
+            inner.in_flight.pop_front();
+            inner.in_flight_bytes -= bytes;
+            inner.lost(id);
+            changed = true;
+        }
+        let found = inner
+            .in_flight
+            .iter()
+            .position(|frame| frame.id == frame_id)
+            .and_then(|at| inner.in_flight.remove(at));
+        let Some(frame) = found else {
+            drop(inner);
+            if changed {
+                self.room.notify_one();
+            }
+            return;
+        };
+        inner.in_flight_bytes -= frame.bytes;
+        if frame.key {
+            inner.key_delivered_at = Some(now);
+        }
+        if !acked {
+            inner.lost(frame.id);
+        } else if inner.drop_hold == DropHold::Key(frame.id) {
+            // The drop is over: held `HELD_FOR` more, as after a queue the path showed
+            inner.drop_hold = DropHold::Off;
+            inner.queued_at = Some(now);
+        }
+        if acked {
+            inner.delivered += frame.bytes;
+            inner.delivered_at = Some(now);
+            if inner.recent.len() >= MAX_IN_FLIGHT {
+                inner.recent.pop_front();
+            }
+            inner.recent.push_back((now, frame.bytes));
+            let took = now.saturating_duration_since(frame.delivered_at);
+            if !took.is_zero() {
+                let rate = ((inner.delivered - frame.delivered) as f64 / took.as_secs_f64())
+                    .min(u64::MAX as f64) as u64;
+                match &mut inner.rate {
+                    Some(most) => most.saw(rate, now),
+                    None => inner.rate = Some(MostRate::new(rate, now)),
+                }
+            }
+        }
+        drop(inner);
+        self.room.notify_one();
+    }
+
+    /// The most video bytes the viewer's connection may hold undelivered: the path's rate
+    /// times two least round trips plus `WINDOW_MARGIN`. Only while the path is the share's
+    /// bottleneck (it showed a queue in the last `HELD_FOR`, or a drop that came then goes on:
+    /// `DropHold`): a path that carries the share is not held to a window its own deliveries
+    /// set (on a lossy or jittery path a frame's stream often takes longer than two least
+    /// round trips, and the window would then let through less than the share, its samples
+    /// less again). None then, and while the rate or the round trip is unknown (before the
+    /// first delivery, and always on the TCP tunnel).
+    pub fn window(&self, now: Instant) -> Option<u64> {
+        let inner = self.lock();
+        if !inner.tracked || !inner.held(now) {
+            return None;
+        }
+        let rate = inner.rate.as_ref()?.most();
+        let least = inner.least_rtt.as_ref()?.least();
+        let bytes = u128::from(rate) * (2 * least + WINDOW_MARGIN).as_nanos() / 1_000_000_000;
+        Some(u64::try_from(bytes).unwrap_or(u64::MAX))
+    }
+
+    /// Whether a frame of `bytes` fits the viewer's window now: within it, or alone (a frame
+    /// larger than the window goes whole once nothing else is in flight; it is never split).
+    pub fn fits(&self, bytes: u64, now: Instant) -> bool {
+        let Some(window) = self.window(now) else {
+            return true;
+        };
+        let in_flight = self.lock().in_flight_bytes;
+        in_flight == 0 || in_flight + bytes <= window
+    }
+
+    /// The video bytes handed over and not yet delivered.
+    #[cfg(test)]
+    pub fn in_flight_bytes(&self) -> u64 {
+        self.lock().in_flight_bytes
+    }
+
+    /// Completes after the next delivery (or at once if one came since the last wait): a
+    /// frame waiting for room may fit then.
+    pub async fn room_changed(&self) {
+        self.room.notified().await;
+    }
+
+    /// When a delta that began to wait at the relay for room at `since` may count as too late
+    /// (`cannot_carry`): `BEHIND_AFTER` past the least round trip, as `behind`, counted from
+    /// `since` or from the delivery of the last keyframe if that came later; never while a
+    /// keyframe is in flight (nothing behind it can go before it, and a link that carries the
+    /// share may need longer for a keyframe than for its deltas: a lossy one's
+    /// retransmissions, a capped one's burst).
+    pub fn wait_ends(&self, since: Instant) -> Option<Instant> {
+        let inner = self.lock();
+        if inner.in_flight.iter().any(|frame| frame.key) {
+            return None;
+        }
+        let from = inner.key_delivered_at.map_or(since, |at| at.max(since));
+        Some(from + BEHIND_AFTER + inner.least())
+    }
+
+    /// Whether the viewer cannot carry the share now: its frames waiting at the relay
+    /// (`waiting` bytes) are more than its path delivered in the last `BEHIND_AFTER` past its
+    /// least round trip, so they would not be through in that long either. A link that
+    /// carries the share (only a slow ack or a burst made its frames wait) drains them: no
+    /// drop there.
+    pub fn cannot_carry(&self, waiting: u64, now: Instant) -> bool {
+        let inner = self.lock();
+        let since = now.checked_sub(BEHIND_AFTER + inner.least());
+        let delivered: u64 = inner
+            .recent
+            .iter()
+            .filter(|&&(at, _)| since.is_none_or(|since| at >= since))
+            .map(|&(_, bytes)| bytes)
+            .sum();
+        waiting > delivered
     }
 
     /// Ask `sharer` for a keyframe on this viewer's behalf, through `pass` (the share's own
@@ -230,6 +522,41 @@ impl LeastRtt {
     fn least(&self) -> Duration {
         self.before
             .map_or(self.this, |before| before.min(self.this))
+    }
+}
+
+/// The most of the delivery rates seen in the last `RATE_WINDOW`, kept as two halves as
+/// `LeastRtt` keeps its least. Without new samples (a viewer in a drop gets nothing) the last
+/// most stays.
+struct MostRate {
+    since: Instant,
+    this: u64,
+    before: Option<u64>,
+}
+
+impl MostRate {
+    fn new(rate: u64, now: Instant) -> Self {
+        Self {
+            since: now,
+            this: rate,
+            before: None,
+        }
+    }
+
+    fn saw(&mut self, rate: u64, now: Instant) {
+        let half = RATE_WINDOW / 2;
+        if now < self.since + half {
+            self.this = self.this.max(rate);
+            return;
+        }
+        self.before = (now < self.since + 2 * half).then_some(self.this);
+        self.since = now;
+        self.this = rate;
+    }
+
+    fn most(&self) -> u64 {
+        self.before
+            .map_or(self.this, |before| before.max(self.this))
     }
 }
 

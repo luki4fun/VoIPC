@@ -1,0 +1,259 @@
+//! Whether a viewer's video frame goes to its stream writer now, waits whole for room in its
+//! window, or is dropped whole until the next keyframe (`VideoAdmission`), read from the frame
+//! id and fragment count of its fragments' headers.
+
+use std::collections::VecDeque;
+
+use bytes::Bytes;
+use tokio::time::Instant;
+use voipc_protocol::types::SessionId;
+use voipc_protocol::video::{MAX_FRAGMENTS_PER_FRAME, VIDEO_HEADER_SIZE};
+
+/// Whole-frame admission of video fragments into one viewer's stream queue.
+///
+/// Dropping single fragments on a full queue cost the viewer the frame anyway
+/// and let every delta after it through to be discarded on arrival. A frame
+/// is now let in on its first fragment only if all of it fits; after a
+/// refusal, deltas are refused until the keyframe they all depend on. Deltas
+/// also leave room for a whole keyframe, so the one that ends a drop is never
+/// refused for a queue the deltas filled.
+///
+/// By time too (1.16, row 4.2): a delta is refused while its viewer is behind
+/// (`ViewerLink::behind`: its path is queued, its round trip 300 ms over its least, and its
+/// oldest frame not yet delivered waits more than 250 ms past that least), so a viewer whose
+/// link is smaller than the share loses frames instead of filling its link's queue, where its
+/// voice waits too. A keyframe is never refused for that: it is what ends a drop.
+///
+/// By its window (W3f): a frame that does not fit the viewer's window (`ViewerLink::fits`)
+/// waits here, whole, and every frame after it waits behind it, until deliveries make room
+/// (`ready`). A delta that waited too long (`ViewerLink::wait_ends`) is dropped with all that
+/// wait behind it, and deltas are refused until the next keyframe (`drop_all_waiting`). A keyframe
+/// waits as long as it takes and never splits; one that arrives ends the wait of every frame
+/// before it, which it makes needless.
+#[derive(Default)]
+pub(crate) struct VideoAdmission {
+    /// (frame_id, verdict) of the frame being queued.
+    current: Option<(u32, Admit)>,
+    /// A frame was refused: nothing decodes again before a keyframe.
+    pub(crate) await_key: bool,
+    /// Frames waiting for room, oldest first: a keyframe only ever first.
+    waiting: VecDeque<Waiting>,
+    /// Their fragments.
+    waiting_fragments: usize,
+}
+
+/// What `VideoAdmission::admit` made of a fragment's frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Admit {
+    /// To the stream writer now.
+    Pass,
+    /// Dropped.
+    Refused,
+    /// Kept with its frame, which waits for room.
+    Waits,
+}
+
+/// A frame waiting for room in its viewer's window.
+pub(crate) struct Waiting {
+    pub(crate) id: u32,
+    pub(crate) key: bool,
+    pub(crate) bytes: u64,
+    /// Whose share, for the keyframe its drop asks for.
+    sharer: SessionId,
+    /// When it began to wait.
+    since: Instant,
+    /// Its fragments so far.
+    pub(crate) packets: Vec<Bytes>,
+}
+
+/// Fragments waiting at most: past it a waiting keyframe keeps only itself, and the deltas
+/// are dropped (two whole frames of the largest kind).
+const MAX_WAITING_FRAGMENTS: usize = 2 * MAX_FRAGMENTS_PER_FRAME;
+
+impl VideoAdmission {
+    /// `start_on_key`: refuse deltas until the first keyframe, as after a
+    /// refusal.
+    pub(crate) fn new(start_on_key: bool) -> Self {
+        Self {
+            await_key: start_on_key,
+            ..Self::default()
+        }
+    }
+
+    /// `decide` with no window (the TCP tunnel, an edge's feed): whether the fragment passed.
+    #[cfg(test)]
+    pub(crate) fn admit(
+        &mut self,
+        packet: &[u8],
+        room: usize,
+        behind: impl FnOnce() -> bool,
+    ) -> bool {
+        let packet = Bytes::copy_from_slice(packet);
+        let now = Instant::now();
+        self.decide(&packet, room, now, behind, |_| true) == Admit::Pass
+    }
+
+    /// `room` is the free space in the queue, in fragments; `behind` says whether the
+    /// viewer is behind, asked only of a delta that would be let in otherwise; `fits`
+    /// whether a frame of so many bytes fits the viewer's window now. Reads only `frame_id`
+    /// (bytes 5..9) and `fragment_count` (byte 10), like `FrameGrouper`.
+    pub(crate) fn decide(
+        &mut self,
+        packet: &Bytes,
+        room: usize,
+        now: Instant,
+        behind: impl FnOnce() -> bool,
+        fits: impl FnOnce(u64) -> bool,
+    ) -> Admit {
+        if packet.len() < VIDEO_HEADER_SIZE {
+            return Admit::Refused;
+        }
+        let frame_id = frame_id(packet);
+        if let Some((id, verdict)) = self.current {
+            if id == frame_id {
+                if verdict == Admit::Waits {
+                    return self.wait_with(packet.clone());
+                }
+                return verdict;
+            }
+        }
+        let key = packet[0] == 0x14;
+        let need = packet[10] as usize + if key { 0 } else { MAX_FRAGMENTS_PER_FRAME };
+        if key {
+            // Every frame before it is needless now
+            self.waiting.clear();
+            self.waiting_fragments = 0;
+        }
+        let verdict = if (!key && self.await_key) || room < need || (!key && behind()) {
+            Admit::Refused
+        } else if !self.waiting.is_empty() || !fits(frame_bytes(packet)) {
+            Admit::Waits
+        } else {
+            Admit::Pass
+        };
+        self.await_key = verdict == Admit::Refused;
+        self.current = Some((frame_id, verdict));
+        if verdict == Admit::Waits {
+            self.waiting.push_back(Waiting {
+                id: frame_id,
+                key,
+                bytes: frame_bytes(packet),
+                sharer: sharer_of(packet),
+                since: now,
+                packets: Vec::new(),
+            });
+            return self.wait_with(packet.clone());
+        }
+        verdict
+    }
+
+    /// One more fragment for the last frame waiting; past `MAX_WAITING_FRAGMENTS` the deltas
+    /// waiting are dropped (a keyframe first keeps waiting, alone). What became of its frame.
+    fn wait_with(&mut self, packet: Bytes) -> Admit {
+        if let Some(last) = self.waiting.back_mut() {
+            last.packets.push(packet);
+            self.waiting_fragments += 1;
+        }
+        if self.waiting_fragments > MAX_WAITING_FRAGMENTS {
+            let keep = usize::from(self.waiting.front().is_some_and(|frame| frame.key));
+            self.drop_waiting(keep);
+        }
+        self.current.map_or(Admit::Refused, |(_, verdict)| verdict)
+    }
+
+    /// Drop the waiting frames after the first `keep`: deltas are refused until a keyframe.
+    fn drop_waiting(&mut self, keep: usize) {
+        for frame in self.waiting.drain(keep..) {
+            self.waiting_fragments -= frame.packets.len();
+            if self.current.is_some_and(|(id, _)| id == frame.id) {
+                self.current = Some((frame.id, Admit::Refused));
+            }
+        }
+        self.await_key = true;
+    }
+
+    /// Whether frames wait for room.
+    pub(crate) fn is_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    /// The bytes of the frames waiting.
+    pub(crate) fn waiting_bytes(&self) -> u64 {
+        self.waiting.iter().map(|frame| frame.bytes).sum()
+    }
+
+    /// When the oldest frame waiting began to wait, if it is a delta (a keyframe waits as long
+    /// as it takes).
+    pub(crate) fn oldest_delta(&self) -> Option<Instant> {
+        self.waiting
+            .front()
+            .filter(|frame| !frame.key)
+            .map(|frame| frame.since)
+    }
+
+    /// The oldest frame waiting, if it fits now (`fits`) and the stream queue has `room` for
+    /// all of it, and a delta for a whole keyframe after it too (as `decide`): it goes to the
+    /// stream writer; its fragments still to come go there too.
+    pub(crate) fn ready(&mut self, fits: impl FnOnce(u64) -> bool, room: usize) -> Option<Waiting> {
+        let first = self.waiting.front()?;
+        let total = self
+            .current
+            .filter(|&(id, _)| id == first.id)
+            .map_or(first.packets.len(), |_| usize::from(first.packets[0][10]));
+        let need = total
+            + if first.key {
+                0
+            } else {
+                MAX_FRAGMENTS_PER_FRAME
+            };
+        if room < need || !fits(first.bytes) {
+            return None;
+        }
+        let frame = self.waiting.pop_front()?;
+        self.waiting_fragments -= frame.packets.len();
+        if self.current.is_some_and(|(id, _)| id == frame.id) {
+            self.current = Some((frame.id, Admit::Pass));
+        }
+        Some(frame)
+    }
+
+    /// The viewer cannot carry the share now: every frame waiting is dropped, deltas are
+    /// refused until a keyframe, and the sharer the drop asks is returned (none if nothing
+    /// waited).
+    pub(crate) fn drop_all_waiting(&mut self) -> Option<SessionId> {
+        let sharer = self.waiting.front()?.sharer;
+        self.drop_waiting(0);
+        Some(sharer)
+    }
+
+    /// Whether `packet` starts a frame this admission has not decided yet.
+    pub(crate) fn starts_frame(&self, packet: &[u8]) -> bool {
+        packet.len() >= VIDEO_HEADER_SIZE
+            && self.current.is_none_or(|(id, _)| id != frame_id(packet))
+    }
+}
+
+/// A video fragment's frame id (header bytes 5..9); the caller checked its length.
+pub(crate) fn frame_id(packet: &[u8]) -> u32 {
+    u32::from_be_bytes([packet[5], packet[6], packet[7], packet[8]])
+}
+
+/// Whether a video fragment is its frame's last (index, byte 9, one short of its count, byte
+/// 10); the caller checked its length.
+pub(crate) fn is_last(packet: &[u8]) -> bool {
+    usize::from(packet[9]) + 1 == usize::from(packet[10])
+}
+
+/// A video fragment's sender (header bytes 1..5); the caller checked its length.
+pub(crate) fn sharer_of(packet: &[u8]) -> SessionId {
+    u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]])
+}
+
+/// What a frame costs its viewer's stream, from its first fragment: its fragments, each as
+/// long as this one (only a frame's last is shorter), with their length prefixes.
+pub(crate) fn frame_bytes(packet: &[u8]) -> u64 {
+    u64::from(packet[10]) * (packet.len() as u64 + 2)
+}
+
+#[cfg(test)]
+mod tests;

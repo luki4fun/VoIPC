@@ -411,8 +411,8 @@ export function installShareBench(role: string, params: URLSearchParams, log: Lo
     // The share's sound where it enters the app's share-audio capture: a second source of the
     // same track in the same context, recorded (score_sound.py's reference on this clock)
     const fromStream = Capture.fromStream;
-    (Capture as unknown as { fromStream: typeof Capture.fromStream }).fromStream = (ac, s, onFrame) => {
-      const cap = fromStream.call(Capture, ac, s, onFrame);
+    (Capture as unknown as { fromStream: typeof Capture.fromStream }).fromStream = (ac, s, onFrame, channels) => {
+      const cap = fromStream.call(Capture, ac, s, onFrame, channels);
       if (s === shareStream) {
         void addRecorder(ac, (node) => ac.createMediaStreamSource(s).connect(node), "share-in").catch((e) =>
           log("error", { message: `sharebench recorder: ${String(e)}` }),

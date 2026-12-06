@@ -4,9 +4,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   SHARE_SOUND_BITRATE,
+  SHARE_SOUND_STEREO_BITRATE,
   SOUND_COPIES_MS,
   shareSoundEncoderConfig,
   shareSoundGoesOut,
+  shareSoundStereo,
   soundCopies,
 } from "./share-sound-rules.ts";
 
@@ -18,6 +20,24 @@ test("row 5.2: a share's sound is encoded at a constant bitrate, as voice", () =
   assert.equal(config.codec, "opus");
   // Music and films, not speech: Opus's audio mode, in 20 ms frames as the lanes play them
   assert.deepEqual((config as { opus?: unknown }).opus, { application: "audio", frameDuration: 20_000 });
+});
+
+test("row 5.3: a share's sound is stereo at 128 kbps constant, only towards a protocol-28 relay", () => {
+  // Older relays serve older viewers, whose browser decoder conceals a stereo frame 15 dB too quiet
+  assert.equal(shareSoundStereo(27), false);
+  assert.equal(shareSoundStereo(25), false);
+  assert.equal(shareSoundStereo(28), true);
+  assert.equal(shareSoundStereo(29), true);
+  const stereo = shareSoundEncoderConfig(true);
+  assert.equal(stereo.numberOfChannels, 2);
+  assert.equal(stereo.bitrate, SHARE_SOUND_STEREO_BITRATE);
+  assert.equal(SHARE_SOUND_STEREO_BITRATE, 128_000);
+  assert.equal(stereo.bitrateMode, "constant");
+  assert.deepEqual((stereo as { opus?: unknown }).opus, { application: "audio", frameDuration: 20_000 });
+  // Mono stays as it was
+  const mono = shareSoundEncoderConfig();
+  assert.equal(mono.numberOfChannels, 1);
+  assert.equal(mono.bitrate, SHARE_SOUND_BITRATE);
 });
 
 test("row 5.5: a share's sound goes out only while someone watches", () => {

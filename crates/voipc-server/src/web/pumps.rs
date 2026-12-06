@@ -2,6 +2,7 @@
 //! and to its viewers, and keyframe requests.
 
 use super::*;
+use crate::video_admission::{frame_bytes, frame_id, is_last, sharer_of, Admit, VideoAdmission};
 use crate::video_link::ViewerLink;
 use tokio::time::Instant;
 
@@ -138,7 +139,9 @@ impl KeyframeHook {
 /// asks for that keyframe itself, so this wait asks nobody.
 ///
 /// `link`: a viewer's (not an edge's feed): deltas are refused while it is behind, and the
-/// keyframe a drop asks for is that viewer's ask, within its gap (`video_link`).
+/// keyframe a drop asks for is that viewer's ask, within its gap (`video_link`). Its frames go
+/// to the stream writer only while they fit its window (`ViewerLink::fits`); the others wait
+/// here, whole and in order, where its voice does not queue behind them (`VideoAdmission`).
 pub(crate) async fn pump_media_out(
     sink: DatagramSink,
     mut media_rx: mpsc::Receiver<Bytes>,
@@ -149,7 +152,38 @@ pub(crate) async fn pump_media_out(
 ) {
     let mut warned_oversize = false;
     let mut admission = VideoAdmission::new(start_on_key);
-    while let Some(packet) = media_rx.recv().await {
+    loop {
+        // Frames waiting for room: a delivery may make room, and the oldest delta may wait
+        // too long. Only a viewer's frames ever wait.
+        let packet = match &link {
+            Some(link) if admission.is_waiting() => {
+                // Only a delta first expires: a keyframe waits as long as it takes
+                // (a wait that ended without a drop is looked at again on the next packet or
+                // delivery, never by a timer that would fire at once again)
+                let expires = admission
+                    .oldest_delta()
+                    .and_then(|since| link.wait_ends(since))
+                    .filter(|&ends| ends > Instant::now());
+                let never = Instant::now() + Duration::from_secs(3600);
+                // An empty packet only wakes the loop (the relay never queues one)
+                tokio::select! {
+                    packet = media_rx.recv() => packet,
+                    () = link.room_changed() => Some(Bytes::new()),
+                    () = tokio::time::sleep_until(expires.unwrap_or(never)), if expires.is_some() => {
+                        Some(Bytes::new())
+                    }
+                }
+            }
+            _ => media_rx.recv().await,
+        };
+        let Some(packet) = packet else {
+            return;
+        };
+        if let Some(link) = &link {
+            if !let_waiting_go(&mut admission, link, &video_tx, &hook, Instant::now()) {
+                return;
+            }
+        }
         if packet.is_empty() {
             continue;
         }
@@ -162,35 +196,38 @@ pub(crate) async fn pump_media_out(
                     link.saw_rtt(connection.rtt(), now);
                 }
                 let behind = || link.as_ref().is_some_and(|link| link.behind(now));
-                if !admission.admit(&packet, video_tx.capacity(), behind) {
-                    // A frame refused for the viewer, for its sharer's link counts (row 4.6)
-                    if let (true, Some(link)) = (starts, &link) {
-                        link.dropped(now);
-                    }
-                    // A drop just started. From here the viewer receives
-                    // nothing to notice the gap by, so it cannot ask for the
-                    // keyframe that ends it: ask the sharer on its behalf.
-                    // The session id was checked against the sender on the
-                    // way in (media::handle_packet).
-                    if !dropping && admission.await_key {
-                        let sharer =
-                            u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
-                        match &link {
-                            Some(link) => {
-                                link.ask_keyframe(sharer, now, || hook.ask(sharer));
-                            }
-                            None => {
-                                hook.ask(sharer);
-                            }
+                let fits = |bytes| link.as_ref().is_none_or(|link| link.fits(bytes, now));
+                match admission.decide(&packet, video_tx.capacity(), now, behind, fits) {
+                    Admit::Pass => {}
+                    // Whole, behind the frames waiting for room (`let_waiting_go`)
+                    Admit::Waits => continue,
+                    Admit::Refused => {
+                        // A frame refused for the viewer, for its sharer's link counts (row 4.6)
+                        if let (true, Some(link)) = (starts, &link) {
+                            link.dropped(now);
                         }
+                        // A drop just started. From here the viewer receives
+                        // nothing to notice the gap by, so it cannot ask for the
+                        // keyframe that ends it: ask the sharer on its behalf.
+                        // The session id was checked against the sender on the
+                        // way in (media::handle_packet).
+                        if !dropping && admission.await_key {
+                            ask_keyframe(&hook, link.as_deref(), sharer_of(&packet), now);
+                        }
+                        continue;
                     }
-                    continue;
                 }
+                let id = frame_id(&packet);
+                let last = is_last(&packet);
                 if let (true, Some(link)) = (starts, &link) {
-                    link.admitted(frame_id(&packet), now);
+                    let key = packet[0] == 0x14;
+                    link.admitted(id, frame_bytes(&packet), key, now);
                 }
                 if let Err(mpsc::error::TrySendError::Closed(_)) = video_tx.try_send(packet) {
                     return;
+                }
+                if let (true, Some(link)) = (last, &link) {
+                    link.complete(id, now);
                 }
             }
             _ => match &sink {
@@ -225,82 +262,58 @@ pub(crate) async fn pump_media_out(
     }
 }
 
-/// Whole-frame admission of video fragments into one viewer's stream queue.
-///
-/// Dropping single fragments on a full queue cost the viewer the frame anyway
-/// and let every delta after it through to be discarded on arrival. A frame
-/// is now let in on its first fragment only if all of it fits; after a
-/// refusal, deltas are refused until the keyframe they all depend on. Deltas
-/// also leave room for a whole keyframe, so the one that ends a drop is never
-/// refused for a queue the deltas filled.
-///
-/// By time too (1.16, row 4.2): a delta is refused while its viewer is behind
-/// (`ViewerLink::behind`: its path is queued, its round trip 300 ms over its least, and its
-/// oldest frame not yet delivered waits more than 250 ms past that least), so a viewer whose
-/// link is smaller than the share loses frames instead of filling its link's queue, where its
-/// voice waits too. A keyframe is never refused for that: it is what ends a drop.
-#[derive(Default)]
-pub(crate) struct VideoAdmission {
-    /// (frame_id, admitted) of the frame being queued.
-    current: Option<(u32, bool)>,
-    /// A frame was refused: nothing decodes again before a keyframe.
-    await_key: bool,
-}
-
-impl VideoAdmission {
-    /// `start_on_key`: refuse deltas until the first keyframe, as after a
-    /// refusal.
-    pub(crate) fn new(start_on_key: bool) -> Self {
-        Self {
-            current: None,
-            await_key: start_on_key,
-        }
-    }
-
-    /// `room` is the free space in the queue, in fragments; `behind` says whether the
-    /// viewer is behind, asked only of a delta that would be let in otherwise. Reads only
-    /// `frame_id` (bytes 5..9) and `fragment_count` (byte 10), like `FrameGrouper`.
-    pub(crate) fn admit(
-        &mut self,
-        packet: &[u8],
-        room: usize,
-        behind: impl FnOnce() -> bool,
-    ) -> bool {
-        if packet.len() < VIDEO_HEADER_SIZE {
-            return false;
-        }
-        let frame_id = frame_id(packet);
-        if let Some((id, admitted)) = self.current {
-            if id == frame_id {
-                return admitted;
+/// Hand the viewer's waiting frames that fit its window now to the stream writer, oldest
+/// first; drop the waiting deltas if the oldest waited too long (`ViewerLink::wait_ends`), and
+/// ask for the keyframe that ends that drop. False once the writer is gone.
+fn let_waiting_go(
+    admission: &mut VideoAdmission,
+    link: &ViewerLink,
+    video_tx: &mpsc::Sender<Bytes>,
+    hook: &KeyframeHook,
+    now: Instant,
+) -> bool {
+    while let Some(frame) = admission.ready(|bytes| link.fits(bytes, now), video_tx.capacity()) {
+        link.admitted(frame.id, frame.bytes, frame.key, now);
+        for packet in frame.packets {
+            let last = is_last(&packet);
+            if let Err(mpsc::error::TrySendError::Closed(_)) = video_tx.try_send(packet) {
+                return false;
+            }
+            if last {
+                link.complete(frame.id, now);
             }
         }
-        let key = packet[0] == 0x14;
-        let need = packet[10] as usize + if key { 0 } else { MAX_FRAGMENTS_PER_FRAME };
-        let admitted = (key || !self.await_key) && room >= need && (key || !behind());
-        self.await_key = !admitted;
-        self.current = Some((frame_id, admitted));
-        admitted
     }
-
-    /// Whether `packet` starts a frame this admission has not decided yet.
-    pub(crate) fn starts_frame(&self, packet: &[u8]) -> bool {
-        packet.len() >= VIDEO_HEADER_SIZE
-            && self.current.is_none_or(|(id, _)| id != frame_id(packet))
+    let expired = admission
+        .oldest_delta()
+        .and_then(|since| link.wait_ends(since))
+        .is_some_and(|ends| now >= ends && link.cannot_carry(admission.waiting_bytes(), now));
+    if let Some(sharer) = expired.then(|| admission.drop_all_waiting()).flatten() {
+        link.dropped(now);
+        ask_keyframe(hook, Some(link), sharer, now);
     }
+    true
 }
 
-/// A video fragment's frame id (header bytes 5..9); the caller checked its length.
-fn frame_id(packet: &[u8]) -> u32 {
-    u32::from_be_bytes([packet[5], packet[6], packet[7], packet[8]])
+/// Ask `sharer` for the keyframe that ends a drop: a viewer's ask within its gap, an edge
+/// feed's within the share's budget.
+fn ask_keyframe(hook: &KeyframeHook, link: Option<&ViewerLink>, sharer: SessionId, now: Instant) {
+    match link {
+        Some(link) => {
+            link.ask_keyframe(sharer, now, || hook.ask(sharer));
+        }
+        None => {
+            hook.ask(sharer);
+        }
+    }
 }
 
 /// Video fragments → one unidirectional stream per frame, each fragment
 /// prefixed with its u16-BE length (fragments exceed the datagram MTU).
 ///
 /// `link`: a viewer's (not an edge's feed): each frame is reported to it once its stream is
-/// fully acked or given up, in the order written (`ViewerLink::delivered`), which is what
-/// its admission judges it behind by.
+/// fully acked or given up, as each completes (`report_deliveries`, `ViewerLink::delivered`),
+/// which is what its admission judges it behind by and measures its window with.
 pub(crate) async fn pump_video_streams(
     connection: Connection,
     mut video_rx: mpsc::Receiver<Bytes>,
@@ -311,29 +324,45 @@ pub(crate) async fn pump_video_streams(
         return;
     };
     link.track_deliveries();
-    let (done_tx, mut done_rx) = mpsc::channel::<Written>(MAX_UNREPORTED);
+    let (done_tx, done_rx) = mpsc::channel::<Written>(MAX_UNREPORTED);
     let write = async move {
         write_frames(&connection, &mut video_rx, Some(&done_tx)).await;
     };
-    // In order: a frame counts as delivered only once every frame before it is, so the
-    // link's oldest frame in flight is the oldest one not delivered
-    let watch = async {
-        while let Some((frame, delivery)) = done_rx.recv().await {
-            if let Some(delivery) = delivery {
-                delivery.await;
+    tokio::join!(write, report_deliveries(done_rx, &link));
+}
+
+/// Tell `link` of each frame `write_frames` left as its stream completes: streams are acked
+/// on their own, and one waiting for a retransmission must not hold the others' reports.
+pub(super) async fn report_deliveries(mut done_rx: mpsc::Receiver<Written>, link: &ViewerLink) {
+    let mut pending = JoinSet::new();
+    loop {
+        tokio::select! {
+            written = done_rx.recv() => match written {
+                Some((frame, Some(delivery))) => {
+                    pending.spawn(async move { (frame, delivery.await) });
+                }
+                Some((frame, None)) => link.delivered(frame, Instant::now(), false),
+                None => break,
+            },
+            Some(Ok((frame, acked))) = pending.join_next(), if !pending.is_empty() => {
+                link.delivered(frame, Instant::now(), acked);
             }
-            link.delivered(frame);
         }
-    };
-    tokio::join!(write, watch);
+    }
+    while let Some(done) = pending.join_next().await {
+        if let Ok((frame, acked)) = done {
+            link.delivered(frame, Instant::now(), acked);
+        }
+    }
 }
 
 /// A frame's stream as `write_frames` left it: its frame id, and what completes when all of
-/// it is acked (None: no stream carried it, or the rest of it, so it is gone).
-type Written = (u32, Option<Pin<Box<dyn Future<Output = ()> + Send>>>);
+/// it is acked (true) or the viewer stopped it (None: no stream carried it, or the rest of it,
+/// so it is gone).
+pub(super) type Written = (u32, Option<Pin<Box<dyn Future<Output = bool> + Send>>>);
 
-/// Frames written and not yet watched at most; past it a report is skipped, and the next
-/// one clears it from the link (`ViewerLink::delivered`).
+/// Frames written and not yet watched at most; past it a report is skipped, and the link
+/// forgets that frame after a while (`ViewerLink::delivered`).
 const MAX_UNREPORTED: usize = 1024;
 
 async fn write_frames(
@@ -393,9 +422,9 @@ async fn close_frame(
     let delivery = match (&stream, done) {
         (Some(stream), Some(_)) => {
             let stopped = stream.quic_stream().stopped();
-            Some(Box::pin(async move {
-                let _ = stopped.await;
-            }) as Pin<Box<dyn Future<Output = ()> + Send>>)
+            // Ok(None): finished and every byte acked; Ok(Some(_)): the viewer stopped it
+            Some(Box::pin(async move { matches!(stopped.await, Ok(None)) })
+                as Pin<Box<dyn Future<Output = bool> + Send>>)
         }
         _ => None,
     };
