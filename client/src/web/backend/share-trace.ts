@@ -1,8 +1,8 @@
 // Test builds only (every call site sits behind `if (__SELFTEST__)`, so a release bundle
 // carries none of it): when the sharer handed each video frame to the link and how big it
-// was, when each voice packet left one browser and reached the other, and how late the main
-// thread ran meanwhile. The capped-link lane prints it (selftest.ts), to show which frames
-// voice lost its packets behind.
+// was, when each voice packet left one browser and reached the other, how late the main
+// thread ran meanwhile, and when the viewer drew each picture. The capped-link lane prints it
+// (selftest.ts), to show which frames voice lost its packets behind.
 
 /** Wall clock with sub-ms resolution: two browsers on one machine read the same one. */
 export const traceNow = (): number => performance.timeOrigin + performance.now();
@@ -32,6 +32,15 @@ export const traceLag: number[][] = [];
  */
 export const traceShareClock: number[][] = [];
 export const traceShareHeard: number[][] = [];
+/** Each picture the viewer drew: [wall clock ms, its share-clock stamp ms], for the capped-link
+ *  lane's freeze and lag limits (tools/lane-share-view.mjs). A whole watch, not a lane's first
+ *  seconds: up to 6000. */
+export const traceDraws: number[][] = [];
+
+/** A picture drawn; `stampUs`, the share-clock stamp its feeder gave the sink (µs). */
+export const traceDraw = (stampUs: number) => {
+  if (traceDraws.length < 6000) traceDraws.push([Date.now(), Math.round(stampUs / 1000)]);
+};
 
 /** The sharer's row, at its share's start (`performance.now()` ms), and the viewer's, with its offset (heard page ms - sender ms). */
 export const traceShareClockStart = (startedAt: number) => push(traceShareClock, [Math.round((performance.timeOrigin + startedAt) * 10) / 10]);

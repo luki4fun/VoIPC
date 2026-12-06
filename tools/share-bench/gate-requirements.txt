@@ -1,8 +1,12 @@
 # The CI picture gate's Python (picture_gate.sh): requirements.txt's pins, with the hashes of the wheels
-# ubuntu-24.04's Python 3.12 takes (pip install --require-hashes --only-binary :all:). A new pin in
-# requirements.txt is a new pin here, with its hashes from https://pypi.org/pypi/<name>/<version>/json.
+# ubuntu-24.04's Python 3.12 takes (pip install --require-hashes --only-binary :all:), and those of Python
+# 3.14 (the local CI twin's). A new pin in requirements.txt is a new pin here, with its hashes from
+# https://pypi.org/pypi/<name>/<version>/json.
 numpy==2.3.5 \
-    --hash=sha256:0d8163f43acde9a73c2a33605353a4f1bc4798745a8b1d73183b28e5b435ae28
+    --hash=sha256:0d8163f43acde9a73c2a33605353a4f1bc4798745a8b1d73183b28e5b435ae28 \
+    --hash=sha256:fffe29a1ef00883599d1dc2c51aa2e5d80afe49523c261a74933df395c15c520
 pillow==11.3.0 \
     --hash=sha256:67172f2944ebba3d4a7b54f2e95c786a3a50c21b88456329314caaa28cda70f6 \
-    --hash=sha256:676b2815362456b5b3216b4fd5bd89d362100dc6f4945154ff172e206a22c024
+    --hash=sha256:676b2815362456b5b3216b4fd5bd89d362100dc6f4945154ff172e206a22c024 \
+    --hash=sha256:2465a69cf967b8b49ee1b96d76718cd98c4e925414ead59fdf75cf0fd07df673 \
+    --hash=sha256:93efb0b4de7e340d99057415c749175e24c8864302369e05914682ba642e5d77

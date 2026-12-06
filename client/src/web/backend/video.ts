@@ -11,6 +11,7 @@ import { emit } from "./events";
 import { share } from "./share";
 import { audio } from "./audio";
 import { wasm } from "./wasm";
+import { traceDraw } from "./share-trace";
 import type { AssembledFrame, VideoAssembler } from "./wasm";
 import type { SessionContext, VideoApi, VideoCodec } from "./types";
 
@@ -221,8 +222,10 @@ export class VideoViewer implements VideoApi, SinkHost {
     this.stopWatching();
   }
 
-  drawn(_timestamp: number, width: number, height: number): void {
+  drawn(timestamp: number, width: number, height: number): void {
     viewStats.drawn();
+    // `timestamp` is what onFrame handed the sink: the share-clock stamp in µs
+    if (__SELFTEST__) traceDraw(timestamp);
     this.resolution = (((width & 0xffff) << 16) | (height & 0xffff)) >>> 0;
     if (!this.firstFrameShown) {
       // Flips the viewer from "Waiting for video stream..." to the canvas.

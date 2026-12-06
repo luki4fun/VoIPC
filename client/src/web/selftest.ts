@@ -64,6 +64,7 @@ import { share, type ShareSender } from "./backend/share";
 import { viewStats } from "../lib/share-view-stats";
 import type { ShareStats } from "../lib/share-stats";
 import {
+  traceDraws,
   traceFrames,
   traceLag,
   traceLagStart,
@@ -209,9 +210,6 @@ export async function run(params: URLSearchParams): Promise<void> {
   let framesDrawn = 0;
   /** Pictures the viewer drew on our canvas (the frame event comes once). */
   let canvasDraws = 0;
-  /** Each picture drawn: [wall clock ms, its share-clock stamp in ms (the frame's timestamp)], for
-   *  the capped-link lane's freeze and lag limits (trace=1, tools/lane-share-view.mjs). */
-  const drawTrace: number[][] = [];
   /** The frame rate the viewer's stats show (share-view-stats.ts, row 6.1), read every 500 ms
    *  as the pill reads it: summed per 10 s window and over the whole watch. */
   const shown = { sum: 0, n: 0, allSum: 0, allN: 0 };
@@ -766,9 +764,6 @@ export async function run(params: URLSearchParams): Promise<void> {
           const draw = g.drawImage.bind(g) as (...a: unknown[]) => void;
           (g as unknown as { drawImage: (...a: unknown[]) => void }).drawImage = (...a: unknown[]) => {
             canvasDraws++;
-            // The sink draws a VideoFrame stamped (µs) with the sharer's share clock
-            const ts = (a[0] as { timestamp?: unknown } | null)?.timestamp;
-            if (trace && typeof ts === "number" && drawTrace.length < 6000) drawTrace.push([Date.now(), Math.round(ts / 1000)]);
             draw(...a);
           };
           shareBench?.watchCanvas(canvas, g);
@@ -853,7 +848,9 @@ export async function run(params: URLSearchParams): Promise<void> {
     dump("voice-out", traceVoiceOut);
     dump("voice-in", traceVoiceIn);
     dump("lag", traceLag);
-    dump("draws", drawTrace);
+    // Kept by the viewer (video.ts), from the stamp its feeder gave the sink: the sink's
+    // decoder sees its own chunk count (video-sink.ts), not the share clock
+    dump("draws", traceDraws);
     dump("share-clock", traceShareClock);
     dump("share-heard", traceShareHeard);
   }
