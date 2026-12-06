@@ -11,6 +11,12 @@ Screen share quality: a share should look good, sound good and never stutter or 
 encryption (picture and sound are still plaintext only on the sharing and the watching device).
 
 ### Changed
+- **Text at the screen's own size is sharp again.** A share sent at its source's size went through a converter
+  that still resampled it by up to 0.6 px, softening one-pixel strokes at the right of the picture; it now goes to
+  the encoder 1:1 (bench: code-scroll 1080p VMAF 91.4 -> 96.5, colour chart 82.8 -> 96.1, same bitrate).
+- **A desktop share without a hardware encoder sends text with 40-70 % fewer bits.** The software encoder no longer
+  spends spare bitrate refining a picture nobody can see change: a code share at 1080p takes 1.3 Mbit/s instead of
+  2.2, slides 0.26 instead of 0.80, the picture the same.
 - **A share's picture waits for its sound in the browser.** A sharer's sound and picture are now stamped on one
   clock (both apps say so to their viewers), and a browser viewer draws each frame no earlier than its sound leaves
   the mix, never holding the sound back. On the share bench the picture-to-sound offset (a run's median) stays

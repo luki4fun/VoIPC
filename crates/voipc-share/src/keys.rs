@@ -11,10 +11,10 @@ mod tests;
 /// waits), the relay asks when it drops video; nothing else needs a key, and each one is the
 /// share's largest burst: a freeze on a small link, and voice late behind it (every 4 s until
 /// 1.16). Fresh frames only: a still screen gets none ([`Keys::idle`]). l4f-video's GOP is
-/// twice its own copy of this (`KEYFRAME_INTERVAL_SECS`), so with that at 30 the encoder makes
-/// none of its own. The pinned v0.1.0 still has 4: until the bump (which asserts the two agree),
-/// a moving share also gets the encoder's own key every 8 s.
+/// twice its own copy of this (`KEYFRAME_INTERVAL_SECS`), so the encoder makes none of its own;
+/// the assert below keeps the two equal.
 pub const PERIODIC_KEY: Duration = Duration::from_secs(30);
+const _: () = assert!(l4f_video::KEYFRAME_INTERVAL_SECS as u64 == PERIODIC_KEY.as_secs());
 
 /// A share's first viewer starts the encoder, whose first frame is a key. That start causes one
 /// request of its own: the viewer's, once it watches (the relay asks for every later viewer, not

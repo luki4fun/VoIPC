@@ -44,7 +44,7 @@ voipc-relay-rate = { path = "crates/voipc-relay-rate" }
 # crates/voipc-media-wasm), with the CHANGELOG naming it.
 l4f-audio = { git = "https://github.com/luki4fun/l4f-audio.git", tag = "v0.1.0" }
 l4f-media = { git = "https://github.com/luki4fun/l4f-media.git", tag = "v0.1.0" }
-l4f-video = { git = "https://github.com/luki4fun/l4f-video.git", tag = "v0.1.0" }
+l4f-video = { git = "https://github.com/luki4fun/l4f-video.git", tag = "v0.1.1" }
 # The relay's accounts. To build against a checkout of l4f-accounts next to this repo, add
 #   [patch."https://github.com/luki4fun/l4f-accounts.git"]
 #   l4f-accounts = { path = "../l4f-accounts" }
