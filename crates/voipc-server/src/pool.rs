@@ -985,18 +985,13 @@ fn start_feed(state: &Arc<ServerState>, conn: Option<&Connection>) -> Feed {
         };
     };
     let (video_tx, video_rx) = mpsc::channel(FEED_QUEUE);
-    let asked = state.clone();
-    let hook = KeyframeHook::Edge(Arc::new(move |sharer| {
-        asked.limits.count("edge", "feed dropped frames");
-        asked.relay_keyframe_request(sharer);
-    }));
     // An edge's feed is no viewer: it is admitted by room alone, as before 1.16, and asks
     // within the share's budget only
     tokio::spawn(crate::web::pump_media_out(
         DatagramSink::Quic(conn.clone()),
         rx,
         video_tx,
-        hook,
+        KeyframeHook::Feed(state.clone()),
         true,
         None,
     ));

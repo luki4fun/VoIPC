@@ -224,9 +224,10 @@ pub(super) async fn handle_stop_watching(
     Ok(())
 }
 
-/// Handle a keyframe request — relay to the sharer, at most one per 4-16 s for this
-/// viewer and ~1/s per share however many viewers ask (each relayed request forces an IDR
-/// that every viewer is sent).
+/// Handle a keyframe request — relay to the sharer, at most one per 2 s for this viewer
+/// while its path has room and one per 4-16 s while it cannot carry the share (`video_link`),
+/// and ~1/s per share however many viewers ask (each relayed request forces an IDR that every
+/// viewer is sent).
 pub(super) async fn handle_request_keyframe(
     state: &Arc<ServerState>,
     viewer_session_id: SessionId,

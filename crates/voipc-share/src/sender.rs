@@ -18,6 +18,7 @@ use crate::ladder::{
 };
 use crate::size;
 use crate::slot::{CapturedFrame, PixFmt};
+use crate::stats::GoingOut;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -177,8 +178,11 @@ pub struct FrameProcessor<S, E = l4f_video::encoder::Encoder> {
     pub session_id: u32,
     pub media_key: Arc<std::sync::Mutex<voipc_crypto::MediaKeyRing>>,
     pub channel_id: Arc<AtomicU32>,
+    /// Frames that went out whole (a delta skipped for lack of room did not), and their bytes.
     pub frames_sent: Arc<AtomicU32>,
     pub bytes_sent: Arc<AtomicU64>,
+    /// The level, size and frame rate the last frame went out at, for the sharer's stats.
+    pub going_out: Arc<GoingOut>,
     /// People watching (`ShareHandles::viewers` in the app). Capture also runs
     /// for the sharer's own preview with nobody watching; nothing is encoded
     /// or sent then.
@@ -638,6 +642,7 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
     ) -> bool {
         let mut total_bytes: u64 = 0;
         let mut send_failed = false;
+        let mut skipped = false;
         let mut sent_key = false;
 
         // Clone the key (small: id + 32B) instead of holding the mutex across
@@ -688,6 +693,7 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
                     self.keys.owe();
                     // Our own uplink is the bottleneck: counts as loss for the ladder
                     self.loss_ms.store(epoch_ms(), Ordering::Relaxed);
+                    skipped = true;
                     break;
                 }
             } else {
@@ -794,7 +800,19 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
                 self.level_changed = (self.clock)();
             }
         }
-        self.frames_sent.fetch_add(1, Ordering::Relaxed);
+        // A frame counts as sent once it went out whole: a delta skipped for lack of room, or one
+        // cut off when the channel filled, reached nobody (the sharer's fps counted them, OP-F7)
+        if total_bytes > 0 && !skipped && !send_failed {
+            self.frames_sent.fetch_add(1, Ordering::Relaxed);
+            let (_, fps) = level_rate(
+                self.base_bitrate_kbps,
+                self.base_fps,
+                self.level,
+                self.content,
+            );
+            self.going_out
+                .set(self.level, (self.target_width, self.target_height), fps);
+        }
         self.bytes_sent.fetch_add(total_bytes, Ordering::Relaxed);
         sent_key
     }

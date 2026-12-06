@@ -104,3 +104,105 @@ fn a_delta_that_waited_goes_only_with_room_for_a_keyframe_behind_it() {
     assert!(admission.ready(|_| true, 1).is_none());
     assert!(admission.ready(|_| true, 2).is_some());
 }
+
+/// Row 6.2: every frame the admission drops is noted once, with its share and why: the rest of
+/// a refused frame and a keyframe that passes note nothing.
+#[test]
+fn each_dropped_frame_is_noted_once_with_its_share_and_why() {
+    use crate::video_drops::Why;
+    let fragment = |key: bool, id: u32, index: u8, count: u8| {
+        Bytes::from(
+            VideoPacket::encrypted_fragment(key, 7, id, index, count, 0, 1, 0x5EED, vec![0; 16])
+                .to_bytes(),
+        )
+    };
+    let now = tokio::time::Instant::now();
+    let plenty = 512;
+    let mut admission = VideoAdmission::default();
+    let noted = |admission: &mut VideoAdmission| admission.take_drops().collect::<Vec<_>>();
+    let decide =
+        |admission: &mut VideoAdmission, packet: &Bytes, room: usize, behind: bool, fits: bool| {
+            admission.decide(packet, room, now, || behind, |_| fits)
+        };
+
+    // No room for the whole frame: admission; its second fragment notes nothing more
+    decide(&mut admission, &fragment(false, 1, 0, 2), 1, false, true);
+    decide(
+        &mut admission,
+        &fragment(false, 1, 1, 2),
+        plenty,
+        false,
+        true,
+    );
+    assert_eq!(noted(&mut admission), vec![(7, Why::Admission, 1)]);
+    // The deltas after it, given up until the keyframe
+    decide(
+        &mut admission,
+        &fragment(false, 2, 0, 1),
+        plenty,
+        false,
+        true,
+    );
+    decide(
+        &mut admission,
+        &fragment(false, 3, 0, 1),
+        plenty,
+        false,
+        true,
+    );
+    assert_eq!(
+        noted(&mut admission),
+        vec![(7, Why::GiveUp, 1), (7, Why::GiveUp, 1)]
+    );
+    // The keyframe passes and notes nothing; a delta while behind is refused for that
+    assert_eq!(
+        decide(&mut admission, &fragment(true, 4, 0, 1), plenty, true, true),
+        Admit::Pass
+    );
+    decide(
+        &mut admission,
+        &fragment(false, 5, 0, 1),
+        plenty,
+        true,
+        true,
+    );
+    assert_eq!(noted(&mut admission), vec![(7, Why::Behind, 1)]);
+
+    // Frames waiting for the window: past two whole frames the deltas go (overflow), and a
+    // wait that ran out drops every frame waiting (window)
+    let mut admission = VideoAdmission::default();
+    let big = MAX_FRAGMENTS_PER_FRAME as u8;
+    for id in 10..13 {
+        for index in 0..big {
+            decide(
+                &mut admission,
+                &fragment(false, id, index, big),
+                plenty * 4,
+                false,
+                false,
+            );
+        }
+    }
+    let overflow = noted(&mut admission);
+    assert!(!overflow.is_empty());
+    assert!(
+        overflow.iter().all(|&d| d == (7, Why::Overflow, 1)),
+        "{overflow:?}"
+    );
+    let mut admission = VideoAdmission::default();
+    for id in 20..22 {
+        decide(
+            &mut admission,
+            &fragment(false, id, 0, 1),
+            plenty,
+            false,
+            false,
+        );
+    }
+    assert!(noted(&mut admission).is_empty(), "waiting is no drop");
+    assert_eq!(admission.drop_all_waiting(), Some(7));
+    assert_eq!(
+        noted(&mut admission),
+        vec![(7, Why::Window, 1), (7, Why::Window, 1)]
+    );
+}

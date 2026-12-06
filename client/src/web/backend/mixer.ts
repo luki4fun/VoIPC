@@ -8,6 +8,7 @@ import { wasm } from "./wasm";
 import { SCREEN_AUDIO_FLAG, type CallStats, type MixerApi } from "./types";
 import { uplinkPercent } from "./uplink";
 import { callStatsOf, playbackUnderruns, type VoiceCounts } from "./call-stats";
+import { shareSoundOf, type ShareStats } from "../../lib/share-stats";
 import { MAX_LEVEL, MAX_MUFFLE, muffleLpA } from "../../lib/spatial";
 import { FX_NONE, effectFromId, preset } from "./worklets/mixer-worklet.js";
 import { SAMPLE_RATE, FRAME_US } from "./capture";
@@ -88,6 +89,8 @@ export class Mixer implements MixerApi {
   /** The voice lanes' [frames, concealed, network-lost] for the connection bars, then
    *  [FEC-rebuilt, stall] for the stats panel. */
   private voiceCounts: VoiceCounts = [0, 0, 0, 0, 0];
+  /** The share's sound's counts from the worklet (`shareSoundOf`). */
+  private shareCounts = shareSoundOf({});
 
   /** The deepest voice lane's jitter target, in frames (the stats panel). */
   private voiceJitter = 0;
@@ -123,6 +126,7 @@ export class Mixer implements MixerApi {
     this.framesPlayed = 0;
     this.framesLost = 0;
     this.voiceCounts = [0, 0, 0, 0, 0];
+    this.shareCounts = shareSoundOf({});
     this.voiceJitter = 0;
     this.voiceListeners = null;
     this.uplinkAt = null;
@@ -162,6 +166,9 @@ export class Mixer implements MixerApi {
       voiceNetLost: number;
       voiceFec?: number;
       voiceStall?: number;
+      shareFrames?: number;
+      shareConcealed?: number;
+      shareNetLost?: number;
       jitter?: number;
       levels: [number, number][];
     }>,
@@ -182,6 +189,7 @@ export class Mixer implements MixerApi {
         e.data.voiceStall ?? 0,
       ];
       this.voiceJitter = e.data.jitter ?? 0;
+      this.shareCounts = shareSoundOf(e.data);
     } else if (e.data?.type === "levels") {
       this.sourceLevels = e.data.levels;
     } else if (e.data?.type === "opus-ready") {
@@ -488,6 +496,10 @@ export class Mixer implements MixerApi {
       this.voiceListeners,
       playbackUnderruns(this.a.audioContext),
     );
+  }
+
+  shareSound(): Pick<ShareStats, "sound_frames" | "sound_lost" | "sound_concealed"> {
+    return this.shareCounts;
   }
 
   getScreenAudioStatus(): [number, number] {

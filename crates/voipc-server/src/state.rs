@@ -159,6 +159,9 @@ pub struct ServerState {
     /// Where each screen share's packets go, by sharer (`Fan`). The video path reads this
     /// and never `channels`.
     pub share_fans: DashMap<UserId, Fan>,
+    /// The share video this relay drops, by why and by share (`video_drops`): counted where
+    /// it drops, told each minute and when a share ends.
+    pub video_drops: crate::video_drops::VideoDrops,
     /// The talkers who sent voice this second: each hears its `VoiceLossSummary` at the
     /// next tick (`voice_loss`).
     pub voice_on_air: crate::voice_loss::OnAir,
@@ -302,6 +305,7 @@ impl ServerState {
             files: None,
             emotes: None,
             share_fans: DashMap::new(),
+            video_drops: Default::default(),
             voice_on_air: Default::default(),
             started: Instant::now(),
             pool: crate::pool::Pool::new(&config.pool).map(Arc::new),

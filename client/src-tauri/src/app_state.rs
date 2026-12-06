@@ -1059,6 +1059,8 @@ pub struct ShareHandles {
     pub video_frames_sent: Arc<AtomicU32>,
     /// Total bytes sent as video fragments (sender side, for bitrate calc).
     pub video_bytes_sent: Arc<AtomicU64>,
+    /// The level, size and frame rate our last frame went out at (the sharer's stats, row 6.1).
+    pub video_going_out: Arc<voipc_share::stats::GoingOut>,
     // ── The share we watch ──
     /// Whose share we watch, for cross-task access (0 = not watching).
     pub watching_user_id: Arc<AtomicU32>,
@@ -1070,6 +1072,8 @@ pub struct ShareHandles {
     pub needs_keyframe: Arc<AtomicBool>,
     /// Counter of screen audio packets received (for activity indicator).
     pub audio_recv_count: Arc<AtomicU32>,
+    /// What the watched share's sound lost and concealed, as the mixer counts it (row 6.1).
+    pub share_sound: Arc<crate::network::ShareSoundCounts>,
     /// Total video frames assembled from fragments (receiver side).
     pub video_frames_received: Arc<AtomicU32>,
     /// Video frames dropped because decode channel was full (receiver side).
@@ -1098,10 +1102,12 @@ impl ShareHandles {
             sound_loss_ms: Arc::new(AtomicU64::new(0)),
             video_frames_sent: Arc::new(AtomicU32::new(0)),
             video_bytes_sent: Arc::new(AtomicU64::new(0)),
+            video_going_out: Arc::default(),
             watching_user_id: Arc::new(AtomicU32::new(0)),
             watching_codec: Arc::new(AtomicU8::new(VideoCodec::H264 as u8)),
             needs_keyframe: Arc::new(AtomicBool::new(false)),
             audio_recv_count: Arc::new(AtomicU32::new(0)),
+            share_sound: Arc::default(),
             video_frames_received: Arc::new(AtomicU32::new(0)),
             video_frames_dropped: Arc::new(AtomicU32::new(0)),
             video_bytes_received: Arc::new(AtomicU64::new(0)),

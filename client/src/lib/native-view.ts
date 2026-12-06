@@ -9,6 +9,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { writable } from "svelte/store";
 import { decodableCodecs, probeCodec, VideoSink, type ShareCodec, type SinkHost } from "./video-sink.js";
 import { frameCame, frameDrawn, setViewResolution } from "./view-timing.js";
+import { viewStats } from "./share-view-stats.js";
 import { GAP, KEY, records } from "./frame-records.js";
 
 /** Pulls that failed in a row before the share goes back to the native decoder. */
@@ -103,6 +104,7 @@ class Pull implements SinkHost {
         if (this.stopped || !this.sink) return;
         if (f.flags & GAP) this.sink.lost();
         frameCame(f.seq, f.at);
+        viewStats.came(f.at, (f.flags & GAP) !== 0);
         // Rising within a watch: the queue numbers every frame it takes. The sharer's
         // timestamp is the playout clock's (a hint)
         this.sink.push(f.data, (f.flags & KEY) !== 0, f.seq * 1000, f.captured);
@@ -132,6 +134,7 @@ class Pull implements SinkHost {
   }
 
   drawn(timestamp: number, width: number, height: number): void {
+    viewStats.drawn();
     frameDrawn(Math.round(timestamp / 1000));
     setViewResolution(((width & 0xffff) << 16) | (height & 0xffff));
     if (!this.shown) {

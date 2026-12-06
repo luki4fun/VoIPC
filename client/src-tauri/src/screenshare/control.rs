@@ -261,23 +261,67 @@ pub async fn get_screen_audio_status(state: State<'_, AppState>) -> Result<(u32,
     Ok((send, recv))
 }
 
-/// Returns screen share video stats for the frontend stats overlay.
-/// (frames_sent, bytes_sent, frames_received, frames_dropped, bytes_received, resolution_packed)
-/// resolution_packed: (width << 16) | height; 0 if unknown.
+/// What a share's stats show (row 6.1), all counted on this device: our own share as it goes
+/// out, and the share we watch as it came and as its sound played. What the page drew of it, it
+/// counts itself (`share-view-stats.ts`): every host draws in its page.
+#[derive(serde::Serialize, Debug, Default, PartialEq, Eq)]
+pub struct ShareStats {
+    /// Our share: frames that went out whole, and their bytes.
+    pub frames_sent: u32,
+    pub bytes_sent: u64,
+    /// The ladder level, size and frame rate our last frame went out at; none before one did.
+    pub level: Option<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// What it is encoded with: the codec (l4f-video does not say which of its encoders opened).
+    pub codec: Option<String>,
+    /// The share we watch: frames that came whole, frames lost before one did, their bytes, and
+    /// the last picture's size, `(width << 16) | height` (0: none yet).
+    pub frames_recv: u32,
+    pub frames_dropped: u32,
+    pub bytes_recv: u64,
+    pub resolution: u32,
+    /// Its sound: frames played, of those lost on the way, of those concealed.
+    pub sound_frames: u32,
+    pub sound_lost: u32,
+    pub sound_concealed: u32,
+}
+
+impl ShareStats {
+    pub(crate) fn of(s: &crate::app_state::ShareHandles) -> Self {
+        let out = s.video_going_out.get();
+        let sound = &s.share_sound;
+        Self {
+            frames_sent: s.video_frames_sent.load(Ordering::Relaxed),
+            bytes_sent: s.video_bytes_sent.load(Ordering::Relaxed),
+            level: out.map(|o| o.level),
+            width: out.map_or(0, |o| o.width.into()),
+            height: out.map_or(0, |o| o.height.into()),
+            fps: out.map_or(0, |o| o.fps.into()),
+            codec: None,
+            frames_recv: s.video_frames_received.load(Ordering::Relaxed),
+            frames_dropped: s.video_frames_dropped.load(Ordering::Relaxed),
+            bytes_recv: s.video_bytes_received.load(Ordering::Relaxed),
+            resolution: s.video_resolution.load(Ordering::Relaxed),
+            sound_frames: sound.frames.load(Ordering::Relaxed),
+            sound_lost: sound.network_lost.load(Ordering::Relaxed),
+            sound_concealed: sound.concealed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The share's stats ([`ShareStats`]), polled by the page while a share is sent or watched.
 #[tauri::command]
-pub async fn get_screen_share_stats(
-    state: State<'_, AppState>,
-) -> Result<(u32, u64, u32, u32, u64, u32), String> {
+pub async fn get_screen_share_stats(state: State<'_, AppState>) -> Result<ShareStats, String> {
     let conns = state.connections.read().await;
     let c = voice(&state, &conns)?;
-    Ok((
-        c.screen.video_frames_sent.load(Ordering::Relaxed),
-        c.screen.video_bytes_sent.load(Ordering::Relaxed),
-        c.screen.video_frames_received.load(Ordering::Relaxed),
-        c.screen.video_frames_dropped.load(Ordering::Relaxed),
-        c.screen.video_bytes_received.load(Ordering::Relaxed),
-        c.screen.video_resolution.load(Ordering::Relaxed),
-    ))
+    Ok(ShareStats {
+        codec: c
+            .is_screen_sharing
+            .then(|| format!("{:?}", c.screen_share_codec)),
+        ..ShareStats::of(&c.screen)
+    })
 }
 
 /// Drop the previous share's viewer loss reports so they cannot vote the new
@@ -366,6 +410,7 @@ fn spawn_share_capture(
         .screen
         .video_bytes_sent
         .store(0, Ordering::Relaxed);
+    connection.screen.video_going_out.clear();
     // A loss report from a previous share must not bump the new one
     connection.screen.loss_ms.store(0, Ordering::Relaxed);
     clear_loss_tally(connection);

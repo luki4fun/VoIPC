@@ -496,11 +496,15 @@ impl FrameDecodeBuffers {
 }
 
 /// Render a decoded frame to the frontend as a base64 JPEG, in JPEG's own
-/// YCbCr: only the frame shown pays for that conversion.
+/// YCbCr: only the frame shown pays for that conversion. `came_ms`: when the first frame since
+/// the last one shown reached the decoder (wall clock), and `gap`: frames went missing since, for
+/// the page's freeze count.
 pub fn render_frame(
     frame: &mut l4f_video::decoder::DecodedFrame,
     app_handle: &tauri::AppHandle,
     buffers: &mut FrameDecodeBuffers,
+    came_ms: u64,
+    gap: bool,
 ) {
     let started = std::time::Instant::now();
     l4f_video::to_jpeg_ycbcr(
@@ -543,7 +547,13 @@ pub fn render_frame(
     let _ = app_handle.emit_to(
         target,
         "screenshare-frame",
-        &SharedFrame { url, seq, at_ms },
+        &SharedFrame {
+            url,
+            seq,
+            at_ms,
+            came_ms,
+            gap,
+        },
     );
     crate::view_timing::rendered(
         converted - started,
@@ -553,12 +563,17 @@ pub fn render_frame(
 }
 
 /// A shown frame as the WebView gets it: the picture, its number, and the wall-clock ms
-/// it went out at, for `report_view_timing`.
+/// it went out at, for `report_view_timing`; and when the first frame since the last one shown
+/// reached the decoder and whether frames went missing since, for the share's stats
+/// (`share-view-stats.ts`: frames decoded while the picture waited for a keyframe never reach
+/// the page, and frames the relay dropped never reach the app).
 #[derive(serde::Serialize)]
 struct SharedFrame {
     url: String,
     seq: u64,
     at_ms: u64,
+    came_ms: u64,
+    gap: bool,
 }
 
 // ── Share picker pictures (Windows; pure, so they test anywhere) ───────────

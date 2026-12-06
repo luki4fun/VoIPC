@@ -42,6 +42,8 @@ pub(super) struct PlayedLost<'a> {
     pub(super) lost: &'a AtomicU32,
     /// The connection bars' counts, of voice lanes only.
     pub(super) quality: &'a VoiceQuality,
+    /// A watched share's sound's counts, of screen-share audio lanes only.
+    pub(super) share_sound: &'a ShareSoundCounts,
     /// The lane being decoded is a voice (not a screen-share audio) lane.
     pub(super) voice: bool,
 }
@@ -51,6 +53,8 @@ impl l4f_audio::voice_mix::LaneEvents for PlayedLost<'_> {
         self.played.fetch_add(1, Ordering::Relaxed);
         if self.voice {
             self.quality.frames.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.share_sound.frames.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -58,6 +62,8 @@ impl l4f_audio::voice_mix::LaneEvents for PlayedLost<'_> {
         self.lost.fetch_add(1, Ordering::Relaxed);
         if self.voice {
             self.quality.count_lost(kind, fec);
+        } else {
+            self.share_sound.count_lost(kind, fec);
         }
     }
 
@@ -184,6 +190,32 @@ impl VoiceQuality {
             if kind == PopKind::StallPlc {
                 self.stalls.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        if matches!(kind, PopKind::LostGap | PopKind::LostResync) {
+            self.network_lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What a watched share's sound lost and concealed (row 6.1), counted per frame of its lanes,
+/// as [`VoiceQuality`] counts the voices': the share's stats show it, and it stays out of the
+/// call's (a film's sound is not the call). Read by `get_screen_share_stats`.
+#[derive(Default)]
+pub struct ShareSoundCounts {
+    /// Frames the share's sound played: decoded, rebuilt, or concealed.
+    pub frames: AtomicU32,
+    /// Of those, frames whose own packet the network lost (a later one was already here).
+    pub network_lost: AtomicU32,
+    /// Of those, concealed (Opus PLC): lost with nothing to rebuild it from, or late.
+    pub concealed: AtomicU32,
+}
+
+impl ShareSoundCounts {
+    fn count_lost(&self, kind: l4f_audio::jitter::PopKind, fec: bool) {
+        use l4f_audio::jitter::PopKind;
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        if !fec {
+            self.concealed.fetch_add(1, Ordering::Relaxed);
         }
         if matches!(kind, PopKind::LostGap | PopKind::LostResync) {
             self.network_lost.fetch_add(1, Ordering::Relaxed);
@@ -373,6 +405,8 @@ pub(super) struct VoiceMixer {
     pub(super) voice_frames_played: Arc<AtomicU32>,
     pub(super) voice_frames_lost: Arc<AtomicU32>,
     pub(super) voice_quality: Arc<VoiceQuality>,
+    /// A watched share's sound's counts (`ShareHandles::share_sound`).
+    pub(super) share_sound: Arc<ShareSoundCounts>,
     pub(super) app_handle: tauri::AppHandle,
     pub(super) is_voice: Arc<AtomicBool>,
     #[cfg(not(target_os = "android"))]
@@ -505,6 +539,7 @@ impl l4f_audio::mix_thread::MixHost for VoiceMixer {
                 played: &self.voice_frames_played,
                 lost: &self.voice_frames_lost,
                 quality: &self.voice_quality,
+                share_sound: &self.share_sound,
                 voice: true,
             };
             // The deepest voice lane's target, for the call's stats panel

@@ -102,15 +102,25 @@ pub(crate) enum DatagramSink {
     Tunnel(crate::tunnel::DatagramLane),
 }
 
-/// Who `pump_media_out` asks for the keyframe that ends a drop.
+/// Who `pump_media_out` asks for the keyframe that ends a drop, and where the frames it drops
+/// are counted.
 pub(crate) enum KeyframeHook {
     /// A relay's viewer: the sharer, through its session, within the share's
     /// budget (`ServerState::relay_keyframe_request`).
     Core(Arc<ServerState>),
-    /// An edge's viewer: the edge, which asks its core
-    /// (`EdgeMsg::KeyframeWanted`).
+    /// The relay's feed of a share to an edge (`pool::start_feed`): the sharer within the
+    /// share's budget, each drop's start counted for the Load view (`edge`, `feed dropped
+    /// frames`). What it drops is the relay's own drop, which every viewer on that edge pays
+    /// for: counted for the share as a viewer's drops are (W5 review R4).
+    Feed(Arc<ServerState>),
+    /// An edge's viewer: the edge, which asks its core (`EdgeMsg::KeyframeWanted`, merged per
+    /// share), and counts the frames its viewers' queues dropped (`dropped`) in its own minute
+    /// line.
     #[allow(dead_code, reason = "the edge role (edge.rs) makes it")]
-    Edge(Arc<dyn Fn(SessionId) + Send + Sync>),
+    Edge {
+        ask: Arc<dyn Fn(SessionId) + Send + Sync>,
+        dropped: Arc<dyn Fn(u64) + Send + Sync>,
+    },
 }
 
 impl KeyframeHook {
@@ -119,9 +129,34 @@ impl KeyframeHook {
     pub(super) fn ask(&self, sharer: SessionId) -> bool {
         match self {
             Self::Core(state) => state.relay_keyframe_request(sharer),
-            Self::Edge(ask) => {
+            Self::Feed(state) => {
+                state.limits.count("edge", "feed dropped frames");
+                state.relay_keyframe_request(sharer);
+                true
+            }
+            Self::Edge { ask, .. } => {
                 ask(sharer);
                 true
+            }
+        }
+    }
+
+    /// The frames `admission` dropped since the last look: on the relay (a viewer's, an edge
+    /// feed's) counted by why and by share where it keeps its counts (`ServerState::video_drops`,
+    /// row 6.2); on an edge, the frames, in its own minute line.
+    fn count_drops(&self, admission: &mut VideoAdmission) {
+        let drops = admission.take_drops();
+        match self {
+            Self::Core(state) | Self::Feed(state) => {
+                for (sharer, why, frames) in drops {
+                    state.video_drops.count(sharer, why, frames);
+                }
+            }
+            Self::Edge { dropped, .. } => {
+                let frames: u64 = drops.map(|(_, _, frames)| frames).sum();
+                if frames > 0 {
+                    dropped(frames);
+                }
             }
         }
     }
@@ -139,7 +174,8 @@ impl KeyframeHook {
 /// asks for that keyframe itself, so this wait asks nobody.
 ///
 /// `link`: a viewer's (not an edge's feed): deltas are refused while it is behind, and the
-/// keyframe a drop asks for is that viewer's ask, within its gap (`video_link`). Its frames go
+/// keyframe a drop asks for is that viewer's ask, within its gap, again while the drop lasts
+/// (`ViewerLink::drop_waits`). Its frames go
 /// to the stream writer only while they fit its window (`ViewerLink::fits`); the others wait
 /// here, whole and in order, where its voice does not queue behind them (`VideoAdmission`).
 pub(crate) async fn pump_media_out(
@@ -153,6 +189,8 @@ pub(crate) async fn pump_media_out(
     let mut warned_oversize = false;
     let mut admission = VideoAdmission::new(start_on_key);
     loop {
+        // What the last packet's decision or wait dropped, counted (row 6.2)
+        hook.count_drops(&mut admission);
         // Frames waiting for room: a delivery may make room, and the oldest delta may wait
         // too long. Only a viewer's frames ever wait.
         let packet = match &link {
@@ -202,17 +240,22 @@ pub(crate) async fn pump_media_out(
                     // Whole, behind the frames waiting for room (`let_waiting_go`)
                     Admit::Waits => continue,
                     Admit::Refused => {
-                        // A frame refused for the viewer, for its sharer's link counts (row 4.6)
-                        if let (true, Some(link)) = (starts, &link) {
-                            link.dropped(now);
+                        // A frame refused for the viewer's link (a drop starts, or a keyframe
+                        // has no room), for its sharer's link counts (row 4.6). A delta that
+                        // only waits for the drop's keyframe says nothing of the link.
+                        let drop_starts = !dropping;
+                        if let Some(link) = &link {
+                            if drop_starts || (starts && packet[0] == 0x14) {
+                                link.dropped(now);
+                            }
                         }
-                        // A drop just started. From here the viewer receives
-                        // nothing to notice the gap by, so it cannot ask for the
-                        // keyframe that ends it: ask the sharer on its behalf.
-                        // The session id was checked against the sender on the
-                        // way in (media::handle_packet).
-                        if !dropping && admission.await_key {
-                            ask_keyframe(&hook, link.as_deref(), sharer_of(&packet), now);
+                        // A drop of ours goes on. From here the viewer receives nothing to
+                        // notice the gap by, so it cannot ask for the keyframe that ends it:
+                        // ask the sharer on its behalf. The session id was checked against
+                        // the sender on the way in (media::handle_packet).
+                        if admission.asks && (drop_starts || starts) {
+                            let sharer = sharer_of(&packet);
+                            drop_asks(&hook, link.as_deref(), sharer, now, drop_starts);
                         }
                         continue;
                     }
@@ -290,21 +333,29 @@ fn let_waiting_go(
         .is_some_and(|ends| now >= ends && link.cannot_carry(admission.waiting_bytes(), now));
     if let Some(sharer) = expired.then(|| admission.drop_all_waiting()).flatten() {
         link.dropped(now);
-        ask_keyframe(hook, Some(link), sharer, now);
+        drop_asks(hook, Some(link), sharer, now, true);
     }
     true
 }
 
-/// Ask `sharer` for the keyframe that ends a drop: a viewer's ask within its gap, an edge
-/// feed's within the share's budget.
-fn ask_keyframe(hook: &KeyframeHook, link: Option<&ViewerLink>, sharer: SessionId, now: Instant) {
+/// Ask `sharer` for the keyframe that ends a drop of ours (`starts`: the drop starts now): a
+/// viewer's at once and again while it lasts, each within its gap (`ViewerLink::drop_waits`);
+/// an edge feed's once, at its start, within the share's budget.
+fn drop_asks(
+    hook: &KeyframeHook,
+    link: Option<&ViewerLink>,
+    sharer: SessionId,
+    now: Instant,
+    starts: bool,
+) {
     match link {
         Some(link) => {
-            link.ask_keyframe(sharer, now, || hook.ask(sharer));
+            link.drop_waits(sharer, now, starts, || hook.ask(sharer));
         }
-        None => {
+        None if starts => {
             hook.ask(sharer);
         }
+        None => {}
     }
 }
 

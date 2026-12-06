@@ -20,18 +20,51 @@ fn asks_sent(link: &ViewerLink, start: Instant, seconds: u64) -> Vec<u64> {
         .collect()
 }
 
-#[test]
-fn a_viewer_that_keeps_asking_costs_its_share_a_keyframe_per_gap_doubling_to_16_s() {
-    // FA-3 F6: a viewer on a bad link asked once a second and got one keyframe a second, which
-    // every viewer paid for. Now one per 4 s, then 8, then 16 while it keeps asking.
+/// A viewer's link whose path has room: deliveries reported, its round trip at its least.
+fn with_room(t0: Instant) -> ViewerLink {
     let link = ViewerLink::default();
-    assert_eq!(asks_sent(&link, Instant::now(), 45), [0, 4, 12, 28, 44]);
+    link.track_deliveries();
+    link.saw_rtt(Duration::from_millis(50), t0);
+    link
+}
+
+/// A viewer's link that cannot carry the share: its path showed a queue (120 ms against a
+/// least of 50) and a drop came then, which holds it until a keyframe is delivered.
+fn held(t0: Instant) -> ViewerLink {
+    let link = with_room(t0);
+    link.saw_rtt(Duration::from_millis(120), t0);
+    link.dropped(t0);
+    link
+}
+
+#[test]
+fn a_viewer_whose_path_has_room_has_its_keyframe_asked_within_2_s() {
+    // FA-3 F6: a viewer on a bad link asked once a second and got one keyframe a second, which
+    // every viewer paid for. On a lossy path that carries the share: one per 2 s (W5: 4 s
+    // doubling to 16 s froze the share bench's lossy viewer of two for 6-16 s).
+    let t0 = Instant::now();
+    let link = with_room(t0);
+    assert_eq!(asks_sent(&link, t0, 11), [0, 2, 4, 6, 8, 10]);
+}
+
+#[test]
+fn a_viewer_that_cannot_carry_the_share_costs_it_a_keyframe_per_gap_doubling_to_16_s() {
+    // Each keyframe goes whole into a link that cannot carry the share, and the viewer's voice
+    // waits behind it (W3f: a keyframe every 2 s made the bench's slow viewer hear its sharer
+    // late 34-41 % of the time): one per 4 s, then 8, then 16 while it keeps asking
+    let t0 = Instant::now();
+    assert_eq!(asks_sent(&held(t0), t0, 45), [0, 4, 12, 28, 44]);
+    // So too where nothing tells how the path is (the TCP tunnel: no deliveries reported)
+    assert_eq!(
+        asks_sent(&ViewerLink::default(), t0, 45),
+        [0, 4, 12, 28, 44]
+    );
 }
 
 #[test]
 fn a_viewer_that_was_quiet_starts_from_the_first_gap_again() {
-    let link = ViewerLink::default();
     let t0 = Instant::now();
+    let link = held(t0);
     assert!(link.ask_keyframe(SHARER, t0, || true));
     // One more ask inside the gap, then quiet for long
     assert!(!link.ask_keyframe(SHARER, t0 + secs(1), || true));
@@ -41,6 +74,54 @@ fn a_viewer_that_was_quiet_starts_from_the_first_gap_again() {
     // An ask that comes after the gap with none refused in it keeps the first gap
     assert!(link.ask_keyframe(SHARER, t0 + secs(39), || true));
     assert!(!link.ask_keyframe(SHARER, t0 + secs(42), || true));
+}
+
+#[test]
+fn the_gap_follows_the_path() {
+    // W5: the gap is the path's now, counted from the last ask, whichever gap that one kept
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    let link = held(t0);
+    assert!(link.ask_keyframe(SHARER, t0, || true));
+    assert!(
+        !link.ask_keyframe(SHARER, t0 + secs(2), || true),
+        "held: 4 s"
+    );
+    // The drop's keyframe is delivered: held `HELD_FOR` more, then the path has room
+    link.admitted(1, 1_000, true, t0 + secs(2));
+    link.delivered(1, t0 + ms(2500), true);
+    assert!(
+        !link.ask_keyframe(SHARER, t0 + ms(3000), || true),
+        "held: 4 s"
+    );
+    assert!(
+        link.ask_keyframe(SHARER, t0 + ms(4500), || true),
+        "room: 2 s"
+    );
+    assert!(
+        !link.ask_keyframe(SHARER, t0 + ms(6000), || true),
+        "room: 2 s"
+    );
+    assert!(
+        link.ask_keyframe(SHARER, t0 + ms(6500), || true),
+        "room: 2 s"
+    );
+    // A queue and a drop again: held, the gap 4 s from the last ask, doubled after it as the
+    // viewer kept asking
+    link.saw_rtt(ms(120), t0 + secs(7));
+    link.dropped(t0 + secs(7));
+    for s in 7..=10 {
+        assert!(
+            !link.ask_keyframe(SHARER, t0 + secs(s), || true),
+            "held: 4 s, at {s} s"
+        );
+    }
+    assert!(link.ask_keyframe(SHARER, t0 + ms(10_500), || true));
+    assert!(
+        !link.ask_keyframe(SHARER, t0 + ms(18_499), || true),
+        "held: 8 s"
+    );
+    assert!(link.ask_keyframe(SHARER, t0 + ms(18_500), || true));
 }
 
 #[test]
@@ -103,6 +184,69 @@ fn a_viewer_is_behind_when_its_path_is_queued_and_its_oldest_frame_waits_past_th
     assert!(link.behind(t0 + secs(5)));
     link.delivered(3, t0, true);
     assert!(!link.behind(t0 + secs(60)));
+}
+
+/// When a drop's asks reach the sharer, its frames refused every 100 ms from `from` for
+/// `seconds` (the drop starting with the first), and how many asks its gap was asked for.
+fn drop_asks_sent(link: &ViewerLink, from: Instant, seconds: u64) -> (Vec<Duration>, usize) {
+    let mut tried = 0;
+    let sent = (0..seconds * 10)
+        .map(|tenth| Duration::from_millis(100 * tenth))
+        .filter(|&after| {
+            link.drop_waits(SHARER, from + after, after.is_zero(), || {
+                tried += 1;
+                true
+            })
+        })
+        .collect();
+    (sent, tried)
+}
+
+#[test]
+fn a_drop_that_starts_inside_the_gap_is_asked_for_when_the_gap_opens() {
+    // W3 review R1: a drop asked for its keyframe only when it started. One that started
+    // while the viewer's gap was closed (behind again right after the keyframe that ended the
+    // last one) asked nobody, and the viewer, which got that keyframe whole, had nothing to
+    // ask by: it froze until whatever keyframe came, the sharer's 30 s one at worst.
+    let t0 = Instant::now();
+    let link = with_room(t0);
+    // The first drop asks at once; its keyframe ends it at once
+    assert_eq!(drop_asks_sent(&link, t0, 1), (vec![Duration::ZERO], 1));
+    // Behind again half a second later, for long: asked within 2 s of its start (the gap
+    // opens 2 s after the first ask), then each time the gap opens again
+    let from = t0 + Duration::from_millis(500);
+    let (sent, _) = drop_asks_sent(&link, from, 9);
+    let at = |after: &Duration| (from + *after - t0).as_millis();
+    assert_eq!(
+        sent.iter().map(at).collect::<Vec<_>>(),
+        [2500, 4500, 6500, 8500]
+    );
+    // A path that cannot carry the share is asked for when a drop starts, within its gap, and
+    // not again: each keyframe goes whole into it, and its voice waits behind that (W5)
+    let link = held(t0);
+    assert_eq!(drop_asks_sent(&link, t0, 1), (vec![Duration::ZERO], 1));
+    assert_eq!(drop_asks_sent(&link, from, 14), (vec![], 0));
+    assert_eq!(
+        drop_asks_sent(&link, t0 + secs(15), 1),
+        (vec![Duration::ZERO], 1)
+    );
+}
+
+#[test]
+fn a_drop_tries_its_gap_at_most_once_a_second() {
+    // As an app that waits for a keyframe: a refused frame every 100 ms tries the gap once a
+    // second, so a drop whose keyframe comes within a second asks once and no more
+    let t0 = Instant::now();
+    let link = with_room(t0);
+    assert_eq!(drop_asks_sent(&link, t0, 1), (vec![Duration::ZERO], 1));
+    // A second drop 30 s later starts afresh and tries again at once
+    let link = with_room(t0);
+    assert!(link.drop_waits(SHARER, t0, true, || true));
+    assert!(!link.drop_waits(SHARER, t0 + Duration::from_millis(900), false, || true));
+    let later = t0 + secs(30);
+    assert!(link.drop_waits(SHARER, later, true, || true));
+    assert!(!link.drop_waits(SHARER, later + secs(1), false, || true));
+    assert!(link.drop_waits(SHARER, later + secs(2), false, || true));
 }
 
 #[test]

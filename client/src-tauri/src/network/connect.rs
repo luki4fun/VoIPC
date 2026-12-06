@@ -190,6 +190,7 @@ pub async fn connect_to_server(
             voice_frames_played: voice_frames_played.clone(),
             voice_frames_lost: voice_frames_lost.clone(),
             voice_quality: voice_quality.clone(),
+            share_sound: screen.share_sound.clone(),
             app_handle: app_handle.clone(),
             is_voice: is_voice.clone(),
             #[cfg(not(target_os = "android"))]

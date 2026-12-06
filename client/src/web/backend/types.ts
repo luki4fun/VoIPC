@@ -3,6 +3,7 @@
 // own the media pipelines and only see the session through `SessionContext`.
 
 import type { CallStats } from "../../lib/call-stats";
+import type { ShareStats } from "../../lib/share-stats";
 import type { MediaKeys } from "./wasm";
 import type { ProximityMode } from "../../lib/spatial";
 
@@ -206,6 +207,8 @@ export interface MixerApi {
   onVoiceLossSummary(uplinkPermille: number, listeners?: number, lossyListeners?: number): void;
   /** [send_count, recv_count] cumulative screen-audio packets, for get_screen_audio_status. */
   getScreenAudioStatus(): [number, number];
+  /** What the share's sound played, lost on the way and concealed (get_screen_share_stats). */
+  shareSound(): Pick<ShareStats, "sound_frames" | "sound_lost" | "sound_concealed">;
 }
 
 export interface AudioApi {
@@ -287,8 +290,8 @@ export interface VideoApi {
   startWatching(sharerUserId: number, codec: VideoCodec, sameClock?: boolean): Promise<void>;
   /** Stopped watching (any reason): drop decoder, clear canvas. */
   stopWatching(): void;
-  /** [frames_sent, bytes_sent, frames_recv, frames_dropped, bytes_recv, (w<<16)|h] */
-  getStats(): [number, number, number, number, number, number];
+  /** The watched share's half of get_screen_share_stats. */
+  getStats(): Pick<ShareStats, "frames_recv" | "frames_dropped" | "bytes_recv" | "resolution">;
   /** Canvas the viewer draws into (ScreenShareViewer binds it on web). */
   setCanvas(canvas: HTMLCanvasElement | null): void;
 }
@@ -337,8 +340,8 @@ export interface ShareApi {
   onViewerCount(viewers: number): void;
   /** toggle_screen_audio: returns the new state. */
   toggleAudio(): boolean;
-  /** [frames_sent, bytes_sent] for get_screen_share_stats. */
-  getStats(): [number, number];
+  /** Our share's half of get_screen_share_stats: what went out, and at what. */
+  getStats(): Pick<ShareStats, "frames_sent" | "bytes_sent" | "level" | "width" | "height" | "fps" | "codec">;
 }
 
 export type { CallStats };

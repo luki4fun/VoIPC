@@ -19,12 +19,20 @@
 //!   showed on the bench's capped row: 3 frames a second instead of 22-24).
 //! - **keyframe asks**: whatever asks the sharer for a keyframe on a viewer's behalf (its own
 //!   `RequestKeyframe`, its join, the relay's drop of its frames) costs the share one keyframe
-//!   per `KEY_GAP_FIRST`, the gap doubling to `KEY_GAP_MOST` while the viewer keeps asking.
-//!   The share's own budget (`UserSession::keyframe_relay_rate`) stays the outer bound, and
-//!   an ask it refuses costs the viewer nothing: a keyframe asked for another viewer reaches
-//!   this one too.
+//!   per gap, and the gap follows the path (`Gap`). While the path is held to its window (it
+//!   cannot carry the share: each keyframe goes whole into it, and its voice waits behind
+//!   that), or nothing tells (the TCP tunnel), the gap is `KEY_GAP_FIRST`, doubling to
+//!   `KEY_GAP_MOST` while the viewer keeps asking. While it has room (a lossy link that carries
+//!   the share), a viewer that lost a frame has its keyframe asked within `KEY_GAP_ROOM`, never
+//!   doubled. The share's own budget (`UserSession::keyframe_relay_rate`) stays the outer
+//!   bound, and an ask it refuses costs the viewer nothing: a keyframe asked for another viewer
+//!   reaches this one too. A drop asks when it starts (`drop_waits`), and on a path with room
+//!   as an app that waits for a keyframe does: again every `DROP_ASKS_EVERY` while it lasts,
+//!   so a drop that starts while the gap is closed is asked for when it opens.
 //!
-//! - **dropped lately**: when the relay last refused or dropped a frame for the viewer.
+//! - **dropped lately**: when the relay last refused or dropped a frame for the viewer's
+//!   link (a drop's start, a keyframe with no room, a delta that waited too long); the frames
+//!   that only wait for the keyframe a drop asked for say nothing of the link and do not count.
 //!   With "behind", what its sharer is told of its viewers' links once a second (row 4.6,
 //!   `ShareLinkSummary`): counts, never who.
 //! - **window** (W3f): while the viewer's path shows a queue (`QUEUE_SHOWS`, and `HELD_FOR`
@@ -42,18 +50,16 @@
 //!   tunnel's writer has no per-frame acks, and its kernel keeps at most `TCP_NOTSENT_LOWAT`
 //!   unsent).
 //!
-//! The trade, said out loud: a viewer on a bad link waits 4-16 s for its next keyframe after a
-//! loss instead of ~1 s, and a viewer whose link cannot carry the share sees a keyframe and
-//! what fits behind it, then nothing until the next one, instead of seconds-old picture. A
-//! drop asks for its keyframe when it starts (`web::pump_media_out`); one that starts while
-//! the viewer's gap is closed (behind again right after the keyframe that ended its last drop)
-//! waits for a keyframe the sharer sends anyway (another viewer's ask, its 30 s safety net),
-//! which keeps that link free for the viewer's voice: asking again once the gap opened gave
-//! such a viewer twice the frames on the share bench and twice the late voice (each keyframe's
-//! deltas fill its link before it shows as queued, W3 review R1). With the window (held through
-//! its drops: on the bench's slow viewer 3-6 % of its voice late, 24 % before) the same re-ask
-//! and a 2 s gap ended its freezes (17 s to 2.5 s) but its late voice went to 34-41 % (a
-//! keyframe every 2 s, each one whole into its link: W3f, saved for the lead).
+//! The trade, said out loud: a viewer on a lossy link with room waits up to `KEY_GAP_ROOM` for
+//! its next keyframe after a loss instead of ~1 s, and a viewer whose link cannot carry the
+//! share sees a keyframe and what fits behind it in its window, then nothing until the next
+//! keyframe the sharer sends anyway (another viewer's ask, its 30 s safety net), instead of
+//! seconds-old picture. One rule for both did not do: a fixed 2 s gap with the drop's asks
+//! again gave the bench's slow viewer a keyframe every 2 s and its voice came late 34-41 % of
+//! the time, and 4 s doubling to 16 s froze the bench's lossy viewer of two for 6-16 s (W3f).
+//! The gap is each viewer's own, not the share's: one viewer on a lossy link with room costs
+//! the share up to one keyframe in `KEY_GAP_ROOM` (the bench's: 3-10 in 25 s), and two such
+//! viewers up to one a second, the share's own budget (W5 review R1; no bench row has two).
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -61,6 +67,7 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 use tokio::time::Instant;
+use tracing::debug;
 use voipc_protocol::types::SessionId;
 
 /// A viewer is behind when its oldest frame not yet delivered was admitted longer ago than
@@ -75,13 +82,21 @@ pub const QUEUED_OVER: Duration = Duration::from_millis(300);
 /// queue for ever. A viewer behind drains its queue while its deltas are refused, so a
 /// queued path shows its least again well within it.
 pub const LEAST_RTT_WINDOW: Duration = Duration::from_secs(30);
-/// A viewer's ask for a keyframe after a quiet spell may come this long after its last one.
+/// While a viewer's path cannot carry the share (`Gap::Held`), its ask for a keyframe after a
+/// quiet spell may come this long after its last one ...
 pub const KEY_GAP_FIRST: Duration = Duration::from_secs(4);
-/// The longest gap: doubled from `KEY_GAP_FIRST` on each ask of a viewer that kept asking.
+/// ... doubled on each ask of a viewer that kept asking, to this at most.
 pub const KEY_GAP_MOST: Duration = Duration::from_secs(16);
 /// A viewer that asks again within this of its gap's end kept asking (apps ask once a second
 /// while they wait for a keyframe).
 const KEPT_ASKING: Duration = Duration::from_secs(2);
+/// While its path has room (`Gap::Room`), a viewer's asks cost its share one keyframe in this
+/// long at most (each such viewer's own), and a viewer that lost a frame has its keyframe asked
+/// within it (W3f: 4 s doubling to 16 s left the share bench's lossy viewer of two frozen 6-16 s).
+pub const KEY_GAP_ROOM: Duration = Duration::from_secs(2);
+/// While a drop lasts on a path with room, the relay asks on the viewer's behalf again this
+/// often (as an app asks while it waits for a keyframe), each ask within the viewer's gap.
+pub const DROP_ASKS_EVERY: Duration = Duration::from_secs(1);
 /// A drop counts in the sharer's link counts for this long (`ShareLinkSummary.dropped`: "in
 /// the last second").
 pub const DROPPED_LATELY: Duration = Duration::from_secs(1);
@@ -142,9 +157,14 @@ struct Inner {
     /// The least round trip its connection had lately, and its latest.
     least_rtt: Option<LeastRtt>,
     rtt: Option<Duration>,
-    /// When the relay last refused or dropped a frame for the viewer.
+    /// When the relay last refused or dropped a frame for the viewer's link.
     dropped_at: Option<Instant>,
+    /// When the drop going on last asked for its keyframe (`drop_waits`).
+    drop_asked: Option<Instant>,
     keys: KeyAsks,
+    /// The last frame a fragment of which was dropped at the viewer's full media queue
+    /// (`overflowed`).
+    overflow_frame: Option<u32>,
 }
 
 impl Inner {
@@ -162,6 +182,16 @@ impl Inner {
             || self
                 .queued_at
                 .is_some_and(|at| now.saturating_duration_since(at) < HELD_FOR)
+    }
+
+    /// The gap the viewer's keyframe asks keep now: `Held` while its path is held to its window
+    /// or its writer reports no deliveries to judge the path by (the TCP tunnel), else `Room`.
+    fn gap(&self, now: Instant) -> Gap {
+        if !self.tracked || self.held(now) {
+            Gap::Held
+        } else {
+            Gap::Room
+        }
     }
 
     /// A frame left the flight without being acked (stopped, given up, forgotten): if it was
@@ -258,9 +288,20 @@ impl ViewerLink {
     pub fn dropped(&self, now: Instant) {
         let mut inner = self.lock();
         inner.dropped_at = Some(now);
-        if inner.tracked && inner.held(now) {
+        let held = inner.tracked && inner.held(now);
+        if held {
             inner.drop_hold = DropHold::Dropped;
         }
+        debug!(viewer = ?self.viewer.get(), held, "video dropped for the viewer");
+    }
+
+    /// A fragment of `frame_id` was dropped at the viewer's full media queue: whether it is
+    /// that frame's first so dropped (the relay counts frames, `video_drops`).
+    pub fn overflowed(&self, frame_id: u32) -> bool {
+        let mut inner = self.lock();
+        let first = inner.overflow_frame != Some(frame_id);
+        inner.overflow_frame = Some(frame_id);
+        first
     }
 
     /// Whether it did so in the last `DROPPED_LATELY`.
@@ -467,6 +508,38 @@ impl ViewerLink {
         waiting > delivered
     }
 
+    /// The relay refuses the viewer's frames until a keyframe (a drop; `starts`: with this
+    /// frame). The viewer receives nothing to notice the gap by, so the relay asks `sharer` on
+    /// its behalf: at once, within the viewer's gap (`ask_keyframe`), and while its path has
+    /// room (`Gap::Room`) as an app does while it waits for one, again every `DROP_ASKS_EVERY`
+    /// while the drop lasts. A drop that starts while the gap is closed is so asked for when it
+    /// opens, and one whose keyframe never came (refused for room, lost) is asked for again. A
+    /// path that cannot carry the share is not asked for again (`Gap::Held`): its drop waits
+    /// for a keyframe the sharer sends anyway (W5: asked again within its gap, 4 s then 8, the
+    /// bench's slow viewer heard its sharer late up to 6.5 % of the time and lost up to 1.5 %
+    /// in its mixer, against 3.0-6.1 % and 0.6-1.2 %). Whether an ask was sent.
+    pub fn drop_waits(
+        &self,
+        sharer: SessionId,
+        now: Instant,
+        starts: bool,
+        pass: impl FnOnce() -> bool,
+    ) -> bool {
+        {
+            let mut inner = self.lock();
+            if !starts
+                && (inner.gap(now) == Gap::Held
+                    || inner
+                        .drop_asked
+                        .is_some_and(|at| now < at + DROP_ASKS_EVERY))
+            {
+                return false;
+            }
+            inner.drop_asked = Some(now);
+        }
+        self.ask_keyframe(sharer, now, pass)
+    }
+
     /// Ask `sharer` for a keyframe on this viewer's behalf, through `pass` (the share's own
     /// budget, and the message), if the viewer's gap allows. The gap is spent only when
     /// `pass` sent it. No lock is held while `pass` runs. Whether it was sent.
@@ -476,13 +549,22 @@ impl ViewerLink {
         now: Instant,
         pass: impl FnOnce() -> bool,
     ) -> bool {
-        if !self.lock().keys.open(sharer, now) {
-            return false;
-        }
+        let gap = {
+            let mut inner = self.lock();
+            let gap = inner.gap(now);
+            if !inner.keys.open(sharer, now, gap) {
+                debug!(viewer = ?self.viewer.get(), ?gap, "keyframe ask: within its gap");
+                return false;
+            }
+            gap
+        };
         let sent = pass();
         if sent {
-            self.lock().keys.spent(sharer, now);
+            let mut inner = self.lock();
+            let gap = inner.gap(now);
+            inner.keys.spent(sharer, now, gap);
         }
+        debug!(viewer = ?self.viewer.get(), ?gap, sent, "keyframe ask");
         sent
     }
 }
@@ -560,44 +642,65 @@ impl MostRate {
     }
 }
 
+/// Which gap a viewer's keyframe asks keep, by its path (`Inner::gap`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Gap {
+    /// Its path cannot carry the share (held to its window), or nothing tells: `KEY_GAP_FIRST`,
+    /// doubling to `KEY_GAP_MOST` while the viewer keeps asking. Each keyframe goes whole into
+    /// such a link, and the viewer's voice waits behind it.
+    Held,
+    /// Its path has room (it shows no queue): `KEY_GAP_ROOM`, never doubled. A lossy link that
+    /// carries the share takes a keyframe as it takes the share.
+    Room,
+}
+
 /// How often one viewer's asks may cost a share a keyframe.
 #[derive(Default)]
 struct KeyAsks {
     /// The share the gap is for: a viewer that watches another share starts afresh.
     sharer: Option<SessionId>,
-    /// When the last ask went to the sharer, and the gap after it.
+    /// When the last ask went to the sharer, and the gap after it while the path is held.
     last: Option<(Instant, Duration)>,
     /// An ask came while the gap was closed.
     refused: bool,
 }
 
 impl KeyAsks {
-    /// Whether an ask for `sharer` may go now; a refused one is remembered.
-    fn open(&mut self, sharer: SessionId, now: Instant) -> bool {
+    /// Whether an ask for `sharer` may go now, within `gap`; a refused one is remembered.
+    fn open(&mut self, sharer: SessionId, now: Instant, gap: Gap) -> bool {
         if self.sharer != Some(sharer) {
             return true;
         }
-        match self.last {
-            Some((at, gap)) if now < at + gap => {
-                self.refused = true;
-                false
-            }
-            _ => true,
+        let Some((at, held)) = self.last else {
+            return true;
+        };
+        let wait = match gap {
+            Gap::Held => held,
+            Gap::Room => KEY_GAP_ROOM,
+        };
+        if now < at + wait {
+            self.refused = true;
+            return false;
         }
+        true
     }
 
-    /// An ask for `sharer` went to the sharer now.
-    fn spent(&mut self, sharer: SessionId, now: Instant) {
-        let gap = match self.last {
-            Some((at, gap))
-                if self.sharer == Some(sharer) && self.refused && now < at + gap + KEPT_ASKING =>
+    /// An ask for `sharer` went to the sharer now. On a held path the gap after it doubles when
+    /// the viewer kept asking; an ask on a path with room starts the doubling afresh.
+    fn spent(&mut self, sharer: SessionId, now: Instant, gap: Gap) {
+        let held = match self.last {
+            Some((at, held))
+                if gap == Gap::Held
+                    && self.sharer == Some(sharer)
+                    && self.refused
+                    && now < at + held + KEPT_ASKING =>
             {
-                (gap * 2).min(KEY_GAP_MOST)
+                (held * 2).min(KEY_GAP_MOST)
             }
             _ => KEY_GAP_FIRST,
         };
         self.sharer = Some(sharer);
-        self.last = Some((now, gap));
+        self.last = Some((now, held));
         self.refused = false;
     }
 }

@@ -269,7 +269,8 @@ impl ServerState {
 
     /// Ask a sharer for a keyframe on behalf of `viewer` (its `RequestKeyframe`, its join):
     /// within that viewer's gap first (`video_link`), so one bad link costs the others one
-    /// keyframe per 4-16 s and not one a second (FA-3 F6), then within the share's budget.
+    /// keyframe per 2 s (a lossy path with room) or 4-16 s (one that cannot carry the share)
+    /// and not one a second (FA-3 F6), then within the share's budget.
     /// Takes no guard across the two.
     pub(crate) fn viewer_keyframe_request(&self, viewer: SessionId, sharer_sid: SessionId) {
         let Some(link) = self.sessions.get(&viewer).map(|s| s.video_link.clone()) else {
@@ -280,16 +281,42 @@ impl ServerState {
         });
     }
 
-    /// The relay dropped a video fragment for `viewer` of `sharer_sid`'s share (its media
-    /// queue was full): counted for the sharer's link counts (row 4.6), and the keyframe that
-    /// ends the drop asked for as the viewer's (`viewer_keyframe_request`).
-    pub(crate) fn video_dropped_for(&self, viewer: SessionId, sharer_sid: SessionId) {
+    /// The relay dropped a fragment of frame `frame_id` for `viewer` of `sharer_sid`'s share
+    /// (its media queue was full): counted for the sharer's link counts (row 4.6), once a frame
+    /// in the relay's drops (row 6.2), and the keyframe that ends the drop asked for as the
+    /// viewer's (`viewer_keyframe_request`).
+    pub(crate) fn video_dropped_for(
+        &self,
+        viewer: SessionId,
+        sharer_sid: SessionId,
+        frame_id: u32,
+    ) {
         let Some(link) = self.sessions.get(&viewer).map(|s| s.video_link.clone()) else {
             return;
         };
+        if link.overflowed(frame_id) {
+            self.video_drops
+                .count(sharer_sid, crate::video_drops::Why::Overflow, 1);
+        }
         let now = tokio::time::Instant::now();
         link.dropped(now);
         link.ask_keyframe(sharer_sid, now, || self.relay_keyframe_request(sharer_sid));
+    }
+
+    /// A piece of frame `frame_id` of `sharer`'s share (its session `sharer_sid`) was dropped at
+    /// an edge's full feed when the share was fanned out (`media`): the frame is lost for every
+    /// viewer on that edge. Counted once a frame in the relay's drops (row 6.2, W5 review R4),
+    /// however many of its pieces or feeds.
+    pub(crate) fn feed_overflowed(&self, sharer: UserId, sharer_sid: SessionId, frame_id: u32) {
+        let mark = u64::from(frame_id) + 1;
+        let first = self
+            .share_fans
+            .get(&sharer)
+            .is_some_and(|fan| fan.feed_overflow.swap(mark, Ordering::Relaxed) != mark);
+        if first {
+            self.video_drops
+                .count(sharer_sid, crate::video_drops::Why::Overflow, 1);
+        }
     }
 
     /// Of `viewers` (a fan's own: an edge's are on that edge), how many the relay dropped
@@ -800,10 +827,18 @@ impl ScreenShareSession {
     }
 }
 
-/// The end of a share, for the edges that carry it: each is told `CoreMsg::ShareEnded`,
-/// which ends its viewers there, and its counts and feed of the share go. Every path that
-/// removes a share from its channel comes here.
+/// The end of a share: what the relay dropped of it is logged (`video_drops`), and each edge
+/// that carries it is told `CoreMsg::ShareEnded`, which ends its viewers there, and its counts
+/// and feed of the share go. Every path that removes a share from its channel comes here.
 pub(super) fn end_share(state: &ServerState, share: &ScreenShareSession) {
+    // What the relay dropped of it, once, for its operator (row 6.2): counts by why only
+    if let Some(dropped) = state.video_drops.share_ended(share.sharer_session_id) {
+        tracing::info!(
+            sharer = share.sharer_session_id,
+            "share ended; video the relay dropped of it: {}",
+            dropped.line()
+        );
+    }
     if let Some(pool) = &state.pool {
         pool.end_share(
             state,
@@ -908,6 +943,9 @@ pub struct Fan {
     /// report, of which a big share's viewers send up to a thousand a second, takes no
     /// `channels` lock.
     pub news: Mutex<ShareNews>,
+    /// The last frame an edge's full feed lost a piece of, as its id + 1 (0: none): counted
+    /// once a frame (`ServerState::feed_overflowed`).
+    feed_overflow: AtomicU64,
 }
 
 impl Fan {
@@ -918,6 +956,7 @@ impl Fan {
             feeds: Arc::from(Vec::new()),
             last_packet_ms: Arc::default(),
             news: Mutex::new(ShareNews::new(sharer_tx)),
+            feed_overflow: AtomicU64::new(0),
         }
     }
 }

@@ -78,10 +78,12 @@ fn the_bars_count_voice_lanes_by_what_is_heard() {
         AtomicU32::new(0),
         VoiceQuality::default(),
     );
+    let share = crate::network::ShareSoundCounts::default();
     let mut events = PlayedLost {
         played: &played,
         lost: &lost,
         quality: &q,
+        share_sound: &share,
         voice: true,
     };
     events.ready();
@@ -95,6 +97,15 @@ fn the_bars_count_voice_lanes_by_what_is_heard() {
     events.lost(PopKind::LostGap, false);
     let get = |a: &AtomicU32| a.load(Ordering::Relaxed);
     assert_eq!((get(&played), get(&lost)), (3, 5));
+    // The share's sound has counts of its own (row 6.1): played, lost on the way, concealed
+    assert_eq!(
+        (
+            get(&share.frames),
+            get(&share.network_lost),
+            get(&share.concealed)
+        ),
+        (2, 1, 1)
+    );
     assert_eq!(
         (get(&q.frames), get(&q.concealed), get(&q.network_lost)),
         (6, 3, 3)
@@ -1146,10 +1157,12 @@ fn the_call_stats_split_every_lost_frame_once() {
     use l4f_audio::voice_mix::LaneEvents as _;
     let (played, lost) = (AtomicU32::new(0), AtomicU32::new(0));
     let q = VoiceQuality::default();
+    let share = crate::network::ShareSoundCounts::default();
     let mut ev = PlayedLost {
         played: &played,
         lost: &lost,
         quality: &q,
+        share_sound: &share,
         voice: true,
     };
     for _ in 0..10 {
@@ -1162,11 +1175,17 @@ fn the_call_stats_split_every_lost_frame_once() {
     ev.lost(PopKind::LostResync, false); // PLC
     ev.lost(PopKind::StallPlc, false); // a stall
     ev.rebuffer();
-    // Screen-share audio counts in the old pair only
+    // Screen-share audio counts in the old pair and its own counts only
     ev.voice = false;
     ev.lost(PopKind::StallPlc, false);
     ev.dred();
     ev.rebuffer();
+    assert_eq!(share.concealed.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        share.network_lost.load(Ordering::Relaxed),
+        0,
+        "late, not lost"
+    );
     q.jitter_frames.store(3, Ordering::Relaxed);
     let stats = crate::network::mixer::CallStats::of(&q, 1_000);
     assert_eq!(
@@ -1872,4 +1891,33 @@ fn a_shares_sound_has_its_own_volume_and_a_voice_its_persons() {
         1.0,
         "a person never set"
     );
+}
+
+/// W5 review R2: the desktop's JPEG path tells the page, with each picture shown, when the first
+/// frame since the last one came and whether frames went missing since. The relay sends nothing
+/// while it drops a viewer's frames, and the keyframe that ends the drop is shown at once: without
+/// the gap the page counted no freeze for a picture that stood 18 s.
+#[test]
+fn a_shown_picture_tells_when_its_first_frame_came_and_whether_frames_went_missing() {
+    let mut unshown = Unshown::default();
+    // Frames in order: the first's time, no gap
+    unshown.came(1_000);
+    unshown.took(false);
+    unshown.came(1_033);
+    unshown.took(false);
+    assert_eq!(unshown.shown(1_040), (1_000, false));
+    // Nothing unshown after it: a picture with no frame before it says its own time
+    assert_eq!(unshown.shown(1_050), (1_050, false));
+    // The relay's drop: nothing for 18 s, then the keyframe after the gap, shown at once
+    unshown.came(19_050);
+    unshown.took(true);
+    assert_eq!(unshown.shown(19_065), (19_050, true));
+    // A gap on a frame decoded while the picture waited, then frames in order: still told
+    unshown.came(20_000);
+    unshown.took(true);
+    unshown.took(false);
+    unshown.came(20_100);
+    unshown.took(false);
+    assert_eq!(unshown.shown(20_400), (20_000, true));
+    assert_eq!(unshown.shown(20_433), (20_433, false), "told once");
 }

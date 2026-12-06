@@ -11,10 +11,7 @@
     poppedOut,
     setPopoutWindow,
     getPopoutWindow,
-    receiverFps,
-    receiverBitrate,
-    receiverResolution,
-    receiverFramesDropped,
+    shareFigures,
     stopWatching,
     shareSoundVolume,
   } from "../stores/screenshare.js";
@@ -27,6 +24,8 @@
   import { pushLayer } from "../stores/back-stack.js";
   import { zoomable } from "../actions/zoom.js";
   import { framePainted, latestFrame } from "../view-timing.js";
+  import { viewStats } from "../share-view-stats.js";
+  import ShareViewPill from "./ShareViewPill.svelte";
   import { canvasView, setNativeCanvas } from "../native-view.js";
   import { FIT, type View } from "../zoom-rules.js";
   import Icon from "./Icons.svelte";
@@ -36,12 +35,6 @@
     headerExtra?: Snippet;
   }
   let { headerExtra }: Props = $props();
-
-  let bitrateLabel = $derived(
-    $receiverBitrate >= 1000
-      ? `${($receiverBitrate / 1000).toFixed(1)} Mbps`
-      : `${$receiverBitrate} kbps`
-  );
 
   // activeScreenShares only hears of shares that start while we are in the
   // channel; one already running when we joined is known from the user list
@@ -246,19 +239,7 @@
     <!-- The stats change width every second; in a slot with no width of its
          own they can never rewrap the header and move Stop under a finger -->
     <span class="stats-slot">
-    {#if $receiverResolution}
-      <span class="stats-pill num">
-        <span class="stat">{$receiverResolution}</span>
-        <span class="stat-sep"></span>
-        <span class="stat">{$receiverFps} fps</span>
-        <span class="stat-sep"></span>
-        <span class="stat">{bitrateLabel}</span>
-        {#if $receiverFramesDropped > 0}
-          <span class="stat-sep"></span>
-          <span class="stat dropped">{$receiverFramesDropped} dropped</span>
-        {/if}
-      </span>
-    {/if}
+      {#if $shareFigures?.resolution}<ShareViewPill figures={$shareFigures} />{/if}
     </span>
     {#if $currentProximity !== "off" && $spatialAudio}
       <button
@@ -317,7 +298,7 @@
       {#if isWeb || $canvasView}
         <canvas class="frame" class:hidden={!displayFrame} bind:this={canvasEl} aria-hidden="true"></canvas>
       {:else if displayFrame}
-        <img src={displayFrame} alt="" class="frame" onload={() => framePainted(displaySeq)} />
+        <img src={displayFrame} alt="" class="frame" onload={() => { framePainted(displaySeq); viewStats.drawn(); }} />
       {/if}
     </div>
     {#if !displayFrame}
@@ -435,34 +416,6 @@
       order: 1;
       flex: 1 1 100%;
     }
-  }
-
-  .stats-pill {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 2px 8px;
-    font-size: var(--fs-micro);
-    color: var(--text-secondary);
-    background: var(--bg-tertiary);
-    border-radius: 10px;
-    flex-shrink: 1;
-    min-width: 0;
-    overflow: hidden;
-  }
-
-  .stat {
-    white-space: nowrap;
-  }
-
-  .stat-sep {
-    width: 1px;
-    height: 10px;
-    background: var(--border);
-  }
-
-  .stat.dropped {
-    color: var(--warning);
   }
 
   .popout-btn {

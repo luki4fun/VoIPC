@@ -224,6 +224,9 @@ async fn handle_video_packet(session_id: SessionId, data: Bytes, state: &ServerS
                 session_id,
                 "video over its budget, dropping the rest of its frame"
             );
+            state
+                .video_drops
+                .count(session_id, crate::video_drops::Why::Budget, 1);
             state.relay_keyframe_request(session_id);
             return;
         }
@@ -261,13 +264,16 @@ async fn handle_video_packet(session_id: SessionId, data: Bytes, state: &ServerS
     for (viewer, tx) in local.iter() {
         // A viewer's own queue: its drop, and its keyframe within its gap (`video_link`)
         if full(tx) && video {
-            state.video_dropped_for(*viewer, session_id);
+            let frame = crate::video_admission::frame_id(&data);
+            state.video_dropped_for(*viewer, session_id, frame);
         }
     }
     for tx in feeds.iter() {
         fed_dropped |= full(tx);
     }
     if fed_dropped && video {
+        let frame = crate::video_admission::frame_id(&data);
+        state.feed_overflowed(sharer_user_id, session_id, frame);
         state.relay_keyframe_request(session_id);
     }
 }

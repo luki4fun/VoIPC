@@ -549,3 +549,77 @@ async fn a_fragment_past_its_frames_count_reaches_no_viewer() {
     handle_packet(alice_sid, video_fragment(alice_sid), &state).await;
     assert!(bob_media.try_recv().is_ok());
 }
+
+/// Row 6.2: the relay counts the video it drops by why and by share, a frame once: one over
+/// its sharer's budget (for every viewer), and one whose fragment a viewer's full queue lost,
+/// however many of its fragments it lost; the share's total goes when the share ends.
+#[tokio::test]
+async fn the_video_the_relay_drops_is_counted_a_frame_once_by_why_and_share() {
+    use crate::video_drops::Why;
+    let state = make_state();
+    let (alice_sid, mut bob_media) = alice_shares_to_bob(&state).await;
+    let fragment = |id: u32, index: u8, count: u8| {
+        Bytes::from(
+            VideoPacket::encrypted_fragment(
+                false,
+                alice_sid,
+                id,
+                index,
+                count,
+                0,
+                1,
+                0x5EED,
+                vec![7; 100],
+            )
+            .to_bytes(),
+        )
+    };
+    // Bob's queue holds 16; frame 1's last two fragments are lost there, frame 2's one
+    for index in 0..18 {
+        handle_packet(alice_sid, fragment(1, index, 18), &state).await;
+    }
+    handle_packet(alice_sid, fragment(2, 0, 1), &state).await;
+    // A budget of one fragment: frame 3 spends it (and bob's full queue loses it too), frame
+    // 4 is over the budget, and the rest of frame 4 goes without spending
+    state.sessions.get_mut(&alice_sid).unwrap().share_budget =
+        ShareBudget::with((1.0, 0.001), (100.0, 120.0));
+    handle_packet(alice_sid, fragment(3, 0, 3), &state).await;
+    handle_packet(alice_sid, fragment(4, 0, 3), &state).await;
+    handle_packet(alice_sid, fragment(4, 1, 3), &state).await;
+    let minute = state.video_drops.take_minute(|_| true);
+    let counts = minute[&alice_sid];
+    assert_eq!(counts.get(Why::Overflow), 3, "frames 1, 2 and 3, once each");
+    assert_eq!(
+        counts.get(Why::Budget),
+        1,
+        "frame 4: the rest of it is not counted again"
+    );
+    // An edge's feed full at the fan-out (W5 review R4): its frames are lost for every viewer
+    // there, the relay's own drop, counted once a frame however many pieces
+    while bob_media.try_recv().is_ok() {}
+    let alice_uid = state.sessions.get(&alice_sid).unwrap().user_id;
+    let (feed_tx, _feed_rx) = mpsc::channel(1);
+    state.share_fans.get_mut(&alice_uid).unwrap().feeds = std::sync::Arc::from(vec![feed_tx]);
+    state.sessions.get_mut(&alice_sid).unwrap().share_budget = ShareBudget::default();
+    for index in 0..3 {
+        handle_packet(alice_sid, fragment(5, index, 3), &state).await;
+    }
+    handle_packet(alice_sid, fragment(6, 0, 2), &state).await;
+    handle_packet(alice_sid, fragment(6, 1, 2), &state).await;
+    let minute = state.video_drops.take_minute(|_| true);
+    assert_eq!(
+        minute[&alice_sid].get(Why::Overflow),
+        2,
+        "frame 5 (its first piece went), frame 6: once each"
+    );
+    // The share's end tells its whole and forgets it
+    state
+        .stop_screen_share(alice_sid, alice_sid, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.video_drops.share_ended(alice_sid),
+        None,
+        "told at the end"
+    );
+}

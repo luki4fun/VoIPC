@@ -1,6 +1,6 @@
 //! Whether a viewer's video frame goes to its stream writer now, waits whole for room in its
-//! window, or is dropped whole until the next keyframe (`VideoAdmission`), read from the frame
-//! id and fragment count of its fragments' headers.
+//! window, or is dropped whole until the next keyframe, and why it was dropped
+//! (`VideoAdmission`), read from the frame id and fragment count of its fragments' headers.
 
 use std::collections::VecDeque;
 
@@ -8,6 +8,8 @@ use bytes::Bytes;
 use tokio::time::Instant;
 use voipc_protocol::types::SessionId;
 use voipc_protocol::video::{MAX_FRAGMENTS_PER_FRAME, VIDEO_HEADER_SIZE};
+
+use crate::video_drops::Why;
 
 /// Whole-frame admission of video fragments into one viewer's stream queue.
 ///
@@ -36,10 +38,15 @@ pub(crate) struct VideoAdmission {
     current: Option<(u32, Admit)>,
     /// A frame was refused: nothing decodes again before a keyframe.
     pub(crate) await_key: bool,
+    /// A drop of ours started (not the wait at the start, `start_on_key`, which asks nobody):
+    /// the deltas it refuses ask for the keyframe that ends it (`drop_asks`).
+    pub(crate) asks: bool,
     /// Frames waiting for room, oldest first: a keyframe only ever first.
     waiting: VecDeque<Waiting>,
     /// Their fragments.
     waiting_fragments: usize,
+    /// The frames dropped since `take_drops`: whose share, why, how many (row 6.2).
+    drops: Vec<(SessionId, Why, u64)>,
 }
 
 /// What `VideoAdmission::admit` made of a fragment's frame.
@@ -124,13 +131,27 @@ impl VideoAdmission {
             self.waiting.clear();
             self.waiting_fragments = 0;
         }
-        let verdict = if (!key && self.await_key) || room < need || (!key && behind()) {
+        // In this order, as before: `behind` is asked only of a delta let in otherwise
+        let refused = if !key && self.await_key {
+            Some(Why::GiveUp)
+        } else if room < need {
+            Some(Why::Admission)
+        } else if !key && behind() {
+            Some(Why::Behind)
+        } else {
+            None
+        };
+        let verdict = if refused.is_some() {
             Admit::Refused
         } else if !self.waiting.is_empty() || !fits(frame_bytes(packet)) {
             Admit::Waits
         } else {
             Admit::Pass
         };
+        if let Some(why) = refused {
+            self.drops.push((sharer_of(packet), why, 1));
+        }
+        self.asks |= verdict == Admit::Refused && !self.await_key;
         self.await_key = verdict == Admit::Refused;
         self.current = Some((frame_id, verdict));
         if verdict == Admit::Waits {
@@ -156,19 +177,22 @@ impl VideoAdmission {
         }
         if self.waiting_fragments > MAX_WAITING_FRAGMENTS {
             let keep = usize::from(self.waiting.front().is_some_and(|frame| frame.key));
-            self.drop_waiting(keep);
+            self.drop_waiting(keep, Why::Overflow);
         }
         self.current.map_or(Admit::Refused, |(_, verdict)| verdict)
     }
 
-    /// Drop the waiting frames after the first `keep`: deltas are refused until a keyframe.
-    fn drop_waiting(&mut self, keep: usize) {
+    /// Drop the waiting frames after the first `keep`, for `why`: deltas are refused until a
+    /// keyframe.
+    fn drop_waiting(&mut self, keep: usize, why: Why) {
         for frame in self.waiting.drain(keep..) {
             self.waiting_fragments -= frame.packets.len();
             if self.current.is_some_and(|(id, _)| id == frame.id) {
                 self.current = Some((frame.id, Admit::Refused));
             }
+            self.drops.push((frame.sharer, why, 1));
         }
+        self.asks |= !self.await_key;
         self.await_key = true;
     }
 
@@ -222,8 +246,14 @@ impl VideoAdmission {
     /// waited).
     pub(crate) fn drop_all_waiting(&mut self) -> Option<SessionId> {
         let sharer = self.waiting.front()?.sharer;
-        self.drop_waiting(0);
+        self.drop_waiting(0, Why::Window);
         Some(sharer)
+    }
+
+    /// The frames dropped since the last call, whose share each was and why (row 6.2):
+    /// the pump counts them where the relay keeps its counts (`video_drops`).
+    pub(crate) fn take_drops(&mut self) -> std::vec::Drain<'_, (SessionId, Why, u64)> {
+        self.drops.drain(..)
     }
 
     /// Whether `packet` starts a frame this admission has not decided yet.

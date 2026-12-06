@@ -5,7 +5,7 @@ Two commands, both print one JSON object on stdout (and write per-frame files wh
 
   score_picture.py stream --ref SCENE.mkv --ref-size 1920x1080 --fps 30 --out-size 1280x720 \\
         --views decoded,native --input VIEWS.rgb [--stacked] [--frames N] [--ideal auto|on|off] \\
-        [--log-dir DIR] [--threads 4] [--look CLIP.mp4 --look-view native --look-secs 10]
+        [--log-dir DIR] [--threads 4] [--no-vmaf] [--look CLIP.mp4 --look-view native --look-secs 10]
 
       Full-rate metrics. INPUT is raw RGB24 at --out-size, one frame per source frame of the scene
       (a file or a FIFO; `-` = stdin), or any video file ffmpeg reads (then give --input-video).
@@ -17,6 +17,7 @@ Two commands, both print one JSON object on stdout (and write per-frame files wh
         ssim_app      SSIM Y / U / V / All (ffmpeg ssim), mean and min
         vmaf_ideal    VMAF and PSNR Y against 'ideal' (shape kept, letterboxed into --out-size, lanczos);
                       `auto` = only where the shape differs (elsewhere ideal = as-app up to the scaler)
+      --no-vmaf (an FFmpeg without libvmaf): PSNR from ffmpeg's psnr filter instead, and no VMAF.
       Everything is compared in YUV 4:4:4, BT.709, limited range, converted by ffmpeg from RGB, so the
       chroma planes carry the 4:2:0 and JPEG losses. Per-frame files in --log-dir:
       <view>.app.vmaf.json, <view>.app.ssim.log, <view>.ideal.vmaf.json, <view>.perframe.csv.
@@ -110,6 +111,18 @@ def parse_vmaf(path):
     return out
 
 
+def parse_psnr(path):
+    """ffmpeg's psnr filter log, in parse_vmaf's shape (no VMAF): the scorer without libvmaf (--no-vmaf)."""
+    out = []
+    pat = re.compile(r"(\w+):([0-9.]+|inf)")
+    with open(path) as f:
+        for line in f:
+            d = {k: (float(v) if v != "inf" else float("inf")) for k, v in pat.findall(line)}
+            out.append({"vmaf": None, "psnr_y": d.get("psnr_y"), "psnr_cb": d.get("psnr_u"),
+                        "psnr_cr": d.get("psnr_v")})
+    return out
+
+
 def parse_ssim(path):
     out = []
     pat = re.compile(r"(\w+):([0-9.]+|inf)")
@@ -162,10 +175,17 @@ def cmd_stream(a):
         p = os.path.join(log_dir, v)
         g.append(f"[v{k}][ra{2 * k}]ssim=stats_file={p}.app.ssim.log[v{k}a]")
         vm = f"libvmaf=feature=name=psnr:log_fmt=json:n_threads={thr}:n_subsample={a.vmaf_subsample}"
-        g.append(f"[v{k}a][ra{2 * k + 1}]{vm}:log_path={p}.app.vmaf.json[v{k}b]")
+        if a.no_vmaf:
+            # An FFmpeg built without libvmaf: PSNR from its own filter, no VMAF
+            g.append(f"[v{k}a][ra{2 * k + 1}]psnr=stats_file={p}.app.psnr.log[v{k}b]")
+        else:
+            g.append(f"[v{k}a][ra{2 * k + 1}]{vm}:log_path={p}.app.vmaf.json[v{k}b]")
         last = f"[v{k}b]"
         if ideal:
-            g.append(f"{last}[ri{k}]{vm}:log_path={p}.ideal.vmaf.json[v{k}c]")
+            if a.no_vmaf:
+                g.append(f"{last}[ri{k}]psnr=stats_file={p}.ideal.psnr.log[v{k}c]")
+            else:
+                g.append(f"{last}[ri{k}]{vm}:log_path={p}.ideal.vmaf.json[v{k}c]")
             last = f"[v{k}c]"
         outs.append(last)
     if a.look:
@@ -186,9 +206,13 @@ def cmd_stream(a):
     result = {"views": {}, "ideal": ideal, "log_dir": log_dir, "vmaf_subsample": a.vmaf_subsample}
     for v in views:
         p = os.path.join(log_dir, v)
-        app = parse_vmaf(p + ".app.vmaf.json")
+        if a.no_vmaf:
+            app = parse_psnr(p + ".app.psnr.log")
+            idl = parse_psnr(p + ".ideal.psnr.log") if ideal else []
+        else:
+            app = parse_vmaf(p + ".app.vmaf.json")
+            idl = parse_vmaf(p + ".ideal.vmaf.json") if ideal else []
         ss = parse_ssim(p + ".app.ssim.log")
-        idl = parse_vmaf(p + ".ideal.vmaf.json") if ideal else []
         rows = []
         for i in range(max(len(ss), len(app))):
             row = {"frame": i}
@@ -546,6 +570,8 @@ def main():
     s.add_argument("--log-dir")
     s.add_argument("--threads", type=int, default=4)
     s.add_argument("--vmaf-subsample", type=int, default=1)
+    s.add_argument("--no-vmaf", action="store_true",
+                   help="for an FFmpeg without libvmaf: PSNR from ffmpeg's psnr filter, SSIM as always, no VMAF")
     s.add_argument("--look")
     s.add_argument("--look-view", default="native")
     s.add_argument("--look-secs", type=float, default=10)

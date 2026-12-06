@@ -5,6 +5,8 @@
 
 import { gapHoldsForKey } from "../../lib/share-rules";
 import { probeCodec, VideoSink, type SinkHost } from "../../lib/video-sink";
+import { viewStats } from "../../lib/share-view-stats";
+import type { ShareStats } from "../../lib/share-stats";
 import { emit } from "./events";
 import { share } from "./share";
 import { audio } from "./audio";
@@ -171,6 +173,7 @@ export class VideoViewer implements VideoApi, SinkHost {
     }
     this.framesReceived++;
     this.windowReceived++;
+    viewStats.came(Date.now(), f.gap_before);
     // ms -> µs; the sharer's timestamp is also the playout clock's (a hint)
     sink.push(f.frame, f.is_keyframe, f.timestamp * 1000, f.timestamp);
   }
@@ -191,8 +194,13 @@ export class VideoViewer implements VideoApi, SinkHost {
     }, Math.max(0, at - performance.now()));
   }
 
-  getStats(): [number, number, number, number, number, number] {
-    return [0, 0, this.framesReceived, this.framesDropped, this.bytesReceived, this.resolution];
+  getStats(): Pick<ShareStats, "frames_recv" | "frames_dropped" | "bytes_recv" | "resolution"> {
+    return {
+      frames_recv: this.framesReceived,
+      frames_dropped: this.framesDropped,
+      bytes_recv: this.bytesReceived,
+      resolution: this.resolution,
+    };
   }
 
   setCanvas(canvas: HTMLCanvasElement | null): void {
@@ -213,6 +221,7 @@ export class VideoViewer implements VideoApi, SinkHost {
   }
 
   drawn(_timestamp: number, width: number, height: number): void {
+    viewStats.drawn();
     this.resolution = (((width & 0xffff) << 16) | (height & 0xffff)) >>> 0;
     if (!this.firstFrameShown) {
       // Flips the viewer from "Waiting for video stream..." to the canvas.

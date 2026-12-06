@@ -894,6 +894,8 @@ class MixerProcessor extends AudioWorkletProcessor {
     /** The voice lanes' counts (countVoice): [frames, concealed, network-lost] for the
      *  connection bars, then [FEC-rebuilt, stall] for the call's stats panel. */
     this.voiceCounts = [0, 0, 0, 0, 0];
+    /** A watched share's sound's counts (countShare): [frames, concealed, network-lost]. */
+    this.shareCounts = [0, 0, 0];
     /** The deepest voice lane's target when the stats were last sent, in frames. */
     this.lastJitter = 0;
     // The output limiter's envelope and hold (see the end of `mix`)
@@ -1135,6 +1137,7 @@ class MixerProcessor extends AudioWorkletProcessor {
         this.framesPlayed = 0;
         this.framesLost = 0;
         this.voiceCounts = [0, 0, 0, 0, 0];
+        this.shareCounts = [0, 0, 0];
         this.lastReported = [0, 0];
         this.lastJitter = 0;
         break;
@@ -1176,13 +1179,25 @@ class MixerProcessor extends AudioWorkletProcessor {
    * (the tap's `stallPlc`). Counts only: nothing here changes what plays.
    */
   countVoice(src, isScreenAudio, popLost, concealed) {
-    if (isScreenAudio) return;
+    if (isScreenAudio) return this.countShare(src, popLost, concealed);
     const c = this.voiceCounts;
     c[0]++;
     if (concealed) c[1]++;
     if (popLost && !src.jitter.isEmpty && src.jitter.stretched !== true) c[2]++;
     if (popLost && !concealed) c[3]++;
     if (popLost && concealed && src.jitter.isEmpty) c[4]++;
+  }
+
+  /**
+   * A watched share's sound, counted as countVoice counts a voice but on its own (row 6.1, as
+   * network.rs `ShareSoundCounts`): every frame it plays, the concealed ones, and the ones whose
+   * packet the network lost. The share's stats show them.
+   */
+  countShare(src, popLost, concealed) {
+    const c = this.shareCounts;
+    c[0]++;
+    if (concealed) c[1]++;
+    if (popLost && !src.jitter.isEmpty && src.jitter.stretched !== true) c[2]++;
   }
 
   /** The deepest jitter buffer target of the voice lanes, in frames (the stats panel). */
@@ -1504,9 +1519,10 @@ class MixerProcessor extends AudioWorkletProcessor {
         this.lastReported = [this.framesPlayed, this.framesLost];
         this.lastJitter = jitter;
         const [voiceFrames, voiceConcealed, voiceNetLost, voiceFec, voiceStall] = this.voiceCounts;
+        const [shareFrames, shareConcealed, shareNetLost] = this.shareCounts;
         this.port.postMessage({
           type: "stats", played: this.framesPlayed, lost: this.framesLost, voiceFrames, voiceConcealed, voiceNetLost,
-          voiceFec, voiceStall, jitter,
+          voiceFec, voiceStall, jitter, shareFrames, shareConcealed, shareNetLost,
         });
       }
     }

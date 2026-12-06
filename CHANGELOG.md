@@ -76,20 +76,29 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
 - **One viewer on a bad link no longer costs everybody else, nor the voice it hears.** Each frame a viewer lost asked
   the sharer for a keyframe, which every viewer was sent, up to one a second; and the relay kept up to half a
   megabyte of video queued for a viewer whose link could not carry the share, which filled that viewer's link and made
-  the sharer's voice reach them seconds late. Now a viewer's losses (its own asks, its join, the relay's drops for it)
-  cost the share one keyframe in 4 s, and while they keep coming one in 8, then 16; and while a viewer's path shows a
-  queue, the relay hands its connection no more video than that path carries in two of its shortest round trips plus
-  20 ms (measured from the viewer's own acks), and keeps to that through a drop until the keyframe that ends it has
-  arrived; the rest waits at the relay, where the viewer's voice does not queue behind it, and what cannot get
-  through in time is dropped until the next keyframe. On the share bench, a share
-  with one viewer on a lossy link sends 2-4 keyframes in 25 s instead of 6-10, and that viewer's picture is at most
-  0.5-0.7 s behind instead of 1.7-2.7 s; a viewer on a link far smaller than the share (1.5 Mbit/s, a 5.5 Mbit/s
-  share) hears the sharer late (over 60 ms) 3-6 % of the time instead of 24 %, loses none of the voice on the way
-  instead of 5 % and at most 1.2 % in its mixer instead of 6-13 %, and the voice reaches it at worst 0.36 s late
-  instead of 2.1 s; the other viewer is unchanged. The cost stays with the bad link: one whose link cannot carry the
-  share sees a keyframe and what fits behind it, then waits for the next keyframe the sharer sends anyway (on the
-  bench 17.6-18.6 s frozen in a 25 s run instead of 16.6-17.1 s; at most 30 s, the sharer's safety net), and a viewer
-  on a bad link waits 4-16 s for its picture to recover after a loss.
+  the sharer's voice reach them seconds late. Now what a viewer's losses (its own asks, its join, the relay's drops
+  for it) cost the share follows its link: while the link carries the share (a lossy one with room), one keyframe in
+  2 s, and a drop the relay made for it is asked for again until its keyframe comes; while the link cannot carry the
+  share (it shows a queue), one keyframe in 4 s, and while they keep coming one in 8, then 16. And while a viewer's
+  path shows a queue, the relay hands its connection no more video than that path carries in two of its shortest
+  round trips plus 20 ms (measured from the viewer's own acks), and keeps to that through a drop until the keyframe
+  that ends it has arrived; the rest waits at the relay, where the viewer's voice does not queue behind it, and what
+  cannot get through in time is dropped until the next keyframe. On the share bench (9 runs), a share watched by a
+  clean viewer and one on a lossy link sends 3-10 keyframes in 25 s (18 in 22 s before), the clean viewer keeps 30
+  frames a second at full size, and the lossy one is frozen at most 0.9-3.5 s at a time and draws 14-20 frames a
+  second (with one gap for every link, 4 s doubling to 16 s: frozen up to 6.2-6.7 s, 9-18 frames a second); a viewer
+  on a link far smaller than the share (1.5 Mbit/s, a 5.5 Mbit/s share; 10 runs) hears the sharer late (over 60 ms)
+  3-6 % of the time instead of 24 %, loses none of the voice on the way instead of 5 % and at most 1.2 % in its mixer
+  instead of 6-13 %, and the voice reaches it at worst 0.35-0.75 s late instead of 2.1 s; the other viewer is
+  unchanged. The cost stays with the bad link: one whose link cannot carry the share sees a keyframe and what fits
+  behind it, then waits for the next keyframe the sharer sends anyway (on the bench 17.6-19.1 s frozen in a 25 s run
+  instead of 16.6-17.1 s; at most 30 s, the sharer's safety net); the lossy viewer of two hears the sharer late about
+  as often as with the one gap (8.1-11.4 % of the time against 9.0-9.9 %) and loses no more of it. A share whose
+  only viewer is on a lossy link sends it the keyframes it asks for (6 runs), 6-11 in 25 s instead of 2-3 (311-509
+  kbps instead of 197-278 for a code share), and that viewer is no better off for them: frozen at most 3.2-5.7 s at a
+  time (1.6-7.3 s with the one gap), its picture 0.25-2.4 s behind (0.23-2.8 s). Each viewer on a lossy link with
+  room may cost the share one keyframe in 2 s, so two of them may cost it one a second, the share's own limit (no run
+  had two).
 - **A share on a link far too small for it still moves, and you choose what it gives up.** The quality ladder ended
   at a quarter of the share's bitrate; under that the share turned into a few keyframes a second. It now has two
   more steps, and the share dialog asks what you share: "Text & slides" (the default) keeps the picture sharp and
@@ -117,6 +126,22 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
 - **The desktop sharer's own preview no longer holds up its frames.** The preview of your share (scaled, compressed
   and handed to the window, about 4 ms at 1080p, on up to 10 frames a second) was made before each frame was
   encoded; it is now made after the frame went out.
+- **A share's stats say what happened on your device.** A viewer's frame rate counted the frames that arrived, not
+  the pictures drawn: on a lossy link it read 13-21 fps while 2-8 were drawn; it now counts the pictures drawn (on
+  the share bench's lossy link the stats showed 1.8-7.5 fps where 1.9-7.6 were drawn). Beside it: the freezes of the
+  last minute (a picture that stood over 0.2 s while newer frames came, or went missing on the way or at the relay)
+  and the longest one (the bench's viewer whose link cannot carry the share: 2 freezes, the longest 18.0 and 18.6 s,
+  as the bench measured them), and in the call's stats the share's sound lost and concealed; with the share popped
+  out, the desktop app's stats show what the pop-out drew. The sharer sees the size, level and frame rate actually
+  going out and its Text or Video choice, no longer the dialog's setting, and the desktop app no longer counts a
+  frame skipped for lack of room as sent. "Copy diagnostics" in the call's stats copies the figures as text for
+  support: no names, no addresses. All counted on the device; nothing new is sent.
+- **A relay says what share video it drops, and why.** It counts the frames it drops itself, by share and by reason
+  (over the sharer's budget; for a viewer or an edge's feed: no room, waited too long for its link, a full queue,
+  behind, or the deltas after a drop until its keyframe): each minute in the Load tab's last-minute list and its `last
+  minute` log line, and a share's whole when it ends (OPERATING.md 10b). An edge's `frames dropped` now counts the
+  frames it dropped for its viewers, no longer the keyframes it asked for. Counts only, from the frames' cleartext
+  headers.
 
 ### Fixed
 - **A browser share no longer sends its sound while nobody watches.** It went out from the share's start, 64 kbps
@@ -163,6 +188,24 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
 - **A browser share no longer drops a frame of about 317 KB silently.** The size limit counted a 17-byte packet header
   where the wire has 21, so such a frame failed to encrypt and viewers kept a broken picture until the next keyframe.
   The limit now matches the wire, and a frame that cannot be encrypted asks for a keyframe like any other lost frame.
+
+### Testing
+- CI runs a picture gate on every change: four small rows of the share's offline picture bench (code scrolling, a
+  16:10 chart that keeps its shape, slides at the lowest rung, motion) through the desktop sharer's frame path on
+  libx264, scored with VMAF, PSNR and SSIM against a baseline in the repository
+  ([tools/share-bench/picture_gate.json](tools/share-bench/picture_gate.json)). It fails 1.5 VMAF (3 at the 5th
+  percentile), 0.5 dB PSNR or 0.005 SSIM below the worst of 5 measured runs, on 15 % more bits, or on one keyframe
+  more (the runs' spread was at most 0.5 VMAF; 2 or 8 CPUs instead of the runner's 4 stay inside the margins).
+  1.15's periodic keyframe, a stretched 16:10 screen and a 40 % rate cut each turned it red. About 2 minutes.
+- CI's capped-link lane (6 Mbit/s) now also fails when the viewer's picture freezes or lags far past what 1.16 does
+  there: it may stand still at most 2.5 s at a time and freeze at most 20 times, and be at most 0.75 s behind the
+  sharer's capture at the median and 1.5 s at the 95th percentile. In 5 runs as CI runs it, 1.16 froze 1-2 times for
+  at most 0.31 s and was 123-129 ms behind at the median, 284-468 ms at the 95th percentile. It guards against gross
+  breakage (seconds of freeze or lag), not against losing what 1.16 gained there: 1.15 would pass it too.
+- A test replays four seconds of a share whose frames come late (a round trip behind the frames after them) or
+  interleaved, as QUIC hands frame streams over, through the viewers' reorder window driven as both viewers drive
+  it: every frame must be shown, in order, with no false gap. It fails on a window that never waits, on one that
+  waits 50 ms, and on one that never gives a lost frame up.
 
 ## [1.15.0] - release candidate
 

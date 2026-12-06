@@ -110,9 +110,9 @@ export class ShareWatch {
    */
   private onEdgeVideo(bytes: Uint8Array): boolean {
     if (!this.s.carriesVoice()) return false;
-    const before = video.getStats()[2];
+    const before = video.getStats().frames_recv;
     video.onVideoPacket(bytes);
-    return video.getStats()[2] > before;
+    return video.getStats().frames_recv > before;
   }
 
   handleWatchingScreenShare(b: Body): void {

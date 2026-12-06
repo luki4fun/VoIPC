@@ -97,10 +97,12 @@ pub(crate) use self::capture::{
 };
 #[cfg(test)]
 use self::capture::{gate_starts_held, key_news, rebuild_due, EOT_REPEAT_GAP};
-pub(crate) use self::mixer::VoiceQuality;
 use self::mixer::{log_due, VoiceMixer, MAX_MIX_SOURCES, SCREEN_AUDIO_FLAG};
 #[cfg(test)]
 use self::mixer::{mix_layers, LayerMix, PlayedLost, UPLINK_FIGURE_MS};
+pub(crate) use self::mixer::{ShareSoundCounts, VoiceQuality};
+#[cfg(test)]
+use self::receive::Unshown;
 use self::receive::{datagram_receiver_task, video_decode_render_task, video_stream_receiver_task};
 use self::seat::{
     apply_channel_proximity, claim_voice, clear_voice, leave_voice, on_channel_changed,

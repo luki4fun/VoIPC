@@ -10,6 +10,12 @@ export interface SharedFrame {
   seq: number;
   /** Wall-clock ms at emit, by the same device's clock as `Date.now()` here. */
   at_ms: number;
+  /** Wall-clock ms the first frame since the last one shown reached the app's decoder (the
+   *  share's stats, share-view-stats.ts); absent from an app before 1.16. */
+  came_ms?: number;
+  /** Frames went missing since the last one shown (lost on the way or dropped by the relay):
+   *  the picture stood from its draw (share-view-stats.ts); absent from an app before 1.16. */
+  gap?: boolean;
 }
 
 /** What `report_view_timing` takes (view_timing.rs `ViewReport`). */

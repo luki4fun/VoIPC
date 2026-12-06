@@ -698,8 +698,10 @@ pub(super) fn video_decode_render_task(
         }
     };
     let mut reported_missing_decoder: Option<voipc_protocol::types::VideoCodec> = None;
+    let mut unshown = Unshown::default();
 
     while let Some(first) = decode_rx.blocking_recv() {
+        unshown.came(screenshare::epoch_ms());
         let want_codec =
             voipc_protocol::types::VideoCodec::from_u8(watching_codec.load(Ordering::Relaxed));
         let want_sharer = watching_user_id.load(Ordering::Relaxed);
@@ -744,6 +746,7 @@ pub(super) fn video_decode_render_task(
                 warn!("{want_codec:?} decode error: {}", e);
             }
             view.judge(gap_before, is_keyframe, decoded.is_ok());
+            unshown.took(gap_before);
             if let Ok(d) = decoded {
                 latest_decoded = d;
             }
@@ -763,9 +766,45 @@ pub(super) fn video_decode_render_task(
             for df in &mut latest_decoded {
                 let packed = (df.width << 16) | df.height;
                 screen_video_resolution.store(packed, Ordering::Relaxed);
-                screenshare::render_frame(df, &app_handle, &mut buffers);
+                let (came_ms, gap) = unshown.shown(screenshare::epoch_ms());
+                screenshare::render_frame(df, &app_handle, &mut buffers, came_ms, gap);
             }
         }
     }
     info!("video decode+render task ended");
+}
+
+/// What the page is told with the next picture shown, for the share's stats
+/// (`share-view-stats.ts`): the frames decoded while the picture waited for a keyframe never
+/// reach it. When the first frame since the last picture shown reached the decode task (the page
+/// counts a freeze from it), and whether frames went missing since: then the picture stood from
+/// its own draw, since the relay sends nothing while it drops a viewer's frames and the keyframe
+/// that ends the drop is shown at once (W5 review R2).
+#[derive(Default)]
+pub(super) struct Unshown {
+    /// Wall-clock ms the first frame since the last picture shown came; None while none did.
+    since: Option<u64>,
+    /// A frame since then carried a gap (`gap_before`).
+    gap: bool,
+}
+
+impl Unshown {
+    /// A frame reached the decode task at `now_ms`.
+    pub(super) fn came(&mut self, now_ms: u64) {
+        self.since.get_or_insert(now_ms);
+    }
+
+    /// A frame was decoded; `gap_before`: frames went missing before it.
+    pub(super) fn took(&mut self, gap_before: bool) {
+        self.gap |= gap_before;
+    }
+
+    /// A picture is shown at `now_ms`: when the first frame since the last one came, and whether
+    /// frames went missing since; nothing is unshown after it.
+    pub(super) fn shown(&mut self, now_ms: u64) -> (u64, bool) {
+        (
+            self.since.take().unwrap_or(now_ms),
+            std::mem::take(&mut self.gap),
+        )
+    }
 }

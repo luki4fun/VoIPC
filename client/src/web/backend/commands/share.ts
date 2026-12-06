@@ -5,17 +5,17 @@ import { video } from "../video";
 import { share } from "../share";
 import { fail, u32, voice } from "./args";
 import { shareContentOf } from "../../../lib/share-rules";
+import type { ShareStats } from "../../../lib/share-stats";
+import { audio } from "../audio";
 import type { Handler } from "./args";
 
 export const shareCommands: Record<string, Handler> = {
   watch_screen_share: ({ sharerUserId }) => voice().watch.watchScreenShare(u32(sharerUserId, "sharerUserId")),
   stop_watching_screen_share: () => voice().watch.stopWatchingScreenShare(),
-  get_screen_share_stats: () => {
+  // Our own share's half, the watched share's, and its sound's (control.rs ShareStats)
+  get_screen_share_stats: (): ShareStats => {
     voice();
-    // [frames_sent, bytes_sent] from our own share, the rest from the viewer
-    const [, , recv, dropped, bytesRecv, resolution] = video.getStats();
-    const [sent, bytesSent] = share.getStats();
-    return [sent, bytesSent, recv, dropped, bytesRecv, resolution];
+    return { ...share.getStats(), ...video.getStats(), ...audio.mixer.shareSound() };
   },
   // The browser opens its own source picker, so sourceType/sourceId are unused
   start_screen_share: ({ resolution, fps }) => {

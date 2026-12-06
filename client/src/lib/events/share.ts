@@ -20,6 +20,8 @@ import {
   previewFrame,
 } from "../stores/screenshare.js";
 import { frameArrived } from "../view-timing.js";
+import { viewStats, type ViewFigures } from "../share-view-stats.js";
+import { POPOUT_VIEW_EVENT, popoutDrew } from "../stores/share-stats.js";
 import { startPull, stopPull } from "../native-view.js";
 import type { ShareCodec } from "../video-sink.js";
 import type { SharedFrame } from "../view-tally.js";
@@ -58,6 +60,8 @@ export const shareListeners = {
     if (!inVoice(server)) return;
     watchingUserId.set(data.sharer_user_id);
     currentFrame.set(null);
+    // What this watch's stats show starts here (share-view-stats.ts)
+    viewStats.start();
     // The app hands this share to the WebView's own decoder (native-view.ts)
     if (data.view === "webview" && data.gen) {
       startPull(data.gen, data.codec, {
@@ -121,8 +125,11 @@ export const shareAppListeners = {
   // Another tab of this browser moved the switch
   "share-switch": (event: Event<boolean>) => shareChannelHistory.set(event.payload),
   "screenshare-frame": (event: Event<SharedFrame | string>) => {
+    viewStats.cameShown(event.payload);
     currentFrame.set(frameArrived(event.payload));
   },
+  // What the share's pop-out drew (stores/share-stats.ts `tellMainWindow`), for this window's stats
+  [POPOUT_VIEW_EVENT]: (event: Event<ViewFigures>) => popoutDrew(event.payload),
   // What our own share sends, for the preview (native only)
   "screenshare-preview": (event: Event<string>) => {
     if (get(isSharingScreen)) previewFrame.set(event.payload);

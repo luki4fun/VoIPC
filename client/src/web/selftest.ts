@@ -32,7 +32,9 @@
 //                        the viewer its voice counters as they move (voice-tick)
 //   trace=1              log what share-trace.ts kept at the end (trace-* lines): the
 //                        sharer's frames as they went to the link, voice packets out
-//                        and in, and the main thread's late moments (capped-link lane)
+//                        and in, and the main thread's late moments (capped-link lane);
+//                        and the viewer's drawn pictures with their share-clock stamps
+//                        (trace-draws), its freeze and lag limits (lane-share-view.mjs)
 //   proximity=off|2d|3d  proximity mode for a channel this run creates
 //   pos=<x,y,z>          stand here (metres) and share the position with the
 //                        channel, so peers receive a position beacon
@@ -59,6 +61,8 @@ import { listen } from "@tauri-apps/api/event";
 import { parseInviteFragment } from "../lib/invite";
 import { checkGoldenValues, testLabel, type ProximityMode } from "../lib/spatial";
 import { share, type ShareSender } from "./backend/share";
+import { viewStats } from "../lib/share-view-stats";
+import type { ShareStats } from "../lib/share-stats";
 import { traceFrames, traceLag, traceLagStart, traceVoiceIn, traceVoiceOut, traceWrites } from "./backend/share-trace";
 import { installBench } from "./selftest-bench";
 import { installShareBench } from "./selftest-share-bench";
@@ -196,19 +200,42 @@ export async function run(params: URLSearchParams): Promise<void> {
   let framesDrawn = 0;
   /** Pictures the viewer drew on our canvas (the frame event comes once). */
   let canvasDraws = 0;
+  /** Each picture drawn: [wall clock ms, its share-clock stamp in ms (the frame's timestamp)], for
+   *  the capped-link lane's freeze and lag limits (trace=1, tools/lane-share-view.mjs). */
+  const drawTrace: number[][] = [];
+  /** The frame rate the viewer's stats show (share-view-stats.ts, row 6.1), read every 500 ms
+   *  as the pill reads it: summed per 10 s window and over the whole watch. */
+  const shown = { sum: 0, n: 0, allSum: 0, allN: 0 };
   /** Every 10 s while sharing or watching: what went out, or what was drawn, in that window. */
   let shareWindows: ReturnType<typeof setInterval> | null = null;
   const startShareWindows = () => {
     if (shareWindows !== null) return;
     let lastBytes = 0;
     let lastDraws = 0;
+    let lastRecv = 0;
+    setInterval(() => {
+      if (!watching) return;
+      const fps = viewStats.read().fps;
+      shown.sum += fps;
+      shown.n++;
+      shown.allSum += fps;
+      shown.allN++;
+    }, 500);
     shareWindows = setInterval(() => {
-      invoke<[number, number, number, number, number, number]>("get_screen_share_stats")
-        .then(([sent, bytesSent]) => {
-          const kbps = Math.round(((bytesSent - lastBytes) * 8) / 10_000);
-          lastBytes = bytesSent;
-          log("share-window", { frames_sent: sent, kbps, drawn: canvasDraws - lastDraws });
+      invoke<ShareStats>("get_screen_share_stats")
+        .then((st) => {
+          const kbps = Math.round(((st.bytes_sent - lastBytes) * 8) / 10_000);
+          lastBytes = st.bytes_sent;
+          log("share-window", {
+            frames_sent: st.frames_sent,
+            kbps,
+            drawn: canvasDraws - lastDraws,
+            came: st.frames_recv - lastRecv,
+            shown_fps: shown.n > 0 ? Math.round((shown.sum / shown.n) * 10) / 10 : null,
+          });
           lastDraws = canvasDraws;
+          lastRecv = st.frames_recv;
+          shown.sum = shown.n = 0;
         })
         .catch(() => {});
     }, 10_000);
@@ -730,6 +757,9 @@ export async function run(params: URLSearchParams): Promise<void> {
           const draw = g.drawImage.bind(g) as (...a: unknown[]) => void;
           (g as unknown as { drawImage: (...a: unknown[]) => void }).drawImage = (...a: unknown[]) => {
             canvasDraws++;
+            // The sink draws a VideoFrame stamped (µs) with the sharer's share clock
+            const ts = (a[0] as { timestamp?: unknown } | null)?.timestamp;
+            if (trace && typeof ts === "number" && drawTrace.length < 6000) drawTrace.push([Date.now(), Math.round(ts / 1000)]);
             draw(...a);
           };
           shareBench?.watchCanvas(canvas, g);
@@ -814,21 +844,27 @@ export async function run(params: URLSearchParams): Promise<void> {
     dump("voice-out", traceVoiceOut);
     dump("voice-in", traceVoiceIn);
     dump("lag", traceLag);
+    dump("draws", drawTrace);
   }
   if (doShare || doWatch) {
     try {
-      const [sent, bytesSent, recv, dropped, bytesRecv, resolution] =
-        await invoke<[number, number, number, number, number, number]>("get_screen_share_stats");
+      const st = await invoke<ShareStats>("get_screen_share_stats");
       log("screenshare-stats", {
-        frames_sent: sent,
-        bytes_sent: bytesSent,
-        frames_recv: recv,
-        frames_dropped: dropped,
-        bytes_recv: bytesRecv,
-        width: resolution >>> 16,
-        height: resolution & 0xffff,
+        frames_sent: st.frames_sent,
+        bytes_sent: st.bytes_sent,
+        frames_recv: st.frames_recv,
+        frames_dropped: st.frames_dropped,
+        bytes_recv: st.bytes_recv,
+        width: st.resolution >>> 16,
+        height: st.resolution & 0xffff,
         frames_drawn: framesDrawn,
         canvas_draws: canvasDraws,
+        // What the stats showed (row 6.1): the mean of the pill's fps over the watch, the
+        // freezes it counted, and the share sound's counts
+        shown_fps: shown.allN > 0 ? Math.round((shown.allSum / shown.allN) * 10) / 10 : null,
+        view: viewStats.read(),
+        level: st.level,
+        sound: [st.sound_frames, st.sound_lost, st.sound_concealed],
       });
     } catch (e) {
       log("error", { message: `screenshare-stats: ${String(e)}` });

@@ -650,6 +650,7 @@ fn run(a: Args) -> Result<(), String> {
         channel_id: Arc::new(AtomicU32::new(CHANNEL)),
         frames_sent: Arc::default(),
         bytes_sent: Arc::default(),
+        going_out: Arc::default(),
         viewers: Arc::new(AtomicU32::new(1)),
         watched: true,
         clock: virtual_now,

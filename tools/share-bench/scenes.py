@@ -6,7 +6,10 @@ to the exact picture it was made from. Each frame carries its number in a barcod
 top-left (see `barcode_draw` / `barcode_read`), sized to the picture's height so it survives scaling to 480p and
 the lowest bitrate rung.
 
-    scenes.py build OUT_DIR [--only NAME ...] [--secs S]     render every scene (or the named ones)
+    scenes.py build OUT_DIR [--only NAME ...] [--secs S] [--size WxH@FPS]
+                                                            render every scene (or the named ones); --size draws
+                                                            them at that size instead of the table's (the CI
+                                                            picture gate's small scenes, picture_gate.py)
     scenes.py list                                          the scene table
     scenes.py read FILE.png [--src WxH]                     read one frame's barcode (a check)
 
@@ -17,7 +20,9 @@ OUT_DIR/audio/   48 kHz stereo 16-bit WAVs: flash-beep-<fps>.wav (beeps on the f
 OUT_DIR/manifest.json   SHA-256 of every file, the Pillow/NumPy versions and the font files used
 
 Text is drawn with the DejaVu fonts at fixed pixel sizes (scaled by H/1080), so a HiDPI scene is the same layout at
-twice the pixels. Dev only: nothing here ships. Needs Pillow, NumPy and the ffmpeg binary.
+twice the pixels. Arch keeps them in /usr/share/fonts/TTF, Debian and Ubuntu in /usr/share/fonts/truetype/dejavu
+(their files are built from the same sources and draw the same pixels with the pinned Pillow). Dev only: nothing
+here ships. Needs Pillow, NumPy and the ffmpeg binary.
 """
 
 import argparse
@@ -33,9 +38,20 @@ import wave
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-FONT_MONO = "/usr/share/fonts/TTF/DejaVuSansMono.ttf"
-FONT_SANS = "/usr/share/fonts/TTF/DejaVuSans.ttf"
-FONT_BOLD = "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"
+FONT_DIRS = ("/usr/share/fonts/TTF", "/usr/share/fonts/truetype/dejavu")
+
+
+def font_file(name):
+    """The first of FONT_DIRS that holds `name` (the first one's path if none does: the error then names it)."""
+    for d in FONT_DIRS:
+        if os.path.exists(os.path.join(d, name)):
+            return os.path.join(d, name)
+    return os.path.join(FONT_DIRS[0], name)
+
+
+FONT_MONO = font_file("DejaVuSansMono.ttf")
+FONT_SANS = font_file("DejaVuSans.ttf")
+FONT_BOLD = font_file("DejaVuSans-Bold.ttf")
 AUDIO_RATE = 48000
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -636,13 +652,13 @@ def sha256(path):
     return hsh.hexdigest()
 
 
-def build(out_dir, only, secs):
+def build(out_dir, only, secs, size=None):
     os.makedirs(os.path.join(out_dir, "audio"), exist_ok=True)
     files = {}
     for name, (maker, sizes) in SCENES.items():
         if only and name not in only:
             continue
-        for (w, h, fps) in sizes:
+        for (w, h, fps) in [size] if size else sizes:
             frames = int(secs * fps)
             sub = os.path.join(out_dir, f"{name}-{w}x{h}-{fps}")
             os.makedirs(sub, exist_ok=True)
@@ -695,13 +711,19 @@ def main():
     b.add_argument("out")
     b.add_argument("--only", nargs="*")
     b.add_argument("--secs", type=float, default=20)
+    b.add_argument("--size", default=None, help="WxH@FPS: draw the scenes at this size instead of the table's")
     sp.add_parser("list")
     r = sp.add_parser("read")
     r.add_argument("png")
     r.add_argument("--src", default=None, help="the scene's size WxH (default: the picture's own)")
     a = ap.parse_args()
     if a.cmd == "build":
-        build(a.out, a.only, a.secs)
+        size = None
+        if a.size:
+            dims, fps = a.size.split("@")
+            w, h = dims.lower().split("x")
+            size = (int(w), int(h), int(fps))
+        build(a.out, a.only, a.secs, size)
     elif a.cmd == "list":
         for name, (_, sizes) in SCENES.items():
             print(name, " ".join(f"{w}x{h}@{f}" for w, h, f in sizes))

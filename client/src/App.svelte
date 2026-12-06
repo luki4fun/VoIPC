@@ -143,15 +143,10 @@
     poppedOut,
     getPopoutWindow,
     setPopoutWindow,
-    senderFps,
-    senderBitrate,
-    receiverFps,
-    receiverBitrate,
-    receiverResolution,
-    receiverFramesDropped,
     previewShown,
     streamStage,
   } from "./lib/stores/screenshare.js";
+  import { clearShareStats, sampleShareStats } from "./lib/stores/share-stats.js";
   import { offerWebViewDecoding } from "./lib/native-view.js";
   import { setWindowFocused } from "./lib/desktop-notify.js";
   import { dropMediaKeyWaitElsewhere } from "./lib/stores/media-key-wait.js";
@@ -671,10 +666,6 @@
     // nothing to show for them, was battery on a phone for nothing
     let lastSendCount = 0;
     let lastRecvCount = 0;
-    let lastFramesSent = 0;
-    let lastBytesSent = 0;
-    let lastFramesRecv = 0;
-    let lastBytesRecv = 0;
     const statsInterval = setInterval(() => {
       if ($voiceState === "connected" && ($isSharingScreen || $watchingUserId !== null)) {
         invoke<[number, number]>("get_screen_audio_status")
@@ -685,42 +676,14 @@
             lastRecvCount = recvCount;
           })
           .catch(() => {});
-
-        invoke<[number, number, number, number, number, number]>("get_screen_share_stats")
-          .then(([framesSent, bytesSent, framesRecv, framesDropped, bytesRecv, resPacked]) => {
-            const dt = 0.5; // 500ms poll interval
-
-            // A restarted share resets the counters: never report a negative rate
-            const sentDelta = Math.max(0, framesSent - lastFramesSent);
-            senderFps.set(Math.round(sentDelta / dt));
-            lastFramesSent = framesSent;
-
-            const sentBytesDelta = Math.max(0, bytesSent - lastBytesSent);
-            senderBitrate.set(Math.round((sentBytesDelta * 8) / (dt * 1000)));
-            lastBytesSent = bytesSent;
-
-            const recvDelta = Math.max(0, framesRecv - lastFramesRecv);
-            receiverFps.set(Math.round(recvDelta / dt));
-            lastFramesRecv = framesRecv;
-
-            const recvBytesDelta = Math.max(0, bytesRecv - lastBytesRecv);
-            receiverBitrate.set(Math.round((recvBytesDelta * 8) / (dt * 1000)));
-            lastBytesRecv = bytesRecv;
-
-            if (resPacked > 0) {
-              const w = (resPacked >> 16) & 0xFFFF;
-              const h = resPacked & 0xFFFF;
-              receiverResolution.set(`${w}x${h}`);
-            }
-
-            receiverFramesDropped.set(framesDropped);
-          })
-          .catch(() => {});
+        // What the share's stats show (stores/share-stats.ts)
+        sampleShareStats($watchingUserId);
       } else {
         // Nothing shared or watched: the audio flags must not stay lit from
         // the share that just ended until the next one starts
         screenAudioSending.set(false);
         screenAudioReceiving.set(false);
+        clearShareStats();
       }
     }, 500);
 

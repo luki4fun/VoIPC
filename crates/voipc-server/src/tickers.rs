@@ -158,8 +158,9 @@ pub(crate) fn accounts_sweep(relay: &Arc<accounts::Relay>) {
     });
 }
 
-/// A minute's refusals, failed setups, ended sessions and dropped datagrams, in one
-/// line and only when there is any: one per connect would flood a big relay's log
+/// A minute's refusals, failed setups, ended sessions, dropped datagrams and the share video
+/// the relay dropped (by why and by share, `video_drops`), in one line and only when there is
+/// any: one per connect would flood a big relay's log
 pub(crate) fn last_minute(state: &Arc<ServerState>, udp_port: u16) {
     let counted = state.clone();
     tokio::spawn(async move {
@@ -177,8 +178,19 @@ pub(crate) fn last_minute(state: &Arc<ServerState>, udp_port: u16) {
             if drops > drops_before {
                 lines.push(format!("UDP datagrams dropped {}", drops - drops_before));
             }
+            let video = counted
+                .video_drops
+                .take_minute(|sharer| counted.share_fans.contains_key(&sharer));
+            let (video_lines, video_log) = crate::video_drops::minute_lines(&video, |sharer| {
+                counted
+                    .sessions
+                    .get(&sharer)
+                    .map(|s| s.username.clone())
+                    .unwrap_or_else(|| format!("session {sharer}"))
+            });
+            lines.extend(video_lines);
             counted.limits.set_last_minute(lines);
-            if counts.is_empty() && drops == drops_before {
+            if counts.is_empty() && drops == drops_before && video_log.is_none() {
                 continue;
             }
             let mut line = format!("last minute: {} online", counted.sessions.len());
@@ -196,6 +208,9 @@ pub(crate) fn last_minute(state: &Arc<ServerState>, udp_port: u16) {
                     "; UDP datagrams dropped {} (buffer full, see OPERATING.md 10a)",
                     drops - drops_before
                 ));
+            }
+            if let Some(video) = video_log {
+                line.push_str(&format!("; {video}"));
             }
             drops_before = drops;
             info!("{line}");

@@ -105,6 +105,26 @@ $PY tools/share-bench/spread.py live <run> <run> <run>
 `--base` names the run (a folder under `target/share-q/out/`) the controls are compared with. The floors live in
 `controls.py` `FLOORS`, copied from the table below.
 
+### The CI picture gate
+CI's Rust job ends with `picture_gate.sh` (row 6.3): four small rows (scenes drawn at 1280x720 or 1280x800 for 6 s,
+`scenes.py --size`) through the debug `video_bench` its `cargo test` built, on the pinned FFmpeg's libx264, scored by
+`score_picture.py stream` on both views and judged by `picture_gate.py` against `picture_gate.json`: a row fails past
+the worst of its baseline runs by max(3 x their spread, 1.5 VMAF / 3 VMAF at p5 / 0.5 dB PSNR / 0.005 SSIM), on 15 %
+more bits, or on more keyframes. The baseline is measured as CI runs it: the bench built against the pinned FFmpeg
+and 4 CPUs (libx264 slices by the CPUs it may use).
+```sh
+export FFMPEG_DIR=~/.local/share/voipc/ffmpeg-linux64 LD_LIBRARY_PATH=~/.local/share/voipc/ffmpeg-linux64/lib
+export CARGO_TARGET_DIR=target/share-q/gate-target PATH=$FFMPEG_DIR/bin:$PATH
+cargo build --locked -p voipc-share --example video_bench
+BENCH=$CARGO_TARGET_DIR/debug/examples/video_bench
+taskset -c 0-3 $SQ/venv/bin/python -I tools/share-bench/picture_gate.py check --bench $BENCH   # the gate
+taskset -c 0-3 $SQ/venv/bin/python -I tools/share-bench/picture_gate.py measure 5 --bench $BENCH --out runs.jsonl
+$SQ/venv/bin/python -I tools/share-bench/picture_gate.py baseline runs.jsonl   # rewrites picture_gate.json
+```
+A change that moves the picture on purpose re-measures the baseline in the same change, and says why.
+`--bench-arg` passes a flag to the bench (`--bench-arg=--rate-scale --bench-arg=0.6`: a control that must go red).
+Without libvmaf the gate judges PSNR (ffmpeg's psnr filter, `score_picture.py --no-vmaf`) and SSIM only.
+
 ## Floors
 **A change is real only when it beats the spread on every run.** Run the row before and after at least as many
 times as the table's spread came from (B1: 3 runs for libx264, 1 is enough for NVENC and VAAPI, which encode

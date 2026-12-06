@@ -155,7 +155,9 @@ async fn connect_to(
 #[tokio::test(start_paused = true)]
 async fn a_viewers_drops_ask_within_its_gap_and_its_time_admission_ends_at_its_keyframe() {
     // A viewer that is behind is refused a delta; the drop asks for its keyframe once, and a
-    // second drop right after the keyframe asks nobody (the viewer's gap, `video_link`)
+    // second drop right after the keyframe asks nobody while the viewer's gap is closed
+    // (`video_link`), then once it opens (W3 review R1: it used to ask nobody until whatever
+    // keyframe came, the sharer's 30 s one at worst)
     let link = Arc::new(ViewerLink::default());
     link.track_deliveries();
     // Its path queued: 400 ms against a least of 50 (the tunnel lane here samples none)
@@ -166,10 +168,7 @@ async fn a_viewers_drops_ask_within_its_gap_and_its_time_admission_ends_at_its_k
     let (video_tx, mut video_rx) = mpsc::channel(1024);
     let (lane_tx, _lane_rx) = crate::tunnel::DatagramLane::channel(16);
     let asked = Arc::new(Mutex::new(Vec::new()));
-    let hook = {
-        let asked = asked.clone();
-        KeyframeHook::Edge(Arc::new(move |sharer| asked.lock().unwrap().push(sharer)))
-    };
+    let hook = asks_into(&asked);
     let pump = tokio::spawn(pump_media_out(
         DatagramSink::Tunnel(lane_tx),
         media_rx,
@@ -206,6 +205,26 @@ async fn a_viewers_drops_ask_within_its_gap_and_its_time_admission_ends_at_its_k
     // Behind again a second later: one more drop, within the gap
     tokio::time::advance(Duration::from_secs(1)).await;
     send(frame(false, 7, 1)).await;
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [7],
+        "the second drop asked again inside the viewer's gap"
+    );
+    // A drop's start counts for its sharer's link counts for a second (row 4.6)
+    let now = tokio::time::Instant::now();
+    assert!(link.dropped_lately(now));
+    assert!(!link.dropped_lately(now + Duration::from_secs(1)));
+    // The drop goes on with the gap closed: nobody asked
+    tokio::time::advance(Duration::from_millis(500)).await;
+    send(frame(false, 8, 1)).await;
+    assert_eq!(*asked.lock().unwrap(), [7]);
+    // This path cannot carry the share (it showed a queue, and a drop holds it): its drop is
+    // not asked for again once its gap opened (`video_link::Gap::Held`), and a delta that only
+    // waits for the drop's keyframe says nothing of the link
+    tokio::time::advance(Duration::from_millis(2600)).await;
+    send(frame(false, 9, 1)).await;
+    send(frame(false, 10, 1)).await;
+    assert!(!link.dropped_lately(tokio::time::Instant::now()));
     drop(media_tx);
     pump.await.unwrap();
 
@@ -217,12 +236,98 @@ async fn a_viewers_drops_ask_within_its_gap_and_its_time_admission_ends_at_its_k
     assert_eq!(
         *asked.lock().unwrap(),
         [7],
-        "the second drop asked again inside the viewer's gap"
+        "a path that cannot carry the share was asked for again"
     );
-    // Each refusal counts for its sharer's link counts for a second (row 4.6)
-    let now = tokio::time::Instant::now();
-    assert!(link.dropped_lately(now));
-    assert!(!link.dropped_lately(now + Duration::from_secs(1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drop_on_a_path_with_room_is_asked_for_again_each_time_its_gap_opens() {
+    // W3 review R1, W5: a drop asked for its keyframe only when it started, and one that
+    // started inside the viewer's gap asked nobody. A viewer whose path has room (it shows no
+    // queue: a lossy link) has it asked for within 2 s, again while the drop lasts
+    let link = Arc::new(ViewerLink::default());
+    link.track_deliveries();
+    link.saw_rtt(Duration::from_millis(50), tokio::time::Instant::now());
+    let (media_tx, media_rx) = mpsc::channel(64);
+    // Room for one fragment, which nobody takes: every delta after it is refused for room
+    let (video_tx, _video_rx) = mpsc::channel(1);
+    let (lane_tx, _lane_rx) = crate::tunnel::DatagramLane::channel(16);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let hook = asks_into(&asked);
+    let pump = tokio::spawn(pump_media_out(
+        DatagramSink::Tunnel(lane_tx),
+        media_rx,
+        video_tx,
+        hook,
+        false,
+        Some(link.clone()),
+    ));
+    let mut asks = Vec::new();
+    for id in 1..=20u32 {
+        let key = id == 1;
+        for packet in frame(key, id, 1) {
+            media_tx.send(packet).await.unwrap();
+        }
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        asks.push(asked.lock().unwrap().len());
+        tokio::time::advance(Duration::from_millis(500)).await;
+    }
+    drop(media_tx);
+    pump.await.unwrap();
+    // Frame 2 (at 0.5 s) starts the drop and asks; then every 2 s while it lasts
+    assert_eq!(
+        asks,
+        [0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_viewers_wait_for_its_first_keyframe_asks_nobody() {
+    // An edge's viewer starts on a keyframe its join asked for already: the deltas before it
+    // ask nobody, however long they come (the joiner asks again itself)
+    let link = Arc::new(ViewerLink::default());
+    let (media_tx, media_rx) = mpsc::channel(64);
+    let (video_tx, mut video_rx) = mpsc::channel(1024);
+    let (lane_tx, _lane_rx) = crate::tunnel::DatagramLane::channel(16);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let hook = asks_into(&asked);
+    let pump = tokio::spawn(pump_media_out(
+        DatagramSink::Tunnel(lane_tx),
+        media_rx,
+        video_tx,
+        hook,
+        true,
+        Some(link.clone()),
+    ));
+    for id in 1..=10 {
+        for packet in frame(false, id, 1) {
+            media_tx.send(packet).await.unwrap();
+        }
+        // Let the pump take it at this instant
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(500)).await;
+    }
+    for packet in frame(true, 11, 1) {
+        media_tx.send(packet).await.unwrap();
+    }
+    drop(media_tx);
+    pump.await.unwrap();
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "the wait at the start asked"
+    );
+    assert_eq!(
+        video_rx.try_recv().map(|p| p[5..9].to_vec()),
+        Ok(vec![0, 0, 0, 11])
+    );
+    assert!(
+        !link.dropped_lately(tokio::time::Instant::now()),
+        "the wait at the start counted as a drop for the link"
+    );
 }
 
 #[tokio::test]
@@ -243,6 +348,73 @@ async fn a_feed_asks_on_every_drop_as_before_and_a_viewer_once_in_its_gap() {
     let (_, _, asked) =
         pumped_for(packets, room, false, Some(Arc::new(ViewerLink::default()))).await;
     assert_eq!(asked, [7]);
+}
+
+/// W5 review R4: what the relay's feed to an edge drops is the relay's own drop (every viewer
+/// on that edge loses the frame): counted for the share by why, as a viewer's drops are; each
+/// drop's start still asks within the share's budget and counts for the Load view. An edge's
+/// own pumps count frames, not the asks they make.
+#[tokio::test]
+async fn a_feeds_drops_are_the_relays_counted_by_why_and_an_edge_counts_frames() {
+    // Two drops (no room for frames 2 and 4), the second given up until a keyframe (5)
+    let room = 3 + MAX_FRAGMENTS_PER_FRAME;
+    let packets = [
+        frame(false, 1, 3),
+        frame(false, 2, 3),
+        frame(true, 3, 3),
+        frame(false, 4, 3),
+        frame(false, 5, 3),
+    ]
+    .concat();
+    let run = |hook: KeyframeHook| {
+        let packets = packets.clone();
+        async move {
+            let (media_tx, media_rx) = mpsc::channel(packets.len());
+            let (video_tx, _video_rx) = mpsc::channel(room);
+            let (lane_tx, _lane_rx) = crate::tunnel::DatagramLane::channel(16);
+            for packet in packets {
+                media_tx.send(packet).await.unwrap();
+            }
+            drop(media_tx);
+            pump_media_out(
+                DatagramSink::Tunnel(lane_tx),
+                media_rx,
+                video_tx,
+                hook,
+                false,
+                None,
+            )
+            .await;
+        }
+    };
+    let state = Arc::new(crate::state::test_support::make_state());
+    run(KeyframeHook::Feed(state.clone())).await;
+    let minute = state.video_drops.take_minute(|_| true);
+    let counts = minute.get(&7).copied().unwrap_or_default();
+    assert_eq!(counts.line(), "admission 2, give-up 1");
+    assert_eq!(
+        state
+            .limits
+            .take_counts()
+            .get(&("edge", "feed dropped frames")),
+        Some(&2),
+        "each drop's start, as before"
+    );
+    // On an edge: the frames, once each, and no ask counted as a frame
+    let frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let hook = {
+        let (frames, asked) = (frames.clone(), asked.clone());
+        KeyframeHook::Edge {
+            ask: Arc::new(move |sharer| asked.lock().unwrap().push(sharer)),
+            dropped: Arc::new(move |n| {
+                frames.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }),
+        }
+    };
+    run(hook).await;
+    assert_eq!(frames.load(std::sync::atomic::Ordering::Relaxed), 3);
+    assert_eq!(*asked.lock().unwrap(), [7, 7]);
 }
 
 /// A viewer's pump under its window (W3f), on a paused clock: what it handed to the stream
@@ -272,10 +444,7 @@ impl WindowRig {
         let (video_tx, video_rx) = mpsc::channel(1024);
         let (lane_tx, lane_rx) = crate::tunnel::DatagramLane::channel(16);
         let asked = Arc::new(Mutex::new(Vec::new()));
-        let hook = {
-            let asked = asked.clone();
-            KeyframeHook::Edge(Arc::new(move |sharer| asked.lock().unwrap().push(sharer)))
-        };
+        let hook = asks_into(&asked);
         tokio::spawn(pump_media_out(
             DatagramSink::Tunnel(lane_tx),
             media_rx,
@@ -1172,6 +1341,15 @@ fn frame(key: bool, id: u32, count: u8) -> Vec<Bytes> {
     (0..count).map(|i| fragment(key, id, i, count)).collect()
 }
 
+/// A hook that writes down whom it asks, as an edge's (its frames counted nowhere).
+fn asks_into(asked: &Arc<Mutex<Vec<SessionId>>>) -> KeyframeHook {
+    let asked = asked.clone();
+    KeyframeHook::Edge {
+        ask: Arc::new(move |sharer| asked.lock().unwrap().push(sharer)),
+        dropped: Arc::new(|_| {}),
+    }
+}
+
 /// Runs `pump_media_out` over `packets` into a video queue of `room`
 /// fragments, through a tunnel lane. What came out: each video fragment's
 /// frame id, the datagrams, and whom the hook was asked for.
@@ -1194,10 +1372,7 @@ async fn pumped_for(
     let (video_tx, mut video_rx) = mpsc::channel(room);
     let (lane_tx, mut lane_rx) = crate::tunnel::DatagramLane::channel(16);
     let asked = Arc::new(Mutex::new(Vec::new()));
-    let hook = {
-        let asked = asked.clone();
-        KeyframeHook::Edge(Arc::new(move |sharer| asked.lock().unwrap().push(sharer)))
-    };
+    let hook = asks_into(&asked);
     for packet in packets {
         media_tx.send(packet).await.unwrap();
     }
@@ -1445,4 +1620,62 @@ async fn files_go_up_and_down_over_h2() {
         files(spent, &state, ip).await.status(),
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// Row 6.2: what a relay viewer's media pump drops is counted for its share by why, where the
+/// relay keeps its counts (`ServerState::video_drops`): a delta refused while the viewer is
+/// behind, and the deltas after it until the keyframe.
+#[tokio::test(start_paused = true)]
+async fn a_relay_viewers_drops_are_counted_for_the_share_by_why() {
+    use crate::video_drops::Why;
+    let state = Arc::new(crate::state::test_support::make_state());
+    let link = Arc::new(ViewerLink::default());
+    link.track_deliveries();
+    let t0 = tokio::time::Instant::now();
+    link.saw_rtt(Duration::from_millis(50), t0);
+    link.saw_rtt(Duration::from_millis(400), t0);
+    let (media_tx, media_rx) = mpsc::channel(64);
+    let (video_tx, _video_rx) = mpsc::channel(1024);
+    let (lane_tx, _lane_rx) = crate::tunnel::DatagramLane::channel(16);
+    let pump = tokio::spawn(pump_media_out(
+        DatagramSink::Tunnel(lane_tx),
+        media_rx,
+        video_tx,
+        KeyframeHook::Core(state.clone()),
+        false,
+        Some(link.clone()),
+    ));
+    let send = |packets: Vec<Bytes>| {
+        let media_tx = media_tx.clone();
+        async move {
+            for packet in packets {
+                media_tx.send(packet).await.unwrap();
+            }
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    send(frame(true, 1, 2)).await;
+    tokio::time::advance(Duration::from_millis(100)).await;
+    send(frame(false, 2, 1)).await;
+    // Frame 1 waits 301 ms, 251 past the least round trip: behind
+    tokio::time::advance(Duration::from_millis(201)).await;
+    send(frame(false, 3, 1)).await;
+    send(frame(false, 4, 1)).await;
+    send(frame(false, 5, 1)).await;
+    // The keyframe ends the drop; nothing more is counted
+    send(frame(true, 6, 1)).await;
+    let minute = state.video_drops.take_minute(|_| true);
+    let counts = minute.get(&7).copied().unwrap_or_default();
+    assert_eq!(
+        (
+            counts.get(Why::Behind),
+            counts.get(Why::GiveUp),
+            counts.line()
+        ),
+        (1, 2, "behind 1, give-up 2".to_string())
+    );
+    drop(media_tx);
+    pump.await.unwrap();
 }

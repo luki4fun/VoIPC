@@ -1,11 +1,13 @@
 <script lang="ts">
   // The call's numbers under the voice panel's ping (1.15 T5.1): how deep the jitter
   // buffer runs, how lost voice was repaired, whether the speakers ran short, and the
-  // relay's count of our own voice. Mounted only while open, so the backend is asked only
-  // then. Counted on this device since the call began; nothing of it is sent anywhere.
+  // relay's count of our own voice; a share's own below them (ShareStatsSection, row 6.1).
+  // Mounted only while open, so the backend is asked only then. Counted on this device since
+  // the call began; nothing of it is sent anywhere.
 
   import { callStats } from "../../stores/call-stats.js";
   import { percentOf } from "../../call-stats.js";
+  import ShareStatsSection from "./ShareStatsSection.svelte";
 
   const s = $derived($callStats);
 </script>
@@ -42,6 +44,7 @@
   {:else}
     <span class="empty">No numbers yet</span>
   {/if}
+  <ShareStatsSection />
 </div>
 
 <style>

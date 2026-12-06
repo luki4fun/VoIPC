@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { derived, get, writable } from "svelte/store";
 import { addNotification } from "./notifications.js";
 import { uiPrefs } from "./ui-prefs.js";
+import type { ShareFigures } from "../share-stats.js";
 
 export interface ScreenShareInfo {
   user_id: number;
@@ -135,13 +136,9 @@ export const screenAudioEnabled = writable<boolean>(true);
 export const screenAudioSending = writable<boolean>(false);
 export const screenAudioReceiving = writable<boolean>(false);
 
-// Screen share video stats (computed by polling in App.svelte)
-export const senderFps = writable<number>(0);
-export const senderBitrate = writable<number>(0);      // kbps
-export const receiverFps = writable<number>(0);
-export const receiverBitrate = writable<number>(0);     // kbps
-export const receiverResolution = writable<string>("");  // "1280x720"
-export const receiverFramesDropped = writable<number>(0);
+/** What the share's stats show now (row 6.1), while a share is sent or watched; null otherwise.
+ *  Read every 500 ms by stores/share-stats.ts. */
+export const shareFigures = writable<ShareFigures | null>(null);
 
 export function addScreenShare(info: ScreenShareInfo) {
   activeScreenShares.update((shares) => {
@@ -180,12 +177,7 @@ export function resetScreenShareState() {
   screenAudioEnabled.set(true);
   screenAudioSending.set(false);
   screenAudioReceiving.set(false);
-  senderFps.set(0);
-  senderBitrate.set(0);
-  receiverFps.set(0);
-  receiverBitrate.set(0);
-  receiverResolution.set("");
-  receiverFramesDropped.set(0);
+  shareFigures.set(null);
 }
 
 /**

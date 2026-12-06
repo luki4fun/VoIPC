@@ -88,6 +88,7 @@ mod update;
 #[cfg(test)]
 mod upgrade_fixtures;
 mod video_admission;
+mod video_drops;
 mod video_link;
 mod voice_loss;
 mod web;

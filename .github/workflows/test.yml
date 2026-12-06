@@ -51,6 +51,8 @@ jobs:
 
       # The same list the Linux release job installs: voipc-client links the
       # desktop stack even for `cargo test`. FFmpeg is the pinned build below.
+      # The last line is the picture gate's: its venv and the DejaVu fonts its
+      # scenes are drawn with.
       - name: System dependencies
         run: |
           bash tools/ci-apt.sh \
@@ -58,7 +60,8 @@ jobs:
             libpipewire-0.3-dev libgbm-dev libasound2-dev libturbojpeg0-dev \
             libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
             libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev \
-            libssl-dev libclang-dev
+            libssl-dev libclang-dev \
+            python3-venv fonts-dejavu-core fonts-dejavu-mono
 
       # The pinned FFmpeg every build compiles against and ships
       # (tools/tasks/ffmpeg.mjs), not Ubuntu's: FFMPEG_DIR and LD_LIBRARY_PATH
@@ -109,7 +112,8 @@ jobs:
       # Through tools/ci-run.sh so a failure repeats its tail as an annotation:
       # Actions logs need admin rights to read through the API, annotations do
       # not, so this is the only part of a red run anyone can actually see.
-      - run: bash tools/ci-run.sh "cargo test" cargo test --workspace --locked
+      - id: cargo-test
+        run: bash tools/ci-run.sh "cargo test" cargo test --workspace --locked
 
       # The picture timing test and the voice bench gate run in the CI of the libraries
       # they measure (l4f-media, l4f-audio), on every push there.
@@ -142,6 +146,22 @@ jobs:
       - name: Test the Opus wasm crate on the host
         run: bash ../../tools/ci-run.sh "opus wasm crate test" cargo test --locked
         working-directory: crates/voipc-opus-wasm
+
+      # The share's picture (row 6.3): four small rows of the offline picture bench
+      # (code scrolling, a 16:10 chart that keeps its shape, slides at the bottom rung,
+      # motion), through the video_bench example `cargo test` just built, on the pinned
+      # FFmpeg's libx264 (no GPU here), scored with VMAF, PSNR and SSIM against
+      # tools/share-bench/picture_gate.json. Red only past the margin the run-to-run spread
+      # sets (5 runs on 4 CPUs; at least 1.5 VMAF), or when a row sends 15 % more bits or
+      # more keyframes than its baseline. Its controls: a 0.6 rate, a 1.6 rate, 1.15's 4 s
+      # periodic keyframe and 1.15's stretched 16:10 source each went red. About 2 minutes.
+      # A change that moves the picture on purpose re-measures the baseline (picture_gate.py
+      # `measure 5`, then `baseline`) in the same change.
+      # Last, so a red picture hides no other step; after any of them but a red `cargo test`,
+      # which may not have built the bench.
+      - name: Picture gate
+        if: ${{ !cancelled() && steps.cargo-test.outcome == 'success' }}
+        run: bash tools/ci-run.sh "picture gate" bash tools/share-bench/picture_gate.sh
 
   # Formatting, clippy and the front end's types, all as errors. Clippy and
   # rustfmt come from rust-toolchain.toml, so a new lint arrives only with a
@@ -511,6 +531,11 @@ jobs:
       # The "capped link trace" line says where voice went: one-way delay, packets that
       # never came, and the share's first 4 s as it went out (share-trace.ts; the raw rows in the
       # kept alice.txt and bob.txt); the share-ladder line in alice's output lists each find.
+      # Since 1.16 (row 6.3) it also gates what bob saw ("capped link view", tools/lane-share-view.mjs):
+      # his picture stood still at most 2.5 s at a time and froze at most 20 times, and was at most
+      # 0.75 s behind alice's capture at the median and 1.5 s at p95. 1.16 here: 0.21-0.31 s, 1-2,
+      # 123-129 ms and 284-468 ms in 5 runs of the CI twin (the script says where each limit comes from).
+      # It guards against gross breakage (seconds of freeze or lag) only: 1.15 would pass it too.
       - name: Capped link (netem rate)
         if: ${{ !cancelled() && matrix.part == 'lanes' }}
         timeout-minutes: 15

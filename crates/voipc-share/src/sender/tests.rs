@@ -253,6 +253,7 @@ pub(crate) fn processor_on<S: VideoSink, E: ShareEncoder>(
         channel_id: Arc::new(AtomicU32::new(CHANNEL)),
         frames_sent: Arc::default(),
         bytes_sent: Arc::default(),
+        going_out: Arc::default(),
         viewers: Arc::new(AtomicU32::new(1)),
         watched: false,
         clock: test_now,
@@ -642,4 +643,58 @@ fn on_the_bottom_rung_a_frame_waits_until_nothing_of_ours_waits_to_go_out() {
     p.level = BOTTOM - 1;
     p.process(&captured(), true);
     assert_eq!(types(&wire), vec![DELTA]);
+}
+
+/// A wire with room for `room` fragments (the connection's video channel filling up).
+struct Narrow {
+    wire: Wire,
+    room: Rc<Cell<usize>>,
+}
+
+impl VideoSink for Narrow {
+    fn capacity(&self) -> usize {
+        self.room.get()
+    }
+
+    fn try_send(&self, packet: Vec<u8>) -> Result<(), Refused> {
+        self.wire.try_send(packet)
+    }
+}
+
+/// OP-F7: the sharer's frame rate counts the frames that went out, not a delta skipped for lack
+/// of room; its stats say the level, size and frame rate the last one went out at.
+#[test]
+fn a_delta_skipped_for_lack_of_room_is_not_counted_as_sent() {
+    use crate::stats::Out;
+    let room = Rc::new(Cell::new(usize::MAX));
+    let wire = Wire::default();
+    let sink = Narrow {
+        wire: wire.clone(),
+        room: room.clone(),
+    };
+    let mut p = processor_on(Scripted::at(START_LEVEL), sink);
+    assert_eq!(p.going_out.get(), None, "nothing went out yet");
+    p.process(&captured(), true);
+    p.process(&captured(), true);
+    assert_eq!(types(&wire), vec![KEY, DELTA]);
+    assert_eq!(p.frames_sent.load(Ordering::Relaxed), 2);
+    let (_, fps) = level_rate(3000, 30, START_LEVEL, Content::Text);
+    assert_eq!(
+        p.going_out.get(),
+        Some(Out {
+            level: START_LEVEL,
+            width: SIZE as u16,
+            height: SIZE as u16,
+            fps: fps as u8
+        })
+    );
+    // The channel is full: the next delta is skipped, and owes a key
+    room.set(0);
+    p.process(&captured(), true);
+    assert!(types(&wire).is_empty(), "nothing went out");
+    assert_eq!(
+        p.frames_sent.load(Ordering::Relaxed),
+        2,
+        "a skipped delta is not a frame sent"
+    );
 }

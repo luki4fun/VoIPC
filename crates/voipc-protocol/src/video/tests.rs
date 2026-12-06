@@ -298,6 +298,96 @@ fn fragments_of_two_frames_interleaved_both_complete() {
     assert_eq!(ids(&add(&mut a, &frag(12, 1), 0)), [(12, false)]);
 }
 
+/// Feeds `arrivals` ((ms, fragment), in the order they came) to an assembler the way both viewers
+/// drive it (the browser's `armReorderTimer` in video.ts, the desktop's receive loop): each
+/// deadline that passes before the next fragment is polled at its time. Every frame given back,
+/// with the time it was.
+fn drive(arrivals: &[(u64, VideoPacket)]) -> Vec<(u64, AssembledFrame)> {
+    let mut a = FrameAssembler::new();
+    let mut out = Vec::new();
+    let poll_until = |a: &mut FrameAssembler, now: u64, out: &mut Vec<(u64, AssembledFrame)>| {
+        while let Some(due) = a.deadline().filter(|due| *due <= now) {
+            out.extend(a.poll(due).into_iter().map(|f| (due, f)));
+        }
+    };
+    for (at, p) in arrivals {
+        poll_until(&mut a, *at, &mut out);
+        out.extend(a.add_fragment(p, *at).into_iter().map(|f| (*at, f)));
+    }
+    poll_until(&mut a, u64::MAX / 2, &mut out);
+    out
+}
+
+/// The order regression (row 6.3; fa1-findings F2, the analysis' `fa1_frame_order.rs`): a
+/// WebTransport endpoint hands frame streams over as their headers are read, so a stream whose
+/// first packet was lost comes one resend later, behind the frames after it, and two streams read
+/// at once interleave their fragments. Four seconds at 30 fps, three fragments a frame, every 10th
+/// frame a round trip (100 ms) late, one 140 ms late, two interleaved, and one that never comes:
+/// driven as the viewers drive it, every frame that came is shown, in order, and only the frame
+/// after the lost one says a frame is missing, held at most `REORDER_WAIT_MAX_MS`. A window that
+/// never waits gives each late frame up (the gap the old assembler flagged at each one: a frozen
+/// picture and a keyframe asked for); one that never gives up holds the picture behind the lost
+/// frame for good.
+#[test]
+fn frames_that_come_late_or_interleaved_are_shown_in_order_without_a_gap() {
+    const LOST: u32 = 77;
+    let frag = |id: u32, idx: u8| {
+        VideoPacket::fragment(id == 0, 1, id, idx, 3, id * 33, vec![id as u8, idx])
+    };
+    let mut arrivals: Vec<(u64, VideoPacket)> = Vec::new();
+    for id in 0..120u32 {
+        if id == LOST {
+            continue;
+        }
+        let late = match id {
+            45 => 140,
+            _ if id % 10 == 5 => 100,
+            _ => 0,
+        };
+        let at = id as u64 * 33 + late;
+        for idx in 0..3u8 {
+            arrivals.push((at + idx as u64, frag(id, idx)));
+        }
+    }
+    // 60 and 61 read at once: their fragments alternate
+    for (at, p) in arrivals.iter_mut() {
+        if p.frame_id == 61 {
+            *at = 60 * 33 + p.fragment_index as u64 * 2 + 1;
+        }
+        if p.frame_id == 60 {
+            *at = 60 * 33 + p.fragment_index as u64 * 2;
+        }
+    }
+    arrivals.sort_by_key(|(at, p)| (*at, p.frame_id, p.fragment_index));
+
+    let shown = drive(&arrivals);
+    let ids: Vec<u32> = shown.iter().map(|(_, f)| f.timestamp / 33).collect();
+    let want: Vec<u32> = (0..120).filter(|id| *id != LOST).collect();
+    assert_eq!(ids, want, "every frame that came, once, in order");
+    for (at, f) in &shown {
+        let id = f.timestamp / 33;
+        assert_eq!(
+            f.gap_before,
+            id == LOST + 1,
+            "frame {id}: only the one after the lost frame flags a gap"
+        );
+        assert_eq!(
+            f.data,
+            [id as u8, 0, id as u8, 1, id as u8, 2],
+            "frame {id} put together in fragment order"
+        );
+        if id == LOST + 1 {
+            // Whole at its own arrival, held for the lost one no longer than the longest wait
+            let whole_at = id as u64 * 33 + 2;
+            assert!(
+                *at <= whole_at + REORDER_WAIT_MAX_MS,
+                "frame {id} held {} ms",
+                at - whole_at
+            );
+        }
+    }
+}
+
 /// The wait runs from the missing frame's last progress: a frame still arriving is waited
 /// for, one that stopped is given up.
 #[test]

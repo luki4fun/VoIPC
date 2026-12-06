@@ -48,6 +48,7 @@ import {
   type LadderChange,
 } from "../../lib/share-rules";
 import type { SessionContext, ShareApi, VideoCodec } from "./types";
+import type { ShareStats } from "../../lib/share-stats";
 import { audio } from "./audio";
 import { PACE_GATE_MS } from "../../lib/video-pacer";
 import { traceFrame } from "./share-trace";
@@ -426,8 +427,18 @@ export class ShareSender implements ShareApi {
     return this.audioEnabled;
   }
 
-  getStats(): [number, number] {
-    return [this.framesSent, this.bytesSent];
+  getStats(): Pick<ShareStats, "frames_sent" | "bytes_sent" | "level" | "width" | "height" | "fps" | "codec"> {
+    // What the last frame went out at: none before one did
+    const out = this.framesSent > 0 && this.encoder !== null;
+    return {
+      frames_sent: this.framesSent,
+      bytes_sent: this.bytesSent,
+      level: out ? this.level : null,
+      width: out ? this.encWidth : 0,
+      height: out ? this.encHeight : 0,
+      fps: out ? this.currentFps() : 0,
+      codec: this.encoder !== null ? this.webCodec : null,
+    };
   }
 
   // ── internals ──
