@@ -83,6 +83,8 @@ impl ServerState {
             // afterwards through SetChannelOptions.
             anonymous,
             screen_share: !text,
+            // A text channel carries no camera, as no screen share
+            cameras: !text,
             text,
             // Only a channel from channels.json can ask every client to join
             // it; a user-created one is joined by the people who want it.
@@ -316,6 +318,9 @@ impl ServerState {
             announce,
             slow_mode_secs,
             nsfw,
+            // Kept once this relay carries cameras; until then every voice room says yes
+            // and every camera start is refused (`session::camera`)
+            cameras: _,
         } = request;
         if channel_id == 0 {
             anyhow::bail!("cannot modify the General channel");
@@ -546,6 +551,7 @@ impl Channel {
                 hidden: entry.hidden,
                 anonymous: entry.anonymous,
                 screen_share: entry.screen_share && !entry.text,
+                cameras: !entry.text,
                 hide_members: entry.hide_members,
                 text: entry.text,
                 auto_join: entry.auto_join,

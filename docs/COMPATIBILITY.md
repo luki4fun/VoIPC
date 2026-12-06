@@ -13,17 +13,18 @@ nobody checks, so a new one comes with its test.
 **1.x keeps:**
 - A relay admits a client exactly when their `PROTOCOL_VERSION` is equal (12 in 1.0, 13 in
   1.3, 14 in 1.4, 15 in 1.5, 16 in 1.7, 17 in 1.8, 18 in 1.9, 19 in 1.10, 21 in 1.11, 20 in its rc.1 only,
-  23 in 1.12, 22 in its rc.1 only, 24 in 1.13, 26 in 1.14, 27 in 1.15). 1.13 was never released (its changes
+  23 in 1.12, 22 in its rc.1 only, 24 in 1.13, 26 in 1.14, 27 in 1.15, 28 in 1.16). 1.13 was never released (its changes
   ship in 1.14), and 25 was a step on 1.14's own branch, never released either; `compat.rs` still
   has its shapes. The app version is informational only.
 - **Since 1.6, an app talks to relays from its own protocol down to `OLDEST_RELAY_PROTOCOL`**
-  (`crates/voipc-protocol/src/compat.rs`; 12 in 1.6 to 1.15), never fewer than three protocols back.
+  (`crates/voipc-protocol/src/compat.rs`; 12 in 1.6 to 1.16), never fewer than three protocols back.
   It asks with its own; a relay of an older protocol refuses with its own (below), and the app
   connects again speaking that one. It shows a banner there, and holds back what that relay's
   other apps could not read:
 
-  | Relay | What a 1.15 app does not offer there |
+  | Relay | What a 1.16 app does not offer there |
   |---|---|
+  | 1.15 (27) | cameras: that relay carries none, its channels read as allowing none (`ChannelInfo.cameras` false), and a camera message or the channel's camera switch is refused before it is sent. The share's same-clock marker: a share there says nothing of its clocks, so a viewer holds no picture to the share's sound, as before 1.16. AV1: a share there is never AV1, and a watch says nothing of the viewer's decoders. The relay's link counts to a sharer (`ShareLinkSummary`): a sharer there steps its quality by its viewers' loss reports alone, as before 1.16 |
   | 1.14 (26) | the relay's count of your voice's loss (`VoiceLossSummary`): your voice's burst protection (DRED) stays off there, because that relay serves the 1.14 browser page, which would lose its in-band FEC on DRED packets (below), and the connection bars show no "lost on the way to the server" figure |
   | 1.13 (24, never released) | the group key: text channels there use the live path and voice rooms the 3N join, as before 1.14; edges: viewers there are served by the relay itself. That relay sends the lobby whole, as it always did, and the app reads it so. Approving a new device from another (pairing): its vault-key wrap is hybrid since 1.14 and too large for an older relay, so the app says it needs a server on 1.14 and sends nothing (`PAIR_PQ_SINCE`); the recovery key and the password still work |
   | 1.12 (23) | dropping a device's old key when the device is remembered again: there it stays until the relay's 90-day sweep |

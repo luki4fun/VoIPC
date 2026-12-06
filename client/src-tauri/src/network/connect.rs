@@ -186,6 +186,7 @@ pub async fn connect_to_server(
             source_levels: source_levels.clone(),
             spatial: spatial.clone(),
             master_volume: state.master_volume.clone(),
+            share_volume: state.share_volume.clone(),
             voice_frames_played: voice_frames_played.clone(),
             voice_frames_lost: voice_frames_lost.clone(),
             voice_quality: voice_quality.clone(),

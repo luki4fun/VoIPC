@@ -187,20 +187,98 @@ export const VIDEO_WIRE = {
 } as const;
 
 /**
- * Quality ladder (voipc-share ladder.rs LEVELS): bitrate scale and fps divisor per level.
- * Level 0 is the configured quality.
+ * What the share shows, as its sharer chose in the share dialog (voipc-share ladder.rs Content,
+ * row 4.3, owner 2026-12-05): "text" (Text & slides, the default) keeps the picture's size and
+ * drops frames, "video" (Video & games) keeps the frames and shrinks the picture. Decided on the
+ * sharer's device only, never on the wire.
  */
-export const LEVELS: readonly (readonly [number, number])[] = [
-  [1.0, 1],
-  [0.6, 1],
-  [0.4, 2],
-  [0.25, 2],
+export type ShareContent = "text" | "video";
+
+/** The dialog's name for it; anything else is text. */
+export function shareContentOf(name: unknown): ShareContent {
+  return name === "video" ? "video" : "text";
+}
+
+/**
+ * Quality ladder (voipc-share ladder.rs LEVELS): bitrate scale, fps divisor and the share of the
+ * picture's sides per level. Level 0 is the configured quality. Text & slides: the four of 1.15,
+ * then 10 and 5 fps at 30 (FA-3 F10: under 25 % the share turned into keyframes only), the size
+ * kept.
+ */
+export const LEVELS: readonly (readonly [number, number, number])[] = [
+  [1.0, 1, 1],
+  [0.6, 1, 1],
+  [0.4, 2, 1],
+  [0.25, 2, 1],
+  [0.15, 3, 1],
+  [0.08, 6, 1],
 ];
+/** Video & games (ladder.rs VIDEO_LEVELS): the frames kept while the picture shrinks to 2/3 and 1/2, then half the frames at 1/2 and 1/3. */
+export const VIDEO_LEVELS: readonly (readonly [number, number, number])[] = [
+  [1.0, 1, 1],
+  [0.6, 1, 1],
+  [0.4, 1, 2 / 3],
+  [0.25, 1, 0.5],
+  [0.15, 2, 0.5],
+  [0.08, 2, 1 / 3],
+];
+/** The bottom rung, the same for both: under it video yields to voice (share.ts). */
+export const BOTTOM_LEVEL = LEVELS.length - 1;
+
+/** `level`'s rung for `content`: [bitrate scale, fps divisor, share of the picture's sides]. */
+export function rungOf(content: ShareContent, level: number): readonly [number, number, number] {
+  const table = content === "video" ? VIDEO_LEVELS : LEVELS;
+  return table[Math.max(0, Math.min(table.length - 1, level))];
+}
+
+/** The size a picture of `width` x `height` is encoded at on a rung of `share` (ladder.rs level_tier): even, at least 2. */
+export function rungSize(width: number, height: number, share: number): [number, number] {
+  const side = (s: number) => Math.max(2, Math.round(s * share) & ~1);
+  return share >= 1 ? [width, height] : [side(width), side(height)];
+}
 /** Where a share's video starts: one level below its quality (voipc-share ladder.rs START_LEVEL). */
 export const START_LEVEL = 1;
+
+/**
+ * Where a share's video starts on its carrier (voipc-share ladder.rs start_level): one level lower
+ * over the TCP fallback (row 4.4, FA-3 P8c), where the uplink's queue shows late (one queue for
+ * voice and video, found from pings over seconds) and the start's frames meanwhile hold voice back.
+ */
+export function startLevel(tunnel: boolean): number {
+  return tunnel ? START_LEVEL + 1 : START_LEVEL;
+}
+
+/**
+ * Frames the sharer's gate held back (it skipped encoding them: more waited for the uplink than it
+ * lets out) are no quiet for the ladder (row 4.4, FA-3 F8/P8a): within this long of one, no climb.
+ * Until 1.16 a share on a full TCP uplink climbed while its gate skipped 675 frames.
+ */
+export const HELD_BLOCKS_CLIMB_MS = 2_000;
+/**
+ * Not taken from P8: a few frames held back within a second over the TCP fallback counted as the
+ * uplink found queued (P8b, "plausible" in sk3). The gate also holds frames back while a longer
+ * path is not learnt yet (a round trip that rose from 40 to 240 ms with the link's room unchanged:
+ * the oldest ping out waits past the old least), and counting those stepped such a share down to
+ * 15 fps (d5-rtt-rise.test.ts). Held-back frames block the climb only.
+ */
+
+/** Whether the ladder's move from `level` to `next` waits: a climb within HELD_BLOCKS_CLIMB_MS of a frame held back. */
+export function climbHeld(level: number, next: number, sinceHeldMs: number): boolean {
+  return next < level && sinceHeldMs < HELD_BLOCKS_CLIMB_MS;
+}
 const LOSS_RECENT_MS = 2_000;
 const STEP_DOWN_HOLD_MS = 3_000;
-const STEP_UP_AFTER_MS = 30_000;
+/**
+ * Climbs probe (voipc-share ladder.rs CLIMB_AFTER_MS, row 4.1): after a step down the first climb
+ * is tried after this much quiet; a climb that meets congestion within its wait doubles the next
+ * wait, up to CLIMB_MAX_MS; one that held that long starts it over (climbWaitAfter). Until 1.16
+ * every climb waited 30 s, so one report cost a minute below the share's quality (FA-3 F4). Not
+ * 10 s: a share 1 % over a 150 ms uplink is found 15 s after a climb, and probing that link every
+ * 10 s kept voice 150 ms late for 5.1 % of its packets (uplink-slow-fill.test.ts; 15 s: 3.0 %, as
+ * 30 s); past the second failed climb probes come rarer than the old 30 s.
+ */
+export const CLIMB_AFTER_MS = 15_000;
+export const CLIMB_MAX_MS = 60_000;
 /** Loss-free time from the start of a share's video before its first climb. */
 const FIRST_CLIMB_MS = 5_000;
 
@@ -213,9 +291,9 @@ export type LadderChange = "start" | "up" | "down";
  * first loss report came back, and voice lost frames meanwhile (capped-link
  * lane, 2026-11-23). The first climb comes once the link has carried the start
  * FIRST_CLIMB_MS with no loss at all (the sharers count that from the first
- * frame out). Once a loss came after the start, climbs wait STEP_UP_AFTER_MS of
- * quiet, as every later climb does. A climb that meets loss goes back at once,
- * without the hold, so a link too small for the level above pays one loss
+ * frame out). Once a loss came after the start, climbs wait `climbWaitMs` of
+ * quiet (climbWaitAfter), as every later climb does. A climb that meets loss goes back at
+ * once, without the hold, so a link too small for the level above pays one loss
  * report for trying it.
  */
 export function nextLevel(
@@ -223,6 +301,7 @@ export function nextLevel(
   lossAgeMs: number,
   sinceChangeMs: number,
   last: LadderChange,
+  climbWaitMs: number,
 ): number {
   const max = LEVELS.length - 1;
   if (lossAgeMs < LOSS_RECENT_MS) {
@@ -234,7 +313,20 @@ export function nextLevel(
     // No loss since the video started (any loss is older than the start)
     return sinceChangeMs >= FIRST_CLIMB_MS ? level - 1 : level;
   }
-  return lossAgeMs >= STEP_UP_AFTER_MS && sinceChangeMs >= STEP_UP_AFTER_MS ? level - 1 : level;
+  return lossAgeMs >= climbWaitMs && sinceChangeMs >= climbWaitMs ? level - 1 : level;
+}
+
+/**
+ * How long climbs wait after the ladder changes from `last` to `next`, `sinceChangeMs` after
+ * `last` (voipc-share ladder.rs climb_wait_after): a step down right after a climb, within the
+ * wait, is a climb that failed: the wait doubles, to CLIMB_MAX_MS at most. A climb, or a step
+ * down, after a climb that held for the wait starts it over at CLIMB_AFTER_MS. Anything else
+ * keeps it.
+ */
+export function climbWaitAfter(waitMs: number, last: LadderChange, next: LadderChange, sinceChangeMs: number): number {
+  if (last !== "up") return waitMs;
+  if (sinceChangeMs >= waitMs) return CLIMB_AFTER_MS;
+  return next === "down" ? Math.min(2 * waitMs, CLIMB_MAX_MS) : waitMs;
 }
 
 /**
@@ -375,13 +467,60 @@ export function validEdgeView(v: unknown): v is EdgeTarget {
 }
 
 /**
- * Whether a loss summary steps a share down (`VideoLossSummary`, above 8
- * viewers): at least half of the viewers reported loss lately, as one viewer
- * on a bad link is that viewer's problem, not the share's. With no count, a
- * single report is enough. network.rs majority_reached, the same numbers.
+ * Whether viewers' loss reports are a majority (`VideoLossSummary` above 8 viewers, and the
+ * sharer's own tally below that): more than half of the viewers reported loss lately, as one
+ * viewer on a bad link is that viewer's problem, not the share's; one of two is not a majority
+ * (row 4.1; until 1.16 half was). With no count, a single report is enough. network/send.rs
+ * majority_reached, the same numbers.
  */
 export function lossMajority(reporters: number, viewers: number): boolean {
-  return reporters >= Math.max(1, Math.ceil(viewers / 2));
+  return viewers <= 0 ? reporters >= 1 : 2 * reporters > viewers;
+}
+
+/** A viewer's loss report counts for this long; older ones are dropped before the tally (network/send.rs LOSS_REPORT_TTL_MS). */
+export const LOSS_REPORT_TTL_MS = 2_000;
+
+/**
+ * The viewers who reported loss lately (network/share.rs on_video_loss_reported's tally): each
+ * viewer once, for LOSS_REPORT_TTL_MS.
+ */
+export class LossTally {
+  private reports = new Map<number, number>();
+
+  /** `viewer` reported lost frames at `nowMs`; how many viewers did lately. */
+  report(viewer: number, nowMs: number): number {
+    this.reports.set(viewer, nowMs);
+    for (const [v, at] of this.reports) if (nowMs - at >= LOSS_REPORT_TTL_MS) this.reports.delete(v);
+    return this.reports.size;
+  }
+
+  clear(): void {
+    this.reports.clear();
+  }
+}
+
+/**
+ * Whether viewers' loss reports step the share down (row 4.1; network/send.rs
+ * reports_step_down): a strict majority of them, and, when one viewer is its own majority,
+ * only once the relay said lately that a viewer's link is dropped for or behind
+ * (`ShareLinkSummary`, protocol 28; `linkSaidLately`). One viewer's report alone is loss on its
+ * own link (Wi-Fi, a far relay), which a keyframe repairs and a lower quality does not; a
+ * downlink the share overloads is what the relay's counts show. A relay before 28 counts
+ * nothing (`countsLinks` false): there one viewer still steps it, as before 1.16.
+ */
+export function reportsStepDown(reporters: number, viewers: number, countsLinks: boolean, linkSaidLately: boolean): boolean {
+  if (!lossMajority(reporters, viewers)) return false;
+  return viewers > 1 || !countsLinks || linkSaidLately;
+}
+
+/**
+ * Whether the relay's link counts step the share down (`ShareLinkSummary`, protocol 28;
+ * network/send.rs link_counts_step_down): more than half of the viewers dropped for or behind.
+ * One slow viewer of two pays alone (the relay keeps that viewer's cost with it, 4.2); the one
+ * viewer of a share, or most of them, is the share's rate on their downlinks.
+ */
+export function linkCountsStepDown(viewers: number, dropped: number, behind: number): boolean {
+  return viewers > 0 && 2 * Math.max(dropped, behind) > viewers;
 }
 
 /** Between `least` and `most` bytes, each a whole number 0-255. */

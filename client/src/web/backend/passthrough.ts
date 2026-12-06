@@ -72,7 +72,6 @@ export const passthrough: Record<string, [event: string, carry: (b: Body) => unk
   InviteAccepted: ["invite-accepted", (b) => ({ channel_id: b.channel_id, user_id: b.user_id })],
   InviteDeclined: ["invite-declined", (b) => ({ channel_id: b.channel_id, user_id: b.user_id })],
   ScreenShareStopped: ["screenshare-stopped", (b) => ({ user_id: b.user_id })],
-  ViewerCountChanged: ["viewer-count-changed", (b) => ({ viewer_count: b.viewer_count })],
   IdentityKeyChanged: ["identity-key-changed", (b) => ({ user_id: b.user_id, new_identity_key: b.new_identity_key })],
   AdminError: ["admin-error", (b) => ({ reason: b.reason })],
   AdminBans: ["admin-bans", (b) => ({ bans: banRows(b.bans) })],

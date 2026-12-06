@@ -9,6 +9,8 @@ use std::sync::atomic::Ordering;
 use std::sync::PoisonError;
 use tauri::State;
 use voipc_protocol::messages::ClientMessage;
+#[cfg(not(target_os = "android"))]
+use voipc_share::ladder::{self, Content, Plan};
 
 /// Our share and our watching end with a channel move: the flags drop here,
 /// and the capture task is handed back to be waited for once the connections
@@ -111,6 +113,10 @@ pub async fn start_screen_share(
                 source: "portal".into(),
                 resolution,
                 codec,
+                // Our sound and picture are stamped at capture on one clock, the capture
+                // task's start (row 5.6: screenshare::first_sample_at, voipc-share's
+                // CapturedFrame::at)
+                same_clock: true,
             },
         )
         .await?;
@@ -295,10 +301,11 @@ pub async fn start_screen_capture(
     state: State<'_, AppState>,
     resolution: u16,
     fps: u32,
+    content: Option<String>,
 ) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        let _ = (app, state, resolution, fps);
+        let _ = (app, state, resolution, fps, content);
         return Err("Screen capture is not available on Android".into());
     }
 
@@ -318,7 +325,9 @@ pub async fn start_screen_capture(
             return Ok(());
         }
 
-        spawn_share_capture(connection, app, resolution, fps)
+        // What the share shows, the sharer's choice in the dialog: text when it said none
+        let content = Content::from_name(content.as_deref().unwrap_or("text"));
+        spawn_share_capture(connection, app, resolution, fps, content)
     }
 }
 
@@ -329,7 +338,13 @@ fn spawn_share_capture(
     app: tauri::AppHandle,
     resolution: u16,
     fps: u32,
+    content: Content,
 ) -> Result<(), String> {
+    // Its video starts one level lower over the TCP fallback (row 4.4)
+    let plan = Plan {
+        content,
+        start: ladder::start_level(connection.conn.is_tunnel()),
+    };
     let session = connection
         .capture_session
         .as_ref()
@@ -363,20 +378,13 @@ fn spawn_share_capture(
         res.bitrate_kbps_at(fps),
         connection.screen_share_codec,
         connection.session_id,
-        connection.screen.active.clone(),
-        connection.screen.keyframe_requests.clone(),
-        connection.screen.loss_ms.clone(),
+        connection.screen.clone(),
         connection.video_tx.clone(),
         connection.screen_audio_tx.clone(),
-        connection.screen.audio_enabled.clone(),
-        connection.screen.audio_send_count.clone(),
         connection.current_media_key.clone(),
         connection.current_channel_id.clone(),
-        connection.screen.video_frames_sent.clone(),
-        connection.screen.video_bytes_sent.clone(),
         app,
-        connection.screen.preview.clone(),
-        connection.screen.viewers.clone(),
+        plan,
     )?;
 
     connection.screen_capture_task = Some(task);
@@ -411,6 +419,7 @@ pub async fn switch_screen_share_source(
     resolution: u16,
     fps: u32,
     again: Option<bool>,
+    content: Option<String>,
 ) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
@@ -423,6 +432,7 @@ pub async fn switch_screen_share_source(
             resolution,
             fps,
             again,
+            content,
         );
         return Err("Screen sharing is not available on Android".into());
     }
@@ -456,7 +466,8 @@ pub async fn switch_screen_share_source(
             let mut conns = state.connections.write().await;
             let connection = voice_mut(&state, &mut conns)?;
             if connection.is_screen_sharing {
-                spawn_share_capture(connection, app, resolution, fps)?;
+                let content = Content::from_name(content.as_deref().unwrap_or("text"));
+                spawn_share_capture(connection, app, resolution, fps, content)?;
             }
         }
 

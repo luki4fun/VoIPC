@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use voipc_share::codec::ShareEncoder;
-use voipc_share::ladder::{level_rate, Change, START_LEVEL};
+use voipc_share::ladder::{level_rate, Change, Plan, CLIMB_AFTER_MS};
 use voipc_share::pacing::run_encode_loop;
 use voipc_share::sender::FrameProcessor;
 use voipc_share::slot::{CapturedFrame, FrameSlot, PixFmt};
@@ -16,6 +16,7 @@ use super::{
     AudioProcessor, DisplayInfo, SharePreview, VideoTx, WindowInfo, SCREEN_AUDIO_BITRATE,
     SCREEN_AUDIO_FRAME_SIZE,
 };
+use crate::app_state::ShareHandles;
 
 // ── Win32 imports for window/monitor enumeration ──────────────────────────
 
@@ -279,20 +280,13 @@ pub fn spawn_capture_task(
     bitrate: u32,
     codec: voipc_protocol::types::VideoCodec,
     session_id: u32,
-    active: Arc<AtomicBool>,
-    keyframe_requests: Arc<AtomicU32>,
-    loss_ms: Arc<AtomicU64>,
+    share: ShareHandles,
     video_tx: mpsc::Sender<Vec<u8>>,
     audio_tx: mpsc::Sender<Vec<u8>>,
-    audio_enabled: Arc<AtomicBool>,
-    audio_send_count: Arc<AtomicU32>,
     media_key: Arc<std::sync::Mutex<voipc_crypto::MediaKeyRing>>,
     channel_id: Arc<AtomicU32>,
-    frames_sent: Arc<AtomicU32>,
-    bytes_sent: Arc<AtomicU64>,
     app: tauri::AppHandle,
-    preview: Arc<AtomicBool>,
-    viewers: Arc<AtomicU32>,
+    plan: Plan,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let source = session.source.clone();
 
@@ -310,20 +304,13 @@ pub fn spawn_capture_task(
             bitrate,
             codec,
             session_id,
-            active,
-            keyframe_requests,
-            loss_ms,
+            share,
             video_tx,
             audio_tx,
-            audio_enabled,
-            audio_send_count,
             media_key,
             channel_id,
-            frames_sent,
-            bytes_sent,
             app,
-            preview,
-            viewers,
+            plan,
         ) {
             error!("Screen capture error: {}", e);
         }
@@ -375,27 +362,34 @@ fn run_capture_and_encode(
     bitrate: u32,
     codec: voipc_protocol::types::VideoCodec,
     session_id: u32,
-    active: Arc<AtomicBool>,
-    keyframe_requests: Arc<AtomicU32>,
-    loss_ms: Arc<AtomicU64>,
+    share: ShareHandles,
     video_tx: mpsc::Sender<Vec<u8>>,
     audio_tx: mpsc::Sender<Vec<u8>>,
-    audio_enabled: Arc<AtomicBool>,
-    audio_send_count: Arc<AtomicU32>,
     media_key: Arc<std::sync::Mutex<voipc_crypto::MediaKeyRing>>,
     channel_id: Arc<AtomicU32>,
-    frames_sent: Arc<AtomicU32>,
-    bytes_sent: Arc<AtomicU64>,
     app: tauri::AppHandle,
-    preview: Arc<AtomicBool>,
-    viewers: Arc<AtomicU32>,
+    plan: Plan,
 ) -> Result<(), String> {
+    // Our share's handles (rule 7), by the names the capture uses
+    let ShareHandles {
+        active,
+        keyframe_requests,
+        loss_ms,
+        audio_enabled,
+        audio_send_count,
+        sound_loss_ms,
+        video_frames_sent: frames_sent,
+        video_bytes_sent: bytes_sent,
+        preview,
+        viewers,
+        ..
+    } = share;
     // The source's own shape within the tier's pixels (the source's size is known here)
     let tier = (target_width, target_height);
     let (target_width, target_height) =
         voipc_share::size::send_size((src_w as u32, src_h as u32), tier);
     // At the ladder's start level, which the first watched frame starts from
-    let (start_kbps, start_fps) = level_rate(bitrate, target_fps, START_LEVEL);
+    let (start_kbps, start_fps) = level_rate(bitrate, target_fps, plan.start, plan.content);
     // Through the frame path's own open (the chain: the forced encoder or the hardware ones in
     // order, then software), as every rebuild opens one
     let encoder = <l4f_video::encoder::Encoder as ShareEncoder>::open(
@@ -445,6 +439,7 @@ fn run_capture_and_encode(
         active.clone(),
         audio_enabled,
         audio_send_count,
+        sound_loss_ms,
         media_key.clone(),
         channel_id.clone(),
         viewers.clone(),
@@ -462,15 +457,19 @@ fn run_capture_and_encode(
         target_width,
         target_height,
         tier,
+        content: plan.content,
+        start_level: plan.start,
+        source: (0, 0),
         resize: None,
         active: active.clone(),
         keyframe_requests,
         loss_ms,
         base_bitrate_kbps: bitrate,
         base_fps: target_fps,
-        level: START_LEVEL,
+        level: plan.start,
         level_changed: Instant::now(),
         last_change: Change::Start,
+        climb_wait_ms: CLIMB_AFTER_MS,
         sent_since_start: false,
         video_tx: VideoTx(video_tx),
         session_id,
@@ -838,15 +837,62 @@ fn create_capture_item(source: &CaptureSource) -> Result<GraphicsCaptureItem, St
     }
 }
 
-// ── WASAPI loopback audio capture ────────────────────────────────────────
+// ── Share sound: process loopback, the endpoint loopback as the fallback ──
 
-/// Set up WASAPI loopback capture for desktop audio.
+/// What carries the share's sound until the share ends; dropping it stops the capture.
+enum ShareSound {
+    /// Every process's sound but VoIPC's own tree (Windows 10 2004 and later)
+    Process(#[allow(dead_code)] super::windows_loopback::ProcessLoopback),
+    /// The default output's whole mix, VoIPC's playback in it (older Windows), and the ticker
+    /// that keeps its sound's clock through a pause
+    Endpoint(
+        #[allow(dead_code)] cpal::Stream,
+        #[allow(dead_code)] SilenceTicker,
+    ),
+}
+
+/// Ticks the share's sound every 20 ms beside the endpoint loopback, which hands over no
+/// buffer while nothing plays (row 5.2); stops and joins when dropped.
+struct SilenceTicker {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SilenceTicker {
+    fn start(processor: Arc<std::sync::Mutex<AudioProcessor>>, active: Arc<AtomicBool>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("share-sound-tick".into())
+            .spawn(move || {
+                while active.load(Ordering::Relaxed) && !thread_stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    processor
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .tick(Instant::now());
+                }
+            })
+            .ok();
+        Self { stop, thread }
+    }
+}
+
+impl Drop for SilenceTicker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Start the share's sound: process loopback that leaves VoIPC's own playback out (row 5.1),
+/// else the default output's loopback as before.
 ///
-/// On the WASAPI backend, calling `build_input_stream()` on an output device
-/// triggers loopback mode, capturing all audio being played through that device.
-///
-/// Returns the cpal stream handle (held to keep capture alive) or `None` if
-/// loopback setup fails (non-fatal — screen share continues without audio).
+/// Returns what keeps the capture alive, or `None` when neither starts (non-fatal: the
+/// screen share continues without its sound).
+#[allow(clippy::too_many_arguments)]
 fn setup_loopback_audio(
     session_id: u32,
     start_time: Instant,
@@ -854,24 +900,57 @@ fn setup_loopback_audio(
     active: Arc<AtomicBool>,
     audio_enabled: Arc<AtomicBool>,
     audio_send_count: Arc<AtomicU32>,
+    sound_loss_ms: Arc<AtomicU64>,
     media_key: Arc<std::sync::Mutex<voipc_crypto::MediaKeyRing>>,
     channel_id: Arc<AtomicU32>,
     viewers: Arc<AtomicU32>,
-) -> Option<cpal::Stream> {
-    match setup_loopback_audio_inner(
+) -> Option<ShareSound> {
+    let encoder = match l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE) {
+        Ok(encoder) => encoder,
+        Err(e) => {
+            warn!("Failed to create the share sound's Opus encoder: {e}. Sharing without sound.");
+            return None;
+        }
+    };
+    let audio_processor = Arc::new(std::sync::Mutex::new(AudioProcessor {
+        encoder: Some(encoder),
+        accumulator: Vec::with_capacity(SCREEN_AUDIO_FRAME_SIZE * 2),
+        sequence: 0,
         session_id,
         start_time,
         audio_tx,
-        active,
+        active: active.clone(),
         audio_enabled,
-        audio_send_count,
+        packet_count: audio_send_count,
+        // Process loopback's format; the endpoint's own replaces it below
+        sample_rate: super::windows_loopback::RATE,
+        channels: u32::from(super::windows_loopback::CHANNELS),
         media_key,
         channel_id,
+        resampler: None,
+        mono_buf: Vec::new(),
+        silence: super::SilenceFill::new(start_time),
         viewers,
-    ) {
+        weights: super::downmix::mono_weights(&super::downmix::windows_layout(u32::from(
+            super::windows_loopback::CHANNELS,
+        ))),
+        sound_loss_ms,
+        last_sent: None,
+        filled_at: start_time,
+    }));
+
+    match super::windows_loopback::start(audio_processor.clone(), active.clone()) {
+        Ok(capture) => return Some(ShareSound::Process(capture)),
+        Err(e) => warn!(
+            "share sound: no process loopback ({e}); the default output's loopback is used, \
+             and viewers hear VoIPC's own playback in it"
+        ),
+    }
+    match setup_loopback_audio_inner(audio_processor.clone(), active.clone()) {
         Ok(stream) => {
             info!("WASAPI loopback audio capture started");
-            Some(stream)
+            let ticker = SilenceTicker::start(audio_processor, active);
+            Some(ShareSound::Endpoint(stream, ticker))
         }
         Err(e) => {
             warn!(
@@ -884,16 +963,11 @@ fn setup_loopback_audio(
     }
 }
 
+/// The default output's loopback (WASAPI): on the WASAPI backend, `build_input_stream()` on an
+/// output device triggers loopback mode, capturing all audio played through that device.
 fn setup_loopback_audio_inner(
-    session_id: u32,
-    start_time: Instant,
-    audio_tx: mpsc::Sender<Vec<u8>>,
+    audio_processor: Arc<std::sync::Mutex<AudioProcessor>>,
     active: Arc<AtomicBool>,
-    audio_enabled: Arc<AtomicBool>,
-    audio_send_count: Arc<AtomicU32>,
-    media_key: Arc<std::sync::Mutex<voipc_crypto::MediaKeyRing>>,
-    channel_id: Arc<AtomicU32>,
-    viewers: Arc<AtomicU32>,
 ) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = host
@@ -921,29 +995,16 @@ fn setup_loopback_audio_inner(
         );
     }
 
-    // Create the Opus encoder up front (unlike Linux where PipeWire negotiates
-    // format first). WASAPI loopback delivers audio in the output device's format.
-    let encoder = l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE)
-        .map_err(|e| format!("Failed to create Opus encoder: {e}"))?;
-
-    let audio_processor = Arc::new(std::sync::Mutex::new(AudioProcessor {
-        encoder: Some(encoder),
-        accumulator: Vec::with_capacity(SCREEN_AUDIO_FRAME_SIZE * 2),
-        sequence: 0,
-        session_id,
-        start_time,
-        audio_tx,
-        active: active.clone(),
-        audio_enabled,
-        packet_count: audio_send_count,
-        sample_rate,
-        channels,
-        media_key,
-        channel_id,
-        resampler: None,
-        mono_buf: Vec::new(),
-        viewers,
-    }));
+    // WASAPI loopback delivers audio in the output device's format
+    {
+        let mut processor = audio_processor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        processor.sample_rate = sample_rate;
+        processor.channels = channels;
+        // Windows orders a mix format by speaker bit: a 5.1 endpoint's centre is the third
+        processor.weights = super::downmix::mono_weights(&super::downmix::windows_layout(channels));
+    }
 
     let stream_config = cpal::StreamConfig {
         channels: config.channels(),

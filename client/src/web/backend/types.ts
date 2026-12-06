@@ -6,8 +6,9 @@ import type { CallStats } from "../../lib/call-stats";
 import type { MediaKeys } from "./wasm";
 import type { ProximityMode } from "../../lib/spatial";
 
-/** Codec of a screen share, as the protocol names it (voipc-protocol types.rs). */
-export type VideoCodec = "H264" | "H265" | "Vp8" | "Vp9";
+/** Codec of a screen share, as the protocol names it (voipc-protocol types.rs). AV1 is on
+ *  the wire since protocol 28; no sharer picks it yet. */
+export type VideoCodec = "H264" | "H265" | "Vp8" | "Vp9" | "Av1";
 
 /**
  * Whether a channel is a voice room whose keys come from the group key (plan part 5): on a
@@ -101,6 +102,8 @@ export interface SessionContext {
   videoQueuedMs(): number;
   /** When our own uplink was last found queued (performance.now() ms), 0 never (lib/video-pacer.ts). */
   uplinkQueuedAt(): number;
+  /** Whether this session runs over the TCP fallback (its share starts lower, row 4.4). */
+  onTunnel(): boolean;
   /** A share's video starts: sent unpaced, its uplink judged afresh. */
   uplinkReset(): void;
   /** The sharer's tick (a worker's clock): judge the uplink, time it with a ping where that is how. */
@@ -161,8 +164,12 @@ export interface DeviceTestsApi {
 /** Our own share's sound (screen-audio.ts). */
 export interface ScreenAudioApi {
   /** Send the desktop audio of a share we host (share.ts); no-op without an audio track. */
-  startScreenAudio(stream: MediaStream): void;
+  startScreenAudio(stream: MediaStream, clock: import("../../lib/share-clock").ShareClock): void;
   stopScreenAudio(): void;
+  /** How many watch our share: its sound is sent only to someone (row 5.5). */
+  setViewers(viewers: number): void;
+  /** A viewer of our share reported loss (page clock): its sound goes out twice a while (row 5.4). */
+  noteLoss(at: number): void;
 }
 
 /** What we hear of the call (mixer.ts): what the session and the commands tell it. */
@@ -174,6 +181,10 @@ export interface MixerApi {
   /** Raw 0x15 encrypted screen-share audio packet. */
   onScreenAudioPacket(bytes: Uint8Array): void;
   setUserVolume(userId: number, volume: number): void;
+  /** A watched share's sound's own volume, 0-2 (row 5.7). */
+  setShareVolume(volume: number): void;
+  /** Where `sharer`'s share sound stands as heard: page ms minus sender ms (row 5.6); null: not heard lately. */
+  soundOffset(sharer: number): number | null;
   getUserVolume(userId: number): number;
   /**
    * One incoming lane: an effect plus muffle, reverb and water, each 0-10.
@@ -273,7 +284,7 @@ export interface VideoApi {
   /** One reassembled record from a per-frame uni stream: a raw 0x13/0x14 packet. */
   onVideoPacket(bytes: Uint8Array): void;
   /** watch_screen_share was accepted (WatchingScreenShare); start decoding `codec`. */
-  startWatching(sharerUserId: number, codec: VideoCodec): Promise<void>;
+  startWatching(sharerUserId: number, codec: VideoCodec, sameClock?: boolean): Promise<void>;
   /** Stopped watching (any reason): drop decoder, clear canvas. */
   stopWatching(): void;
   /** [frames_sent, bytes_sent, frames_recv, frames_dropped, bytes_recv, (w<<16)|h] */
@@ -306,18 +317,24 @@ export interface ShareApi {
   /** ScreenShareError: a refused share must release the capture we already hold. */
   onServerError(): void;
   /** start_screen_capture / stop_screen_capture: viewers arrived or all left. */
-  startEncoding(resolution: number, fps: number): void;
+  startEncoding(resolution: number, fps: number, content?: "text" | "video"): void;
   stopEncoding(): void;
   /** A viewer asked for a keyframe (KeyframeRequested). */
   requestKeyframe(): void;
-  /** A viewer reported lost frames (VideoLossReported): step the quality down. */
-  onLossReport(framesDropped: number): void;
+  /** `viewer` reported lost frames (VideoLossReported): a strict majority steps the quality down
+   *  (one viewer only with the relay's link counts, share-rules.ts reportsStepDown). */
+  onLossReport(viewer: number, framesDropped: number): void;
   /**
    * Above 8 viewers the relay counts the reports instead (VideoLossSummary,
    * protocol 26): `reporters` of `viewers` lost frames lately. A majority steps
    * the quality down.
    */
   onLossSummary(reporters: number, viewers: number): void;
+  /** The relay's counts of our viewers' links (ShareLinkSummary, protocol 28): viewers it dropped
+   *  frames for lately and viewers behind; most of them step the quality down. */
+  onLinkSummary(viewers: number, dropped: number, behind: number): void;
+  /** How many watch our share (ViewerCountChanged): what a majority of reports is counted against. */
+  onViewerCount(viewers: number): void;
   /** toggle_screen_audio: returns the new state. */
   toggleAudio(): boolean;
   /** [frames_sent, bytes_sent] for get_screen_share_stats. */

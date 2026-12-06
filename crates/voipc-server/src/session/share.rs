@@ -2,8 +2,8 @@
 //! sharer's leaving ends.
 
 use super::*;
+use crate::state::ShareFormat;
 use voipc_protocol::types::UserId;
-use voipc_protocol::types::VideoCodec;
 
 /// Handle a screen share start request.
 pub(super) async fn handle_start_screen_share(
@@ -11,7 +11,7 @@ pub(super) async fn handle_start_screen_share(
     user_id: UserId,
     session_id: SessionId,
     resolution: u16,
-    codec: VideoCodec,
+    format: ShareFormat,
     tx: &ControlTx,
 ) -> Result<()> {
     let channel_id = state
@@ -21,7 +21,7 @@ pub(super) async fn handle_start_screen_share(
         .unwrap_or(0);
 
     match state
-        .start_screen_share(user_id, session_id, channel_id, codec, resolution)
+        .start_screen_share(user_id, session_id, channel_id, format, resolution)
         .await
     {
         Ok(member_sessions) => {
@@ -138,12 +138,13 @@ pub(super) async fn handle_watch_screen_share(
         // The sharer, and the one of a share this viewer left for it, were told the new
         // counts by the state (`ShareNews`)
         Ok(watched) => {
-            // Confirm to viewer, with the codec its decoder needs
+            // Confirm to viewer, with the codec its decoder needs and the sharer's clock
             let _ = send_msg(
                 tx,
                 &ServerMessage::WatchingScreenShare {
                     sharer_user_id,
                     codec: watched.codec,
+                    same_clock: watched.same_clock,
                 },
             );
             // On an edge: where, with its ticket. The edge asks for the keyframe once the
@@ -161,20 +162,13 @@ pub(super) async fn handle_watch_screen_share(
             }
 
             // Get the newcomer a keyframe: it would otherwise wait for the periodic
-            // one. Capped per share like viewer requests (a burst of joiners is one
-            // IDR per second, not one each). Not for a share's first viewer: its
+            // one. As the viewer's own ask (its own, coming right after, is then within
+            // its gap: one keyframe for both), and capped per share (a burst of joiners
+            // is one IDR per second, not one each). Not for a share's first viewer: its
             // sharer starts encoding for it, and the first frame is a keyframe by
-            // rule; asked too, it was a second one (FA-3 F2). The guard is dropped
-            // before awaiting.
-            let sharer = (!watched.first_viewer)
-                .then(|| state.sessions.get_mut(&watched.sharer_sid))
-                .flatten()
-                .and_then(|mut session| {
-                    let want_keyframe = session.keyframe_relay_rate.try_consume();
-                    want_keyframe.then(|| session.control_tx.clone())
-                });
-            if let Some(sharer_tx) = sharer {
-                let _ = send_msg(&sharer_tx, &ServerMessage::KeyframeRequested);
+            // rule; asked too, it was a second one (FA-3 F2).
+            if !watched.first_viewer {
+                state.viewer_keyframe_request(viewer_session_id, watched.sharer_sid);
             }
         }
         // Its own message: an app read `ScreenShareError` as its own share failing
@@ -230,10 +224,12 @@ pub(super) async fn handle_stop_watching(
     Ok(())
 }
 
-/// Handle a keyframe request — relay to the sharer, at most ~1/s per share
-/// however many viewers ask (each relayed request forces an IDR).
+/// Handle a keyframe request — relay to the sharer, at most one per 4-16 s for this
+/// viewer and ~1/s per share however many viewers ask (each relayed request forces an IDR
+/// that every viewer is sent).
 pub(super) async fn handle_request_keyframe(
     state: &Arc<ServerState>,
+    viewer_session_id: SessionId,
     sharer_user_id: UserId,
 ) -> Result<()> {
     let Some(sharer_sid) = state
@@ -243,7 +239,7 @@ pub(super) async fn handle_request_keyframe(
     else {
         return Ok(());
     };
-    state.relay_keyframe_request(sharer_sid);
+    state.viewer_keyframe_request(viewer_session_id, sharer_sid);
     Ok(())
 }
 
@@ -291,7 +287,7 @@ pub(crate) async fn cleanup_and_notify_screen_shares(
 pub(super) async fn on_start_screen_share(
     cx: &Cx<'_>,
     resolution: u16,
-    codec: VideoCodec,
+    format: ShareFormat,
 ) -> Result<()> {
     let Cx {
         state,
@@ -306,7 +302,7 @@ pub(super) async fn on_start_screen_share(
         return Ok(());
     }
     let clamped_resolution = resolution.clamp(240, 4320);
-    handle_start_screen_share(state, user_id, session_id, clamped_resolution, codec, tx).await?;
+    handle_start_screen_share(state, user_id, session_id, clamped_resolution, format, tx).await?;
     Ok(())
 }
 
@@ -332,16 +328,16 @@ pub(super) async fn on_request_keyframe(cx: &Cx<'_>, sharer_user_id: UserId) -> 
         state, session_id, ..
     } = *cx;
     // Forcing IDRs is expensive for the sharer — only viewers of that
-    // share may ask, and the relay is capped per share (not per
-    // viewer, see handle_request_keyframe). Dropped silently: the
-    // client re-requests within a second anyway.
+    // share may ask, and the relay caps each viewer and the share (see
+    // handle_request_keyframe). Dropped silently: the client re-requests
+    // within a second anyway.
     let watching = state
         .sessions
         .get(&session_id)
         .map(|s| s.watching_screenshare == Some(sharer_user_id))
         .unwrap_or(false);
     if watching {
-        handle_request_keyframe(state, sharer_user_id).await?;
+        handle_request_keyframe(state, session_id, sharer_user_id).await?;
     }
     Ok(())
 }

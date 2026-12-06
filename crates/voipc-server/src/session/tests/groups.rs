@@ -118,6 +118,7 @@ async fn a_sharer_who_loses_speech_is_told() {
         source: "portal".into(),
         resolution: 720,
         codec: VideoCodec::Vp9,
+        same_clock: false,
     };
     for c in [&mut bob, &mut cat] {
         c.send(&ClientMessage::JoinChannel {
@@ -144,6 +145,7 @@ async fn a_sharer_who_loses_speech_is_told() {
         .user_id;
     bob.send(&ClientMessage::WatchScreenShare {
         sharer_user_id: cat_uid,
+        decodes: 0,
     })
     .await;
     bob.expect("watching cat", |m| {

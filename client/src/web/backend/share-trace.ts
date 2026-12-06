@@ -10,7 +10,11 @@ export const traceNow = (): number => performance.timeOrigin + performance.now()
 /** Rows kept of each kind: a lane's first seconds of a share, and its whole talk. */
 const MOST = 2400;
 
-/** Each frame the sharer had out of its encoder: [at, bytes, key, level, sent, in flight, paced ms]. */
+/**
+ * Each frame the sharer had out of its encoder: [at, bytes, key, level, sent, in flight, paced ms,
+ * asked], `asked` 1 if the encode that made it was told `keyFrame: true`, 0 if not, -1 unknown (row
+ * 4.7's hook, FA-3 F7: a key chunk with asked 0 is one the encoder made on its own).
+ */
 export const traceFrames: number[][] = [];
 /** Each frame the transport wrote: [handed, stream open, written, closed, bytes]. */
 export const traceWrites: number[][] = [];
@@ -25,8 +29,17 @@ const push = (rows: number[][], row: number[]) => {
   if (rows.length < MOST) rows.push(row);
 };
 
-export function traceFrame(bytes: number, key: boolean, level: number, sent: boolean, inFlight: number, pacedMs = 0): void {
-  push(traceFrames, [Math.round(traceNow() * 10) / 10, bytes, key ? 1 : 0, level, sent ? 1 : 0, inFlight, Math.round(pacedMs)]);
+export function traceFrame(
+  bytes: number,
+  key: boolean,
+  level: number,
+  sent: boolean,
+  inFlight: number,
+  pacedMs = 0,
+  asked?: boolean,
+): void {
+  const row = [Math.round(traceNow() * 10) / 10, bytes, key ? 1 : 0, level, sent ? 1 : 0, inFlight, Math.round(pacedMs)];
+  push(traceFrames, [...row, asked === undefined ? -1 : asked ? 1 : 0]);
 }
 
 /** A frame's write, stage by stage; `row` is what `traceWriteStart` gave. */

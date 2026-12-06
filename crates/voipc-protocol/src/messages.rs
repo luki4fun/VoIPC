@@ -151,13 +151,25 @@ pub enum ClientMessage {
         /// positional, so this is not an optional field on the wire — client
         /// and server of the same protocol version always agree on it.
         codec: VideoCodec,
+        /// The share's sound (0x15) and picture (0x13/0x14) timestamps are read off one
+        /// clock at the sharer (protocol 28), so a viewer may hold one to the other. The
+        /// relay hands it to each viewer in `WatchingScreenShare`; false: no such promise
+        /// (every share before 28), and a viewer holds nothing.
+        #[serde(default)]
+        same_clock: bool,
     },
 
     /// Stop sharing screen.
     StopScreenShare,
 
     /// Start watching a specific user's screen share (one at a time).
-    WatchScreenShare { sharer_user_id: UserId },
+    WatchScreenShare {
+        sharer_user_id: UserId,
+        /// The codecs this viewer decodes, as a set of `VideoCodec::bit` (protocol 28):
+        /// a sharer picks AV1 only when every viewer has it. Empty: said nothing.
+        #[serde(default)]
+        decodes: u16,
+    },
 
     /// Stop watching the current screen share.
     StopWatchingScreenShare,
@@ -545,6 +557,35 @@ pub enum ClientMessage {
     /// A desktop keyholder's new pair at a seat-key rotation; `old` is `tag(KX)` of its
     /// old one.
     KeyholdReplace { old: [u8; 8], pair: EndorsedPair },
+
+    // ── Cameras (protocol v28, the camera track) ────────────────────
+    // Their own messages, not a kind field on the share's: a share's loss reports never step
+    // a camera, nor the other way round. Their frames are packet types 0x16/0x17 (`video`).
+    // Until a relay carries cameras it answers a start with `ServerMessage::CameraRefused`.
+    /// Turn this member's camera on, encoded with `codec` at `width` x `height` (the size it
+    /// sends now; the picture inside the sealed frames says what it is). `same_clock`: its
+    /// frames are stamped on the clock of this member's voice, as `StartScreenShare`'s.
+    /// `CameraStarted` goes to the channel, or `CameraRefused` back.
+    StartCamera {
+        codec: VideoCodec,
+        width: u16,
+        height: u16,
+        same_clock: bool,
+    },
+    /// Turn this member's camera off. `CameraStopped` goes to the channel.
+    StopCamera,
+    /// The cameras this viewer shows now, the whole set each time (none: watch no camera).
+    /// The relay caps it. `decodes`: as `WatchScreenShare`'s.
+    WatchCameras { user_ids: Vec<UserId>, decodes: u16 },
+    /// A camera this viewer watches needs a keyframe (on watch, or after a lost frame).
+    RequestCameraKeyframe { user_id: UserId },
+    /// What this viewer lost of one camera lately, as `VideoLossReport` for a share. The
+    /// relay counts these for the camera's sender (`CameraLinkSummary`), never passes who.
+    CameraLossReport {
+        user_id: UserId,
+        frames_dropped: u32,
+        frames_received: u32,
+    },
 }
 
 /// The client's side of an account sign-in, between `Authenticate` and
@@ -2166,6 +2207,10 @@ pub enum ServerMessage {
     WatchingScreenShare {
         sharer_user_id: UserId,
         codec: VideoCodec,
+        /// The sharer's `StartScreenShare.same_clock` (protocol 28): its sound and picture
+        /// stamps share one clock. Without it (an older sharer or relay) a viewer holds
+        /// neither to the other.
+        same_clock: bool,
     },
 
     /// You stopped watching a screen share.
@@ -2732,6 +2777,53 @@ pub enum ServerMessage {
         lossy_listeners: u32,
         worst_downlink_permille: u16,
     },
+
+    // ── Share links and the camera (protocol v28) ───────────────────
+    /// To a sharer, once a second while it has something to say: what the relay saw of its
+    /// viewers' links in the last second, counted from what it handles anyway (timing, sizes,
+    /// its own queues), never from the picture, which it cannot read. `viewers`: how many
+    /// watch now. `dropped`: of those, how many it dropped frames for (its admission, a full
+    /// queue). `behind`: how many have frames waiting at the relay longer than their link
+    /// takes them. Counts only, never who: with them a sharer tells one viewer's bad link
+    /// from its own.
+    ShareLinkSummary {
+        viewers: u32,
+        dropped: u32,
+        behind: u32,
+    },
+    /// To a sharer, when a viewer comes or goes: the codecs every one of its viewers decodes
+    /// (the intersection of their `WatchScreenShare.decodes`), so it picks AV1 only when all
+    /// of them have it. Empty: some viewer said nothing.
+    ShareViewerCodecs { codecs: u16 },
+    /// A member of your channel turned their camera on, or (on joining a channel) has it on:
+    /// `StartCamera`'s fields.
+    CameraStarted {
+        user_id: UserId,
+        codec: VideoCodec,
+        width: u16,
+        height: u16,
+        same_clock: bool,
+    },
+    /// A member of your channel turned their camera off, or left.
+    CameraStopped { user_id: UserId },
+    /// To a camera's sender: how many watch it now (0: encode nothing), and the codecs all of
+    /// them decode (as `ShareViewerCodecs`).
+    CameraViewerCount { count: u32, decodes: u16 },
+    /// To a camera's sender: a viewer needs a keyframe.
+    CameraKeyframeRequested,
+    /// To a camera's sender, as `ShareLinkSummary` for a share: `reporters` of the `viewers`
+    /// reported loss lately (`CameraLossReport`), the relay dropped frames for `dropped`,
+    /// and `behind` are behind. Counts only, never who.
+    CameraLinkSummary {
+        viewers: u32,
+        reporters: u32,
+        dropped: u32,
+        behind: u32,
+    },
+    /// A camera start the relay will not carry: cameras are off in this channel, the
+    /// channel's cameras are full, this member may not speak here, or the relay carries no
+    /// cameras yet. Never a disconnect.
+    CameraRefused { reason: String },
 }
 
 /// A relay's refusal of `AccountRequest::KeyChallenge` for an account whose password is not a

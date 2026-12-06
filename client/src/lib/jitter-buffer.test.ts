@@ -190,3 +190,31 @@ test("nothing is owed when a lost frame cannot be concealed (WebCodecs mode)", (
   assert.equal(jb.targetDelay, 3);
   assert.deepEqual(jb.pop(), pcm(3), "no second (silent) hole");
 });
+
+// jitter.rs a_late_copy_of_a_played_frame_is_not_lateness
+test("row 5.4: a late copy of a played frame is not lateness", () => {
+  const jb = new JitterBuffer(2);
+  jb.push(0, pcm(0));
+  jb.push(1, pcm(1));
+  assert.deepEqual(jb.pop(), pcm(0));
+  assert.deepEqual(jb.pop(), pcm(1));
+  const target = jb.targetDelay;
+  jb.lastChange = null;
+  // The copies of 0 and 1 land after both played
+  jb.push(0, pcm(0));
+  jb.push(1, pcm(1));
+  assert.equal(jb.lateCopies, 2);
+  assert.equal(jb.targetDelay, target, "a copy is no reason for a deeper cushion");
+  assert.equal(jb.owe, 0);
+
+  // 2 and 3 are lost (concealed past), 4 plays; then 2 arrives: real lateness
+  jb.push(4, pcm(4));
+  jb.push(5, pcm(5));
+  assert.equal(jb.pop(), LOST);
+  assert.equal(jb.pop(), LOST);
+  assert.deepEqual(jb.pop(), pcm(4));
+  jb.lastChange = null;
+  jb.push(2, pcm(2));
+  assert.equal(jb.lateCopies, 2);
+  assert.ok(jb.targetDelay > target, "a concealed frame coming late still deepens it");
+});

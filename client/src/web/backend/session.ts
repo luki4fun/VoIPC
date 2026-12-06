@@ -213,6 +213,10 @@ export class Session implements SessionContext, AccountHost {
     return this.transport?.uplinkQueuedAt() ?? 0;
   }
 
+  onTunnel(): boolean {
+    return this.transport?.tcp ?? false;
+  }
+
   uplinkReset(): void {
     this.transport?.uplinkReset();
   }
@@ -686,6 +690,12 @@ export class Session implements SessionContext, AccountHost {
     // Our own share was accepted; anyone else's is news for the UI
     if (b.user_id === this.userId && this.carriesVoice()) share.onStarted();
     this.emit("screenshare-started", { user_id: b.user_id, username: b.username, resolution: b.resolution });
+  }
+
+  /** How many watch our share: the UI's number, and what the ladder counts reports against. */
+  handleViewerCountChanged(b: Body): void {
+    if (this.carriesVoice()) share.onViewerCount(b.viewer_count);
+    this.emit("viewer-count-changed", { viewer_count: b.viewer_count });
   }
 
   handleScreenShareError(b: Body): void {

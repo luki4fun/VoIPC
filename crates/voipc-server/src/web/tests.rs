@@ -24,6 +24,7 @@ use voipc_protocol::video::VideoPacket;
 use voipc_protocol::voice::{VoicePacket, VoicePacketType};
 
 use crate::settings::ServerSettings;
+use crate::video_link::ViewerLink;
 
 /// Resolves every host name to the one test endpoint address — the same
 /// trick the native client uses to send `NATIVE_SNI` while dialing an IP.
@@ -162,25 +163,192 @@ fn video_is_admitted_a_whole_frame_at_a_time() {
     let plenty = 512;
     let mut admission = VideoAdmission::default();
 
-    assert!(admission.admit(&fragment(false, 1, 0, 3), plenty));
+    assert!(admission.admit(&fragment(false, 1, 0, 3), plenty, || false));
     // A started frame is finished even when the queue has filled up
-    assert!(admission.admit(&fragment(false, 1, 1, 3), 0));
-    assert!(admission.admit(&fragment(false, 1, 2, 3), 0));
+    assert!(admission.admit(&fragment(false, 1, 1, 3), 0, || false));
+    assert!(admission.admit(&fragment(false, 1, 2, 3), 0, || false));
 
     // A delta may not eat the room the next keyframe needs
-    assert!(!admission.admit(&fragment(false, 2, 0, 3), MAX_FRAGMENTS_PER_FRAME + 2));
+    assert!(!admission.admit(
+        &fragment(false, 2, 0, 3),
+        MAX_FRAGMENTS_PER_FRAME + 2,
+        || false
+    ));
     // It is dropped whole, not per fragment, and so is every delta after
     // it: none of them decode without it
-    assert!(!admission.admit(&fragment(false, 2, 1, 3), plenty));
-    assert!(!admission.admit(&fragment(false, 3, 0, 3), plenty));
+    assert!(!admission.admit(&fragment(false, 2, 1, 3), plenty, || false));
+    assert!(!admission.admit(&fragment(false, 3, 0, 3), plenty, || false));
 
     // A keyframe needs room for all of itself, and a refused one keeps
     // the drop going
-    assert!(!admission.admit(&fragment(true, 4, 0, 200), 199));
-    assert!(!admission.admit(&fragment(false, 5, 0, 3), plenty));
+    assert!(!admission.admit(&fragment(true, 4, 0, 200), 199, || false));
+    assert!(!admission.admit(&fragment(false, 5, 0, 3), plenty, || false));
     // One that fits ends it, even in a tight queue
-    assert!(admission.admit(&fragment(true, 6, 0, 200), 200));
-    assert!(admission.admit(&fragment(false, 7, 0, 3), plenty));
+    assert!(admission.admit(&fragment(true, 6, 0, 200), 200, || false));
+    assert!(admission.admit(&fragment(false, 7, 0, 3), plenty, || false));
+}
+
+#[test]
+fn a_viewer_that_is_behind_is_refused_deltas_until_a_keyframe_while_it_is_not() {
+    // 1.16 row 4.2: by time, not only by room. A viewer whose link cannot carry the share
+    // loses frames instead of running seconds behind.
+    let fragment = |key: bool, id: u32, index: u8, count: u8| {
+        VideoPacket::encrypted_fragment(key, 7, id, index, count, 0, 1, 0x5EED, vec![0; 16])
+            .to_bytes()
+    };
+    let plenty = 512;
+    let mut admission = VideoAdmission::default();
+
+    assert!(admission.admit(&fragment(false, 1, 0, 2), plenty, || false));
+    // Behind: the next delta is refused with room to spare, and a frame already let in is
+    // finished, whatever the link says now
+    assert!(admission.admit(&fragment(false, 1, 1, 2), plenty, || true));
+    assert!(!admission.admit(&fragment(false, 2, 0, 2), plenty, || true));
+    // Caught up: the deltas still wait for the keyframe they all need
+    assert!(!admission.admit(&fragment(false, 3, 0, 2), plenty, || false));
+    // A keyframe is let in behind or not: it is what ends a drop
+    assert!(admission.admit(&fragment(true, 4, 0, 2), plenty, || true));
+    // ... and the deltas after it while the link is not behind
+    assert!(admission.admit(&fragment(false, 5, 0, 2), plenty, || false));
+    // `behind` is asked only for a delta that would be let in otherwise
+    let mut asked = false;
+    assert!(!admission.admit(&fragment(false, 6, 0, 2), 1, || {
+        asked = true;
+        false
+    }));
+    assert!(!asked, "a refusal for room asked the link too");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_viewers_drops_ask_within_its_gap_and_its_time_admission_ends_at_its_keyframe() {
+    // A viewer that is behind is refused a delta; the drop asks for its keyframe once, and a
+    // second drop right after the keyframe asks nobody (the viewer's gap, `video_link`)
+    let link = Arc::new(ViewerLink::default());
+    link.track_deliveries();
+    // Its path queued: 400 ms against a least of 50 (the tunnel lane here samples none)
+    let t0 = tokio::time::Instant::now();
+    link.saw_rtt(Duration::from_millis(50), t0);
+    link.saw_rtt(Duration::from_millis(400), t0);
+    let (media_tx, media_rx) = mpsc::channel(64);
+    let (video_tx, mut video_rx) = mpsc::channel(1024);
+    let (lane_tx, _lane_rx) = crate::tunnel::DatagramLane::channel(16);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let hook = {
+        let asked = asked.clone();
+        KeyframeHook::Edge(Arc::new(move |sharer| asked.lock().unwrap().push(sharer)))
+    };
+    let pump = tokio::spawn(pump_media_out(
+        DatagramSink::Tunnel(lane_tx),
+        media_rx,
+        video_tx,
+        hook,
+        false,
+        Some(link.clone()),
+    ));
+    let send = |packets: Vec<Bytes>| {
+        let media_tx = media_tx.clone();
+        async move {
+            for packet in packets {
+                media_tx.send(packet).await.unwrap();
+            }
+            // Let the pump take them at this instant
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    send(frame(true, 1, 2)).await;
+    tokio::time::advance(Duration::from_millis(100)).await;
+    send(frame(false, 2, 1)).await;
+    // Frame 1 waits 301 ms, 251 past the least round trip: behind
+    tokio::time::advance(Duration::from_millis(201)).await;
+    send(frame(false, 3, 1)).await;
+    // Delivered: no longer behind, but the deltas wait for a keyframe
+    link.delivered(2);
+    send(frame(false, 4, 1)).await;
+    send(frame(true, 5, 1)).await;
+    send(frame(false, 6, 1)).await;
+    // Behind again a second later: one more drop, within the gap
+    tokio::time::advance(Duration::from_secs(1)).await;
+    send(frame(false, 7, 1)).await;
+    drop(media_tx);
+    pump.await.unwrap();
+
+    let mut frames = Vec::new();
+    while let Ok(packet) = video_rx.try_recv() {
+        frames.push(u32::from_be_bytes(packet[5..9].try_into().unwrap()));
+    }
+    assert_eq!(frames, [1, 1, 2, 5, 6]);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [7],
+        "the second drop asked again inside the viewer's gap"
+    );
+    // Each refusal counts for its sharer's link counts for a second (row 4.6)
+    let now = tokio::time::Instant::now();
+    assert!(link.dropped_lately(now));
+    assert!(!link.dropped_lately(now + Duration::from_secs(1)));
+}
+
+#[tokio::test]
+async fn a_feed_asks_on_every_drop_as_before_and_a_viewer_once_in_its_gap() {
+    // Two drops, each ended by a keyframe: an edge's feed asks for both (the share's budget
+    // is its bound), a viewer only for the first
+    let room = 3 + MAX_FRAGMENTS_PER_FRAME;
+    let packets = [
+        frame(false, 1, 3),
+        frame(false, 2, 3),
+        frame(true, 3, 3),
+        frame(false, 4, 3),
+        frame(false, 5, 3),
+    ]
+    .concat();
+    let (_, _, asked) = pumped(packets.clone(), room, false).await;
+    assert_eq!(asked, [7, 7]);
+    let (_, _, asked) =
+        pumped_for(packets, room, false, Some(Arc::new(ViewerLink::default()))).await;
+    assert_eq!(asked, [7]);
+}
+
+#[tokio::test]
+async fn a_viewers_frames_are_in_flight_until_their_streams_are_acked() {
+    // The writer reports each frame once the peer acked all of its stream, which is what
+    // the link judges a viewer behind by. Here the relay's own endpoint is the peer.
+    let (web, state, _) = test_server();
+    let addr = web.local_addr().unwrap();
+    tokio::spawn(web.run(
+        state,
+        Arc::new(ConnLimits::from_config(&ServerConfig::default())),
+    ));
+    let (_endpoint, connection) = connect(addr, NATIVE_SNI, Arc::default()).await;
+    let link = Arc::new(ViewerLink::default());
+    // As the writer does when it starts, which may be after the first frames are admitted
+    link.track_deliveries();
+    // A queued path, so that `behind` says whether anything is in flight
+    let start = tokio::time::Instant::now();
+    link.saw_rtt(Duration::from_millis(1), start);
+    link.saw_rtt(Duration::from_secs(1), start);
+    let (video_tx, video_rx) = mpsc::channel(64);
+    tokio::spawn(pump_video_streams(
+        connection.clone(),
+        video_rx,
+        Some(link.clone()),
+    ));
+    for id in 1..=3 {
+        link.admitted(id, start);
+        for packet in frame(id == 1, id, 2) {
+            video_tx.send(packet).await.unwrap();
+        }
+    }
+    let later = || tokio::time::Instant::now() + Duration::from_secs(3600);
+    assert!(link.behind(later()), "frames written were not in flight");
+    tokio::time::timeout(HANG, async {
+        while link.behind(later()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the frames' streams were never reported acked");
 }
 
 #[test]
@@ -535,6 +703,15 @@ async fn native_session_authenticates_and_relays_media() {
     .await
     .expect("Authenticated");
     assert_eq!(state.sessions.len(), 1);
+    // The session holds its transport's video link (1.16): what it asks itself and what
+    // its pumps ask for it go through one gap
+    tokio::time::timeout(HANG, async {
+        while state.sessions.get(&session_id).unwrap().video_link.viewer() != Some(session_id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the session never took its transport's link");
 
     // Media: a ping datagram comes back as a pong
     connection
@@ -773,6 +950,16 @@ async fn pumped(
     room: usize,
     start_on_key: bool,
 ) -> (Vec<u32>, Vec<Bytes>, Vec<SessionId>) {
+    pumped_for(packets, room, start_on_key, None).await
+}
+
+/// `pumped`, for a viewer's `link` (None: an edge's feed).
+async fn pumped_for(
+    packets: Vec<Bytes>,
+    room: usize,
+    start_on_key: bool,
+    link: Option<Arc<ViewerLink>>,
+) -> (Vec<u32>, Vec<Bytes>, Vec<SessionId>) {
     let (media_tx, media_rx) = mpsc::channel(packets.len());
     let (video_tx, mut video_rx) = mpsc::channel(room);
     let (lane_tx, mut lane_rx) = crate::tunnel::DatagramLane::channel(16);
@@ -791,6 +978,7 @@ async fn pumped(
         video_tx,
         hook,
         start_on_key,
+        link,
     )
     .await;
     let mut frames = Vec::new();

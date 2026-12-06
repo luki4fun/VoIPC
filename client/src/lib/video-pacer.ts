@@ -37,6 +37,13 @@
 // still out counts for the sharer's gate as the pacer's own queue does (transport.ts), so
 // voice waits behind little more than PACE_GATE_MS of video before anything is found, and a
 // slow start only holds the encoder while it lasts.
+//
+// A keyframe is the one frame that is a burst on any link: 40-75 KB where a delta is a few. Unpaced
+// it went to the link in one go, and on a link it nearly fills, voice waited behind it (2.3, W2-R3).
+// So, unpaced, a keyframe leaves over KEY_SPREAD_RTTS of the link's round trip (the least this
+// share's frames' acks or the tunnel's pings showed), at most KEY_SPREAD_MAX_MS: never a rate cap
+// (a delta goes as it comes), only the key spread out, the frames behind it after it. Paced, the
+// pacer's rate spreads it already. The native sharer does the same (network/send.rs).
 
 /** The bucket holds this much of the rate: a small frame goes at once. */
 export const PACE_BURST_MS = 40;
@@ -51,6 +58,20 @@ export const PACE_LOOK_MS = 10;
  * the TCP fallback what waits in the socket ahead of the oldest ping still out counts too.
  */
 export const PACE_GATE_MS = 100;
+/** Unpaced, a keyframe leaves over this many of the link's round trips (network/send.rs KEY_SPREAD_RTTS)... */
+export const KEY_SPREAD_RTTS = 2;
+/** ...and over this long at most: within the gate, and within what voice waits behind a frame anyway. */
+export const KEY_SPREAD_MAX_MS = PACE_GATE_MS;
+
+/**
+ * How long an unpaced keyframe takes to leave, on a link whose least round trip is `leastMs`
+ * (network/send.rs key_spread): KEY_SPREAD_RTTS of it, at most KEY_SPREAD_MAX_MS; 0 (at once)
+ * before the link showed one.
+ */
+export function keySpreadMs(leastMs: number): number {
+  if (!Number.isFinite(leastMs) || leastMs <= 0) return 0;
+  return Math.min(KEY_SPREAD_MAX_MS, KEY_SPREAD_RTTS * leastMs);
+}
 
 /**
  * The uplink is queued when the floor of its last few delay samples is past the least by
@@ -672,6 +693,10 @@ interface Queued<T> {
   body: Uint8Array;
   /** Bytes of it let out so far (always a record boundary). */
   off: number;
+  /** Unpaced, it leaves over this long (keySpreadMs); 0 at once. */
+  spreadMs: number;
+  /** When it came to the head of the queue (NaN: not yet). */
+  headAt: number;
 }
 
 /** Length of the record at `off` with its 2-byte prefix, or what is left of a malformed body. */
@@ -684,7 +709,9 @@ function recordEnd(body: Uint8Array, off: number): number {
 /**
  * A token bucket that lets a frame's records out, in order, oldest frame first, a few at a
  * time: a big frame spreads over time instead of landing on the link at once. Rate 0 lets
- * everything out at once, as an unpaced share sends it.
+ * everything out at once, as an unpaced share sends it, but a frame pushed with a spread
+ * (a keyframe, keySpreadMs): its records over that long from when it reached the head, the
+ * first PACE_MIN_BURST at once, the frames behind it after it.
  */
 export class VideoPacer<T> {
   private queue: Queued<T>[] = [];
@@ -712,9 +739,12 @@ export class VideoPacer<T> {
     return this.rate * 8000;
   }
 
-  /** A frame's `[u16 len][packet]…` records, behind every frame already queued. */
-  push(body: Uint8Array, tag: T): void {
-    this.queue.push({ tag, body, off: 0 });
+  /**
+   * A frame's `[u16 len][packet]…` records, behind every frame already queued; unpaced, it leaves
+   * over `spreadMs` (keySpreadMs for a keyframe; 0, the default, at once).
+   */
+  push(body: Uint8Array, tag: T, spreadMs = 0): void {
+    this.queue.push({ tag, body, off: 0, spreadMs: Math.max(0, spreadMs), headAt: NaN });
     this.queued += body.length;
   }
 
@@ -723,9 +753,12 @@ export class VideoPacer<T> {
     return this.queued;
   }
 
-  /** How long the queue takes at the rate. */
-  queuedMs(): number {
-    return this.rate > 0 ? this.queued / this.rate : 0;
+  /** How long the queue takes at the rate; unpaced, what is left of a spread keyframe's time at `now`. */
+  queuedMs(now = this.at): number {
+    if (this.rate > 0) return this.queued / this.rate;
+    const q = this.queue[0];
+    if (!q || q.spreadMs === 0) return 0;
+    return Number.isNaN(q.headAt) ? q.spreadMs : Math.max(0, q.headAt + q.spreadMs - now);
   }
 
   empty(): boolean {
@@ -738,19 +771,26 @@ export class VideoPacer<T> {
     const out: PacedSlice<T>[] = [];
     while (this.queue.length > 0 && (this.rate === 0 || this.tokens > 0)) {
       const q = this.queue[0];
+      if (Number.isNaN(q.headAt)) q.headAt = now;
+      // Unpaced and spread: due by now is its share of the spread's time, and a burst
+      const spread = this.rate === 0 && q.spreadMs > 0;
+      const due = spread ? PACE_MIN_BURST + (q.body.length * (now - q.headAt)) / q.spreadMs : Infinity;
       const start = q.off;
       let end = start;
-      // Records while tokens last: one may take the bucket below zero, the next refill pays it back
-      while (end < q.body.length && (this.rate === 0 || this.tokens > 0)) {
-        const next = this.rate === 0 ? q.body.length : recordEnd(q.body, end);
+      // Records while tokens last: one may take the bucket below zero, the next refill pays it back.
+      // Spread, records while what went is under what is due by now (one may go past it)
+      while (end < q.body.length && (this.rate === 0 ? end < due : this.tokens > 0)) {
+        const next = this.rate === 0 && !spread ? q.body.length : recordEnd(q.body, end);
         if (this.rate > 0) this.tokens -= next - end;
         end = next;
       }
+      if (end === start && end < q.body.length) break;
       q.off = end;
       this.queued -= end - start;
       const last = end >= q.body.length;
       out.push({ tag: q.tag, bytes: q.body.subarray(start, end), first: start === 0, last });
-      if (last) this.queue.shift();
+      if (!last) break;
+      this.queue.shift();
     }
     return out;
   }

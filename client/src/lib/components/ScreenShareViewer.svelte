@@ -16,6 +16,7 @@
     receiverResolution,
     receiverFramesDropped,
     stopWatching,
+    shareSoundVolume,
   } from "../stores/screenshare.js";
   import { isMobile, isWeb } from "../stores/platform.js";
   import { addNotification } from "../stores/notifications.js";
@@ -99,6 +100,19 @@
     bridge?.setVideoCanvas(canvasEl);
     return () => bridge?.setVideoCanvas(null);
   });
+
+  /** The share sound's own volume (row 5.7): this device's choice, handed to the backend. */
+  function setShareVolume(volume: number) {
+    invoke("set_share_volume", { volume }).catch((e) => console.warn("set_share_volume failed:", e));
+  }
+  // The backend starts at 1: what this device chose applies from the first frame watched
+  setShareVolume($shareSoundVolume);
+
+  function onShareVolume(e: Event) {
+    const volume = Number((e.currentTarget as HTMLInputElement).value) / 100;
+    shareSoundVolume.set(volume);
+    setShareVolume(volume);
+  }
 
   /** Does this share's audio come from where the sharer stands, or centred? */
   async function toggleScreenAudioSpatial() {
@@ -217,6 +231,18 @@
         <span class="audio-label">No audio</span>
       {/if}
     </span>
+    <!-- Row 5.7: the share's sound has its own volume, not its sharer's voice volume -->
+    <input
+      class="share-volume"
+      type="range"
+      min="0"
+      max="200"
+      step="5"
+      value={Math.round($shareSoundVolume * 100)}
+      oninput={onShareVolume}
+      aria-label="Share sound volume"
+      title="This share's sound: {Math.round($shareSoundVolume * 100)} %"
+    />
     <!-- The stats change width every second; in a slot with no width of its
          own they can never rewrap the header and move Stop under a finger -->
     <span class="stats-slot">
@@ -348,6 +374,11 @@
     text-overflow: ellipsis;
     flex-shrink: 1;
     min-width: 0;
+  }
+
+  .share-volume {
+    width: 72px;
+    accent-color: var(--accent);
   }
 
   .audio-status {

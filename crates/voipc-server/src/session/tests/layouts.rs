@@ -819,6 +819,7 @@ async fn a_share_left_in_a_deleted_channel_ends_on_its_edges() {
             source: "portal".into(),
             resolution: 1080,
             codec: VideoCodec::H264,
+            same_clock: false,
         })
         .await;
     super::edge_pool::drained(&mut alice).await;

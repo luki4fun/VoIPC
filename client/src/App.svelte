@@ -136,6 +136,7 @@
     viewerCount,
     shareResolution,
     shareFps,
+    shareContent,
     showSourcePicker,
     screenAudioSending,
     screenAudioReceiving,
@@ -402,8 +403,8 @@
   );
   $effect(() => {
     if (captureWanted) {
-      const [resolution, fps] = untrack(() => [$shareResolution, $shareFps]);
-      invoke("start_screen_capture", { resolution, fps }).catch((e: any) => {
+      const [resolution, fps, content] = untrack(() => [$shareResolution, $shareFps, $shareContent]);
+      invoke("start_screen_capture", { resolution, fps, content }).catch((e: any) => {
         console.error("Failed to start capture:", e);
         addNotification(`Failed to start screen capture: ${e}`, "error");
       });

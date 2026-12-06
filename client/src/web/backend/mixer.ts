@@ -166,6 +166,11 @@ export class Mixer implements MixerApi {
       levels: [number, number][];
     }>,
   ): void {
+    if (e.data?.type === "share-playing") {
+      const d = e.data as unknown as { source: number; ts: number; at: number };
+      this.noteSharePlaying(mixer, d.source & 0x7fffffff, d.ts, d.at);
+      return;
+    }
     if (e.data?.type === "stats") {
       this.framesPlayed = e.data.played;
       this.framesLost = e.data.lost;
@@ -199,6 +204,7 @@ export class Mixer implements MixerApi {
     for (const [userId, gain] of this.userVolumes) {
       mixer.port.postMessage({ type: "user-volume", userId, gain });
     }
+    mixer.port.postMessage({ type: "share-volume", gain: this.shareVolume });
     // A rebuilt graph (reconnect, output-device change) starts a fresh
     // worklet at its defaults, so everything local has to be replayed
     for (const [userId, [fx, lpA, , reverb, water]] of this.userFx) {
@@ -270,15 +276,16 @@ export class Mixer implements MixerApi {
       console.warn("screen audio decryption failed:", e);
       return;
     }
-    this.feedSource((info.session_id | SCREEN_AUDIO_FLAG) >>> 0, info.sequence, info.opus);
+    this.feedSource((info.session_id | SCREEN_AUDIO_FLAG) >>> 0, info.sequence, info.opus, info.timestamp);
     this.screenAudioRecv++;
   }
 
-  private feedSource(key: number, sequence: number, opus: Uint8Array): void {
-    // The worklet decodes it when it plays, in order, with FEC and PLC (H3-05)
+  private feedSource(key: number, sequence: number, opus: Uint8Array, ts?: number): void {
+    // The worklet decodes it when it plays, in order, with FEC and PLC (H3-05); a share's sound
+    // carries its sender time, which the worklet reports back as it plays (row 5.6)
     if (this.opusInWorklet && this.a.mixerNode) {
       const packet = opus.slice();
-      this.a.mixerNode.port.postMessage({ type: "packet", source: key, sequence, opus: packet }, [packet.buffer]);
+      this.a.mixerNode.port.postMessage({ type: "packet", source: key, sequence, opus: packet, ts }, [packet.buffer]);
       return;
     }
     if (typeof AudioDecoder === "undefined") {
@@ -388,6 +395,39 @@ export class Mixer implements MixerApi {
     if (gain === 1) this.userVolumes.delete(userId);
     else this.userVolumes.set(userId, gain);
     this.a.mixerNode?.port.postMessage({ type: "user-volume", userId, gain });
+  }
+
+  /** A share's sound's own volume, 0-2 (row 5.7): kept across calls, as the desktop's. */
+  private shareVolume = 1;
+
+  setShareVolume(volume: number): void {
+    this.shareVolume = Math.min(Math.max(volume, 0), 2);
+    this.a.mixerNode?.port.postMessage({ type: "share-volume", gain: this.shareVolume });
+  }
+
+  /** Each sharer's sound as it is heard: page ms minus sender ms, and when that was said. */
+  private sharePlaying = new Map<number, { offset: number; at: number }>();
+
+  /** The worklet played `sharer`'s sound stamped `ts` at its graph time `at` (row 5.6). */
+  private noteSharePlaying(mixer: AudioWorkletNode, sharer: number, ts: number, at: number): void {
+    const ac = mixer.context as AudioContext;
+    if (typeof ac.getOutputTimestamp !== "function") return;
+    const out = ac.getOutputTimestamp();
+    if (out.contextTime === undefined || out.performanceTime === undefined) return;
+    // When the sample at `at` leaves the mix: where the speakers play it (the mapping carries
+    // the output latency) less that latency. Not the speakers' time: the picture has a display
+    // latency of its own the page cannot know, of the order of the output's, and a sound a
+    // little late is far better tolerated than one early (holding to the speakers put the
+    // picture 26-35 ms after the mix's sound on the bench, 40 ms of output latency)
+    const outLatencyMs = ((ac.baseLatency ?? 0) + (ac.outputLatency ?? 0)) * 1000;
+    const leaves = out.performanceTime + (at - out.contextTime) * 1000 - outLatencyMs;
+    this.sharePlaying.set(sharer, { offset: leaves - ts, at: performance.now() });
+  }
+
+  /** Where `sharer`'s share sound stands (page ms minus sender ms); null if not heard in the last second. */
+  soundOffset(sharer: number): number | null {
+    const p = this.sharePlaying.get(sharer);
+    return p && performance.now() - p.at < 1_000 ? p.offset : null;
   }
 
   getUserVolume(userId: number): number {

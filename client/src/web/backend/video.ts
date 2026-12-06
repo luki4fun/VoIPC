@@ -7,6 +7,7 @@ import { gapHoldsForKey } from "../../lib/share-rules";
 import { probeCodec, VideoSink, type SinkHost } from "../../lib/video-sink";
 import { emit } from "./events";
 import { share } from "./share";
+import { audio } from "./audio";
 import { wasm } from "./wasm";
 import type { AssembledFrame, VideoAssembler } from "./wasm";
 import type { SessionContext, VideoApi, VideoCodec } from "./types";
@@ -30,6 +31,8 @@ export class VideoViewer implements VideoApi, SinkHost {
   private shareCodec: VideoCodec = "H264";
   private assembler: VideoAssembler | null = null;
   private sharerUserId = 0;
+  /** The sharer stamps sound and picture off one clock (WatchingScreenShare.same_clock, row 5.6). */
+  private sameClock = false;
   private watching = false;
   /**
    * Bumped by every start and stop. Two starts for the same sharer while the
@@ -62,10 +65,20 @@ export class VideoViewer implements VideoApi, SinkHost {
     this.ctx = null;
   }
 
-  async startWatching(sharerUserId: number, codec: VideoCodec): Promise<void> {
+  /**
+   * Where the share's sound stands (SinkHost, row 5.6): the picture is held to it only when
+   * the sharer says its sound and picture share one clock; an older sharer's are two, and
+   * holding by them would hold by the gap between them.
+   */
+  soundOffset(): number | null {
+    return this.sameClock ? audio.mixer.soundOffset(this.sharerUserId) : null;
+  }
+
+  async startWatching(sharerUserId: number, codec: VideoCodec, sameClock = false): Promise<void> {
     this.stopWatching();
     this.sharerUserId = sharerUserId;
     this.shareCodec = codec;
+    this.sameClock = sameClock;
     this.watching = true;
     this.framesReceived = 0;
     this.framesDropped = 0;
@@ -74,7 +87,9 @@ export class VideoViewer implements VideoApi, SinkHost {
     this.firstFrameShown = false;
 
     const gen = this.watchGen;
-    const decoderCodec = await probeCodec(codec);
+    // AV1 is on the wire (protocol 28) but no sharer sends it yet, and this viewer has no
+    // decoder strings for it: such a share reads as one this browser cannot decode
+    const decoderCodec = codec === "Av1" ? null : await probeCodec(codec);
     if (gen !== this.watchGen) return; // stopped, or started again, meanwhile
     if (!decoderCodec) return this.unsupported();
     this.assembler = wasm().newVideoAssembler();

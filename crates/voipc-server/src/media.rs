@@ -16,6 +16,10 @@ use voipc_protocol::voice::{VoicePacketType, POSITION_PACKET_SIZE, VOICE_HEADER_
 
 use crate::state::ServerState;
 
+mod budget;
+pub use self::budget::ShareBudget;
+use self::budget::Spent;
+
 /// Largest media packet accepted (video fragments are at most 1280 bytes).
 pub const MAX_PACKET_SIZE: usize = 1500;
 
@@ -49,6 +53,8 @@ pub async fn handle_packet(session_id: SessionId, data: Bytes, state: &ServerSta
         0x02 | 0x03 | 0x05 | 0x06 => handle_voice_packet(session_id, data, state).await,
         // Encrypted video fragments (0x13, 0x14) + encrypted screen audio (0x15)
         0x13..=0x15 => handle_video_packet(session_id, data, state).await,
+        // The rest, the camera's 0x16/0x17 (protocol 28; no camera here yet) and the types
+        // kept for droppable frames (0x18-0x1B) included
         other => debug!(session_id, "dropping media packet type: 0x{other:02x}"),
     }
 }
@@ -202,16 +208,26 @@ pub(crate) fn hears(
 /// A video packet the relay drops itself (over the sender's budget, or a viewer's queue full)
 /// breaks its frame, and on a still screen nothing may follow to show a viewer the gap: the
 /// relay asks the sharer for the keyframe that ends it, within the share's keyframe budget, as
-/// `pump_media_out` does for its admission drops.
+/// `pump_media_out` does for its admission drops. Over the budget, once a frame: the rest of
+/// that frame is dropped with it (`ShareBudget`). For a viewer's full queue that is the
+/// viewer's ask, within its own gap too (`video_link`).
 async fn handle_video_packet(session_id: SessionId, data: Bytes, state: &ServerState) {
     let video = data[0] != VideoPacketType::EncryptedScreenShareAudio as u8;
-    let allowed = state.spend(session_id, |s| &mut s.video_rate);
-    if !allowed {
-        trace!(session_id, "video rate limit exceeded, dropping packet");
-        if video {
+    let spent = state
+        .sessions
+        .get_mut(&session_id)
+        .map_or(Spent::Rest, |mut s| s.share_budget.spend(&data));
+    match spent {
+        Spent::Pass => {}
+        Spent::Refused => {
+            trace!(
+                session_id,
+                "video over its budget, dropping the rest of its frame"
+            );
             state.relay_keyframe_request(session_id);
+            return;
         }
-        return;
+        Spent::Rest | Spent::Malformed => return,
     }
 
     let (sharer_user_id, channel_id) = match state.sessions.get(&session_id) {
@@ -234,15 +250,24 @@ async fn handle_video_packet(session_id: SessionId, data: Bytes, state: &ServerS
     }) else {
         return;
     };
-    let mut dropped = false;
-    for tx in local.iter().chain(feeds.iter()) {
-        // A full queue drops the packet, as UDP would.
-        dropped |= matches!(
+    // A full queue drops the packet, as UDP would.
+    let full = |tx: &mpsc::Sender<Bytes>| {
+        matches!(
             tx.try_send(data.clone()),
             Err(mpsc::error::TrySendError::Full(_))
-        );
+        )
+    };
+    let mut fed_dropped = false;
+    for (viewer, tx) in local.iter() {
+        // A viewer's own queue: its drop, and its keyframe within its gap (`video_link`)
+        if full(tx) && video {
+            state.video_dropped_for(*viewer, session_id);
+        }
     }
-    if dropped && video {
+    for tx in feeds.iter() {
+        fed_dropped |= full(tx);
+    }
+    if fed_dropped && video {
         state.relay_keyframe_request(session_id);
     }
 }

@@ -540,6 +540,9 @@ const LIMIT_HOLD = 480;
  * Port of jitter.rs `JitterBuffer`. An entry is an Opus packet (Uint8Array),
  * decoded when it is popped, or PCM (Float32Array) the main thread decoded.
  */
+/** How many of the last sequences played from a packet a buffer remembers (jitter.rs). */
+const PLAYED_MEMORY = 8;
+
 export class JitterBuffer {
   constructor(targetDelay) {
     /** Sorted by sequence ascending (like the BTreeMap): [{seq, pcm}] */
@@ -558,6 +561,15 @@ export class JitterBuffer {
     this.deepPops = 0;
     /** The target losses grow it to and hold it at (jitter.rs loss_depth). */
     this.lossDepth = LOSS_DEPTH;
+    /**
+     * The last sequences played from a packet (a ring, jitter.rs `played`): one arriving again
+     * is a copy (a share's sound repeats each packet one frame later while loss is reported,
+     * row 5.4) or a duplicate, never lateness.
+     */
+    this.played = new Array(PLAYED_MEMORY).fill(null);
+    this.playedAt = 0;
+    /** Copies and duplicates of played frames dropped (jitter.rs `late_copies`). */
+    this.lateCopies = 0;
     /**
      * Concealed frames owed to a running stream whose target grew: its depth
      * follows, up to lossDepth (above it the target only sets the next
@@ -649,6 +661,11 @@ export class JitterBuffer {
     if (this.nextSeq !== null) {
       const distance = wrapSub(this.nextSeq, seq);
       if (distance > 0 && distance < 1000) {
+        if (this.played.includes(seq)) {
+          // Its frame already played from a packet: a copy, not lateness
+          this.lateCopies += 1;
+          return;
+        }
         this.lateDiscards += 1;
         if (this.lateDiscards >= MAX_LATE_DISCARDS) {
           // Sustained lateness = sender restarted its counter. Resync.
@@ -738,6 +755,8 @@ export class JitterBuffer {
       }
       const [e] = this.entries.splice(idx, 1);
       this.nextSeq = wrapAdd1(next);
+      this.played[this.playedAt] = next;
+      this.playedAt = (this.playedAt + 1) % PLAYED_MEMORY;
       this.deepPops =
         this.entries.length > this.targetDelay + this.shedMargin() ? this.deepPops + 1 : 0;
       return e.pcm;
@@ -832,6 +851,8 @@ class MixerProcessor extends AudioWorkletProcessor {
     this.sources = new Map();
     /** user id -> gain (absent = 1.0) */
     this.userVolumes = new Map();
+    /** A share's sound's own volume (row 5.7), never its sharer's voice volume. */
+    this.shareVolume = 1;
     /** source key -> [gainL, gainR, lowpass coefficient] from the spatial mixer */
     this.spatial = new Map();
     /**
@@ -1008,6 +1029,12 @@ class MixerProcessor extends AudioWorkletProcessor {
           src.newest = seq;
         }
         src.jitter.push(seq, m.type === "packet" ? m.opus : m.pcm);
+        // A share's sound carries its sender time (row 5.6): kept by sequence, reported as played
+        if (m.ts !== undefined && (m.source & 0x80000000) !== 0) {
+          src.ts ??= new Map();
+          src.ts.set(seq, m.ts);
+          if (src.ts.size > 64) src.ts.delete(src.ts.keys().next().value);
+        }
         break;
       }
       case "eot": {
@@ -1026,6 +1053,9 @@ class MixerProcessor extends AudioWorkletProcessor {
         src.eotSequenced = seq !== 0;
         break;
       }
+      case "share-volume":
+        this.shareVolume = m.gain;
+        break;
       case "user-volume":
         if (m.gain === 1) this.userVolumes.delete(m.userId);
         else this.userVolumes.set(m.userId, m.gain);
@@ -1278,6 +1308,16 @@ class MixerProcessor extends AudioWorkletProcessor {
       if (concealed) this.framesLost++;
       else this.framesPlayed++;
       this.countVoice(src, isScreenAudio, concealed, concealed && src.opusMode !== OPUS_FEC);
+      if (isScreenAudio && !concealed && src.ts) {
+        // Row 5.6: which sender time this share's sound plays now (its graph time), every
+        // fifth frame: the page holds the share's picture to it
+        const seq = src.jitter.played[(src.jitter.playedAt + PLAYED_MEMORY - 1) % PLAYED_MEMORY];
+        const ts = src.ts.get(seq);
+        src.tsReported = (src.tsReported ?? 0) + 1;
+        if (ts !== undefined && src.tsReported % 5 === 1) {
+          this.port.postMessage({ type: "share-playing", source: key, ts, at: currentTime });
+        }
+      }
       if (src.shed) {
         crossfadeInto(src.shed, r);
         src.shed = null;
@@ -1308,8 +1348,8 @@ class MixerProcessor extends AudioWorkletProcessor {
         src.gap = true;
         continue; // popped so the buffer keeps flowing
       }
-      // Screen-audio sources (high bit set) follow their sharer's volume
-      const gain = this.userVolumes.get(key & 0x7fffffff) ?? 1;
+      // Screen-audio sources (high bit set) play at the share sound's own volume (row 5.7)
+      const gain = isScreenAudio ? this.shareVolume : (this.userVolumes.get(key) ?? 1);
       // Spatial placement, if any: [gainL, gainR, lowpass coefficient].
       // Gains ramp across the frame — a step would click.
       const placement = this.spatial.get(key);

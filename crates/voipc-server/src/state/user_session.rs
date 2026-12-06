@@ -54,8 +54,9 @@ pub struct UserSession {
     /// Rate limiter for position beacons (12 pkt/s — senders coalesce to 10 Hz).
     /// Separate from voice so positions cannot eat the voice budget.
     pub position_rate: RateLimiter,
-    /// Rate limiter for UDP video packets (120 pkt/s — 60fps × 2 fragments avg).
-    pub video_rate: RateLimiter,
+    /// What it may fan out as a sharer: share video per fragment, share sound on its own
+    /// (`media::ShareBudget`).
+    pub share_budget: crate::media::ShareBudget,
     /// Global rate limiter for all TCP messages (50 msg/s burst).
     pub global_rate: RateLimiter,
     /// Rate limiter for channel password attempts (3 burst, 1/s refill).
@@ -168,6 +169,10 @@ pub struct UserSession {
     /// What the relay counts of this session's voice, as a talker and as a listener, for
     /// the talker's `VoiceLossSummary` (protocol 27, `voice_loss`).
     pub voice_link: crate::voice_loss::VoiceLink,
+    /// Its video link as a viewer (`video_link`): its transport's media pumps hold the same
+    /// one from its authentication on (`carry_video_on`). Every keyframe asked for it goes
+    /// through it. A fresh one until then, and for sessions without a transport (tests).
+    pub video_link: std::sync::Arc<crate::video_link::ViewerLink>,
     /// `ClientMessage::EdgeFailed`: one in 2 s. The app sends one per 10 s of silence.
     pub edge_failed_rate: RateLimiter,
     /// The edges that failed this viewer lately, with when: none of them is picked for it
@@ -251,6 +256,11 @@ pub struct AccountSession {
 }
 
 impl UserSession {
+    /// The video link its transport's media pumps use for it (`web::start_session`).
+    pub fn carry_video_on(&mut self, link: std::sync::Arc<crate::video_link::ViewerLink>) {
+        self.video_link = link;
+    }
+
     /// The relay account this session signed in with, if any.
     pub fn account_id(&self) -> Option<[u8; 16]> {
         self.account.as_ref().map(|a| a.user.id.0)
@@ -335,10 +345,8 @@ impl UserSession {
             // Position beacons: senders coalesce to 10 Hz, so 12/s with a
             // matching burst is plenty and keeps them off the voice budget.
             position_rate: RateLimiter::new(12.0, 12.0),
-            // 1200 pkt/s ≈ 12 Mbps at 1280B packets: covers 1080p60 video
-            // (~7.5 Mbps) + screen audio with headroom; burst 400 absorbs a
-            // full keyframe (up to 255 fragments).
-            video_rate: RateLimiter::new(400.0, 1200.0),
+            // Its numbers and why, beside the rules that spend it
+            share_budget: Default::default(),
             // The one budget both ends know about: clients pace themselves
             // just under it (codec.rs CONTROL_MSGS_PER_SEC).
             global_rate: RateLimiter::new(
@@ -400,6 +408,7 @@ impl UserSession {
             watching_screenshare: None,
             tunnel: false,
             voice_link: Default::default(),
+            video_link: Default::default(),
             edge_failed_rate: RateLimiter::new(1.0, 0.5),
             edge_avoid: Vec::new(),
             gk_fetch_rate: RateLimiter::new(50.0, 10.0),

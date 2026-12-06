@@ -23,11 +23,14 @@ pub(super) fn on_video_loss_reported(
     let share_loss_ms = &cx.screen.loss_ms;
     let share_loss_tally = &cx.screen.loss_tally;
     let share_viewers: &AtomicU32 = &cx.screen.viewers;
-    // A viewer lost frames. Only a majority of the current viewers
-    // steps the encoder down (voipc_share::sender::FrameProcessor::adapt) — one
-    // viewer on a bad link is that viewer's problem, not the share's.
+    // A viewer lost frames. Only a strict majority of the current viewers steps the encoder
+    // down (voipc_share::sender::FrameProcessor::adapt): one viewer on a bad link is that
+    // viewer's problem, not the share's; a single viewer, only with the relay's link counts
+    // behind it (`reports_step_down`)
     if frames_dropped > 0 {
         let now = screenshare::epoch_ms();
+        // Any viewer's loss: the share's sound repeats each packet for a while (row 5.4)
+        cx.screen.sound_loss_ms.store(now, Ordering::Relaxed);
         let mut tally = share_loss_tally
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -37,7 +40,10 @@ pub(super) fn on_video_loss_reported(
             .retain(|_, at| now.saturating_sub(*at) < LOSS_REPORT_TTL_MS);
         let (reporters, viewers) = (tally.reports.len(), share_viewers.load(Ordering::Relaxed));
         drop(tally);
-        if majority_reached(reporters, viewers) {
+        let counts_links = cx.tcp_tx.proto() >= LINK_COUNTS_PROTOCOL;
+        let link_said =
+            now.saturating_sub(cx.screen.link_ms.load(Ordering::Relaxed)) < LOSS_REPORT_TTL_MS;
+        if reports_step_down(reporters, viewers, counts_links, link_said) {
             share_loss_ms.store(now, Ordering::Relaxed);
         }
         info!(
@@ -152,10 +158,34 @@ pub(super) async fn on_watch_at(
 /// `ServerMessage::VideoLossSummary`.
 pub(super) fn on_video_loss_summary(cx: &ConnCtx, reporters: u32, viewers: u32) {
     let share_loss_ms = &cx.screen.loss_ms;
+    if reporters > 0 {
+        // Some viewer lost frames: the share's sound repeats each packet (row 5.4)
+        cx.screen
+            .sound_loss_ms
+            .store(screenshare::epoch_ms(), Ordering::Relaxed);
+    }
     // In place of each viewer's report past 8 viewers: the same majority, counted
     // by the relay
     if loss_summary_steps_down(reporters, viewers, share_loss_ms, screenshare::epoch_ms()) {
         info!(reporters, viewers, "most viewers report frame loss");
+    }
+}
+
+/// The protocol whose relays count our viewers' links (`ShareLinkSummary`, 1.16).
+const LINK_COUNTS_PROTOCOL: u32 = 28;
+
+/// `ServerMessage::ShareLinkSummary`.
+pub(super) fn on_share_link_summary(cx: &ConnCtx, viewers: u32, dropped: u32, behind: u32) {
+    // Most viewers dropped for or behind: the share's rate on their downlinks
+    if link_summary_steps_down(
+        viewers,
+        dropped,
+        behind,
+        &cx.screen.loss_ms,
+        &cx.screen.link_ms,
+        screenshare::epoch_ms(),
+    ) {
+        info!(viewers, dropped, behind, "most viewers' links are full");
     }
 }
 
@@ -204,7 +234,11 @@ pub async fn watch_screen_share(
 
     network::send_tcp_message(
         &connection.tcp_tx,
-        &ClientMessage::WatchScreenShare { sharer_user_id },
+        // Nothing said of our decoders: no sharer picks AV1 yet, and l4f-video has none
+        &ClientMessage::WatchScreenShare {
+            sharer_user_id,
+            decodes: 0,
+        },
     )
     .await?;
 

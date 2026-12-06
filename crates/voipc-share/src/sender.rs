@@ -12,7 +12,10 @@ use voipc_protocol::video::fragment_frame;
 
 use crate::codec::ShareEncoder;
 use crate::keys::Keys;
-use crate::ladder::{epoch_ms, level_rate, next_level, Change, LEVELS, START_LEVEL};
+use crate::ladder::{
+    climb_wait_after, epoch_ms, level_rate, level_tier, next_level, rung, Change, Content,
+    CLIMB_AFTER_MS,
+};
 use crate::size;
 use crate::slot::{CapturedFrame, PixFmt};
 
@@ -133,8 +136,15 @@ pub struct FrameProcessor<S, E = l4f_video::encoder::Encoder> {
     pub target_width: u32,
     pub target_height: u32,
     /// The size tier's box (the preset's, 1920x1080 at 1080p): its pixels are the picture's
-    /// budget, its rate `base_bitrate_kbps`.
+    /// budget at level 0, its rate `base_bitrate_kbps`; a video share's lower rungs shrink it
+    /// (`ladder::level_tier`).
     pub tier: (u32, u32),
+    /// What the share shows (the sharer's choice): what the ladder gives up, frames or size.
+    pub content: Content,
+    /// Where its video starts (`ladder::start_level`: one lower over the TCP fallback).
+    pub start_level: u8,
+    /// The source's size at its last frame ((0, 0): none yet), which a rung's size follows.
+    pub source: (u32, u32),
     /// A size the source asks for that the encoder is not at yet, and since when.
     pub resize: Option<((u32, u32), Instant)>,
     pub active: Arc<AtomicBool>,
@@ -151,6 +161,9 @@ pub struct FrameProcessor<S, E = l4f_video::encoder::Encoder> {
     pub level_changed: Instant,
     /// What the last level change was (`next_level`).
     pub last_change: Change,
+    /// How long climbs wait now ([`climb_wait_after`]); a share's video starts it at
+    /// [`CLIMB_AFTER_MS`].
+    pub climb_wait_ms: u64,
     /// A frame went out since the video started: until one does, the first
     /// climb's quiet does not count.
     pub sent_since_start: bool,
@@ -189,7 +202,13 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
                 .saturating_duration_since(self.level_changed)
                 .as_millis() as u64
         };
-        let next = next_level(self.level, loss_age, since_change, self.last_change);
+        let next = next_level(
+            self.level,
+            loss_age,
+            since_change,
+            self.last_change,
+            self.climb_wait_ms,
+        );
         if next == self.level {
             let waited = (self.clock)().saturating_duration_since(self.level_changed);
             if self.encoder.is_none() && waited >= REOPEN_AFTER {
@@ -202,6 +221,8 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
         } else {
             Change::Down
         };
+        self.climb_wait_ms =
+            climb_wait_after(self.climb_wait_ms, self.last_change, change, since_change);
         self.set_level(next, change);
     }
 
@@ -213,13 +234,23 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
     /// level stays and the share has no encoder: nothing is encoded, an owed
     /// keyframe stays owed, and `adapt` tries again.
     pub fn set_level(&mut self, next: u8, change: Change) {
-        let (kbps, fps) = level_rate(self.base_bitrate_kbps, self.base_fps, next);
+        let (kbps, fps) = level_rate(self.base_bitrate_kbps, self.base_fps, next, self.content);
+        // A video share's rung may change the picture's size: then the encoder opens again at it
+        let resized = (self.source != (0, 0))
+            .then(|| size::send_size(self.source, level_tier(self.tier, next, self.content)))
+            .filter(|want| *want != (self.target_width, self.target_height));
+        if let Some(want) = resized {
+            (self.target_width, self.target_height) = want;
+            self.converter = None;
+            self.resize = None;
+        }
         // In place where the encoder can, without the IDR a rebuild forces
         // into the congested link (H3-08)
-        if self
-            .encoder
-            .as_mut()
-            .is_some_and(|encoder| encoder.set_rate(kbps, fps))
+        if resized.is_none()
+            && self
+                .encoder
+                .as_mut()
+                .is_some_and(|encoder| encoder.set_rate(kbps, fps))
         {
             info!(
                 from = self.level,
@@ -276,7 +307,8 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
     /// step, a viewer's ask), else once the source has held it for [`RESIZE_SETTLE`]. Until then
     /// its frames are scaled into the old size. If no encoder opens, `adapt` tries again.
     fn follow_source(&mut self, src: (u32, u32)) {
-        let want = size::send_size(src, self.tier);
+        self.source = src;
+        let want = size::send_size(src, level_tier(self.tier, self.level, self.content));
         if want == (self.target_width, self.target_height) {
             self.resize = None;
             return;
@@ -294,7 +326,12 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
         self.resize = None;
         (self.target_width, self.target_height) = want;
         self.converter = None;
-        let (kbps, fps) = level_rate(self.base_bitrate_kbps, self.base_fps, self.level);
+        let (kbps, fps) = level_rate(
+            self.base_bitrate_kbps,
+            self.base_fps,
+            self.level,
+            self.content,
+        );
         match self.reopen(kbps, fps) {
             Ok(()) => info!(
                 width = want.0,
@@ -315,7 +352,7 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
 
     /// Time between two encodes at the current ladder level.
     pub fn frame_interval(&self) -> Duration {
-        Duration::from_secs(LEVELS[self.level as usize].1 as u64) / self.base_fps.max(1)
+        Duration::from_secs(rung(self.content, self.level).1 as u64) / self.base_fps.max(1)
     }
 
     /// Process a single captured frame: convert → encode → fragment → encrypt → send. `fresh`:
@@ -333,13 +370,14 @@ impl<S: VideoSink, E: ShareEncoder> FrameProcessor<S, E> {
             // it (`next_level`); a level the ladder stepped below that stays, and
             // its quiet counts again from now: time with nobody watching tells
             // nothing of the link.
-            if self.level <= START_LEVEL {
-                if self.level != START_LEVEL {
-                    self.set_level(START_LEVEL, Change::Start);
+            if self.level <= self.start_level {
+                if self.level != self.start_level {
+                    self.set_level(self.start_level, Change::Start);
                 }
                 self.last_change = Change::Start;
                 self.sent_since_start = false;
             }
+            self.climb_wait_ms = CLIMB_AFTER_MS;
             self.level_changed = (self.clock)();
         }
         self.watched = watched;

@@ -107,6 +107,10 @@ pub struct AppState {
     pub is_deafened: Arc<AtomicBool>,
     /// Master output volume as f32 bits.
     pub master_volume: Arc<AtomicU32>,
+    /// The volume of a watched share's sound as f32 bits (0.0-2.0, 1.0 = as sent; row 5.7):
+    /// its own, never the sharer's voice volume. The page remembers it on this device and sets
+    /// it (`network::mixer::set_share_volume`).
+    pub share_volume: Arc<AtomicU32>,
     /// 0 = PTT, 1 = VAD, 2 = Always On (see `VoiceMode`).
     pub voice_mode: Arc<AtomicU8>,
     /// VAD threshold in dB.
@@ -252,6 +256,7 @@ impl AppState {
             is_muted: Arc::new(AtomicBool::new(false)),
             is_deafened: Arc::new(AtomicBool::new(false)),
             master_volume: Arc::new(AtomicU32::new(0)),
+            share_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             voice_mode: Arc::new(AtomicU8::new(0)),
             vad_threshold_db: Arc::new(AtomicI32::new(0)),
             noise_suppression: Arc::new(AtomicBool::new(false)),
@@ -1030,6 +1035,10 @@ pub struct ShareHandles {
     /// Recent viewer loss reports; only a majority of viewers steps the share
     /// down, so one flaky (or hostile) viewer cannot degrade it for everyone.
     pub loss_tally: Arc<std::sync::Mutex<LossTally>>,
+    /// Epoch ms of the relay's last `ShareLinkSummary` that counted a viewer of our share
+    /// dropped for or behind (protocol 28), 0 = none: one viewer's report steps the share
+    /// down only with it (network/send.rs `reports_step_down`).
+    pub link_ms: Arc<AtomicU64>,
     /// How many people watch our share, as the server last said. Capture can
     /// run with none (the sharer's own preview); nothing is encoded or sent then.
     pub viewers: Arc<AtomicU32>,
@@ -1039,6 +1048,10 @@ pub struct ShareHandles {
     pub audio_enabled: Arc<AtomicBool>,
     /// Counter of screen audio packets sent (for activity indicator).
     pub audio_send_count: Arc<AtomicU32>,
+    /// Epoch ms of the last viewer report of loss on our share, 0 = none: any one viewer's,
+    /// not the ladder's majority. The share's sound goes out twice, one frame apart, for a
+    /// while after it (row 5.4, `screenshare::SOUND_COPIES_MS`).
+    pub sound_loss_ms: Arc<AtomicU64>,
     /// Total video frames successfully encoded and sent (sender side).
     pub video_frames_sent: Arc<AtomicU32>,
     /// Total bytes sent as video fragments (sender side, for bitrate calc).
@@ -1073,10 +1086,12 @@ impl ShareHandles {
             keyframe_requests: Arc::new(AtomicU32::new(0)),
             loss_ms: Arc::new(AtomicU64::new(0)),
             loss_tally: Arc::new(std::sync::Mutex::new(LossTally::default())),
+            link_ms: Arc::new(AtomicU64::new(0)),
             viewers: Arc::new(AtomicU32::new(0)),
             preview: Arc::new(AtomicBool::new(false)),
             audio_enabled: Arc::new(AtomicBool::new(true)),
             audio_send_count: Arc::new(AtomicU32::new(0)),
+            sound_loss_ms: Arc::new(AtomicU64::new(0)),
             video_frames_sent: Arc::new(AtomicU32::new(0)),
             video_bytes_sent: Arc::new(AtomicU64::new(0)),
             watching_user_id: Arc::new(AtomicU32::new(0)),
@@ -1092,7 +1107,7 @@ impl ShareHandles {
 }
 
 /// Who reported frame loss on our screen share; compared against
-/// `ShareHandles::viewers`. See `network::majority_reached`.
+/// `ShareHandles::viewers`. See `network::send::reports_step_down`.
 #[derive(Default)]
 pub struct LossTally {
     /// Viewer user id → epoch ms of its last report of dropped frames.

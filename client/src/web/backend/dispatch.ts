@@ -47,10 +47,12 @@ export const handlers: Record<string, Handler> = {
   KeyframeRequested: (s) => {
     if (s.carriesVoice()) share.requestKeyframe();
   },
-  // A viewer of our share lost frames: step the encoder down
+  // A viewer of our share lost frames: a majority of them steps the encoder down
   VideoLossReported: (s, b) => {
-    if (s.carriesVoice()) share.onLossReport(b.frames_dropped);
+    if (s.carriesVoice()) share.onLossReport(b.viewer_user_id, b.frames_dropped);
   },
+  // How many watch our share: the UI shows it, the ladder counts reports against it
+  ViewerCountChanged: (s, b) => s.handleViewerCountChanged(b),
   // Above 8 viewers, in place of each one's report: a majority steps it down
   VideoLossSummary: (s, b) => {
     if (s.carriesVoice()) share.onLossSummary(b.reporters, b.viewers);
@@ -61,6 +63,20 @@ export const handlers: Record<string, Handler> = {
   VoiceLossSummary: (s, b) => {
     if (s.carriesVoice()) audio.mixer.onVoiceLossSummary(b.uplink_permille, b.listeners, b.lossy_listeners);
   },
+  // The relay's counts of our viewers' links (protocol 28): most of them dropped for or behind
+  // steps the encoder down
+  ShareLinkSummary: (s, b) => {
+    if (s.carriesVoice()) share.onLinkSummary(b.viewers, b.dropped, b.behind);
+  },
+  // Protocol 28's codec set and cameras: this page sends no camera and picks no codec by its
+  // viewers yet
+  ShareViewerCodecs: () => {},
+  CameraStarted: () => {},
+  CameraStopped: () => {},
+  CameraViewerCount: () => {},
+  CameraKeyframeRequested: () => {},
+  CameraLinkSummary: () => {},
+  CameraRefused: () => {},
   ScreenShareError: (s, b) => s.handleScreenShareError(b),
   PreKeyBundle: (s, b) => s.e2e.handlePreKeyBundle(b),
   TextJoined: (s, b, payload) => s.handleTextJoined(b, payload),

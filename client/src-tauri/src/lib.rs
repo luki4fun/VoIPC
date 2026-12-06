@@ -550,6 +550,7 @@ pub fn run() {
             // Per-user volume
             network::mixer::set_user_volume,
             network::mixer::get_user_volume,
+            network::mixer::set_share_volume,
             // Audio effects
             network::mixer::set_user_fx,
             network::mixer::get_user_fx,

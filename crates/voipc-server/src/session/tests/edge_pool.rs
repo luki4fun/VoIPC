@@ -168,6 +168,7 @@ pub(super) async fn a_share(state: &Arc<ServerState>) -> (Client, UserId, Channe
             source: "portal".into(),
             resolution: 1080,
             codec: VideoCodec::H264,
+            same_clock: false,
         })
         .await;
     drained(&mut alice).await;
@@ -198,8 +199,11 @@ pub(super) async fn make_room(c: &mut Client, name: &str) -> ChannelId {
 
 /// `c` watches `sharer`: all it was told for it.
 pub(super) async fn watch(c: &mut Client, sharer_user_id: UserId) -> Vec<ServerMessage> {
-    c.send(&ClientMessage::WatchScreenShare { sharer_user_id })
-        .await;
+    c.send(&ClientMessage::WatchScreenShare {
+        sharer_user_id,
+        decodes: 0,
+    })
+    .await;
     drained(c).await
 }
 
@@ -371,6 +375,7 @@ async fn a_viewer_who_watches_another_share_is_revoked_on_the_first() {
             source: "portal".into(),
             resolution: 720,
             codec: VideoCodec::H264,
+            same_clock: false,
         })
         .await;
     drained(&mut carol).await;
@@ -777,6 +782,7 @@ async fn a_viewer_this_relay_has_no_room_for_goes_to_an_edge_that_carries_the_sh
             source: "portal".into(),
             resolution: 1080,
             codec: VideoCodec::H264,
+            same_clock: false,
         })
         .await;
     drained(&mut carol).await;

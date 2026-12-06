@@ -287,6 +287,7 @@ async fn run<S>(
         bridge,
         media_rx,
         sid_rx,
+        link,
     } = web::start_session(&label, peer.ip(), &state, binding);
     let (bridge_read, bridge_write) = tokio::io::split(bridge);
     let (stream_read, stream_write) = tokio::io::split(stream);
@@ -309,6 +310,8 @@ async fn run<S>(
         video_tx,
         KeyframeHook::Core(state),
         false,
+        // Its keyframe asks; never behind: the tunnel's writer has no per-frame acks
+        Some(link),
     ));
 
     tokio::select! {

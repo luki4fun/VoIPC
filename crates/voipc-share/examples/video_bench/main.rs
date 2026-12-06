@@ -49,7 +49,7 @@ use voipc_protocol::types::VideoCodec;
 use voipc_protocol::video::{
     VideoPacket, MAX_ENCRYPTED_VIDEO_PAYLOAD_SIZE, MAX_FRAGMENTS_PER_FRAME,
 };
-use voipc_share::ladder::{level_rate, Change, LEVELS, START_LEVEL};
+use voipc_share::ladder::{level_rate, Change, Content, CLIMB_AFTER_MS, LEVELS, START_LEVEL};
 use voipc_share::pacing::{encode_loop, Preview};
 use voipc_share::sender::{FrameProcessor, Refused, VideoSink};
 use voipc_share::slot::{CapturedFrame, FrameSource, PixFmt};
@@ -584,7 +584,7 @@ fn run(a: Args) -> Result<(), String> {
     let (w, h) = (res.width(), res.height());
     let base_kbps = (res.bitrate_kbps_at(a.fps) as f32 * a.rate_scale) as u32;
     // linux.rs:391-401: the encoder opens at START_LEVEL's rate
-    let (k0, f0) = level_rate(base_kbps, a.fps, START_LEVEL);
+    let (k0, f0) = level_rate(base_kbps, a.fps, START_LEVEL, Content::Text);
     let (mut encoder, mut opened) = open_encoder(w, h, k0, f0, &a.encoder)?;
     // A row that starts at another level: what `set_level` would give before the first frame.
     // libx264 changes in place; the others are rebuilt, the START_LEVEL encoder closed before the
@@ -594,7 +594,7 @@ fn run(a: Args) -> Result<(), String> {
     let start = a.plan.at(0);
     let mut start_steps = Vec::new();
     if start != START_LEVEL {
-        let (k, f) = level_rate(base_kbps, a.fps, start);
+        let (k, f) = level_rate(base_kbps, a.fps, start, Content::Text);
         let how = if encoder.set_rate(k, f) {
             "in place"
         } else {
@@ -629,6 +629,9 @@ fn run(a: Args) -> Result<(), String> {
         target_width: w,
         target_height: h,
         tier: (w, h),
+        content: Content::Text,
+        start_level: START_LEVEL,
+        source: (0, 0),
         resize: None,
         active: active.clone(),
         // The first watched frame is a forced IDR (FrameProcessor::process)
@@ -639,6 +642,7 @@ fn run(a: Args) -> Result<(), String> {
         level: start,
         level_changed: virtual_now(),
         last_change: Change::Start,
+        climb_wait_ms: CLIMB_AFTER_MS,
         sent_since_start: false,
         video_tx: sink.clone(),
         session_id: SHARER,
@@ -941,7 +945,7 @@ fn run(a: Args) -> Result<(), String> {
         for (i, (t, l)) in a.plan.steps.iter().enumerate() {
             let t1 = a.plan.steps.get(i + 1).map(|s| s.0).unwrap_or(end).min(end);
             if t1 > *t {
-                acc += level_rate(base_kbps, a.fps, *l).0 as f64 * (t1 - t) as f64;
+                acc += level_rate(base_kbps, a.fps, *l, Content::Text).0 as f64 * (t1 - t) as f64;
             }
         }
         acc / end.max(1) as f64

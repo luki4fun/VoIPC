@@ -2436,7 +2436,11 @@ fn fanned(
     let fan = state.share_fans.get(&sharer)?;
     let mut who: Vec<UserId> = people
         .iter()
-        .filter(|(_, tx)| fan.local.iter().any(|t| t.same_channel(tx)))
+        .filter(|(uid, tx)| {
+            fan.local
+                .iter()
+                .any(|(viewer, t)| t.same_channel(tx) && viewer == uid)
+        })
         .map(|&(uid, _)| uid)
         .collect();
     who.sort();
@@ -2644,7 +2648,15 @@ async fn a_sharer_with_a_share_left_behind_starts_no_second_one() {
 #[derive(Debug, PartialEq)]
 enum Heard {
     Count(u32),
-    Summary { reporters: u32, viewers: u32 },
+    Summary {
+        reporters: u32,
+        viewers: u32,
+    },
+    Links {
+        viewers: u32,
+        dropped: u32,
+        behind: u32,
+    },
 }
 
 /// What a control queue holds, waiting for no more.
@@ -2663,6 +2675,15 @@ async fn heard(rx: &mut voipc_relay_control::ControlRx) -> Vec<Heard> {
                 ServerMessage::VideoLossSummary { reporters, viewers } => {
                     Heard::Summary { reporters, viewers }
                 }
+                ServerMessage::ShareLinkSummary {
+                    viewers,
+                    dropped,
+                    behind,
+                } => Heard::Links {
+                    viewers,
+                    dropped,
+                    behind,
+                },
                 other => panic!("not news of the viewers: {other:?}"),
             },
         );
@@ -2685,20 +2706,55 @@ async fn a_loss_report_counts_in_the_summary_for_2_s() {
 
     news.loss(11, 3, 50, 0);
     assert_eq!(heard(&mut rx).await, [], "kept for the tick");
-    news.tick(500);
+    news.tick(500, LinkCounts::default());
     assert_eq!(heard(&mut rx).await, [summary(1, 9)]);
     news.loss(12, 1, 50, 1_500);
-    news.tick(1_600);
+    news.tick(1_600, LinkCounts::default());
     assert_eq!(heard(&mut rx).await, [summary(2, 9)], "11 still counts");
-    news.tick(2_600);
+    news.tick(2_600, LinkCounts::default());
     assert_eq!(heard(&mut rx).await, [], "nothing new");
     news.loss(13, 2, 50, 3_000);
     news.loss(14, 0, 60, 3_000);
-    news.tick(3_100);
+    news.tick(3_100, LinkCounts::default());
     assert_eq!(
         heard(&mut rx).await,
         [summary(2, 9)],
         "11 is past its 2 s, and 14 lost nothing"
+    );
+}
+
+/// 4.6: the link counts go once a second while there is something to say, once more when it
+/// is over, and never past how many watch.
+#[tokio::test]
+async fn link_counts_go_while_there_is_something_to_say_and_once_when_it_is_over() {
+    let (tx, mut rx) = voipc_relay_control::control_queue(Arc::default());
+    let mut news = ShareNews::new(tx);
+    news.viewers_now(2);
+    assert_eq!(heard(&mut rx).await, [Heard::Count(2)]);
+    let links = |dropped, behind| LinkCounts { dropped, behind };
+    news.tick(0, links(0, 0));
+    assert_eq!(heard(&mut rx).await, [], "nothing to say");
+    news.tick(1_000, links(1, 0));
+    news.tick(2_000, links(1, 1));
+    // A viewer that left within the second still counted: never past how many watch
+    news.viewers_now(1);
+    news.tick(3_000, links(2, 2));
+    news.tick(4_000, links(0, 0));
+    news.tick(5_000, links(0, 0));
+    let said = |viewers, dropped, behind| Heard::Links {
+        viewers,
+        dropped,
+        behind,
+    };
+    assert_eq!(
+        heard(&mut rx).await,
+        [
+            said(2, 1, 0),
+            said(2, 1, 1),
+            Heard::Count(1),
+            said(1, 1, 1),
+            said(1, 0, 0),
+        ]
     );
 }
 
@@ -2709,10 +2765,10 @@ async fn a_count_back_where_it_was_by_the_tick_is_not_sent() {
     let mut news = ShareNews::new(tx);
     news.viewers_now(1);
     news.viewers_now(2);
-    news.tick(0);
+    news.tick(0, LinkCounts::default());
     assert_eq!(heard(&mut rx).await, [Heard::Count(1), Heard::Count(2)]);
     news.viewers_now(3);
     news.viewers_now(2);
-    news.tick(1_000);
+    news.tick(1_000, LinkCounts::default());
     assert_eq!(heard(&mut rx).await, []);
 }

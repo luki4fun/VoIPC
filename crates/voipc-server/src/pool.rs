@@ -990,14 +990,17 @@ fn start_feed(state: &Arc<ServerState>, conn: Option<&Connection>) -> Feed {
         asked.limits.count("edge", "feed dropped frames");
         asked.relay_keyframe_request(sharer);
     }));
+    // An edge's feed is no viewer: it is admitted by room alone, as before 1.16, and asks
+    // within the share's budget only
     tokio::spawn(crate::web::pump_media_out(
         DatagramSink::Quic(conn.clone()),
         rx,
         video_tx,
         hook,
         true,
+        None,
     ));
-    tokio::spawn(crate::web::pump_video_streams(conn.clone(), video_rx));
+    tokio::spawn(crate::web::pump_video_streams(conn.clone(), video_rx, None));
     Feed {
         tx,
         idle_since: None,

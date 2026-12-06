@@ -368,6 +368,8 @@ pub(super) struct VoiceMixer {
     pub(super) source_levels: Arc<std::sync::Mutex<HashMap<u32, f32>>>,
     pub(super) spatial: Arc<std::sync::Mutex<crate::app_state::SpatialState>>,
     pub(super) master_volume: Arc<AtomicU32>,
+    /// A share's sound's own volume (`AppState::share_volume`)
+    pub(super) share_volume: Arc<AtomicU32>,
     pub(super) voice_frames_played: Arc<AtomicU32>,
     pub(super) voice_frames_lost: Arc<AtomicU32>,
     pub(super) voice_quality: Arc<VoiceQuality>,
@@ -483,6 +485,7 @@ impl l4f_audio::mix_thread::MixHost for VoiceMixer {
             0.0
         };
         let deafened = self.is_deafened.load(Ordering::Relaxed);
+        let share_volume = f32::from_bits(self.share_volume.load(Ordering::Relaxed));
         let volumes = self
             .user_volumes
             .lock()
@@ -570,7 +573,8 @@ impl l4f_audio::mix_thread::MixHost for VoiceMixer {
                         src.lane.chain.stop(out, fx, drained, water, reverb);
                         // A delayed layer still owes what is in its line: the
                         // radio double outlives the voice that caused it.
-                        let vol = volumes.get(&user_id).copied().unwrap_or(1.0) * master;
+                        let vol =
+                            lane_volume(is_screen_audio, user_id, &volumes, share_volume) * master;
                         mix_layers(
                             &mut src.layers,
                             sp.layers_for(user_id),
@@ -600,7 +604,7 @@ impl l4f_audio::mix_thread::MixHost for VoiceMixer {
                     continue; // decoded to keep the Opus state, then dropped
                 }
 
-                let vol = volumes.get(&user_id).copied().unwrap_or(1.0) * master;
+                let vol = lane_volume(is_screen_audio, user_id, &volumes, share_volume) * master;
                 let g = sp.gains_for(user_id, is_screen_audio, now);
                 // The listener's own muffle is the filter only, never a level
                 // cut: the volume slider sits right beside it in the panel.
@@ -828,6 +832,35 @@ pub async fn set_user_volume(
     } else {
         volumes.insert(user_id, vol);
     }
+    Ok(())
+}
+
+/// A lane's own volume before the master's: a person's voice at the volume set for them, a
+/// screen share's sound at the share sound's own (row 5.7), no longer at its sharer's voice
+/// volume (turning a loud talker down turned their film down with them).
+pub(super) fn lane_volume(
+    screen_audio: bool,
+    user_id: u32,
+    volumes: &HashMap<u32, f32>,
+    share_volume: f32,
+) -> f32 {
+    if screen_audio {
+        share_volume
+    } else {
+        volumes.get(&user_id).copied().unwrap_or(1.0)
+    }
+}
+
+/// The volume of a watched share's sound, 0.0-2.0 (row 5.7). App-wide, as the master volume:
+/// it holds across connections; the page remembers it on this device.
+#[tauri::command]
+pub async fn set_share_volume(state: State<'_, AppState>, volume: f32) -> Result<(), String> {
+    let vol = if volume.is_finite() {
+        volume.clamp(0.0, 2.0)
+    } else {
+        1.0
+    };
+    state.share_volume.store(vol.to_bits(), Ordering::Relaxed);
     Ok(())
 }
 

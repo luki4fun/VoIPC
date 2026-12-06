@@ -475,4 +475,46 @@ mod tests {
         assert!(!opens_all(&mut seated(2), &packets));
         assert!(!opens_all(&mut old(1), &sent_by(&seated(1))));
     }
+
+    /// A camera's fragments (0x16/0x17, protocol 28) are their own nonce domain: under one key,
+    /// stream, frame id and fragment index a camera's keystream is not the share's, a share's
+    /// fragment relabelled as a camera's opens as neither, and the share's assembler takes
+    /// no camera fragment.
+    #[test]
+    fn a_camera_fragment_is_its_own_nonce_domain_and_never_a_share_frame() {
+        let key = MediaKey::new(ROOM, 3, 1, [5; 32]);
+        let seal = |t: u8| media_encrypt(&key, 9, 13, 0, &build_aad(ROOM, t, 1), b"frame").unwrap();
+        let open = |t: u8, c: &[u8]| media_decrypt(&key, 9, 13, 0, &build_aad(ROOM, t, 1), c);
+        for (share, camera) in [(0x13, 0x16), (0x14, 0x17)] {
+            let (s, c) = (seal(share), seal(camera));
+            let body = |x: &[u8]| x[..x.len() - 16].to_vec();
+            assert_ne!(
+                body(&s),
+                body(&c),
+                "0x{camera:02x} shares 0x{share:02x}'s keystream"
+            );
+            assert!(open(camera, &s).is_err() && open(share, &c).is_err());
+            assert_eq!(open(camera, &c).unwrap(), b"frame");
+        }
+
+        // A camera keyframe sealed as its sender would: the share's viewer takes none of it
+        let mut ring = MediaKeyRing::default();
+        assert!(ring.install(MediaKey::new(ROOM, 3, 1, [5; 32]), ROOM));
+        let stream = ring.stream_id();
+        let sealed = media_encrypt(
+            ring.current().unwrap(),
+            stream,
+            13,
+            0,
+            &build_aad(ROOM, 0x17, 1),
+            b"frame",
+        )
+        .unwrap();
+        let mut camera = VideoPacket::encrypted_fragment(true, 1, 13, 0, 1, 50, 3, stream, sealed);
+        camera.packet_type = VideoPacketType::EncryptedCameraKeyframeFragment;
+        let mut assembler = VideoAssemblerCore::new();
+        assert!(assembler
+            .push(&mut ring, ROOM, &camera.to_bytes(), 0)
+            .is_err());
+    }
 }

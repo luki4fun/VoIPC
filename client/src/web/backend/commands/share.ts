@@ -4,6 +4,7 @@
 import { video } from "../video";
 import { share } from "../share";
 import { fail, u32, voice } from "./args";
+import { shareContentOf } from "../../../lib/share-rules";
 import type { Handler } from "./args";
 
 export const shareCommands: Record<string, Handler> = {
@@ -29,8 +30,8 @@ export const shareCommands: Record<string, Handler> = {
   // The browser's picker enumerates sources itself
   enumerate_displays: () => [],
   enumerate_windows: () => [],
-  start_screen_capture: ({ resolution, fps }) =>
-    share.startEncoding(u32(resolution, "resolution"), u32(fps, "fps")),
+  start_screen_capture: ({ resolution, fps, content }) =>
+    share.startEncoding(u32(resolution, "resolution"), u32(fps, "fps"), shareContentOf(content)),
   stop_screen_capture: () => share.stopEncoding(),
   toggle_screen_audio: () => share.toggleAudio(),
   // Browsers pick their own codec (H.264 where they can encode it, else VP9)

@@ -12,6 +12,7 @@
     shareResolution,
     DEFAULT_SHARE_RESOLUTION,
     shareFps,
+    shareContent,
     currentSourceType,
     currentSourceId,
     viewerCount,
@@ -38,6 +39,8 @@
   let selectedId = $state<string | null>(null);
   let resolution = $state<number>(DEFAULT_SHARE_RESOLUTION);
   let fps = $state<number>(30);
+  // What the share shows: what its quality gives up on a small link (frames for text, size for video)
+  let content = $state<"text" | "video">($shareContent);
   let starting = $state(false);
   let loading = $state(true);
   let platform = $state<string>("linux");
@@ -198,6 +201,7 @@
           resolution,
           fps,
           again,
+          content,
         });
       } else {
         await invoke("start_screen_share", {
@@ -216,6 +220,7 @@
       currentSourceId.set(sourceId);
       shareResolution.set(resolution);
       shareFps.set(fps);
+      shareContent.set(content);
       showSourcePicker.set(false);
       pickerSwitchMode.set(false);
     } catch (e: any) {
@@ -306,6 +311,12 @@
           {/if}
           <p class="portal-sub">
             {againKnown ? "Or choose" : "Choose"} a screen or a window in your system's dialog.
+          </p>
+          <!-- Row 5.1: on Linux the share's sound is the default output's monitor, the call in it
+               (nothing on the portal's connection can leave VoIPC's own playback out) -->
+          <p class="portal-note">
+            The share's sound is everything this computer plays, the call too: give VoIPC its
+            own output device in Settings, or viewers hear the call back.
           </p>
         </div>
       {:else if usesOwnPicker}
@@ -421,6 +432,19 @@
         <select id="share-fps" bind:value={fps} disabled={starting}>
           <option value={30}>30 FPS</option>
           <option value={60}>60 FPS</option>
+        </select>
+      </div>
+
+      <div class="setting-row">
+        <label for="share-content">Content:</label>
+        <select
+          id="share-content"
+          bind:value={content}
+          disabled={starting}
+          title="On a slow link: text keeps the picture sharp and shows fewer frames; video keeps the motion and shows a smaller picture"
+        >
+          <option value="text">Text &amp; slides</option>
+          <option value="video">Video &amp; games</option>
         </select>
       </div>
     </div>

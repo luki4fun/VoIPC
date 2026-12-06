@@ -10,7 +10,19 @@
 
 import { connect, type Transport } from "./transport.ts";
 import { PACE_GATE_MS } from "../../lib/video-pacer.ts";
-import { LEVELS, START_LEVEL, nextLevel, paceFrame, shouldForceKey, type LadderChange } from "../../lib/share-rules.ts";
+import {
+  CLIMB_AFTER_MS,
+  LEVELS,
+  BOTTOM_LEVEL,
+  START_LEVEL,
+  climbHeld,
+  startLevel,
+  climbWaitAfter,
+  nextLevel,
+  paceFrame,
+  shouldForceKey,
+  type LadderChange,
+} from "../../lib/share-rules.ts";
 
 let clock = 0;
 /** The sim's time, ms. */
@@ -343,6 +355,8 @@ export async function simulate(o: SimOptions): Promise<SimState & { timeline: Ti
   let level = START_LEVEL;
   let levelChangedAt = 0;
   let lastChange: LadderChange = "start";
+  let climbWait = CLIMB_AFTER_MS;
+  let heldAt = -Infinity;
   let lossAt = 0;
   let sentSinceStart = true;
   let uplinkSeenAt = 0;
@@ -368,6 +382,7 @@ export async function simulate(o: SimOptions): Promise<SimState & { timeline: Ti
 
   const currentFps = () => Math.max(1, Math.round(fps / LEVELS[level][1]));
   const setLevel = (l: number, change: LadderChange) => {
+    climbWait = change === "start" ? CLIMB_AFTER_MS : climbWaitAfter(climbWait, lastChange, change, clock - levelChangedAt);
     level = l;
     s.level = l;
     lastChange = change;
@@ -392,8 +407,8 @@ export async function simulate(o: SimOptions): Promise<SimState & { timeline: Ti
     }
     const lossAge = lossAt === 0 ? Number.MAX_SAFE_INTEGER : clock - lossAt;
     const since = lastChange === "start" && !sentSinceStart ? 0 : clock - levelChangedAt;
-    const next = nextLevel(level, lossAge, since, lastChange);
-    if (next === level) return;
+    const next = nextLevel(level, lossAge, since, lastChange, climbWait);
+    if (next === level || climbHeld(level, next, clock - heldAt)) return;
     setLevel(next, next < level ? "up" : "down");
   };
   // share.ts:482 encode
@@ -401,8 +416,9 @@ export async function simulate(o: SimOptions): Promise<SimState & { timeline: Ti
     adapt();
     // encoder.encodeQueueSize > 2
     if (encoderQueue.length > 2) return;
-    if (link.videoQueuedMs() > PACE_GATE_MS) {
+    if (link.videoQueuedMs() > (level >= BOTTOM_LEVEL ? 0 : PACE_GATE_MS)) {
       s.skipped.push(clock);
+      heldAt = clock;
       return;
     }
     const key = wantKey();
@@ -481,7 +497,9 @@ export async function simulate(o: SimOptions): Promise<SimState & { timeline: Ti
     dropDeltasUntilKey = false;
     link.uplinkReset();
     uplinkSeenAt = 0;
-    if (level <= START_LEVEL) setLevel(START_LEVEL, "start");
+    heldAt = -Infinity;
+    const start = startLevel(o.tcp);
+    if (level <= start) setLevel(start, "start");
     else levelChangedAt = clock;
     tick = new FakeWorker();
     tick.onmessage = onTick;

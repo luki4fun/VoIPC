@@ -2,6 +2,7 @@
 //! session behind it, and pumping its control stream.
 
 use super::*;
+use crate::video_link::ViewerLink;
 
 /// What every client session starts from, whichever transport carries it
 /// (this QUIC bridge or the TCP tunnel): the control handler on one end of an
@@ -13,6 +14,9 @@ pub(crate) struct SessionStart {
     pub bridge: DuplexStream,
     pub media_rx: mpsc::Receiver<Bytes>,
     pub sid_rx: oneshot::Receiver<SessionId>,
+    /// The session's video link as a viewer (`video_link`), for the transport's media
+    /// pumps; the session holds it from its authentication on, before `sid_rx` says so.
+    pub link: Arc<ViewerLink>,
 }
 
 /// Start the control handler for a new session. It starts now, so its 5 s
@@ -26,7 +30,9 @@ pub(crate) fn start_session(
 ) -> SessionStart {
     let (handler_end, bridge) = tokio::io::duplex(65536);
     let (media_tx, media_rx) = mpsc::channel::<Bytes>(512);
-    let (sid_tx, sid_rx) = oneshot::channel::<SessionId>();
+    let (sid_tx, authenticated) = oneshot::channel::<SessionId>();
+    let (told, sid_rx) = oneshot::channel::<SessionId>();
+    let link = Arc::new(ViewerLink::default());
     let handler = tokio::spawn(session::handle_connection(
         handler_end,
         label.to_string(),
@@ -36,11 +42,27 @@ pub(crate) fn start_session(
         state.clone(),
         binding,
     ));
+    // The session takes the link before the transport hears of it, so whatever its media
+    // pumps ask for this viewer and what it asks itself go through one link
+    tokio::spawn({
+        let (state, link) = (state.clone(), link.clone());
+        async move {
+            let Ok(session_id) = authenticated.await else {
+                return; // authentication failed: `sid_rx` ends with it
+            };
+            link.set_viewer(session_id);
+            if let Some(mut session) = state.sessions.get_mut(&session_id) {
+                session.carry_video_on(link);
+            }
+            let _ = told.send(session_id);
+        }
+    });
     SessionStart {
         handler,
         bridge,
         media_rx,
         sid_rx,
+        link,
     }
 }
 
@@ -58,6 +80,7 @@ pub(super) async fn run_session(connection: Connection, state: Arc<ServerState>,
         bridge: bridge_end,
         media_rx,
         sid_rx,
+        link,
     } = start_session(&label, peer.ip(), &state, quic_binding(&connection));
 
     let (video_tx, video_rx) = mpsc::channel::<Bytes>(512);
@@ -75,8 +98,13 @@ pub(super) async fn run_session(connection: Connection, state: Arc<ServerState>,
         video_tx,
         KeyframeHook::Core(state.clone()),
         false,
+        Some(link.clone()),
     ));
-    pumps.spawn(pump_video_streams(connection.clone(), video_rx));
+    pumps.spawn(pump_video_streams(
+        connection.clone(),
+        video_rx,
+        Some(link.clone()),
+    ));
     pumps.spawn(pump_media_in(connection.clone(), sid_rx, state));
 
     // Let the control leg deliver what the handler queued last (a kick or ban

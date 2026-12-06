@@ -45,7 +45,14 @@ fn reshaped_names_every_changed_message() {
             }
         }
     }
-    let listed: BTreeSet<_> = RESHAPED.iter().map(|&(v, s, i, _)| (v, s, i)).collect();
+    let spans = RESHAPED_SPANS
+        .iter()
+        .flat_map(|&(from, to, s, i, _)| (from..=to).map(move |v| (v, s, i)));
+    let listed: BTreeSet<_> = RESHAPED
+        .iter()
+        .map(|&(v, s, i, _)| (v, s, i))
+        .chain(spans)
+        .collect();
     assert_eq!(
         found, listed,
         "a message changed layout: add its row to RESHAPED and handle it"
@@ -69,8 +76,11 @@ fn message_counts_match_the_golden_files() {
 fn old_shapes_match_the_golden_files() {
     fn traced<'de, T: Deserialize<'de>>() -> Value {
         let mut tracer = Tracer::new(TracerConfig::default());
-        // An enum inside RelayAccounts, traced through all its variants first
+        // An enum inside RelayAccounts, traced through all its variants first, and those
+        // inside a channel and a share
         tracer.trace_simple_type::<Registration>().unwrap();
+        tracer.trace_simple_type::<ProximityMode>().unwrap();
+        tracer.trace_simple_type::<Codec27>().unwrap();
         tracer.trace_simple_type::<T>().unwrap();
         serde_json::to_value(tracer.registry().unwrap()).unwrap()
     }
@@ -163,6 +173,55 @@ fn old_shapes_match_the_golden_files() {
                 ),
             ]
         }));
+    let cases = cases.chain((OLDEST_RELAY_PROTOCOL..28).flat_map(|v| {
+        let client = |i: &str, name: &str| variant(v, &["ClientMessage", "ENUM", i, name]);
+        let server = |i: &str, name: &str| variant(v, &["ServerMessage", "ENUM", i, name]);
+        let mut at = vec![
+            (
+                traced::<SetChannelOptions27>(),
+                "SetChannelOptions",
+                client("12", "SetChannelOptions"),
+            ),
+            (
+                traced::<StartScreenShare27>(),
+                "StartScreenShare",
+                client("19", "StartScreenShare"),
+            ),
+            (
+                traced::<WatchScreenShare27>(),
+                "WatchScreenShare",
+                client("21", "WatchScreenShare"),
+            ),
+            (
+                traced::<ChannelList27>(),
+                "ChannelList",
+                server("2", "ChannelList"),
+            ),
+            (
+                traced::<ChannelCreated27>(),
+                "ChannelCreated",
+                server("13", "ChannelCreated"),
+            ),
+            (
+                traced::<ChannelUpdated27>(),
+                "ChannelUpdated",
+                server("16", "ChannelUpdated"),
+            ),
+            (
+                traced::<WatchingScreenShare27>(),
+                "WatchingScreenShare",
+                server("24", "WatchingScreenShare"),
+            ),
+        ];
+        if v >= 21 {
+            at.push((
+                traced::<ChannelListMore27>(),
+                "ChannelListMore",
+                server("84", "ChannelListMore"),
+            ));
+        }
+        at
+    }));
     for (reg, name, want) in cases {
         assert_eq!(shape(reg, name), want, "{name}");
     }
@@ -1242,5 +1301,205 @@ fn authenticated_from_each_older_relay() {
                 );
             }
         }
+    }
+}
+
+fn a_channel() -> ChannelInfo {
+    ChannelInfo {
+        channel_id: 4,
+        name: "room".into(),
+        screen_share: false,
+        nsfw: true,
+        log: "c:x".into(),
+        cameras: true,
+        ..Default::default()
+    }
+}
+
+/// A relay before 28 lays a channel out without `cameras`: the app reads every field it
+/// did send, and no camera there (it carries none).
+#[test]
+fn channels_from_a_relay_before_28_allow_no_camera() {
+    let old = ChannelInfo27 {
+        channel_id: 4,
+        name: "room".into(),
+        description: "d".into(),
+        max_users: 9,
+        user_count: 2,
+        has_password: true,
+        created_by: Some(3),
+        proximity: ProximityMode::TwoD,
+        hidden: false,
+        anonymous: true,
+        screen_share: false,
+        hide_members: false,
+        text: false,
+        auto_join: false,
+        message_ttl_secs: 60,
+        routed: false,
+        announce: false,
+        slow_mode_secs: 5,
+        nsfw: true,
+        log: "c:x".into(),
+    };
+    let one = |payload: Vec<u8>, v: u32| decode_server_msg_from(&payload, v).unwrap();
+    let check = |c: &ChannelInfo| {
+        assert_eq!((c.channel_id, c.name.as_str(), c.max_users), (4, "room", 9));
+        assert_eq!((c.created_by, c.proximity), (Some(3), ProximityMode::TwoD));
+        assert!(c.has_password && c.anonymous && c.nsfw && !c.screen_share);
+        assert_eq!(
+            (c.message_ttl_secs, c.slow_mode_secs, c.log.as_str()),
+            (60, 5, "c:x")
+        );
+        assert!(!c.cameras);
+    };
+    for v in OLDEST_RELAY_PROTOCOL..28 {
+        let bytes = postcard::to_allocvec(&(CHANNEL_LIST, vec![&old])).unwrap();
+        let ServerMessage::ChannelList { channels } = one(bytes, v) else {
+            panic!("protocol {v}");
+        };
+        check(&channels[0]);
+        for index in [CHANNEL_CREATED, CHANNEL_UPDATED] {
+            let bytes = postcard::to_allocvec(&(index, &old)).unwrap();
+            match one(bytes, v) {
+                ServerMessage::ChannelCreated { channel }
+                | ServerMessage::ChannelUpdated { channel } => check(&channel),
+                other => panic!("protocol {v}: {other:?}"),
+            }
+        }
+        let bytes = postcard::to_allocvec(&(CHANNEL_LIST_MORE, vec![&old], true)).unwrap();
+        let ServerMessage::ChannelListMore { channels, more } = one(bytes, v) else {
+            panic!("protocol {v}");
+        };
+        assert!(more);
+        check(&channels[0]);
+    }
+    // Today's comes through as it is
+    let bytes = encode_server_msg(&ServerMessage::ChannelUpdated {
+        channel: a_channel(),
+    })
+    .unwrap();
+    let ServerMessage::ChannelUpdated { channel } =
+        decode_server_msg_from(&bytes[4..], PROTOCOL_VERSION).unwrap()
+    else {
+        panic!("not ChannelUpdated");
+    };
+    assert!(channel.cameras && channel.nsfw && !channel.screen_share);
+}
+
+/// Toward a relay before 28 the share goes in the old shape: no same-clock marker, no
+/// word of what the viewer decodes, and never AV1, which that relay could not pass on.
+#[test]
+fn a_share_toward_a_relay_before_28_has_no_marker_no_codec_set_and_no_av1() {
+    let start = |codec, same_clock| ClientMessage::StartScreenShare {
+        source: "screen:0".into(),
+        resolution: 1080,
+        codec,
+        same_clock,
+    };
+    let watch = ClientMessage::WatchScreenShare {
+        sharer_user_id: 7,
+        decodes: VideoCodec::Av1.bit() | VideoCodec::H264.bit(),
+    };
+    for v in OLDEST_RELAY_PROTOCOL..28 {
+        let sent = frames(encode_client_msg_for(&start(VideoCodec::Vp9, true), v).unwrap());
+        assert_eq!(
+            sent,
+            [postcard::to_allocvec(&(START_SCREEN_SHARE, "screen:0", 1080u16, 3u32)).unwrap()],
+            "protocol {v}"
+        );
+        assert!(
+            matches!(
+                encode_client_msg_for(&start(VideoCodec::Av1, true), v),
+                Err(ProtocolError::NotOnThisRelay(p)) if p == v
+            ),
+            "protocol {v}"
+        );
+        assert_eq!(
+            frames(encode_client_msg_for(&watch, v).unwrap()),
+            [postcard::to_allocvec(&(WATCH_SCREEN_SHARE, 7u32)).unwrap()],
+            "protocol {v}"
+        );
+        // What it says back has no marker: a viewer there holds nothing
+        let bytes = postcard::to_allocvec(&(WATCHING_SCREEN_SHARE, 7u32, 1u32)).unwrap();
+        assert!(matches!(
+            decode_server_msg_from(&bytes, v).unwrap(),
+            ServerMessage::WatchingScreenShare {
+                sharer_user_id: 7,
+                codec: VideoCodec::H265,
+                same_clock: false
+            }
+        ));
+    }
+    for msg in [start(VideoCodec::Av1, true), watch] {
+        assert_eq!(
+            encode_client_msg_for(&msg, PROTOCOL_VERSION).unwrap(),
+            vec![encode_client_msg(&msg).unwrap()]
+        );
+    }
+}
+
+/// A relay before 28 never hears of a camera: its messages, and the channel option.
+#[test]
+fn a_camera_goes_only_to_a_relay_at_28() {
+    let msgs = [
+        ClientMessage::StartCamera {
+            codec: VideoCodec::H264,
+            width: 640,
+            height: 360,
+            same_clock: true,
+        },
+        ClientMessage::StopCamera,
+        ClientMessage::WatchCameras {
+            user_ids: vec![3],
+            decodes: 1,
+        },
+        ClientMessage::RequestCameraKeyframe { user_id: 3 },
+        ClientMessage::CameraLossReport {
+            user_id: 3,
+            frames_dropped: 1,
+            frames_received: 9,
+        },
+        ClientMessage::SetChannelOptions {
+            channel_id: 4,
+            options: ChannelOptions {
+                cameras: Some(false),
+                ..Default::default()
+            },
+        },
+    ];
+    for msg in &msgs {
+        for v in OLDEST_RELAY_PROTOCOL..28 {
+            assert!(
+                matches!(
+                    encode_client_msg_for(msg, v),
+                    Err(ProtocolError::NotOnThisRelay(p)) if p == v
+                ),
+                "{msg:?} at {v}"
+            );
+        }
+        assert_eq!(
+            encode_client_msg_for(msg, PROTOCOL_VERSION).unwrap(),
+            vec![encode_client_msg(msg).unwrap()]
+        );
+    }
+    // The other options still go, in the old shape
+    let options = ClientMessage::SetChannelOptions {
+        channel_id: 4,
+        options: ChannelOptions {
+            nsfw: Some(true),
+            slow_mode_secs: Some(30),
+            ..Default::default()
+        },
+    };
+    let mut want = postcard::to_allocvec(&(SET_CHANNEL_OPTIONS, 4u32)).unwrap();
+    // hidden..announce none, slow mode 30, nsfw true
+    want.extend([0, 0, 0, 0, 0, 0, 0, 1, 30, 1, 1]);
+    for v in OLDEST_RELAY_PROTOCOL..28 {
+        assert_eq!(
+            frames(encode_client_msg_for(&options, v).unwrap()),
+            [want.clone()],
+            "protocol {v}"
+        );
     }
 }

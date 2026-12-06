@@ -1,5 +1,6 @@
-//! Media out: voice and video onto QUIC datagrams and streams (or the TCP tunnel), the position
-//! beacon, the share's loss reports and congestion watch, and the latency ping.
+//! Media out: voice and video onto QUIC datagrams and streams (or the TCP tunnel), a keyframe
+//! spread over two round trips on its way, the position beacon, the share's loss reports and
+//! congestion watch, and the latency ping.
 
 use super::*;
 
@@ -154,19 +155,76 @@ pub(super) async fn datagram_sender_task(connection: Connection, mut rx: mpsc::R
     }
 }
 
+/// A keyframe leaves over this many of the path's round trips (lib/video-pacer.ts
+/// KEY_SPREAD_RTTS): 40-75 KB in one go was the share's one burst on any link, and on a link it
+/// nearly fills, voice waited behind it (row 2.3, W2-R3)...
+pub(super) const KEY_SPREAD_RTTS: u32 = 2;
+/// ...over this long at most (KEY_SPREAD_MAX_MS: the browser sharer's gate)...
+pub(super) const KEY_SPREAD_MAX: std::time::Duration = std::time::Duration::from_millis(100);
+/// ...and its first fragments at once, as the browser's pacer lets out its burst (PACE_MIN_BURST).
+pub(super) const KEY_SPREAD_BURST: u32 = 4;
+
+/// How long a keyframe takes to leave on a path whose least round trip is `least_rtt`
+/// (lib/video-pacer.ts keySpreadMs): KEY_SPREAD_RTTS of it, at most KEY_SPREAD_MAX; none (at
+/// once) before the path showed one.
+pub(super) fn key_spread(least_rtt: Option<std::time::Duration>) -> std::time::Duration {
+    match least_rtt {
+        Some(rtt) if !rtt.is_zero() => (rtt * KEY_SPREAD_RTTS).min(KEY_SPREAD_MAX),
+        _ => std::time::Duration::ZERO,
+    }
+}
+
+/// When fragment `index` of `count` is due after its frame's first, spread over `spread`: the
+/// first KEY_SPREAD_BURST at once, then each its share of the spread.
+pub(super) fn fragment_due(
+    index: u32,
+    count: u32,
+    spread: std::time::Duration,
+) -> std::time::Duration {
+    if index < KEY_SPREAD_BURST || count == 0 {
+        return std::time::Duration::ZERO;
+    }
+    spread.mul_f64(f64::from(index) / f64::from(count))
+}
+
 /// Video fragments → one unidirectional stream per frame, each fragment
 /// prefixed with its u16-BE length (fragments exceed the datagram MTU).
-/// Mirror of the server's stream writer.
+/// Mirror of the server's stream writer. A keyframe's fragments are spread over two of the
+/// path's round trips (`key_spread`; QUIC's least smoothed RTT seen here), the frames behind it
+/// after it; voice is its own task's datagrams and never waits behind it.
 pub(super) async fn video_stream_sender_task(
     connection: Connection,
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) {
     let mut grouper = FrameGrouper::default();
     let mut stream: Option<SendStream> = None;
+    let mut least_rtt: Option<std::time::Duration> = None;
+    // The frame being written: when its first fragment went, its spread, its fragments so far
+    let mut frame_at = tokio::time::Instant::now();
+    let mut spread = std::time::Duration::ZERO;
+    let mut placed: u32 = 0;
     while let Some(packet) = rx.recv().await {
         let Some(place) = grouper.place(&packet) else {
             continue;
         };
+        if place.new_frame {
+            let rtt = connection.quic_connection().rtt();
+            least_rtt = Some(least_rtt.map_or(rtt, |least| least.min(rtt)));
+            spread = if packet[0]
+                == voipc_protocol::video::VideoPacketType::EncryptedVideoKeyframeFragment as u8
+            {
+                key_spread(least_rtt)
+            } else {
+                std::time::Duration::ZERO
+            };
+            frame_at = tokio::time::Instant::now();
+            placed = 0;
+        }
+        let due = fragment_due(placed, u32::from(packet[10]), spread);
+        placed += 1;
+        if !due.is_zero() {
+            tokio::time::sleep_until(frame_at + due).await;
+        }
         if place.new_frame {
             finish_frame(stream.take()).await;
             stream = match connection.open_uni().await {
@@ -239,10 +297,59 @@ pub(super) async fn tunnel_video_task(
 /// the majority is counted (viewers report every 2 s).
 pub(super) const LOSS_REPORT_TTL_MS: u64 = 2_000;
 
-/// Whether enough of the current viewers report loss to step the share down.
-/// With no viewer count yet (nothing received), a single report is enough.
+/// Whether more than half of the current viewers report loss (lib/share-rules.ts lossMajority):
+/// one of two is that viewer's own link, not a majority (row 4.1; until 1.16 half was). With no
+/// viewer count yet (nothing received), a single report is enough.
 pub(super) fn majority_reached(reporters: usize, viewers: u32) -> bool {
-    reporters as u32 >= viewers.div_ceil(2).max(1)
+    if viewers == 0 {
+        reporters >= 1
+    } else {
+        reporters as u64 * 2 > u64::from(viewers)
+    }
+}
+
+/// Whether viewers' loss reports step the share down (row 4.1; share-rules.ts reportsStepDown):
+/// a strict majority of them, and, when one viewer is its own majority, only once the relay
+/// said lately that a viewer's link is dropped for or behind (`link_said_lately`, from its
+/// `ShareLinkSummary`, protocol 28). One viewer's report alone is loss on its own link, which a
+/// keyframe repairs and a lower quality does not; a downlink the share overloads is what the
+/// relay's counts show. A relay before 28 counts nothing (`counts_links` false): there one
+/// viewer still steps it, as before 1.16.
+pub(super) fn reports_step_down(
+    reporters: usize,
+    viewers: u32,
+    counts_links: bool,
+    link_said_lately: bool,
+) -> bool {
+    majority_reached(reporters, viewers) && (viewers > 1 || !counts_links || link_said_lately)
+}
+
+/// Whether the relay's link counts step the share down (`ShareLinkSummary`, protocol 28;
+/// share-rules.ts linkCountsStepDown): more than half of the viewers dropped for or behind.
+/// One slow viewer of two pays alone (the relay keeps that viewer's cost with it, 4.2).
+pub(super) fn link_counts_step_down(viewers: u32, dropped: u32, behind: u32) -> bool {
+    viewers > 0 && u64::from(dropped.max(behind)) * 2 > u64::from(viewers)
+}
+
+/// The relay's `ShareLinkSummary` for our share: when it counted a viewer's link dropped for
+/// or behind, the time goes in `link_ms` (what one viewer's report needs, `reports_step_down`);
+/// when most viewers are, the share steps down. Whether it did.
+pub(super) fn link_summary_steps_down(
+    viewers: u32,
+    dropped: u32,
+    behind: u32,
+    share_loss_ms: &AtomicU64,
+    link_ms: &AtomicU64,
+    now: u64,
+) -> bool {
+    if dropped > 0 || behind > 0 {
+        link_ms.store(now, Ordering::Relaxed);
+    }
+    let due = link_counts_step_down(viewers, dropped, behind);
+    if due {
+        share_loss_ms.store(now, Ordering::Relaxed);
+    }
+    due
 }
 
 /// A relay's loss summary for our share (`VideoLossSummary`, past 8 viewers, at most once

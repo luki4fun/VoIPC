@@ -729,6 +729,7 @@ async fn a_running_share_stops_and_the_sharer_is_told_and_a_new_one_is_refused()
         source: "portal".into(),
         resolution: 720,
         codec: VideoCodec::H264,
+        same_clock: false,
     };
     for c in [&mut bob, &mut dan] {
         c.send(&share).await;
@@ -739,11 +740,17 @@ async fn a_running_share_stops_and_the_sharer_is_told_and_a_new_one_is_refused()
     }
     let watching = |m: &ServerMessage| matches!(m, ServerMessage::WatchingScreenShare { .. });
     carol
-        .send(&ClientMessage::WatchScreenShare { sharer_user_id: b })
+        .send(&ClientMessage::WatchScreenShare {
+            sharer_user_id: b,
+            decodes: 0,
+        })
         .await;
     carol.expect("watching bob", watching).await;
-    bob.send(&ClientMessage::WatchScreenShare { sharer_user_id: d })
-        .await;
+    bob.send(&ClientMessage::WatchScreenShare {
+        sharer_user_id: d,
+        decodes: 0,
+    })
+    .await;
     bob.expect("watching dan", watching).await;
 
     // A text-only restriction leaves the share: the control

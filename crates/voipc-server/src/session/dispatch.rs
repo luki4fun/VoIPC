@@ -181,9 +181,18 @@ pub(super) async fn handle_message(
             source: _,
             resolution,
             codec,
-        } => share::on_start_screen_share(&cx, resolution, codec).await?,
+            same_clock,
+        } => {
+            let format = crate::state::ShareFormat { codec, same_clock };
+            share::on_start_screen_share(&cx, resolution, format).await?
+        }
         ClientMessage::StopScreenShare => share::on_stop_screen_share(&cx).await?,
-        ClientMessage::WatchScreenShare { sharer_user_id } => {
+        // What the viewer decodes is for a sharer that may pick AV1 (`ShareViewerCodecs`),
+        // which none does yet
+        ClientMessage::WatchScreenShare {
+            sharer_user_id,
+            decodes: _,
+        } => {
             share::handle_watch_screen_share(state, user_id, session_id, sharer_user_id, tx)
                 .await?;
         }
@@ -202,6 +211,11 @@ pub(super) async fn handle_message(
             sharer_user_id,
             placement,
         } => share::on_edge_failed(&cx, sharer_user_id, placement).await?,
+        msg @ (ClientMessage::StartCamera { .. }
+        | ClientMessage::StopCamera
+        | ClientMessage::WatchCameras { .. }
+        | ClientMessage::RequestCameraKeyframe { .. }
+        | ClientMessage::CameraLossReport { .. }) => camera::on_message(&cx, msg),
         ClientMessage::EpochPost {
             channel_id,
             group,

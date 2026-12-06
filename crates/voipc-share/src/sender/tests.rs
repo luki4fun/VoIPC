@@ -10,6 +10,7 @@ use voipc_protocol::types::VideoCodec;
 use voipc_protocol::video::VideoPacket;
 
 use super::*;
+use crate::ladder::START_LEVEL;
 
 const CHANNEL: u32 = 1;
 const SHARER: u32 = 7;
@@ -123,7 +124,7 @@ pub(crate) struct Scripted {
 impl Scripted {
     /// One opened at `level`'s rate, as linux.rs opens a share's first encoder.
     pub(crate) fn at(level: u8) -> Scripted {
-        let (kbps, fps) = level_rate(3000, 30, level);
+        let (kbps, fps) = level_rate(3000, 30, level, Content::Text);
         Scripted::open(VideoCodec::H264, SIZE, SIZE, kbps, fps).expect("the first encoder")
     }
 }
@@ -224,6 +225,9 @@ pub(crate) fn processor<E: ShareEncoder>(encoder: E, wire: Wire) -> FrameProcess
         target_width: SIZE,
         target_height: SIZE,
         tier: (SIZE, SIZE),
+        content: Content::Text,
+        start_level: START_LEVEL,
+        source: (0, 0),
         resize: None,
         active: Arc::new(AtomicBool::new(true)),
         keyframe_requests: Arc::default(),
@@ -233,6 +237,7 @@ pub(crate) fn processor<E: ShareEncoder>(encoder: E, wire: Wire) -> FrameProcess
         level: START_LEVEL,
         level_changed: test_now(),
         last_change: Change::Start,
+        climb_wait_ms: CLIMB_AFTER_MS,
         sent_since_start: false,
         video_tx: wire,
         session_id: SHARER,
@@ -426,6 +431,54 @@ fn a_rebuild_closes_the_old_encoder_before_it_opens_the_new_one() {
     assert_eq!(types(&wire), [DELTA]);
 }
 
+/// Row 4.3: a video share's lower rungs keep its frames and shrink the picture: a step to level 2
+/// opens the encoder again at 2/3 of the source's size, level 3 at half; a text share keeps its
+/// size and drops frames.
+#[test]
+fn a_video_share_shrinks_on_its_lower_rungs_and_a_text_share_keeps_its_size() {
+    let wire = Wire::default();
+    let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
+    p.content = Content::Video;
+    p.process(&captured(), true);
+    let _ = (opened_at(), events(), types(&wire));
+    p.set_level(2, Change::Down);
+    assert_eq!(opened_at(), [(42, 42)], "2/3 of 64, even");
+    assert_eq!((p.target_width, p.target_height), (42, 42));
+    assert_eq!(
+        p.frame_interval(),
+        Duration::from_secs(1) / 30,
+        "its frames kept"
+    );
+    p.process(&captured(), true);
+    assert_eq!(types(&wire), [KEY], "the smaller picture starts on a key");
+    p.set_level(3, Change::Down);
+    assert_eq!(opened_at(), [(32, 32)]);
+    p.process(&captured(), true);
+    assert!(
+        opened_at().is_empty(),
+        "the source's next frame keeps the rung's size"
+    );
+    // Back up: the full size again
+    p.set_level(1, Change::Up);
+    assert_eq!(opened_at(), [(SIZE, SIZE)]);
+
+    let text = Wire::default();
+    let mut t = processor(Scripted::at(START_LEVEL), text.clone());
+    t.process(&captured(), true);
+    let _ = opened_at();
+    t.set_level(5, Change::Down);
+    assert_eq!(
+        (t.target_width, t.target_height),
+        (SIZE, SIZE),
+        "text keeps its size"
+    );
+    assert_eq!(
+        t.frame_interval(),
+        Duration::from_secs(6) / 30,
+        "and shows 5 fps"
+    );
+}
+
 /// The closed encoder need not open again: the chain's next one may (l4f-video's open walks
 /// them), in another pixel format (QSV takes NV12). The frame path converts for the encoder it
 /// now has, and starts it on a key.
@@ -506,4 +559,23 @@ fn a_frame_is_stamped_at_capture() {
             "captured 100 ms into the share, sent at 125"
         );
     }
+}
+
+/// Row 4.4: over the TCP fallback a share's video starts one level lower (`ladder::start_level`),
+/// and the start comes back to it when a watch starts again.
+#[test]
+fn over_the_tunnel_a_share_starts_one_level_lower() {
+    use crate::ladder::start_level;
+    assert_eq!(start_level(false), START_LEVEL);
+    assert_eq!(start_level(true), START_LEVEL + 1);
+    let wire = Wire::default();
+    let mut p = processor(Scripted::at(START_LEVEL), wire.clone());
+    p.start_level = start_level(true);
+    p.process(&captured(), true);
+    assert_eq!(
+        p.level,
+        START_LEVEL + 1,
+        "the watch's first frame at the tunnel's start"
+    );
+    assert_eq!(p.last_change, Change::Start);
 }

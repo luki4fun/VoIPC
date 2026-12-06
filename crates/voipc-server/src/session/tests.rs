@@ -1163,6 +1163,7 @@ mod upgrade_1_14;
 mod accounts;
 mod admin;
 mod auth;
+mod camera;
 mod channel_admin;
 mod channel_logs;
 mod e2e;

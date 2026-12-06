@@ -111,11 +111,14 @@ pub(crate) use self::seat::{ask_voice, leave_voice_now, release_holds, VoiceAsks
 use self::seat::{voice_ask_fresh, VOICE_ASK_TTL_MS};
 pub(crate) use self::send::open_media;
 #[cfg(test)]
-use self::send::{congested, send_position_parts, PathSample};
 use self::send::{
-    congestion_task, datagram_sender_task, latency_task, loss_summary_steps_down, majority_reached,
-    position_beacon_task, tunnel_datagram_task, tunnel_video_task, video_stream_sender_task,
-    LOSS_REPORT_TTL_MS,
+    congested, fragment_due, key_spread, link_counts_step_down, majority_reached,
+    send_position_parts, PathSample, KEY_SPREAD_BURST, KEY_SPREAD_MAX,
+};
+use self::send::{
+    congestion_task, datagram_sender_task, latency_task, link_summary_steps_down,
+    loss_summary_steps_down, position_beacon_task, reports_step_down, tunnel_datagram_task,
+    tunnel_video_task, video_stream_sender_task, LOSS_REPORT_TTL_MS,
 };
 
 mod connect;
@@ -310,9 +313,11 @@ async fn handle_server_message(msg: ServerMessage, cx: &ConnCtx) {
             )
             .await
         }
+        // The same-clock marker: no hold of the picture to the share's sound reads it yet
         ServerMessage::WatchingScreenShare {
             sharer_user_id,
             codec,
+            same_clock: _,
         } => share::on_watching_screen_share(cx, sharer_user_id, codec).await,
         ServerMessage::StoppedWatchingScreenShare { reason } => {
             share::on_stopped_watching_screen_share(cx, reason).await
@@ -510,6 +515,20 @@ async fn handle_server_message(msg: ServerMessage, cx: &ConnCtx) {
         ServerMessage::VideoLossSummary { reporters, viewers } => {
             share::on_video_loss_summary(cx, reporters, viewers)
         }
+        ServerMessage::ShareLinkSummary {
+            viewers,
+            dropped,
+            behind,
+        } => share::on_share_link_summary(cx, viewers, dropped, behind),
+        // Protocol 28's codec set and cameras: this app sends no camera and picks no codec by
+        // its viewers yet
+        ServerMessage::ShareViewerCodecs { .. }
+        | ServerMessage::CameraStarted { .. }
+        | ServerMessage::CameraStopped { .. }
+        | ServerMessage::CameraViewerCount { .. }
+        | ServerMessage::CameraKeyframeRequested
+        | ServerMessage::CameraLinkSummary { .. }
+        | ServerMessage::CameraRefused { .. } => {}
         ServerMessage::VoiceLossSummary {
             uplink_permille,
             listeners,

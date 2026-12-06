@@ -87,6 +87,36 @@ export const DEFAULT_SHARE_RESOLUTION = 1080;
 // Settings chosen when starting share (needed for start_screen_capture later)
 export const shareResolution = writable<number>(DEFAULT_SHARE_RESOLUTION);
 export const shareFps = writable<number>(30);
+/** What the share shows (the dialog's "Text & slides" or "Video & games", share-rules.ts ShareContent): what its quality ladder gives up on a small link. On this device only. */
+export const shareContent = writable<"text" | "video">("text");
+
+const SHARE_VOLUME_KEY = "voipc.shareSoundVolume";
+
+/** The share sound's volume this device last chose (1: as sent). */
+function storedShareVolume(): number {
+  if (typeof localStorage === "undefined") return 1;
+  try {
+    const raw = localStorage.getItem(SHARE_VOLUME_KEY);
+    const v = raw === null ? NaN : Number(raw);
+    return Number.isFinite(v) && v >= 0 && v <= 2 ? v : 1;
+  } catch {
+    return 1;
+  }
+}
+
+/**
+ * A watched share's sound's own volume, 0-2 (row 5.7): it used to play at its sharer's voice
+ * volume. Remembered on this device; the share viewer hands it to the backend.
+ */
+export const shareSoundVolume = writable<number>(storedShareVolume());
+shareSoundVolume.subscribe((v) => {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(SHARE_VOLUME_KEY, String(v));
+  } catch {
+    // None here, or full: it is only a preference
+  }
+});
 
 // Whether the source picker modal is open
 export const showSourcePicker = writable<boolean>(false);

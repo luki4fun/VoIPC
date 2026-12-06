@@ -28,6 +28,7 @@ pub(crate) use voipc_protocol::names::bad_name_char;
 
 mod admin;
 mod auth;
+mod camera;
 mod channel_admin;
 mod dispatch;
 mod e2e;

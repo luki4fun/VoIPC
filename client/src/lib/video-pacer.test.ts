@@ -8,6 +8,8 @@ import {
   CUT_FACTOR,
   DRAIN_FACTOR,
   DRAIN_MAX_MS,
+  KEY_SPREAD_MAX_MS,
+  keySpreadMs,
   MIN_RATE_BPS,
   PACE_BURST_MS,
   PACE_GATE_MS,
@@ -56,6 +58,59 @@ test("with no rate set a frame goes out whole at once", () => {
   assert.equal(out.length, 1);
   assert.deepEqual([out[0].first, out[0].last, out[0].bytes.length], [true, true, f.length]);
   assert.ok(p.empty());
+});
+
+test("unpaced, a keyframe leaves over two of the link's round trips, at most KEY_SPREAD_MAX_MS; the frames behind it after it", () => {
+  assert.equal(keySpreadMs(40), 2 * 40);
+  assert.equal(keySpreadMs(300), KEY_SPREAD_MAX_MS, "a far link: within the gate");
+  assert.equal(keySpreadMs(Infinity), 0, "no round trip known yet: at once");
+  assert.equal(keySpreadMs(0), 0);
+  assert.equal(KEY_SPREAD_MAX_MS, PACE_GATE_MS);
+  const p = new VideoPacer<string>(0);
+  const key = body(60); // 72 KB
+  const spread = keySpreadMs(40); // 80 ms
+  p.push(key, "key", spread);
+  p.push(body(2), "delta");
+  let sent = 0;
+  let lastAt = -1;
+  let deltaAt = -1;
+  const due = (t: number) => PACE_MIN_BURST + (key.length * t) / spread;
+  for (let t = 0; t <= 200 && !p.empty(); t += 10) {
+    for (const s of p.take(t)) {
+      assert.ok(wholeRecords(s));
+      if (s.tag === "key") {
+        sent += s.bytes.length;
+        if (s.last) lastAt = t;
+      } else if (s.first) {
+        deltaAt = t;
+      }
+    }
+    // Never ahead of its share of the spread, and one record past it at most
+    if (lastAt < 0) assert.ok(sent <= due(t) + 1202, `at ${t} ms ${sent} bytes of the key out`);
+    if (t === 0) assert.ok(sent < key.length / 4, `the key is no burst: ${sent} bytes at once`);
+    if (t === 40) assert.ok(sent > key.length / 3 && sent < (key.length * 2) / 3, `half-way at 40 ms: ${sent}`);
+  }
+  assert.equal(sent, key.length, "the key went whole");
+  assert.ok(lastAt >= 70 && lastAt <= 80, `its last bytes at ${lastAt} ms`);
+  assert.equal(deltaAt, lastAt, "the delta behind it right after it, at once");
+  // A delta alone, and a key pushed with no spread, go at once as before
+  const q = new VideoPacer<string>(0);
+  q.push(body(60), "big delta");
+  assert.equal(q.take(0)[0].last, true);
+  // What waits for the sharer's gate: the spread's time left
+  const r = new VideoPacer<string>(0);
+  r.push(body(60), "key", 80);
+  assert.equal(r.queuedMs(0), 80);
+  r.take(0);
+  r.take(30);
+  assert.equal(r.queuedMs(30), 50);
+  // Paced, the rate spreads it (the spread is the unpaced share's)
+  const s = new VideoPacer<string>(0);
+  s.setRate(8 * MBIT, 0); // its burst 40 KB
+  s.push(body(60), "key", 80);
+  let paced = 0;
+  for (const x of s.take(0)) paced += x.bytes.length;
+  assert.ok(paced < 72_000 && paced > due(0) + 1202, `paced at its rate, not the spread's: ${paced}`);
 });
 
 test("a frame under the burst goes out at once; a big one at the rate, in whole records", () => {

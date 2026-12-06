@@ -90,6 +90,7 @@ async fn a_share(state: &Arc<ServerState>, n: usize) -> (Client, UserId, Vec<Cli
             source: "portal".into(),
             resolution: 1080,
             codec: VideoCodec::H264,
+            same_clock: false,
         })
         .await;
     drained(&mut alice).await;
@@ -101,8 +102,11 @@ async fn a_share(state: &Arc<ServerState>, n: usize) -> (Client, UserId, Vec<Cli
 }
 
 async fn watch(c: &mut Client, sharer_user_id: UserId) {
-    c.send(&ClientMessage::WatchScreenShare { sharer_user_id })
-        .await;
+    c.send(&ClientMessage::WatchScreenShare {
+        sharer_user_id,
+        decodes: 0,
+    })
+    .await;
     c.expect("WatchingScreenShare", |m| {
         matches!(m, ServerMessage::WatchingScreenShare { .. })
     })
@@ -226,6 +230,100 @@ async fn a_shares_first_viewer_gets_no_extra_keyframe_asked_a_later_one_does() {
     assert_eq!(keys_asked(&drained(&mut alice).await), 1, "a running share");
     watch(&mut viewers[0], alice_uid).await;
     assert_eq!(keys_asked(&drained(&mut alice).await), 1, "watched again");
+}
+
+/// 4.2: one viewer's asks cost the share one keyframe per gap (`video_link`), however often
+/// it asks, and its join's keyframe covers its own ask right after; another viewer's ask is
+/// its own. The share's budget is opened wide here, so only the viewers' gaps bound it.
+#[tokio::test]
+async fn one_viewers_keyframe_asks_cost_the_share_one_keyframe_per_gap() {
+    let state = admin_state();
+    let (mut alice, alice_uid, mut viewers) = a_share(&state, 2).await;
+    state
+        .sessions
+        .get_mut(&alice_uid)
+        .unwrap()
+        .keyframe_relay_rate = voipc_relay_rate::RateLimiter::new(100.0, 100.0);
+    watch(&mut viewers[0], alice_uid).await;
+    watch(&mut viewers[1], alice_uid).await;
+    assert_eq!(keys_asked(&drained(&mut alice).await), 1, "viewer1's join");
+    let ask = ClientMessage::RequestKeyframe {
+        sharer_user_id: alice_uid,
+    };
+    viewers[1].send(&ask).await;
+    drained(&mut viewers[1]).await;
+    assert_eq!(
+        keys_asked(&drained(&mut alice).await),
+        0,
+        "the join's keyframe answers the viewer's own ask at its watch start"
+    );
+    for _ in 0..3 {
+        viewers[0].send(&ask).await;
+    }
+    drained(&mut viewers[0]).await;
+    assert_eq!(
+        keys_asked(&drained(&mut alice).await),
+        1,
+        "a viewer that asks three times costs the share one keyframe"
+    );
+}
+
+fn link_counts(seen: &[ServerMessage]) -> Vec<(u32, u32, u32)> {
+    seen.iter()
+        .filter_map(|m| match m {
+            ServerMessage::ShareLinkSummary {
+                viewers,
+                dropped,
+                behind,
+            } => Some((*viewers, *dropped, *behind)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 4.6: with the tick, the sharer hears how many of its viewers the relay dropped frames for
+/// in the last second and how many are behind (`video_link`), while there is something to
+/// say, and once more when it is over. Counts only, never who.
+#[tokio::test]
+async fn the_sharer_hears_its_viewers_link_counts_while_there_is_something_to_say() {
+    let state = admin_state();
+    let (mut alice, alice_uid, mut viewers) = a_share(&state, 2).await;
+    for c in viewers.iter_mut() {
+        watch(c, alice_uid).await;
+    }
+    drained(&mut alice).await;
+    state.share_tick();
+    assert_eq!(
+        link_counts(&drained(&mut alice).await),
+        [],
+        "nothing to say"
+    );
+
+    let viewer0 = *state.username_to_session.get("viewer0").unwrap();
+    let link = state.sessions.get(&viewer0).unwrap().video_link.clone();
+    let now = tokio::time::Instant::now();
+    let ago = |s| now.checked_sub(Duration::from_secs(s)).unwrap();
+    link.dropped(now);
+    state.share_tick();
+    assert_eq!(link_counts(&drained(&mut alice).await), [(2, 1, 0)]);
+    // Behind as well: its path queued and a frame waiting for 2 s
+    link.track_deliveries();
+    link.saw_rtt(Duration::from_millis(10), now);
+    link.saw_rtt(Duration::from_secs(1), now);
+    link.admitted(1, ago(2));
+    state.share_tick();
+    assert_eq!(link_counts(&drained(&mut alice).await), [(2, 1, 1)]);
+    // Over: the drop is older than a second and the frame got there
+    link.dropped(ago(2));
+    link.delivered(1);
+    state.share_tick();
+    assert_eq!(
+        link_counts(&drained(&mut alice).await),
+        [(2, 0, 0)],
+        "the all-clear"
+    );
+    state.share_tick();
+    assert_eq!(link_counts(&drained(&mut alice).await), []);
 }
 
 #[tokio::test]

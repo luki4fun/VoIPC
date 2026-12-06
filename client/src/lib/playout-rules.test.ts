@@ -3,7 +3,15 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PLAYOUT_MAX_MS, PLAYOUT_MIN_MARGIN_MS, PLAYOUT_READY_FRAMES, PlayoutClock } from "./playout-rules.ts";
+import {
+  PLAYOUT_MAX_MS,
+  PLAYOUT_MIN_MARGIN_MS,
+  PLAYOUT_QUEUE_MS,
+  PLAYOUT_READY_FRAMES,
+  PlayoutClock,
+  heldToSound,
+  SYNC_HOLD_MAX_MS,
+} from "./playout-rules.ts";
 
 /** A repeatable jitter in [0, span) ms. */
 function jitter(seed: number, span: number): () => number {
@@ -41,6 +49,25 @@ test("frames that arrive with jitter are drawn at their capture spacing, a littl
   const held = due.slice(100).map((d, i) => d - ready[100 + i]);
   const mean = held.reduce((a, b) => a + b, 0) / held.length;
   assert.ok(mean > 5 && mean < 30, `held ${mean.toFixed(1)} ms on average`);
+});
+
+test("R5: a queue that fills and drains (the transit wandering 80 ms over 1.5 s) is not held for: one display frame and its wobble", () => {
+  const iv = 1000 / 30;
+  const clock = new PlayoutClock();
+  const j = jitter(11, 6);
+  const held: number[] = [];
+  for (let i = 0; i < 300; i++) {
+    const captured = 5000 + i * iv;
+    // A congested link's queue: 150 ms on the way, up to 80 ms more and back over 45 frames
+    const at = captured + 150 + 40 * (1 - Math.cos((2 * Math.PI * i) / 45)) + j();
+    const d = clock.due(captured, at);
+    assert.ok(d >= at && d <= at + PLAYOUT_MAX_MS);
+    if (i >= 100) held.push(d - at);
+  }
+  const mean = held.reduce((a, b) => a + b, 0) / held.length;
+  // Held for the queue's height, it was 30-40 ms on average (every frame of the trough waiting for the crest)
+  assert.ok(mean < PLAYOUT_MIN_MARGIN_MS + 6, `held ${mean.toFixed(1)} ms on average`);
+  assert.ok(PLAYOUT_QUEUE_MS < PLAYOUT_MAX_MS);
 });
 
 test("on a steady link the hold is one display frame at most", () => {
@@ -163,4 +190,19 @@ test("R12: at 60 fps the sink's ready queue holds every frame the clock may hold
   }
   assert.ok(most > 6, `the clock holds ${most} frames here (the old queue kept 6)`);
   assert.ok(most <= PLAYOUT_READY_FRAMES, `${most} frames wait, the queue keeps ${PLAYOUT_READY_FRAMES}`);
+});
+
+test("row 5.6: the picture is held to its sound, never the sound to the picture", () => {
+  const now = 10_000;
+  // Captured at 5 000 on the sharer's clock, due at 10 030 by the picture's own transit;
+  // its sound is heard 50 ms after the picture would be shown: held to it
+  assert.equal(heldToSound(10_030, 5_000, 5_080, now), 10_080);
+  // The sound earlier than the picture: the picture is not drawn early, and nothing else moves
+  assert.equal(heldToSound(10_030, 5_000, 4_990, now), 10_030);
+  // No sound, an old sharer (no same_clock), no timestamp: the picture plays alone
+  assert.equal(heldToSound(10_030, 5_000, null, now), 10_030);
+  assert.equal(heldToSound(10_030, undefined, 5_080, now), 10_030);
+  // Unauthenticated hints: at most SYNC_HOLD_MAX_MS from now, and a mapping a second later is ignored
+  assert.equal(heldToSound(10_030, 5_000, 5_300, now), now + SYNC_HOLD_MAX_MS);
+  assert.equal(heldToSound(10_030, 5_000, 6_500, now), 10_030);
 });

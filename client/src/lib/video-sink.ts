@@ -11,7 +11,7 @@
 // Playout: a decoded frame is drawn when the playout clock says (playout-rules.ts), at the
 // spacing the sharer captured the frames at, a little later than it is ready.
 
-import { PLAYOUT_READY_FRAMES, PlayoutClock } from "./playout-rules.js";
+import { PLAYOUT_READY_FRAMES, PlayoutClock, heldToSound } from "./playout-rules.js";
 import { DecodeBacklog, frameTooLarge } from "./share-rules.js";
 
 export type ShareCodec = "H264" | "H265" | "Vp8" | "Vp9";
@@ -68,6 +68,8 @@ export interface SinkHost {
   failed(why: "unsupported" | "too-large"): void;
   /** A picture is on the canvas: its chunk's timestamp and its size. */
   drawn(timestamp: number, width: number, height: number): void;
+  /** Where the share's sound stands (row 5.6, `heldToSound`); null: the picture plays alone. */
+  soundOffset?(): number | null;
 }
 
 export class VideoSink {
@@ -244,7 +246,9 @@ export class VideoSink {
     this.resolution = (((frame.displayWidth & 0xffff) << 16) | (frame.displayHeight & 0xffff)) >>> 0;
     const captured = this.captured.get(frame.timestamp);
     this.captured.delete(frame.timestamp);
-    this.ready.push({ frame, due: this.playout.due(captured, performance.now()) });
+    const now = performance.now();
+    const due = heldToSound(this.playout.due(captured, now), captured, this.host.soundOffset?.() ?? null, now);
+    this.ready.push({ frame, due });
     if (this.ready.length > MAX_READY) {
       // Behind its own clock (or a page that draws nothing): the clock starts over from here
       while (this.ready.length > 1) this.ready.shift()?.frame.close();

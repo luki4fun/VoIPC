@@ -372,6 +372,7 @@ async fn sharer(
             source: "load".into(),
             resolution: 1080,
             codec: VideoCodec::H264,
+            same_clock: false,
         },
         proto,
     )?)?;
@@ -566,6 +567,7 @@ async fn viewer(
     out.send(enc(
         &ClientMessage::WatchScreenShare {
             sharer_user_id: sharer_id,
+            decodes: 0,
         },
         proto,
     )?)?;

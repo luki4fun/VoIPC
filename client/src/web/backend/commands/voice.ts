@@ -83,6 +83,10 @@ export const voiceCommands: Record<string, Handler> = {
     voice();
     audio.mixer.setUserVolume(u32(userId, "userId"), clamp(num(volume, "volume"), 0, 2));
   },
+  // A share's sound's own volume (row 5.7): not voice-bound, a page sets it before it watches
+  set_share_volume: ({ volume }) => {
+    audio.mixer.setShareVolume(clamp(num(volume, "volume"), 0, 2));
+  },
   set_user_position: ({ userId, pos, range, volume, muffle, direct }) => {
     voice();
     audio.spatial.setUserPosition(u32(userId, "userId"), position(pos, "pos"), {

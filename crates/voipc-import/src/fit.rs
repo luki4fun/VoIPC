@@ -132,6 +132,7 @@ mod tests {
             slow_mode_secs: 21_600,
             nsfw: false,
             log: format!("c:dc-{}", 1_454_987_148_113_234_751u64 + i),
+            cameras: !row.text,
         }
     }
 

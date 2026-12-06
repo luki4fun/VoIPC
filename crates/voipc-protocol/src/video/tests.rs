@@ -33,6 +33,58 @@ fn roundtrip_encrypted_video_packet() {
     assert_eq!(decoded.payload, vec![1, 2, 3]);
 }
 
+/// The camera's types (protocol 28) carry the share's encrypted header and fragment rules,
+/// as a kind of their own.
+#[test]
+fn camera_packets_are_the_shares_layout_as_their_own_kind() {
+    for (byte, key) in [(0x16, false), (0x17, true)] {
+        let mut p = VideoPacket::encrypted_fragment(key, 42, 9, 1, 2, 77, 5, 0xABCD_1234, vec![1]);
+        p.packet_type = VideoPacketType::from_byte(byte).unwrap();
+        let bytes = p.to_bytes();
+        assert_eq!(bytes.len(), ENCRYPTED_VIDEO_HEADER_SIZE + 1);
+        assert_eq!(bytes[0], byte);
+        let back = VideoPacket::from_bytes(&bytes).unwrap();
+        assert_eq!(back.packet_type as u8, byte);
+        assert_eq!(
+            (back.frame_id, back.fragment_index, back.fragment_count),
+            (9, 1, 2)
+        );
+        assert_eq!((back.key_id, back.stream_id), (5, 0xABCD_1234));
+        assert!(back.packet_type.is_encrypted());
+        assert_eq!(back.packet_type.is_keyframe(), key);
+        assert_eq!(back.packet_type.stream_kind(), Some(StreamKind::Camera));
+        // Not the share's: the type byte, which the nonce and the AAD take, differs
+        let share = VideoPacket::encrypted_fragment(key, 42, 9, 1, 2, 77, 5, 0xABCD_1234, vec![1]);
+        assert_eq!(share.packet_type.stream_kind(), Some(StreamKind::Screen));
+        assert_ne!(share.to_bytes()[0], byte);
+        let mut odd = bytes.clone();
+        odd[9] = 2; // fragment index at its count
+        assert!(VideoPacket::from_bytes(&odd).is_err());
+    }
+    // The range reserved for droppable frames is no type yet
+    for byte in 0x18..=0x1b {
+        assert!(VideoPacketType::from_byte(byte).is_err(), "0x{byte:02x}");
+    }
+}
+
+/// An assembler takes one sender's frames of one kind: a camera's keyframe after a share's
+/// starts it over, so the two sequences of frame ids never mix.
+#[test]
+fn a_camera_frame_never_joins_a_share_sequence() {
+    let mut assembler = FrameAssembler::new();
+    let share = VideoPacket::encrypted_fragment(true, 1, 5, 0, 1, 0, 0, 0, vec![1]);
+    assert_eq!(add(&mut assembler, &share, 0).len(), 1);
+    let mut camera = VideoPacket::encrypted_fragment(false, 1, 6, 0, 1, 0, 0, 0, vec![2]);
+    camera.packet_type = VideoPacketType::EncryptedCameraFragment;
+    // A delta of another kind is no continuation of the share: nothing before its keyframe
+    assert!(add(&mut assembler, &camera, 1).is_empty());
+    camera.packet_type = VideoPacketType::EncryptedCameraKeyframeFragment;
+    camera.frame_id = 7;
+    let frames = add(&mut assembler, &camera, 2);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].data, vec![2]);
+}
+
 #[test]
 fn packet_too_short() {
     let result = VideoPacket::from_bytes(&[0x10, 0x00]);

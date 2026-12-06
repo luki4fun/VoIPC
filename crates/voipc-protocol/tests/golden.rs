@@ -24,7 +24,7 @@ use voipc_protocol::gk::{GkMember, VersionMake};
 use voipc_protocol::messages::*;
 use voipc_protocol::pool::{self, CoreMsg, EdgeMsg, EdgeViewMsg, TicketBody, ViewerMsg};
 use voipc_protocol::types::*;
-use voipc_protocol::video::{ScreenShareAudioPacket, VideoPacket};
+use voipc_protocol::video::{ScreenShareAudioPacket, VideoPacket, VideoPacketType};
 use voipc_protocol::voice::VoicePacket;
 
 fn hex(b: &[u8]) -> String {
@@ -241,6 +241,15 @@ fn media_packets_keep_their_layout() {
     assert_eq!(hex(&video), "140000000100000002030400000005000600000007ee");
     let audio = ScreenShareAudioPacket::new_encrypted(1, 2, 3, 4, 5, vec![0xee]).to_bytes();
     assert_eq!(hex(&audio), "15000000010000000200000003000400000005ee");
+    // The camera (protocol 28): the share's layout under its own types
+    let mut camera = VideoPacket::encrypted_fragment(true, 1, 2, 3, 4, 5, 6, 7, vec![0xee]);
+    camera.packet_type = VideoPacketType::EncryptedCameraKeyframeFragment;
+    assert_eq!(
+        hex(&camera.to_bytes()),
+        "170000000100000002030400000005000600000007ee"
+    );
+    camera.packet_type = VideoPacketType::EncryptedCameraFragment;
+    assert_eq!(&hex(&camera.to_bytes())[..2], "16");
 }
 
 /// Kept-message conversation ids are stored by the relay and the clients.

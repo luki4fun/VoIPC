@@ -4,15 +4,24 @@
 #[cfg(not(target_os = "android"))]
 use l4f_video::{convert::Pixel, encoder::EncodedFrame};
 
-/// The video crate's copy of a share's codec.
-pub fn codec_of(codec: voipc_protocol::types::VideoCodec) -> l4f_video::Codec {
+/// The video crate's copy of a share's codec; `None` for AV1 (protocol 28), which l4f-video
+/// neither encodes nor decodes, so the desktop app never says it decodes it.
+pub fn codec_of(codec: voipc_protocol::types::VideoCodec) -> Option<l4f_video::Codec> {
     use voipc_protocol::types::VideoCodec;
     match codec {
-        VideoCodec::H264 => l4f_video::Codec::H264,
-        VideoCodec::H265 => l4f_video::Codec::H265,
-        VideoCodec::Vp8 => l4f_video::Codec::Vp8,
-        VideoCodec::Vp9 => l4f_video::Codec::Vp9,
+        VideoCodec::H264 => Some(l4f_video::Codec::H264),
+        VideoCodec::H265 => Some(l4f_video::Codec::H265),
+        VideoCodec::Vp8 => Some(l4f_video::Codec::Vp8),
+        VideoCodec::Vp9 => Some(l4f_video::Codec::Vp9),
+        VideoCodec::Av1 => None,
     }
+}
+
+/// `codec_of`, or the error of a codec this build has no coder for.
+pub(crate) fn coder_for(
+    codec: voipc_protocol::types::VideoCodec,
+) -> anyhow::Result<l4f_video::Codec> {
+    codec_of(codec).ok_or_else(|| anyhow::anyhow!("no {codec:?} coder in this build"))
 }
 
 /// `VOIPC_VIDEO_ENCODER=<FFmpeg encoder name>`: the one encoder to try, for tests and support
@@ -65,7 +74,7 @@ impl ShareEncoder for l4f_video::encoder::Encoder {
         fps: u32,
     ) -> anyhow::Result<Self> {
         Self::new(
-            codec_of(codec),
+            coder_for(codec)?,
             width,
             height,
             kbps,

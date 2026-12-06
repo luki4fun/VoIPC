@@ -116,10 +116,17 @@ pub const CONTROL_MSGS_PER_SEC: u32 = 50;
 ///      LoadReport.groups (types::GroupLoad)
 /// v27: voice protection — VoiceLossSummary (the relay's count of a talker's voice loss,
 ///      to the talker, once a second while it is on air)
+/// v28: the camera — StartCamera/StopCamera/WatchCameras/RequestCameraKeyframe/
+///      CameraLossReport, CameraStarted/CameraStopped/CameraViewerCount/
+///      CameraKeyframeRequested/CameraLinkSummary/CameraRefused, ChannelInfo.cameras and
+///      SetChannelOptions.cameras, packet types 0x16/0x17 (`video`; 0x18-0x1B reserved for
+///      droppable frames); a share's link counts to its sharer — ShareLinkSummary; the
+///      same-clock marker — StartScreenShare.same_clock, WatchingScreenShare.same_clock;
+///      AV1 — VideoCodec::Av1, WatchScreenShare.decodes, ShareViewerCodecs
 ///
 /// A relay admits only its own protocol; an app speaks its own down to
 /// `compat::OLDEST_RELAY_PROTOCOL` (1.6).
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// Application version, read from Cargo.toml at compile time.
 /// Single source of truth: workspace root `Cargo.toml` `[workspace.package] version`.
@@ -424,6 +431,7 @@ mod tests {
             message_ttl_secs: Some(3600),
             announce: Some(true),
             nsfw: Some(false),
+            cameras: Some(false),
             ..Default::default()
         };
         let msg = ClientMessage::SetChannelOptions {
@@ -457,6 +465,7 @@ mod tests {
             source: "screen:0".into(),
             resolution: 1080,
             codec: crate::types::VideoCodec::Vp9,
+            same_clock: true,
         };
         let encoded = encode_client_msg(&msg).unwrap();
         let decoded = decode_client_msg(&encoded[4..]).unwrap();
@@ -465,26 +474,33 @@ mod tests {
                 source,
                 resolution,
                 codec,
+                same_clock,
             } => {
                 assert_eq!(source, "screen:0");
                 assert_eq!(resolution, 1080);
                 assert_eq!(codec, crate::types::VideoCodec::Vp9);
+                assert!(same_clock);
             }
             _ => panic!("wrong variant"),
         }
 
-        let msg = ClientMessage::WatchScreenShare { sharer_user_id: 7 };
+        let av1 = crate::types::VideoCodec::Av1.bit();
+        let msg = ClientMessage::WatchScreenShare {
+            sharer_user_id: 7,
+            decodes: av1,
+        };
         let encoded = encode_client_msg(&msg).unwrap();
         let decoded = decode_client_msg(&encoded[4..]).unwrap();
         assert!(matches!(
             decoded,
-            ClientMessage::WatchScreenShare { sharer_user_id: 7 }
+            ClientMessage::WatchScreenShare { sharer_user_id: 7, decodes } if decodes == av1
         ));
 
         // The viewer learns the codec here, not from ScreenShareStarted
         let msg = ServerMessage::WatchingScreenShare {
             sharer_user_id: 7,
             codec: crate::types::VideoCodec::H265,
+            same_clock: true,
         };
         let encoded = encode_server_msg(&msg).unwrap();
         let decoded = decode_server_msg(&encoded[4..]).unwrap();
@@ -492,12 +508,97 @@ mod tests {
             ServerMessage::WatchingScreenShare {
                 sharer_user_id,
                 codec,
+                same_clock,
             } => {
                 assert_eq!(sharer_user_id, 7);
                 assert_eq!(codec, crate::types::VideoCodec::H265);
+                assert!(same_clock);
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    /// Protocol 28's messages: each comes back as it went, and a JSON caller (the browser
+    /// builds messages as JS objects) may leave the share's new fields out.
+    #[test]
+    fn roundtrip_protocol_28_messages() {
+        use crate::types::VideoCodec;
+        let client = [
+            ClientMessage::StartCamera {
+                codec: VideoCodec::H264,
+                width: 640,
+                height: 360,
+                same_clock: true,
+            },
+            ClientMessage::StopCamera,
+            ClientMessage::WatchCameras {
+                user_ids: vec![3, 9],
+                decodes: VideoCodec::H264.bit() | VideoCodec::Av1.bit(),
+            },
+            ClientMessage::RequestCameraKeyframe { user_id: 3 },
+            ClientMessage::CameraLossReport {
+                user_id: 3,
+                frames_dropped: 2,
+                frames_received: 58,
+            },
+        ];
+        for msg in client {
+            let encoded = encode_client_msg(&msg).unwrap();
+            let back = decode_client_msg(&encoded[4..]).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{msg:?}"));
+        }
+        let server = [
+            ServerMessage::ShareLinkSummary {
+                viewers: 4,
+                dropped: 1,
+                behind: 1,
+            },
+            ServerMessage::ShareViewerCodecs { codecs: 0b1_0001 },
+            ServerMessage::CameraStarted {
+                user_id: 3,
+                codec: VideoCodec::Av1,
+                width: 640,
+                height: 360,
+                same_clock: false,
+            },
+            ServerMessage::CameraStopped { user_id: 3 },
+            ServerMessage::CameraViewerCount {
+                count: 2,
+                decodes: 1,
+            },
+            ServerMessage::CameraKeyframeRequested,
+            ServerMessage::CameraLinkSummary {
+                viewers: 9,
+                reporters: 2,
+                dropped: 1,
+                behind: 0,
+            },
+            ServerMessage::CameraRefused {
+                reason: "no cameras here".into(),
+            },
+        ];
+        for msg in server {
+            let encoded = encode_server_msg(&msg).unwrap();
+            let back = decode_server_msg(&encoded[4..]).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{msg:?}"));
+        }
+        let start: ClientMessage = serde_json::from_str(
+            r#"{"StartScreenShare":{"source":"browser","resolution":1080,"codec":"H264"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            start,
+            ClientMessage::StartScreenShare {
+                same_clock: false,
+                ..
+            }
+        ));
+        let watch: ClientMessage =
+            serde_json::from_str(r#"{"WatchScreenShare":{"sharer_user_id":7}}"#).unwrap();
+        assert!(matches!(
+            watch,
+            ClientMessage::WatchScreenShare { decodes: 0, .. }
+        ));
     }
 
     #[test]

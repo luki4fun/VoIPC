@@ -11,7 +11,8 @@
 //! cannot do, and this is the backstop.
 //!
 //! A new protocol needs its rows here before release; the golden guard below
-//! fails until `RESHAPED` names every message whose layout changed.
+//! fails until `RESHAPED` and `RESHAPED_SPANS` name every message whose layout
+//! changed.
 
 use serde::{Deserialize, Serialize};
 
@@ -556,6 +557,44 @@ pub const RESHAPED: &[(u32, Side, u32, &str)] = &[
     (25, Side::Server, 90, "AdminLoad without edges and groups"),
 ];
 
+/// Messages whose layout differs at every protocol from `.0` to `.1`, as `RESHAPED`'s rows
+/// would name them one protocol at a time. Protocol 28 changed messages every older relay
+/// has: a channel's `cameras`, the share's same-clock marker, AV1 and what a viewer decodes.
+pub const RESHAPED_SPANS: &[(u32, u32, Side, u32, &str)] = &[
+    (
+        12,
+        27,
+        Side::Client,
+        12,
+        "SetChannelOptions without cameras; one that sets cameras is refused",
+    ),
+    (
+        12,
+        27,
+        Side::Client,
+        19,
+        "StartScreenShare without the same-clock marker; AV1 is refused",
+    ),
+    (
+        12,
+        27,
+        Side::Client,
+        21,
+        "WatchScreenShare without what the viewer decodes",
+    ),
+    (12, 27, Side::Server, 2, "ChannelList without cameras"),
+    (12, 27, Side::Server, 13, "ChannelCreated without cameras"),
+    (12, 27, Side::Server, 16, "ChannelUpdated without cameras"),
+    (
+        12,
+        27,
+        Side::Server,
+        24,
+        "WatchingScreenShare without the same-clock marker",
+    ),
+    (21, 27, Side::Server, 84, "ChannelListMore without cameras"),
+];
+
 /// How many messages each side had at a protocol: an index at or past it is
 /// one that relay has never heard of.
 fn client_messages(proto: u32) -> u32 {
@@ -569,16 +608,24 @@ fn client_messages(proto: u32) -> u32 {
         20 => 55,
         21..=24 => 64,
         25 => 68,
-        26 => 82,
+        26..=27 => 82,
         _ => u32::MAX,
     }
 }
 
+const SET_CHANNEL_OPTIONS: u32 = 12;
+const START_SCREEN_SHARE: u32 = 19;
+const WATCH_SCREEN_SHARE: u32 = 21;
 const AUTH_CONTINUE: u32 = 40;
 const AUTH_CONTINUE_RESET: u32 = 6;
 const EMOTE_ADD: u32 = 45;
 const EMOTE_REMOVE: u32 = 46;
 const AUTHENTICATED: u32 = 0;
+const CHANNEL_LIST: u32 = 2;
+const CHANNEL_CREATED: u32 = 13;
+const CHANNEL_UPDATED: u32 = 16;
+const WATCHING_SCREEN_SHARE: u32 = 24;
+const CHANNEL_LIST_MORE: u32 = 84;
 const USER_JOINED: u32 = 3;
 const USER_LIST: u32 = 5;
 const CHANNEL_USERS: u32 = 18;
@@ -786,6 +833,46 @@ fn frames_for(msg: &ClientMessage, proto: u32) -> Result<Vec<Vec<u8>>, ProtocolE
             | AccountRequest::RowMakers { .. }
             | AccountRequest::KeptKemPublish { .. },
         ) if proto < 26 => Err(ProtocolError::NotOnThisRelay(proto)),
+        // Protocol 28: an older relay has no cameras, no AV1 and no same-clock marker
+        ClientMessage::SetChannelOptions { options, .. }
+            if proto < 28 && options.cameras.is_some() =>
+        {
+            Err(ProtocolError::NotOnThisRelay(proto))
+        }
+        ClientMessage::SetChannelOptions {
+            channel_id,
+            options,
+        } if proto < 28 => old(postcard::to_allocvec(&(
+            SET_CHANNEL_OPTIONS,
+            SetChannelOptions27 {
+                channel_id: *channel_id,
+                options: ChannelOptions27::from(options),
+            },
+        ))?),
+        ClientMessage::StartScreenShare {
+            source,
+            resolution,
+            codec,
+            ..
+        } if proto < 28 => {
+            let codec = Codec27::of(*codec).ok_or(ProtocolError::NotOnThisRelay(proto))?;
+            old(postcard::to_allocvec(&(
+                START_SCREEN_SHARE,
+                StartScreenShare27 {
+                    source: source.clone(),
+                    resolution: *resolution,
+                    codec,
+                },
+            ))?)
+        }
+        ClientMessage::WatchScreenShare { sharer_user_id, .. } if proto < 28 => {
+            old(postcard::to_allocvec(&(
+                WATCH_SCREEN_SHARE,
+                WatchScreenShare27 {
+                    sharer_user_id: *sharer_user_id,
+                },
+            ))?)
+        }
         ClientMessage::EmoteAdd { emote } if proto == 14 => old(postcard::to_allocvec(&(
             EMOTE_ADD,
             EmoteAdd14 {
@@ -856,6 +943,35 @@ pub fn decode_server_msg_from(payload: &[u8], proto: u32) -> Result<ServerMessag
                 .map(Restriction::from)
                 .collect(),
         },
+        // Protocol 28: an older relay's channels carry no cameras, its shares no marker
+        (CHANNEL_LIST, ..=27) => ServerMessage::ChannelList {
+            channels: channels_27(postcard::from_bytes::<ChannelList27>(rest)?.channels),
+        },
+        (CHANNEL_CREATED, ..=27) => ServerMessage::ChannelCreated {
+            channel: postcard::from_bytes::<ChannelCreated27>(rest)?
+                .channel
+                .into(),
+        },
+        (CHANNEL_UPDATED, ..=27) => ServerMessage::ChannelUpdated {
+            channel: postcard::from_bytes::<ChannelUpdated27>(rest)?
+                .channel
+                .into(),
+        },
+        (CHANNEL_LIST_MORE, ..=27) => {
+            let l: ChannelListMore27 = postcard::from_bytes(rest)?;
+            ServerMessage::ChannelListMore {
+                channels: channels_27(l.channels),
+                more: l.more,
+            }
+        }
+        (WATCHING_SCREEN_SHARE, ..=27) => {
+            let w: WatchingScreenShare27 = postcard::from_bytes(rest)?;
+            ServerMessage::WatchingScreenShare {
+                sharer_user_id: w.sharer_user_id,
+                codec: w.codec.into(),
+                same_clock: false,
+            }
+        }
         (EMOTE_TICKET, 14) => {
             let t: EmoteTicket14 = postcard::from_bytes(rest)?;
             // The app matches a ticket by its hash alone when the name is empty
@@ -871,6 +987,184 @@ pub fn decode_server_msg_from(payload: &[u8], proto: u32) -> Result<ServerMessag
 
 // The old shapes, each as `tests/golden/v<N>.json` recorded it. The renames
 // make their traced names match the golden ones.
+
+/// `ChannelInfo` from 1.0 to 1.15 (protocols 12 to 27): no `cameras`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename = "ChannelInfo")]
+struct ChannelInfo27 {
+    channel_id: ChannelId,
+    name: String,
+    description: String,
+    max_users: u32,
+    user_count: u32,
+    has_password: bool,
+    created_by: Option<UserId>,
+    proximity: ProximityMode,
+    hidden: bool,
+    anonymous: bool,
+    screen_share: bool,
+    hide_members: bool,
+    text: bool,
+    auto_join: bool,
+    message_ttl_secs: u32,
+    routed: bool,
+    announce: bool,
+    slow_mode_secs: u32,
+    nsfw: bool,
+    log: String,
+}
+
+impl From<ChannelInfo27> for ChannelInfo {
+    /// A relay before 28 carries no cameras, so none of its channels allows one.
+    fn from(c: ChannelInfo27) -> ChannelInfo {
+        ChannelInfo {
+            channel_id: c.channel_id,
+            name: c.name,
+            description: c.description,
+            max_users: c.max_users,
+            user_count: c.user_count,
+            has_password: c.has_password,
+            created_by: c.created_by,
+            proximity: c.proximity,
+            hidden: c.hidden,
+            anonymous: c.anonymous,
+            screen_share: c.screen_share,
+            hide_members: c.hide_members,
+            text: c.text,
+            auto_join: c.auto_join,
+            message_ttl_secs: c.message_ttl_secs,
+            routed: c.routed,
+            announce: c.announce,
+            slow_mode_secs: c.slow_mode_secs,
+            nsfw: c.nsfw,
+            log: c.log,
+            cameras: false,
+        }
+    }
+}
+
+fn channels_27(list: Vec<ChannelInfo27>) -> Vec<ChannelInfo> {
+    list.into_iter().map(ChannelInfo::from).collect()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename = "ChannelList")]
+struct ChannelList27 {
+    channels: Vec<ChannelInfo27>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename = "ChannelCreated")]
+struct ChannelCreated27 {
+    channel: ChannelInfo27,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename = "ChannelUpdated")]
+struct ChannelUpdated27 {
+    channel: ChannelInfo27,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename = "ChannelListMore")]
+struct ChannelListMore27 {
+    channels: Vec<ChannelInfo27>,
+    more: bool,
+}
+
+/// `ChannelOptions` from 1.0 to 1.15: no `cameras`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename = "ChannelOptions")]
+struct ChannelOptions27 {
+    hidden: Option<bool>,
+    anonymous: Option<bool>,
+    screen_share: Option<bool>,
+    hide_members: Option<bool>,
+    routed: Option<bool>,
+    message_ttl_secs: Option<u32>,
+    announce: Option<bool>,
+    slow_mode_secs: Option<u32>,
+    nsfw: Option<bool>,
+}
+
+impl From<&ChannelOptions> for ChannelOptions27 {
+    fn from(o: &ChannelOptions) -> ChannelOptions27 {
+        ChannelOptions27 {
+            hidden: o.hidden,
+            anonymous: o.anonymous,
+            screen_share: o.screen_share,
+            hide_members: o.hide_members,
+            routed: o.routed,
+            message_ttl_secs: o.message_ttl_secs,
+            announce: o.announce,
+            slow_mode_secs: o.slow_mode_secs,
+            nsfw: o.nsfw,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename = "SetChannelOptions")]
+struct SetChannelOptions27 {
+    channel_id: ChannelId,
+    options: ChannelOptions27,
+}
+
+/// `VideoCodec` from 1.0 to 1.15: no AV1.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename = "VideoCodec")]
+enum Codec27 {
+    H264,
+    H265,
+    Vp8,
+    Vp9,
+}
+
+impl Codec27 {
+    /// `None` for AV1, which an older relay could not pass on.
+    fn of(codec: VideoCodec) -> Option<Codec27> {
+        match codec {
+            VideoCodec::H264 => Some(Codec27::H264),
+            VideoCodec::H265 => Some(Codec27::H265),
+            VideoCodec::Vp8 => Some(Codec27::Vp8),
+            VideoCodec::Vp9 => Some(Codec27::Vp9),
+            VideoCodec::Av1 => None,
+        }
+    }
+}
+
+impl From<Codec27> for VideoCodec {
+    fn from(c: Codec27) -> VideoCodec {
+        match c {
+            Codec27::H264 => VideoCodec::H264,
+            Codec27::H265 => VideoCodec::H265,
+            Codec27::Vp8 => VideoCodec::Vp8,
+            Codec27::Vp9 => VideoCodec::Vp9,
+        }
+    }
+}
+
+/// The share start from 1.0 to 1.15: no same-clock marker, no AV1.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename = "StartScreenShare")]
+struct StartScreenShare27 {
+    source: String,
+    resolution: u16,
+    codec: Codec27,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename = "WatchScreenShare")]
+struct WatchScreenShare27 {
+    sharer_user_id: UserId,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename = "WatchingScreenShare")]
+struct WatchingScreenShare27 {
+    sharer_user_id: UserId,
+    codec: Codec27,
+}
 
 /// `Restriction` from 1.10 to 1.12.0-rc.1: one `by` for the whole row.
 #[derive(Debug, Serialize, Deserialize)]

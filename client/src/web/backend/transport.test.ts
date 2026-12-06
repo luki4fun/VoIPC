@@ -149,13 +149,13 @@ function holdStreams() {
   return { written, writes, acks, done: () => delete (FakeWebTransport.prototype as any).createUnidirectionalStream };
 }
 
-test("WebTransport: while the link shows no queue a frame goes out at once, whole, in one write", async () => {
+test("WebTransport: while the link shows no queue a delta goes out at once, whole, in one write", async () => {
   const streams = holdStreams();
   try {
     const { link } = await open({ WebTransport: FakeWebTransport, search: "", tcp: false });
     link.uplinkPong(1, 40);
     const big = frameOf(90, 3);
-    assert.ok(link.sendVideoFrame(big, true));
+    assert.ok(link.sendVideoFrame(big, false));
     assert.ok(link.sendVideoFrame(frameOf(1, 7), false));
     assert.equal(link.videoQueuedMs(), 0, "nothing waits: unpaced");
     for (let i = 0; i < 5; i++) await settle();
@@ -168,6 +168,51 @@ test("WebTransport: while the link shows no queue a frame goes out at once, whol
     assert.equal(link.uplinkQueuedAt(), 0);
   } finally {
     streams.done();
+  }
+});
+
+test("WebTransport: unpaced, a keyframe leaves over two of the link's round trips, the frame behind it after it; voice meanwhile at once", async () => {
+  let clock = 10_000;
+  const now = mock.method(performance, "now", () => clock);
+  const streams = holdStreams();
+  const voice: number[] = [];
+  class VoiceTransport extends FakeWebTransport {
+    override datagrams = {
+      readable: new ReadableStream(),
+      writable: new WritableStream<Uint8Array>({ write: (d) => void voice.push(d[1]) }),
+    };
+  }
+  try {
+    const { link } = await open({ WebTransport: VoiceTransport, search: "", tcp: false });
+    link.uplinkPong(1, 40); // the keepalive: the link's least, 40 ms
+    const key = frameOf(90, 3); // 108 KB
+    assert.ok(link.sendVideoFrame(key, true));
+    assert.ok(link.sendVideoFrame(frameOf(2, 9), false));
+    for (let i = 0; i < 3; i++) await settle();
+    assert.equal(streams.written.length, 1, "the delta waits behind the key");
+    assert.ok(streams.written[0].length < key.length / 4, `no burst: ${streams.written[0].length} bytes at once`);
+    assert.ok(link.videoQueuedMs() > 0 && link.videoQueuedMs() <= 80, `${link.videoQueuedMs()} ms left of it`);
+    let keyDoneAt = -1;
+    let sentVoice = 0;
+    for (let k = 0; k < 20 && streams.written.length < 2; k++) {
+      clock += 10;
+      link.sendDatagram(new Uint8Array([0x05, k]));
+      sentVoice++;
+      for (let i = 0; i < 3; i++) await settle();
+      assert.equal(voice.length, sentVoice, "voice went at once, never behind the key");
+      link.uplinkTick();
+      for (let i = 0; i < 3; i++) await settle();
+      if (keyDoneAt < 0 && streams.written[0].length === key.length) keyDoneAt = clock - 10_000;
+    }
+    for (let i = 0; i < 5; i++) await settle();
+    assert.deepEqual(streams.written[0], [...key], "the key whole, in order");
+    assert.ok(keyDoneAt >= 70 && keyDoneAt <= 80, `over two round trips: done at ${keyDoneAt} ms`);
+    assert.deepEqual(streams.written[1], [...frameOf(2, 9)], "then the delta, whole");
+    streams.acks.forEach((ack) => ack());
+    for (let i = 0; i < 5; i++) await settle();
+  } finally {
+    streams.done();
+    now.mock.restore();
   }
 });
 

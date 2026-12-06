@@ -785,16 +785,51 @@ fn congestion_needs_real_loss_or_a_growing_queue() {
 }
 
 #[test]
-fn majority_of_viewers_steps_the_share_down() {
+fn a_strict_majority_of_viewers_steps_the_share_down() {
     assert!(majority_reached(1, 1)); // the only viewer
-    assert!(majority_reached(1, 2)); // half of two is a majority here
+    assert!(!majority_reached(1, 2)); // one of two is that viewer's own link (row 4.1)
+    assert!(majority_reached(2, 2));
     assert!(!majority_reached(1, 3)); // one of three is not
     assert!(majority_reached(2, 3));
     assert!(!majority_reached(2, 5));
     assert!(majority_reached(3, 5));
+    assert!(!majority_reached(500, 1_000));
+    assert!(majority_reached(501, 1_000));
     // No viewer count seen yet: trust the report we did get
     assert!(majority_reached(1, 0));
     assert!(!majority_reached(0, 0));
+}
+
+/// Row 4.1 (share-rules.test.ts the same): one viewer's report steps the share only with the
+/// relay's link counts (protocol 28) behind it; the counts alone when most viewers are dropped
+/// for or behind; one slow viewer of two pays alone.
+#[test]
+fn one_viewers_loss_steps_the_share_only_with_the_relays_link_counts() {
+    assert!(!reports_step_down(1, 1, true, false));
+    assert!(reports_step_down(1, 1, true, true));
+    assert!(
+        reports_step_down(1, 1, false, false),
+        "a relay before 28 counts nothing: as before"
+    );
+    assert!(!reports_step_down(1, 2, true, true));
+    assert!(reports_step_down(2, 2, true, false));
+    assert!(link_counts_step_down(1, 1, 0));
+    assert!(link_counts_step_down(1, 0, 1));
+    assert!(!link_counts_step_down(2, 1, 1));
+    assert!(link_counts_step_down(3, 2, 0));
+    assert!(!link_counts_step_down(0, 0, 0));
+    // The summary marks the link and steps the share when most are behind
+    let (loss, link) = (AtomicU64::new(0), AtomicU64::new(0));
+    assert!(!link_summary_steps_down(2, 1, 0, &loss, &link, 1_000));
+    assert_eq!(
+        (loss.load(Ordering::Relaxed), link.load(Ordering::Relaxed)),
+        (0, 1_000)
+    );
+    assert!(link_summary_steps_down(1, 0, 1, &loss, &link, 2_000));
+    assert_eq!(loss.load(Ordering::Relaxed), 2_000);
+    // The all-clear says nothing of a link
+    assert!(!link_summary_steps_down(1, 0, 0, &loss, &link, 3_000));
+    assert_eq!(link.load(Ordering::Relaxed), 2_000);
 }
 
 /// A state with no geometry, so a layer's gains are its own volume and pan
@@ -983,6 +1018,36 @@ fn a_relay_moving_the_call_needs_an_ask_too() {
         seat_wants_ask(1, 1, false),
         "the same room while voice is elsewhere"
     );
+}
+
+/// A keyframe leaves over two of the path's round trips, at most 100 ms (the browser's
+/// keySpreadMs): its first fragments at once, then each its share; a delta (no spread) at once.
+#[test]
+fn a_keyframe_is_spread_over_two_round_trips_and_a_delta_goes_at_once() {
+    let ms = Duration::from_millis;
+    assert_eq!(key_spread(Some(ms(40))), ms(80));
+    assert_eq!(
+        key_spread(Some(ms(300))),
+        KEY_SPREAD_MAX,
+        "a far path: 100 ms at most"
+    );
+    assert_eq!(
+        key_spread(None),
+        Duration::ZERO,
+        "no round trip yet: at once"
+    );
+    assert_eq!(key_spread(Some(Duration::ZERO)), Duration::ZERO);
+    // A 60-fragment key on a 40 ms path: the burst at once, the last near 80 ms, evenly between
+    let spread = key_spread(Some(ms(40)));
+    let due: Vec<Duration> = (0..60).map(|i| fragment_due(i, 60, spread)).collect();
+    assert!(due[..KEY_SPREAD_BURST as usize].iter().all(|d| d.is_zero()));
+    assert_eq!(due[30], ms(40), "half of it by half the spread");
+    assert!(due[59] > ms(75) && due[59] < ms(80), "{:?}", due[59]);
+    assert!(due.windows(2).all(|w| w[0] <= w[1]), "in order");
+    // A delta has no spread: every fragment at once
+    assert!((0..60).all(|i| fragment_due(i, 60, Duration::ZERO).is_zero()));
+    // A malformed count never divides by zero
+    assert!(fragment_due(10, 0, spread).is_zero());
 }
 
 /// Past 8 viewers the relay counts the reports itself: the same majority steps the
@@ -1754,4 +1819,28 @@ fn the_calls_microphone_and_a_failed_press_are_wired() {
     assert!(press.contains("MicOpener::Press") && press.contains("forget_failed_press("));
     let game = body("pub(crate) async fn sdk_set_transmit(");
     assert!(game.contains("MicOpener::Press") && !game.contains("MicOpener::Call"));
+}
+
+/// Row 5.7: a share's sound plays at the share sound's own volume, not at its sharer's voice
+/// volume; a voice plays at the volume set for that person, as before.
+#[test]
+fn a_shares_sound_has_its_own_volume_and_a_voice_its_persons() {
+    use crate::network::mixer::lane_volume;
+    let mut volumes = HashMap::new();
+    volumes.insert(7u32, 0.3f32);
+    assert_eq!(
+        lane_volume(false, 7, &volumes, 1.5),
+        0.3,
+        "the sharer's voice"
+    );
+    assert_eq!(
+        lane_volume(true, 7, &volumes, 1.5),
+        1.5,
+        "the sharer's share"
+    );
+    assert_eq!(
+        lane_volume(false, 8, &volumes, 1.5),
+        1.0,
+        "a person never set"
+    );
 }

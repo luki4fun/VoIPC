@@ -4,18 +4,40 @@ All notable changes to VoIPC are documented here.
 
 ## [1.16.0] - in progress
 
+Protocol 28: a 1.16 relay admits only 1.16 apps, so update the apps first. A 1.16 app still talks to older relays, down
+to 1.0.
+
 Screen share quality: a share should look good, sound good and never stutter or lag, all inside the end-to-end
 encryption (picture and sound are still plaintext only on the sharing and the watching device).
 
 ### Changed
+- **A share's picture waits for its sound in the browser.** A sharer's sound and picture are now stamped on one
+  clock (both apps say so to their viewers), and a browser viewer draws each frame no earlier than its sound leaves
+  the mix, never holding the sound back. On the share bench the picture-to-sound offset (a run's median) stays
+  within 15 ms on all six runs over a clean and a capped link (4.4-12.4 ms; before -4.7 to 19.4, one run past 15),
+  the worst flash of a run comes 19-23 ms off on the clean link instead of 24-48, and the picture's cadence evens out
+  there (step jitter 4.8-7.5 ms instead of 11.7-14.3). The cost is picture latency while a share's sound plays:
+  12-28 ms more on a clean link, 9-35 ms on a capped one. A share without sound, or from an older app, plays as
+  before. The desktop app's viewer does not wait for the sound yet.
+- **A share's sound has its own volume.** It played at its sharer's voice volume, so turning a loud talker down
+  turned their film down too. The share viewer's header now has a volume slider for the share's sound (0-200 %),
+  which this device remembers; the sharer's voice keeps the volume set for them.
+- **A share's sound holds up better on a lossy link.** Music and film sound runs in a mode of Opus that has no
+  loss protection of its own, so every lost packet was a concealed gap. While a viewer reports loss (and for 30 s
+  after), each packet now goes out a second time one frame later, and viewers drop the copies they no longer need.
+  On the share bench's lossy row the concealed frames fall from 11.0-13.7 % to 6.0-9.7 % over a 25 s run, and to
+  1.7-6.2 % once the copies run (the first seconds wait for a viewer's first report); clicks and dropouts are
+  unchanged. The cost is the sound's 64 kbps once more per viewer while the copies run. Desktop viewers drop late
+  copies with their next l4f-audio update.
 - **A share's picture moves as evenly as it was captured.** Viewers in the browser and on Android used to draw each
   frame the moment it was decoded, so every bit of delay on the way showed as uneven motion. They now draw frames at
   the spacing the sharer captured them at, holding each a little (at most 120 ms, adapting to the link), and the
   desktop sharer stamps frames when they are captured. On the share bench's clean link the uneven steps between
   frames fall from 15-16 ms to 10-13 ms at 30 fps and from 9 ms to 5 ms at 60 fps; the picture is 5-16 ms later. On a
-  busy capped link it holds more, up to its 120 ms, and buys no smoother motion there: a moving share's picture
-  comes about 20 ms later at the median and about 40 ms later at the slowest than without the hold (latency p95
-  302-448 ms against 309-329 ms; 278-287 ms in 1.15).
+  busy capped link the hold leaves the link's own queue out (it covers how much later a frame comes than the frames
+  around it, not how full the queue is), so a moving share there is no longer held up to 120 ms: latency p95
+  306-335 ms, against 287-385 ms with the full hold and 309-329 ms without (278-287 ms in 1.15). It keeps part of
+  its smoothing there (uneven steps 18-19 ms, 14-16 with the full hold, 21-25 without).
 - **A share sends a keyframe only when a viewer needs one.** Both sharers forced one every 4 s, the largest thing a
   share sends: on a small link the picture stopped for a quarter second each time, and the sharer's voice arrived late
   behind it. The periodic one is now a 30 s safety net; viewers ask when they start watching, when they lose a frame
@@ -24,18 +46,84 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   desktop sharer sharpens it with a few small frames, and both sharers then send one small frame a second. On the
   share bench's capped link a text share no longer freezes (7 freezes over 200 ms in 25 s before), sends 1 keyframe
   instead of 9 and 45 % fewer bits, and the sharer's voice is late (over 60 ms) 2-3 times instead of 56-63; a still
-  screen from the desktop app keeps VMAF 84-85 where it decayed to 50-76.
+  screen from the desktop app keeps VMAF 84-85 where it decayed to 50-76. A keyframe also no longer leaves in one
+  burst: both sharers spread it over two of the link's round trips (at most 0.1 s), the frames behind it after it,
+  voice never behind it (on the capped link voice stays on time: late 0.2 %).
 - **A desktop share keeps the shape of what you share, and starts at 1080p.** The desktop app bent every screen
   and window into the 16:9 box of its quality setting (a 16:10 screen came out 11 % too wide, an ultrawide 25 % too
   narrow) and scaled small windows up. It now sends the source in its own shape: as it is when it fits the setting's
   pixels (a 1080p or 1920x1200 screen, any smaller window), scaled down evenly when it is larger. The setting now
   starts at 1080p instead of 720p in the desktop app and the browser, so most screens go out at their own size; 720p
   and 480p stay as choices.
+- **One viewer on a bad link no longer costs everybody else.** Each frame a viewer lost asked the sharer for a
+  keyframe, which every viewer was sent, up to one a second; and the relay kept up to half a megabyte of video
+  queued for a viewer whose link could not carry the share, which filled that viewer's link and made the sharer's
+  voice reach them seconds late. Now a viewer's losses (its own asks, its join, the relay's drops for it) cost the
+  share one keyframe in 4 s, and while they keep coming one in 8, then 16; and the relay sends a viewer no new video
+  while that viewer's connection is queued (its round trip 300 ms over its usual) and its frames wait. On the share
+  bench, a share with one viewer on a lossy link sends 2-4 keyframes in 25 s instead of 6-10, and that viewer's
+  picture is at most 0.5-0.7 s behind instead of 1.7-2.7 s; with one viewer on a link a third of the share, the good
+  viewer draws 55-57 instead of 49-50 frames a second, and the slow one hears the sharer late (over 60 ms) a quarter
+  of the time instead of 40 % and loses 6-8 % of the voice on the way instead of 11-12 %. The cost stays with the
+  bad link: such a viewer waits longer for its picture to recover (4-16 s, and until the sharer's next keyframe, at
+  most 30 s, when it falls behind again right after recovering), one whose link cannot carry the share sees about 5
+  frames a second instead of 7-8, still about 2 s behind, and the sharer's voice reaches it at worst 2.1 s late
+  instead of 1.7-1.9 s (each keyframe after a drop fills its link at once).
+- **A share on a link far too small for it still moves, and you choose what it gives up.** The quality ladder ended
+  at a quarter of the share's bitrate; under that the share turned into a few keyframes a second. It now has two
+  more steps, and the share dialog asks what you share: "Text & slides" (the default) keeps the picture sharp and
+  shows fewer frames (down to 5 a second at 30), "Video & games" keeps the motion and shows a smaller picture (720p,
+  then 540p, 360p at the bottom). On the lowest step the browser sends a frame only when nothing of its own waits
+  for the link, so the call's voice comes first. On the share bench, a link that drops from 20 to 3 Mbit/s reaches
+  the new steps in the run's last seconds, where it sends 10 small frames a second instead of 2-5 keyframes; the
+  choice is made on your device and is not sent anywhere.
+- **A share over the TCP fallback no longer holds the call's voice back at its start.** Where UDP is blocked, voice and
+  video share one TCP connection, and a share started one level below its quality and climbed while its frames were
+  being held back for a full link. It now starts one level lower there, and no share climbs within 2 s of a frame
+  held back. On the share bench's capped TCP link the sharer's voice is at most 265-312 ms late instead of 434-847
+  ms (p95 181-197 ms instead of 254-667), and the picture's latency p95 is 318-384 ms instead of 450-766. The cost:
+  a share over TCP on a fast link reaches full quality a few seconds later.
+- **One viewer's losses no longer lower the share's quality for everybody.** The browser sharer stepped its picture
+  down on any one viewer's report of a lost frame, the desktop sharer when one of two viewers reported one, and both
+  climbed back one level per 30 s. Now more than half of the viewers must report losses; a share's only viewer
+  counts only while the relay sees that viewer's link full (it counts the viewers it dropped frames for or that are
+  behind, protocol 28), and more than half of the viewers that full steps the share down by itself. A climb back is
+  tried after 15 s, then 30 and 60 s while climbs keep failing. On the share bench, with one of two viewers on a
+  lossy link, the share stays at full quality for the other (30 fps in each run, where it stepped down in each run
+  before); the lossy viewer pays for its own link: 2-13 frames a second instead of 11-21, and longer freezes.
 - **The desktop sharer's own preview no longer holds up its frames.** The preview of your share (scaled, compressed
   and handed to the window, about 4 ms at 1080p, on up to 10 frames a second) was made before each frame was
   encoded; it is now made after the frame went out.
 
 ### Fixed
+- **A browser share no longer sends its sound while nobody watches.** It went out from the share's start, 64 kbps
+  and 50 packets a second beside your voice on your upload, for the relay to throw away; now, as from the desktop
+  app, only once someone watches.
+- **A film shared from the desktop app on a 5.1 or 7.1 output keeps its dialogue.** The share's sound averaged
+  every channel alike, so the dialogue (the centre channel) arrived 12.5 dB down on 5.1 (15 dB on 7.1), the LFE
+  counted as much as the voices, and music on the front pair came out ~9.5 dB quieter than on a stereo output. The
+  channels now count as in a standard stereo downmix (centre and surrounds at -3 dB, LFE left out), read from the
+  output's own channel order on Linux. Stereo and mono outputs sound as before.
+- **The relay can no longer tell from a share's sound what plays, nor how long the shared film or game stays
+  quiet.** The share's sound was variable-bitrate: a silent stretch went out as 3-byte packets and every other
+  packet's length followed what played. It is now constant-bitrate on both sharers, as voice is since 1.15
+  (Chromium: 601 packets of 160 bytes each for music, noise, a quiet passage and silence, against 3 to 270 bytes
+  before), and the Windows app keeps sending silence while nothing plays, where Windows hands over no sound at all.
+  What the relay still sees there is the moment the sound stops: the packets pause for 60 ms, until the app notices,
+  then catch up. The desktop app's half arrives with its l4f-audio update; the cost is none (64 kbps either way).
+- **Viewers no longer hear the call come back through a Windows share's sound.** The desktop app on Windows
+  recorded everything the computer played, VoIPC's own playback of the call included, so every viewer heard each
+  speaker a second time, about 120-150 ms late. On Windows 10 (2004) and later the share's sound now leaves out
+  VoIPC and everything it started; older Windows records as before. The browser asks Chromium to leave the page's
+  own sound out of a shared screen's sound as well (Chromium on Windows and ChromeOS; on Linux it shares no system
+  sound). The desktop app on Linux still records the default output, the call too: its share dialog now says so,
+  and that giving VoIPC its own output device keeps the call out.
+- **A share's sound no longer goes quiet when its video reaches the relay's limit, and a frame cut by that limit is
+  dropped whole.** The relay let a sharer's video and the share's sound through one budget (about 12 Mbit/s): past
+  it, the sound was cut with the video, and the budget refilling mid-frame let the rest of a broken frame out to
+  every viewer. The sound now has a budget of its own, a frame over the limit is dropped from its first refused
+  piece on (the relay asks for one keyframe), and a piece no frame has is dropped. No share on the bench comes near
+  the limit, so nothing changes there; it guards a browser encoder that overshoots its rate.
 - **A share no longer stutters when its frames arrive out of order.** Frames that overtook each other on the way
   (QUIC hands each frame's stream over in its own time) used to count as lost: the viewer froze until a keyframe and
   told the sharer to lower its quality. Viewers now put frames back in order and wait a moment for a late one. A

@@ -6,6 +6,19 @@
 use crate::error::ProtocolError;
 
 /// Video packet types (0x10-0x1F range, separate from voice 0x01-0x05).
+///
+/// Each kind of stream has its own types, so its frames are their own nonce domain (the type
+/// byte is in the nonce and the AAD, `voipc_crypto::media_keys`) and never mix with another's:
+/// the share 0x13/0x14 (and its sound 0x15), the camera 0x16/0x17 (protocol 28).
+///
+/// **0x18-0x1B are reserved** (protocol 28) for droppable frames, one type per stream kind:
+/// frames no later frame refers to (a temporal layer), which a relay thinning a stream for a
+/// slow viewer may drop whole, by their type alone, without breaking the picture. Reserved
+/// means nothing else takes them; nothing sends them, a relay drops them as it drops every
+/// type it does not carry (`voipc-server` `media.rs`), and `from_byte` refuses them. The
+/// protocol that gives them meaning (the relay passing them on, a viewer reading them) is
+/// a bump of its own; the relay will then see which frames are droppable
+/// (`docs/THREAT-MODEL.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum VideoPacketType {
@@ -21,6 +34,11 @@ pub enum VideoPacketType {
     EncryptedVideoKeyframeFragment = 0x14,
     /// AES-256-GCM encrypted screen share audio.
     EncryptedScreenShareAudio = 0x15,
+    /// AES-256-GCM encrypted camera delta frame fragment (protocol 28): the share's 0x13
+    /// header and fragment rules, its own frame counter.
+    EncryptedCameraFragment = 0x16,
+    /// AES-256-GCM encrypted camera keyframe fragment (protocol 28), as 0x14.
+    EncryptedCameraKeyframeFragment = 0x17,
 }
 
 impl VideoPacketType {
@@ -32,6 +50,8 @@ impl VideoPacketType {
             0x13 => Ok(Self::EncryptedVideoFragment),
             0x14 => Ok(Self::EncryptedVideoKeyframeFragment),
             0x15 => Ok(Self::EncryptedScreenShareAudio),
+            0x16 => Ok(Self::EncryptedCameraFragment),
+            0x17 => Ok(Self::EncryptedCameraKeyframeFragment),
             other => Err(ProtocolError::UnknownPacketType(other)),
         }
     }
@@ -39,7 +59,9 @@ impl VideoPacketType {
     pub fn is_keyframe(self) -> bool {
         matches!(
             self,
-            Self::VideoKeyframeFragment | Self::EncryptedVideoKeyframeFragment
+            Self::VideoKeyframeFragment
+                | Self::EncryptedVideoKeyframeFragment
+                | Self::EncryptedCameraKeyframeFragment
         )
     }
 
@@ -49,6 +71,8 @@ impl VideoPacketType {
             Self::EncryptedVideoFragment
                 | Self::EncryptedVideoKeyframeFragment
                 | Self::EncryptedScreenShareAudio
+                | Self::EncryptedCameraFragment
+                | Self::EncryptedCameraKeyframeFragment
         )
     }
 }
@@ -291,11 +315,12 @@ pub fn fragment_frame(
 }
 
 /// What a video frame belongs to besides its sender: one sender's frames of one kind are one
-/// sequence of frame ids. Only the screen share's today; a camera gets its own packet types and
-/// its own kind, so its frames never mix with the share's.
+/// sequence of frame ids. A camera has its own packet types and its own kind (protocol 28), so
+/// its frames never mix with the share's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamKind {
     Screen,
+    Camera,
 }
 
 impl VideoPacketType {
@@ -306,6 +331,9 @@ impl VideoPacketType {
             | Self::VideoKeyframeFragment
             | Self::EncryptedVideoFragment
             | Self::EncryptedVideoKeyframeFragment => Some(StreamKind::Screen),
+            Self::EncryptedCameraFragment | Self::EncryptedCameraKeyframeFragment => {
+                Some(StreamKind::Camera)
+            }
             Self::ScreenShareAudio | Self::EncryptedScreenShareAudio => None,
         }
     }

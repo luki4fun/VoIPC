@@ -4,9 +4,11 @@ use super::*;
 
 /// A viewer must be told which codec the share it just joined uses: it is
 /// the only thing that reaches a late joiner before the first frame, and
-/// building the wrong decoder means a black window.
+/// building the wrong decoder means a black window. The same goes for the
+/// sharer's same-clock marker (protocol 28), which decides whether the viewer
+/// may hold the picture to the share's sound.
 #[tokio::test]
-async fn watchers_learn_the_share_codec() {
+async fn watchers_learn_the_share_codec_and_its_clock() {
     let state = admin_state();
     let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut alice = connect(&state, "alice", lo).await; // user 1
@@ -48,6 +50,7 @@ async fn watchers_learn_the_share_codec() {
             source: "portal".into(),
             resolution: 720,
             codec: VideoCodec::Vp9,
+            same_clock: true,
         })
         .await;
     bob.expect("ScreenShareStarted", |m| {
@@ -55,8 +58,11 @@ async fn watchers_learn_the_share_codec() {
     })
     .await;
 
-    bob.send(&ClientMessage::WatchScreenShare { sharer_user_id: 1 })
-        .await;
+    bob.send(&ClientMessage::WatchScreenShare {
+        sharer_user_id: 1,
+        decodes: 0,
+    })
+    .await;
     let watching = bob
         .expect("WatchingScreenShare", |m| {
             matches!(m, ServerMessage::WatchingScreenShare { .. })
@@ -67,9 +73,10 @@ async fn watchers_learn_the_share_codec() {
             watching,
             ServerMessage::WatchingScreenShare {
                 sharer_user_id: 1,
-                codec: VideoCodec::Vp9
+                codec: VideoCodec::Vp9,
+                same_clock: true,
             }
         ),
-        "the viewer was told the wrong codec: {watching:?}"
+        "the viewer was told the wrong codec or clock: {watching:?}"
     );
 }

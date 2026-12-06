@@ -1,7 +1,7 @@
 use super::*;
 use crate::state::test_support::*;
 use voipc_protocol::types::VideoCodec;
-use voipc_protocol::video::VideoPacket;
+use voipc_protocol::video::{ScreenShareAudioPacket, VideoPacket};
 use voipc_protocol::voice::{VoicePacket, ENCRYPTED_VOICE_HEADER_SIZE};
 
 fn encrypted_voice(session_id: u32) -> Bytes {
@@ -348,6 +348,24 @@ async fn video_goes_to_viewers_only() {
     assert!(carol_media.try_recv().is_err());
 }
 
+/// A camera's fragments (protocol 28) and the types kept for droppable frames go nowhere
+/// while this relay carries no camera: never to a share's viewers, whatever the sharer sends.
+#[tokio::test]
+async fn camera_and_reserved_packets_reach_no_viewer() {
+    let state = make_state();
+    let (alice_sid, mut bob_media) = alice_shares_to_bob(&state).await;
+    for t in 0x16..=0x1bu8 {
+        let mut packet = video_fragment(alice_sid).to_vec();
+        packet[0] = t;
+        handle_packet(alice_sid, Bytes::from(packet), &state).await;
+        assert!(bob_media.try_recv().is_err(), "0x{t:02x} reached a viewer");
+    }
+    // The share itself still goes
+    let packet = video_fragment(alice_sid);
+    handle_packet(alice_sid, packet.clone(), &state).await;
+    assert_eq!(bob_media.try_recv().unwrap(), packet);
+}
+
 /// Alice shares in channel 5 and Bob watches: Alice's session, and Bob's media queue.
 async fn alice_shares_to_bob(state: &ServerState) -> (SessionId, mpsc::Receiver<Bytes>) {
     let (alice_uid, alice_sid, _) = add_user_with_media(state, "alice");
@@ -417,8 +435,16 @@ async fn a_video_fragment_dropped_for_a_viewer_asks_the_sharer_for_a_keyframe() 
         handle_packet(alice_sid, video_fragment(alice_sid), &state).await;
     }
     assert_eq!(asked(&mut alice_control).await, 0);
+    let bob_link = |state: &ServerState| {
+        // Alice's one viewer (a user's session id is their user id)
+        let bob = state.share_fans.get(&alice_sid).unwrap().local[0].0;
+        state.sessions.get(&bob).unwrap().video_link.clone()
+    };
+    assert!(!bob_link(&state).dropped_lately(tokio::time::Instant::now()));
     handle_packet(alice_sid, video_fragment(alice_sid), &state).await;
     assert_eq!(asked(&mut alice_control).await, 1, "the 17th was dropped");
+    // ... for bob: it counts in alice's link counts (row 4.6)
+    assert!(bob_link(&state).dropped_lately(tokio::time::Instant::now()));
 }
 
 #[tokio::test]
@@ -469,4 +495,57 @@ async fn a_share_sends_nothing_once_its_sharer_is_out_of_the_channel() {
 
     handle_packet(alice_sid, video_fragment(alice_sid), &state).await;
     assert!(bob_media.try_recv().is_err());
+}
+
+/// 4.5: share sound spends from a budget of its own: a share's video at its budget no longer
+/// silences the share's sound.
+#[tokio::test]
+async fn share_sound_flows_while_the_shares_video_is_over_its_budget() {
+    let state = make_state();
+    let (alice_sid, mut bob_media) = alice_shares_to_bob(&state).await;
+    state.sessions.get_mut(&alice_sid).unwrap().share_budget =
+        ShareBudget::with((1.0, 0.001), (100.0, 120.0));
+    let frame = |id: u32| {
+        Bytes::from(
+            VideoPacket::encrypted_fragment(false, alice_sid, id, 0, 1, 0, 1, 0x5EED, vec![7; 100])
+                .to_bytes(),
+        )
+    };
+    let sound = Bytes::from(
+        ScreenShareAudioPacket::new_encrypted(alice_sid, 1, 0, 1, 0x5EED, vec![1; 40]).to_bytes(),
+    );
+    handle_packet(alice_sid, frame(1), &state).await;
+    handle_packet(alice_sid, frame(2), &state).await;
+    handle_packet(alice_sid, sound.clone(), &state).await;
+    assert_eq!(bob_media.try_recv().unwrap(), frame(1));
+    assert_eq!(
+        bob_media.try_recv().unwrap(),
+        sound,
+        "the sound went with the video's budget"
+    );
+    assert!(bob_media.try_recv().is_err(), "frame 2 was over the budget");
+}
+
+/// 4.5: a fragment no frame has (its index not below its frame's count) reaches no viewer.
+#[tokio::test]
+async fn a_fragment_past_its_frames_count_reaches_no_viewer() {
+    let state = make_state();
+    let (alice_sid, mut bob_media) = alice_shares_to_bob(&state).await;
+    for (index, count) in [(1, 1), (5, 2), (0, 0)] {
+        let packet = VideoPacket::encrypted_fragment(
+            false,
+            alice_sid,
+            1,
+            index,
+            count,
+            0,
+            1,
+            0x5EED,
+            vec![7; 100],
+        );
+        handle_packet(alice_sid, Bytes::from(packet.to_bytes()), &state).await;
+    }
+    assert!(bob_media.try_recv().is_err());
+    handle_packet(alice_sid, video_fragment(alice_sid), &state).await;
+    assert!(bob_media.try_recv().is_ok());
 }

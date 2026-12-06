@@ -19,12 +19,25 @@
 
 import { wasm } from "./wasm";
 import { displayConstraints } from "../../lib/display-capture";
+import { ShareClock } from "../../lib/share-clock";
 import {
+  BOTTOM_LEVEL,
+  CLIMB_AFTER_MS,
   LEVELS,
+  LOSS_REPORT_TTL_MS,
+  LossTally,
   MAX_FRAME_BYTES,
   START_LEVEL,
+  climbHeld,
+  climbWaitAfter,
+  linkCountsStepDown,
+  startLevel,
+  rungOf,
+  rungSize,
+  type ShareContent,
   lossMajority,
   nextLevel,
+  reportsStepDown,
   paceFrame,
   shouldForceKey,
   StartKey,
@@ -89,6 +102,11 @@ export class ShareSender implements ShareApi {
   private shareHeight = 720;
   private fps = 30;
   private baseBitrateKbps = 3000;
+  /** What the share shows (the sharer's choice): what the ladder gives up, frames or size. */
+  private content: ShareContent = "text";
+  /** The size the encoder is configured at: the source's, or a video rung's share of it. */
+  private encWidth = 0;
+  private encHeight = 0;
 
   private _sharing = false;
   /** Set before the first await in start(), so a second call cannot race in. */
@@ -122,14 +140,21 @@ export class ShareSender implements ShareApi {
   private encoderFailures = 0;
   /** The share is asking the browser for the next encoder of the probe list (fallToNext). */
   private fallingBack = false;
-  /** Timestamp of the first encoded chunk; wire timestamps are relative to it. */
-  private firstChunkUs: number | null = null;
+  /** The share's one clock for its picture and sound (row 5.6): their wire stamps. */
+  private clock: ShareClock | null = null;
 
   // Quality ladder (share-rules.ts nextLevel)
   private level = START_LEVEL;
   private levelChangedAt = 0;
   private lastChange: LadderChange = "start";
   private lossAt = 0;
+  /** How long climbs wait now (share-rules.ts climbWaitAfter). */
+  private climbWait = CLIMB_AFTER_MS;
+  /** Viewers who reported loss lately, and how many watch (ViewerCountChanged)... */
+  private readonly tally = new LossTally();
+  private viewers = 0;
+  /** ...and when the relay last counted a viewer's link dropped for or behind (ShareLinkSummary). */
+  private linkSaidAt = -Infinity;
   /** A frame went out since the video started: until one does, the first climb's quiet does not count. */
   private sentSinceStart = true;
   /** Each change: ms since the share started, the wall clock, the level, what it was. */
@@ -141,6 +166,10 @@ export class ShareSender implements ShareApi {
   private pacedSkips = 0;
   /** The last find of our own uplink queued that the ladder took (performance.now() ms). */
   private uplinkSeenAt = 0;
+  /** Self-test (row 4.7's hook): the keyFrame flag each encode was given, by the frame's timestamp. */
+  private readonly askedKeys = new Map<number, boolean>();
+  /** When the gate last held a frame back (row 4.4): no climb within HELD_BLOCKS_CLIMB_MS of it. */
+  private heldAt = -Infinity;
 
   get available(): boolean {
     return (
@@ -234,17 +263,21 @@ export class ShareSender implements ShareApi {
     this.starting = false;
     this.announced = true;
     this.startedAt = performance.now();
+    this.clock = new ShareClock(this.startedAt);
     this.framesSent = 0;
     this.bytesSent = 0;
     this.level = START_LEVEL;
     this.levelChangedAt = performance.now();
     this.lastChange = "start";
     this.lossAt = 0;
+    this.tally.clear();
+    this.linkSaidAt = -Infinity;
     this.steps = [];
     this.pacedSkips = 0;
 
     ctx.sendControl({
-      StartScreenShare: { source: "browser", resolution: this.shareHeight, codec: this.codec },
+      // same_clock (protocol 28): our sound and picture are stamped off one clock (ShareClock)
+      StartScreenShare: { source: "browser", resolution: this.shareHeight, codec: this.codec, same_clock: true },
     });
     console.info(`screen share started: ${this.shareHeight}p@${this.fps} ${this.codec}`);
 
@@ -252,7 +285,7 @@ export class ShareSender implements ShareApi {
     // system audio; Firefox is not even asked — see display-capture.ts — and
     // the UI shows "no signal").
     const audioTrack = stream.getAudioTracks()[0];
-    if (audioTrack && this.audioEnabled) audio.screenAudio.startScreenAudio(stream);
+    if (audioTrack && this.audioEnabled) audio.screenAudio.startScreenAudio(stream, this.clock);
   }
 
   stop(): void {
@@ -264,6 +297,8 @@ export class ShareSender implements ShareApi {
     this.audioEnabled = true;
     this.stopEncoding();
     audio.screenAudio.stopScreenAudio();
+    // The next share starts unwatched: its sound waits for its own first viewer
+    audio.screenAudio.setViewers(0);
     if (this.stream) stopStream(this.stream);
     this.stream = null;
     this.ctx?.sendControl("StopScreenShare");
@@ -286,10 +321,11 @@ export class ShareSender implements ShareApi {
     this.ctx?.emit("screen-share-force-stopped");
   }
 
-  startEncoding(resolution: number, fps: number): void {
+  startEncoding(resolution: number, fps: number, content: ShareContent = "text"): void {
     if (!this._sharing || this.encoding || !this.stream) return;
     // The picker's values win; a later start_screen_capture repeats them.
     this.setQuality(resolution, fps);
+    this.content = content;
 
     this.encoding = true;
     this.keyframeRequested = true; // the first frame of a share is always an IDR
@@ -305,14 +341,15 @@ export class ShareSender implements ShareApi {
     this.lastKeyForcedAt = -Infinity;
     this.dropDeltasUntilKey = false;
     this.encoderFailures = 0;
-    this.firstChunkUs = null;
     // Sent as it comes until the link shows a queue (transport, lib/video-pacer.ts)
     this.ctx?.uplinkReset();
     this.uplinkSeenAt = 0;
-    // Its video starts one level low and climbs once the link carries it
-    // (nextLevel); a level the ladder stepped below that stays, and its quiet
+    this.heldAt = -Infinity;
+    // Its video starts one level low (two over the TCP fallback, row 4.4) and climbs once the
+    // link carries it (nextLevel); a level the ladder stepped below that stays, and its quiet
     // counts again from now: time with nobody watching tells nothing of the link.
-    if (this.level <= START_LEVEL) this.setLevel(START_LEVEL, "start");
+    const start = startLevel(this.ctx?.onTunnel() ?? false);
+    if (this.level <= start) this.setLevel(start, "start");
     else this.levelChangedAt = performance.now();
     // The encoder opens on the first frame, whose size is the one that counts.
     this.closeEncoder();
@@ -353,18 +390,38 @@ export class ShareSender implements ShareApi {
     this.keyframeRequested = true;
   }
 
-  onLossReport(framesDropped: number): void {
-    if (framesDropped > 0) this.lossAt = performance.now();
+  onLossReport(viewer: number, framesDropped: number): void {
+    if (framesDropped <= 0) return;
+    const now = performance.now();
+    // Any one viewer's loss: our sound repeats each packet a while (row 5.4)
+    audio.screenAudio.noteLoss(now);
+    const reporters = this.tally.report(viewer, now);
+    // This page's relay is its own protocol (28): it counts its viewers' links
+    if (reportsStepDown(reporters, this.viewers, true, now - this.linkSaidAt < LOSS_REPORT_TTL_MS)) this.lossAt = now;
   }
 
   onLossSummary(reporters: number, viewers: number): void {
+    if (reporters > 0) audio.screenAudio.noteLoss(performance.now());
     if (lossMajority(reporters, viewers)) this.lossAt = performance.now();
+  }
+
+  onLinkSummary(viewers: number, dropped: number, behind: number): void {
+    const now = performance.now();
+    if (dropped > 0 || behind > 0) this.linkSaidAt = now;
+    if (linkCountsStepDown(viewers, dropped, behind)) this.lossAt = now;
+  }
+
+  onViewerCount(viewers: number): void {
+    this.viewers = viewers;
+    audio.screenAudio.setViewers(viewers);
   }
 
   toggleAudio(): boolean {
     this.audioEnabled = !this.audioEnabled;
     const track = this.stream?.getAudioTracks()[0];
-    if (this.audioEnabled && track && this._sharing) audio.screenAudio.startScreenAudio(this.stream!);
+    if (this.audioEnabled && track && this._sharing && this.clock) {
+      audio.screenAudio.startScreenAudio(this.stream!, this.clock);
+    }
     else audio.screenAudio.stopScreenAudio();
     return this.audioEnabled;
   }
@@ -490,6 +547,8 @@ export class ShareSender implements ShareApi {
       this.lastFrame = frame.clone();
       this.lastFrameEncoded = false;
       this.lastArrivalAt = performance.now();
+      // Where the track's capture clock sits on the page's (row 5.6)
+      this.clock?.note("video", frame.timestamp / 1000, this.lastArrivalAt);
       // The ladder can halve the frame rate, and a capture track can deliver
       // faster than we asked: hold back anything that comes in too early.
       const due = paceFrame(this.dueUs, frame.timestamp, 1e6 / this.currentFps());
@@ -535,15 +594,26 @@ export class ShareSender implements ShareApi {
     // than that lets out soon (or, on the TCP fallback, in the socket ahead of a ping): the
     // encoder is over the link (WebCodecs has no VBV), so this frame is skipped, and the next
     // one, or the tick's repeat, comes once that went out. Never a frame dropped after
-    // encoding: the deltas after it would go too. Unpaced, nothing waits there.
-    if (ctx.videoQueuedMs() > PACE_GATE_MS) {
+    // encoding: the deltas after it would go too. Unpaced, nothing waits there. On the bottom
+    // rung video yields to voice (row 4.3): a frame only once nothing of ours waits at all.
+    if (ctx.videoQueuedMs() > (this.level >= BOTTOM_LEVEL ? 0 : PACE_GATE_MS)) {
       this.pacedSkips++;
+      // Held back: no quiet for the ladder (row 4.4)
+      this.heldAt = performance.now();
       return;
     }
 
     const keyFrame = this.wantKey(fresh);
+    // A video rung's smaller picture: the frame drawn down to it here, so no browser is relied on
+    // to scale what it encodes
+    let scaled: VideoFrame | null = null;
     try {
-      encoder.encode(frame, { keyFrame });
+      scaled = this.scaledFrame(frame);
+      encoder.encode(scaled ?? frame, { keyFrame });
+      if (__SELFTEST__) {
+        this.askedKeys.set(frame.timestamp, keyFrame);
+        if (this.askedKeys.size > 64) this.askedKeys.delete(this.askedKeys.keys().next().value!);
+      }
       this.lastFrameEncoded = true;
       this.lastEncodeAt = performance.now();
       this.idleEncodes = fresh || keyFrame ? 0 : this.idleEncodes + 1;
@@ -555,7 +625,17 @@ export class ShareSender implements ShareApi {
       }
     } catch (e) {
       console.warn("encode failed:", e);
+    } finally {
+      scaled?.close();
     }
+  }
+
+  /** `frame` drawn at the encoder's size when a rung shrinks the picture; null at full size. */
+  private scaledFrame(frame: VideoFrame): VideoFrame | null {
+    if (this.encWidth === frame.displayWidth && this.encHeight === frame.displayHeight) return null;
+    const canvas = new OffscreenCanvas(this.encWidth, this.encHeight);
+    canvas.getContext("2d")?.drawImage(frame, 0, 0, this.encWidth, this.encHeight);
+    return new VideoFrame(canvas, { timestamp: frame.timestamp });
   }
 
   /**
@@ -576,20 +656,21 @@ export class ShareSender implements ShareApi {
   }
 
   private currentBitrate(): number {
-    const [scale] = LEVELS[this.level];
+    const [scale] = rungOf(this.content, this.level);
     return Math.max(100_000, Math.round(this.baseBitrateKbps * scale * 1000));
   }
 
   private currentFps(): number {
-    const [, divisor] = LEVELS[this.level];
+    const [, divisor] = rungOf(this.content, this.level);
     return Math.max(1, Math.round(this.fps / divisor));
   }
 
   private encoderConfig(): VideoEncoderConfig {
+    [this.encWidth, this.encHeight] = rungSize(this.width, this.height, rungOf(this.content, this.level)[2]);
     return {
       codec: this.webCodec,
-      width: this.width,
-      height: this.height,
+      width: this.encWidth,
+      height: this.encHeight,
       bitrate: this.currentBitrate(),
       framerate: this.currentFps(),
       latencyMode: "realtime",
@@ -695,8 +776,11 @@ export class ShareSender implements ShareApi {
    */
   private reconfigure(): void {
     if (!this.encoder || this.encoder.state !== "configured") return;
+    const [w, h] = [this.encWidth, this.encHeight];
     try {
       this.encoder.configure(this.encoderConfig());
+      // A video rung changed the picture's size: its first frame must be a key
+      if (this.encWidth !== w || this.encHeight !== h) this.keyframeRequested = true;
     } catch (e) {
       console.warn("could not apply the new quality level:", e);
     }
@@ -753,8 +837,9 @@ export class ShareSender implements ShareApi {
     const lossAge = this.lossAt === 0 ? Number.MAX_SAFE_INTEGER : now - this.lossAt;
     // Nothing has crossed the link yet (no media key, a still screen): no quiet to count
     const since = this.lastChange === "start" && !this.sentSinceStart ? 0 : now - this.levelChangedAt;
-    const next = nextLevel(this.level, lossAge, since, this.lastChange);
-    if (next === this.level) return;
+    const next = nextLevel(this.level, lossAge, since, this.lastChange, this.climbWait);
+    // A frame held back lately: the link does not carry this level, so no climb (row 4.4)
+    if (next === this.level || climbHeld(this.level, next, now - this.heldAt)) return;
     this.setLevel(next, next < this.level ? "up" : "down");
     this.reconfigure();
     console.info(
@@ -763,6 +848,8 @@ export class ShareSender implements ShareApi {
   }
 
   private setLevel(level: number, change: LadderChange): void {
+    this.climbWait =
+      change === "start" ? CLIMB_AFTER_MS : climbWaitAfter(this.climbWait, this.lastChange, change, performance.now() - this.levelChangedAt);
     this.level = level;
     this.lastChange = change;
     this.levelChangedAt = performance.now();
@@ -819,10 +906,9 @@ export class ShareSender implements ShareApi {
     const data = new Uint8Array(chunk.byteLength);
     chunk.copyTo(data);
     const frameId = ctx.nextVideoFrameId();
-    // Milliseconds since the first frame, from the frame's own clock — a
-    // capture track's timestamps start at an arbitrary origin.
-    if (this.firstChunkUs === null) this.firstChunkUs = chunk.timestamp;
-    const timestamp = Math.max(0, Math.round((chunk.timestamp - this.firstChunkUs) / 1000));
+    // Milliseconds since the share started, on the clock the sound is stamped on too (row 5.6):
+    // a capture track's timestamps start at an arbitrary origin, ShareClock maps them
+    const timestamp = this.clock?.stamp("video", chunk.timestamp / 1000) ?? 0;
     let body: Uint8Array;
     try {
       body = wasm().buildVideoFrameStream(
@@ -840,7 +926,10 @@ export class ShareSender implements ShareApi {
       return this.refuse("seal-failed");
     }
     const sent = ctx.sendVideoFrame(body, key);
-    if (__SELFTEST__) traceFrame(body.length, key, this.level, sent, ctx.videoBacklog(), ctx.videoQueuedMs());
+    if (__SELFTEST__) {
+      traceFrame(body.length, key, this.level, sent, ctx.videoBacklog(), ctx.videoQueuedMs(), this.askedKeys.get(chunk.timestamp));
+      this.askedKeys.delete(chunk.timestamp);
+    }
     if (!sent) {
       // Our uplink is the bottleneck: the ladder treats it as loss, like the
       // native sender's full video channel does.

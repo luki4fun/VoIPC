@@ -49,7 +49,8 @@ export class ShareWatch {
   }
 
   watchScreenShare(sharerUserId: number): void {
-    this.s.sendControl({ WatchScreenShare: { sharer_user_id: sharerUserId } });
+    // decodes (protocol 28): nothing said of our decoders, since no sharer picks AV1 yet
+    this.s.sendControl({ WatchScreenShare: { sharer_user_id: sharerUserId, decodes: 0 } });
     // Watching the same share again keeps its edge until the relay's next WatchAt
     if (sharerUserId !== this.watchingUserId) this.closeEdge();
     this.watchingUserId = sharerUserId;
@@ -120,7 +121,7 @@ export class ShareWatch {
     this.s.emit("watching-screenshare", { sharer_user_id: b.sharer_user_id, codec: b.codec });
     if (this.s.carriesVoice()) {
       video
-        .startWatching(b.sharer_user_id, b.codec)
+        .startWatching(b.sharer_user_id, b.codec, b.same_clock === true)
         .catch((e) => console.error("failed to start watching:", e));
     }
   }

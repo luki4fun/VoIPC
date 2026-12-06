@@ -41,9 +41,9 @@ pub(crate) use self::roster::{
     cut_rows, list_is_public, masked, masked_flags, row_bytes, PAGE_BYTES,
 };
 use self::share::{end_share, shares_anywhere};
-pub(crate) use self::share::{video_egress_kbps, Fan, ScreenShareSession};
+pub(crate) use self::share::{video_egress_kbps, Fan, ScreenShareSession, ShareFormat};
 #[cfg(test)]
-pub(crate) use self::share::{ShareNews, SHARE_FULL, VIDEO_FULL};
+pub(crate) use self::share::{LinkCounts, ShareNews, SHARE_FULL, VIDEO_FULL};
 pub(crate) use self::text::{Follow, PostStamp, Poster};
 #[cfg(test)]
 use self::user_session::KEY_RELAY_PRUNE_AT;

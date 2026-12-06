@@ -98,7 +98,10 @@ impl Queue {
         let Some(codec) = self.codec.filter(|_| self.gen != 0) else {
             return Pushed::Native(data);
         };
-        if key && !l4f_video::frame_size::keyframe_fits(voipc_share::codec::codec_of(codec), &data)
+        // A codec this build has no coder for (AV1) is not measured: its decoder refuses it
+        if key
+            && voipc_share::codec::codec_of(codec)
+                .is_some_and(|c| !l4f_video::frame_size::keyframe_fits(c, &data))
         {
             self.gap = true;
             return Pushed::TooLarge;

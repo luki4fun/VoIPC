@@ -10,9 +10,10 @@ impl ServerState {
         user_id: UserId,
         session_id: SessionId,
         channel_id: ChannelId,
-        codec: VideoCodec,
+        format: impl Into<ShareFormat>,
         resolution: u16,
     ) -> anyhow::Result<Vec<SessionId>> {
+        let format = format.into();
         if channel_id == 0 {
             anyhow::bail!("cannot screen share in the General channel");
         }
@@ -47,7 +48,7 @@ impl ServerState {
 
         channel.screen_shares.insert(
             user_id,
-            ScreenShareSession::new(user_id, session_id, codec, share_ceiling_kbps(resolution)),
+            ScreenShareSession::new(user_id, session_id, format, share_ceiling_kbps(resolution)),
         );
         // The only place a fan is made: `refan` updates a fan of this channel only
         self.share_fans
@@ -203,6 +204,7 @@ impl ServerState {
             sharer_sid: share.sharer_session_id,
             first_viewer,
             codec: share.codec,
+            same_clock: share.same_clock,
             edge,
         })
     }
@@ -250,17 +252,63 @@ impl ServerState {
 
     /// Ask a sharer for a keyframe, within the per-share budget every viewer's
     /// request shares (a burst of joiners or of losses is one IDR a second).
-    pub(crate) fn relay_keyframe_request(&self, sharer_sid: SessionId) {
+    /// Whether it was asked.
+    pub(crate) fn relay_keyframe_request(&self, sharer_sid: SessionId) -> bool {
         let sharer_tx = match self.sessions.get_mut(&sharer_sid) {
             Some(mut session) => {
                 if !session.keyframe_relay_rate.try_consume() {
-                    return;
+                    return false;
                 }
                 session.control_tx.clone()
             }
-            None => return,
+            None => return false,
         };
         let _ = voipc_relay_control::send_msg(&sharer_tx, &ServerMessage::KeyframeRequested);
+        true
+    }
+
+    /// Ask a sharer for a keyframe on behalf of `viewer` (its `RequestKeyframe`, its join):
+    /// within that viewer's gap first (`video_link`), so one bad link costs the others one
+    /// keyframe per 4-16 s and not one a second (FA-3 F6), then within the share's budget.
+    /// Takes no guard across the two.
+    pub(crate) fn viewer_keyframe_request(&self, viewer: SessionId, sharer_sid: SessionId) {
+        let Some(link) = self.sessions.get(&viewer).map(|s| s.video_link.clone()) else {
+            return;
+        };
+        link.ask_keyframe(sharer_sid, tokio::time::Instant::now(), || {
+            self.relay_keyframe_request(sharer_sid)
+        });
+    }
+
+    /// The relay dropped a video fragment for `viewer` of `sharer_sid`'s share (its media
+    /// queue was full): counted for the sharer's link counts (row 4.6), and the keyframe that
+    /// ends the drop asked for as the viewer's (`viewer_keyframe_request`).
+    pub(crate) fn video_dropped_for(&self, viewer: SessionId, sharer_sid: SessionId) {
+        let Some(link) = self.sessions.get(&viewer).map(|s| s.video_link.clone()) else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        link.dropped(now);
+        link.ask_keyframe(sharer_sid, now, || self.relay_keyframe_request(sharer_sid));
+    }
+
+    /// Of `viewers` (a fan's own: an edge's are on that edge), how many the relay dropped
+    /// frames for in the last second and how many are behind (`video_link`). Takes each
+    /// session's guard only to clone its link.
+    fn link_counts(
+        &self,
+        viewers: &[(UserId, mpsc::Sender<Bytes>)],
+        now: tokio::time::Instant,
+    ) -> LinkCounts {
+        let mut counts = LinkCounts::default();
+        for (viewer, _) in viewers {
+            let Some(link) = self.sessions.get(viewer).map(|s| s.video_link.clone()) else {
+                continue;
+            };
+            counts.dropped += link.dropped_lately(now) as u32;
+            counts.behind += link.behind(now) as u32;
+        }
+        counts
     }
 
     /// Seats again a viewer of `sharer`'s share in `channel_id` whose edge failed it or went
@@ -303,8 +351,8 @@ impl ServerState {
             }
             Ok(Spot::Here) => {
                 share.viewers.insert(viewer);
-                // It joins the fan mid-stream: a keyframe, within the share's budget
-                self.relay_keyframe_request(share.sharer_session_id);
+                // It joins the fan mid-stream: a keyframe, as for any join
+                self.viewer_keyframe_request(viewer, share.sharer_session_id);
                 vec![ServerMessage::WatchAt {
                     sharer_user_id: sharer,
                     placement: self.pool.as_ref().map_or(0, |p| p.next_placement()),
@@ -527,11 +575,11 @@ impl ServerState {
     /// Viewers on an edge are not in it: their edge's feed is (`Fan::feeds`), and the count
     /// is of everyone.
     pub(super) fn refan(&self, channel_id: ChannelId, share: &ScreenShareSession) {
-        let local: Arc<[mpsc::Sender<Bytes>]> = share
+        let local: LocalViewers = share
             .viewers
             .iter()
             .filter(|vid| !share.on_edge.contains_key(vid))
-            .filter_map(|vid| Some(self.sessions.get(vid)?.media_tx.clone()))
+            .filter_map(|&vid| Some((vid, self.sessions.get(&vid)?.media_tx.clone())))
             .collect();
         if let Some(mut fan) = self.share_fans.get_mut(&share.sharer_user_id) {
             if fan.channel_id == channel_id {
@@ -563,15 +611,27 @@ impl ServerState {
     }
 
     /// Each second (main.rs): tells every sharer whose viewer count moved since it was last
-    /// told, and those with more than `LOSS_SUMMARY_ABOVE` viewers how many lose frames.
-    /// Also ends the edges' feeds that no viewer was placed for in 10 s (`Pool::tick`).
+    /// told, those with more than `LOSS_SUMMARY_ABOVE` viewers how many lose frames, and
+    /// those whose viewers' links the relay had to drop frames for or finds behind, how many
+    /// (`ShareLinkSummary`, row 4.6). Also ends the edges' feeds that no viewer was placed
+    /// for in 10 s (`Pool::tick`).
     pub fn share_tick(&self) {
         let now_ms = self.uptime_ms();
-        for fan in self.share_fans.iter() {
-            fan.news
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .tick(now_ms);
+        let now = tokio::time::Instant::now();
+        // The fans' viewers first, so no fan's guard is held while their sessions are read
+        let fans: Vec<(UserId, LocalViewers)> = self
+            .share_fans
+            .iter()
+            .map(|fan| (*fan.key(), fan.local.clone()))
+            .collect();
+        for (sharer, viewers) in fans {
+            let links = self.link_counts(&viewers, now);
+            if let Some(fan) = self.share_fans.get(&sharer) {
+                fan.news
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .tick(now_ms, links);
+            }
         }
         if let Some(pool) = &self.pool {
             pool.tick(self, Instant::now());
@@ -656,6 +716,9 @@ pub struct ScreenShareSession {
     pub viewers: HashSet<UserId>,
     /// Codec the sharer encodes with; handed to every viewer on watch.
     pub codec: VideoCodec,
+    /// The sharer's sound and picture stamps share one clock (`ShareFormat`); handed to
+    /// every viewer on watch, as the codec is.
+    pub same_clock: bool,
     /// What it may send each viewer at its resolution (kbit/s), for `[media]`'s budget.
     pub ceiling_kbps: u32,
     /// The viewers a media edge serves (`[pool]`), and where. The rest of `viewers` are
@@ -671,14 +734,15 @@ impl ScreenShareSession {
     pub(super) fn new(
         sharer_user_id: UserId,
         sharer_session_id: SessionId,
-        codec: VideoCodec,
+        format: ShareFormat,
         ceiling_kbps: u32,
     ) -> Self {
         Self {
             sharer_user_id,
             sharer_session_id,
             viewers: HashSet::new(),
-            codec,
+            codec: format.codec,
+            same_clock: format.same_clock,
             ceiling_kbps,
             on_edge: HashMap::new(),
             edges: HashMap::new(),
@@ -772,6 +836,24 @@ pub(crate) fn video_egress_kbps(channels: &HashMap<ChannelId, Channel>) -> u64 {
         .sum()
 }
 
+/// What a sharer says of its share at the start, and each viewer is told on watch: the codec,
+/// and whether its sound and picture stamps share one clock (protocol 28's marker, which the
+/// relay only passes on). A bare codec is a share without the marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareFormat {
+    pub codec: VideoCodec,
+    pub same_clock: bool,
+}
+
+impl From<VideoCodec> for ShareFormat {
+    fn from(codec: VideoCodec) -> Self {
+        ShareFormat {
+            codec,
+            same_clock: false,
+        }
+    }
+}
+
 /// What `watch_screen_share` says.
 #[derive(Debug)]
 pub struct Watched {
@@ -779,6 +861,8 @@ pub struct Watched {
     /// This watch is the share's first viewer: its sharer starts encoding for it, on a keyframe.
     pub first_viewer: bool,
     pub codec: VideoCodec,
+    /// The share's `ShareFormat::same_clock`.
+    pub same_clock: bool,
     /// Where the viewer fetches the share, when an edge serves it: `ServerMessage::WatchAt`'s
     /// placement and edge, to go right after `WatchingScreenShare`.
     pub edge: Option<(u64, EdgeView)>,
@@ -808,10 +892,11 @@ pub struct Fan {
     /// The channel the share is in. A packet goes out only while its sharer is still there:
     /// a kick moves the sharer to General under the lock, and the share is ended after.
     pub channel_id: ChannelId,
-    /// The media queues of the viewers on this relay, as the share's `viewers` names them.
-    /// Rebuilt under the `channels` write lock on every change of who watches, which keeps
-    /// two rebuilds in order (`ServerState::refan`).
-    pub local: Arc<[mpsc::Sender<Bytes>]>,
+    /// The viewers on this relay with their media queues, as the share's `viewers` names
+    /// them (a user's session id is their user id). Rebuilt under the `channels` write lock
+    /// on every change of who watches, which keeps two rebuilds in order
+    /// (`ServerState::refan`).
+    pub local: LocalViewers,
     /// The feeds of the edges that carry this share. Empty while no edge does; the pool
     /// swaps it without the `channels` lock.
     pub feeds: Arc<[mpsc::Sender<Bytes>]>,
@@ -836,6 +921,9 @@ impl Fan {
         }
     }
 }
+
+/// A share's viewers on this relay with their media queues (`Fan::local`).
+pub type LocalViewers = Arc<[(UserId, mpsc::Sender<Bytes>)]>;
 
 /// Above this many viewers a sharer hears its viewers' loss as one `VideoLossSummary` a
 /// second, not as each viewer's `VideoLossReported`: a thousand viewers who each report
@@ -866,6 +954,8 @@ pub struct ShareNews {
     lossy: HashMap<UserId, u64>,
     /// A loss report came in since the last summary: a summary goes out only after news.
     fresh: bool,
+    /// The sharer was last told link counts that were not all zero: an all-clear follows.
+    links_told: bool,
 }
 
 impl ShareNews {
@@ -876,6 +966,7 @@ impl ShareNews {
             told: 0,
             lossy: HashMap::new(),
             fresh: false,
+            links_told: false,
         }
     }
 
@@ -923,9 +1014,10 @@ impl ShareNews {
         }
     }
 
-    /// Once a second: the count, if the sharer was told another, and a summary of the loss
-    /// reported since the last one.
-    pub(super) fn tick(&mut self, now_ms: u64) {
+    /// Once a second: the count, if the sharer was told another, a summary of the loss
+    /// reported since the last one, and the link counts while there is something to say
+    /// (and once more when there no longer is).
+    pub(super) fn tick(&mut self, now_ms: u64, links: LinkCounts) {
         if self.viewers != self.told {
             self.tell_count();
         }
@@ -943,7 +1035,28 @@ impl ShareNews {
                 },
             );
         }
+        let news = links.dropped > 0 || links.behind > 0;
+        if news || self.links_told {
+            // Never more than watch: the app weighs the one against the other
+            let _ = voipc_relay_control::send_msg(
+                &self.tx,
+                &ServerMessage::ShareLinkSummary {
+                    viewers: self.viewers,
+                    dropped: links.dropped.min(self.viewers),
+                    behind: links.behind.min(self.viewers),
+                },
+            );
+        }
+        self.links_told = news;
     }
+}
+
+/// Of a share's viewers on this relay, how many it dropped frames for in the last second and
+/// how many are behind (`ServerState::link_counts`), for `ShareLinkSummary`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinkCounts {
+    pub dropped: u32,
+    pub behind: u32,
 }
 
 /// What a share may send each viewer, by its resolution (kbit/s): the encoders' top rates.

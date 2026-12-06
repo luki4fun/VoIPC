@@ -7,7 +7,7 @@ use tracing::info;
 use voipc_protocol::types::VideoCodec;
 use voipc_protocol::video::{AssembledFrame, FrameAssembler, VideoPacket};
 
-use crate::codec::codec_of;
+use crate::codec::coder_for;
 
 #[cfg(test)]
 mod tests;
@@ -72,7 +72,7 @@ impl Decode {
             self.suppress_render = true;
         }
         if self.decoder.is_none() {
-            match Decoder::new(codec_of(codec)) {
+            match coder_for(codec).and_then(Decoder::new) {
                 Ok(d) => {
                     self.decoder_for = Some((sharer, codec));
                     self.decoder = Some(d);

@@ -23,10 +23,12 @@
 // A sharer's frames go out as they come while the link carries them, on either carrier. Once
 // its uplink queues (lib/video-pacer.ts UplinkControl: a frame's ack on WebTransport, a ping
 // through the tunnel), they go out paced at what the link delivers, a big frame spread over
-// time, until a spell with no queue lets them go as they come again; voice and control never
-// wait behind the pacer. Its clock is a worker's, as a hidden tab clamps the page's own timers.
+// time, until a spell with no queue lets them go as they come again; a keyframe always leaves over
+// about two round trips (keySpreadMs); voice and control never wait behind the pacer. Its clock
+// is a worker's, as a hidden tab clamps the page's own timers.
 
 import {
+  keySpreadMs,
   PACE_LOOK_MS,
   PROBE_EVERY_MS,
   PROBE_LOST_MS,
@@ -475,12 +477,17 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
       framesInFlight++;
       const traced = TRACED ? traceWriteStart(body.length) : null;
       lastFrameAt = performance.now();
-      pacer.push(body, { writer: Promise.resolve(null), writes: Promise.resolve(), traced, bytes: body.length, outAt: 0 });
+      // A keyframe over two of the link's round trips (its frames' least ack delay), not one burst
+      pacer.push(
+        body,
+        { writer: Promise.resolve(null), writes: Promise.resolve(), traced, bytes: body.length, outAt: 0 },
+        key ? keySpreadMs(uplink.least()) : 0,
+      );
       pace();
       return true;
     },
     videoBacklog: () => framesInFlight,
-    videoQueuedMs: () => pacer.queuedMs(),
+    videoQueuedMs: () => pacer.queuedMs(performance.now()),
     uplinkQueuedAt: () => uplink.queuedAt,
     uplinkReset() {
       if (TRACED) console.info(`uplink reset: least ${uplink.least()} ms`);
@@ -706,12 +713,13 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
       // (PACE_GATE_MS), and counted in bytes it refused deltas on a link with room
       if (ws.bufferedAmount > (key ? TUNNEL_MAX_KEY_BACKLOG : TUNNEL_MAX_DELTA_BACKLOG)) return false;
       lastFrameAt = performance.now();
-      pacer.push(body, null);
+      // A keyframe over two of the link's round trips (its pings' least), not one burst
+      pacer.push(body, null, key ? keySpreadMs(uplink.least()) : 0);
       pace();
       return true;
     },
     videoBacklog: () => (ws.bufferedAmount > 0 || !pacer.empty() ? 1 : 0),
-    videoQueuedMs: () => pacer.queuedMs() + socketWaitMs(performance.now()),
+    videoQueuedMs: () => pacer.queuedMs(performance.now()) + socketWaitMs(performance.now()),
     uplinkQueuedAt: () => uplink.queuedAt,
     uplinkReset() {
       uplink.reset(sentVideo);
