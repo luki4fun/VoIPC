@@ -2741,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-crypto"
-version = "1.16.0-rc.1"
+version = "1.16.0-rc.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-game"
-version = "1.16.0-rc.1"
+version = "1.16.0-rc.2"
 dependencies = [
  "anyhow",
  "l4f-audio",
@@ -2792,7 +2792,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-import"
-version = "1.16.0-rc.1"
+version = "1.16.0-rc.2"
 dependencies = [
  "postcard",
  "serde",
@@ -2810,7 +2810,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-protocol"
-version = "1.16.0-rc.1"
+version = "1.16.0-rc.2"
 dependencies = [
  "bytes",
  "postcard",
@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-web"
-version = "1.16.0-rc.1"
+version = "1.16.0-rc.2"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
