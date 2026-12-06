@@ -25,7 +25,8 @@
 // through the tunnel), they go out paced at what the link delivers, a big frame spread over
 // time, until a spell with no queue lets them go as they come again; a keyframe always leaves over
 // about two round trips (keySpreadMs); voice and control never wait behind the pacer. Its clock
-// is a worker's, as a hidden tab clamps the page's own timers.
+// is a worker's, as a hidden tab clamps the page's own timers. After a break in the link a frame
+// past the relay's grant of streams waits for it, in frame order, as the native sender's does (P4c).
 
 import {
   keySpreadMs,
@@ -96,6 +97,23 @@ const TUNNEL_MAX_KEY_BACKLOG = 512 * 1024;
  * P4b), which `datagramsPending` counts and a share's sound is not written behind (share-sound-rules.ts).
  */
 export const MEDIA_MAX_AGE_MS = 200;
+/**
+ * A sharer's link that acked no frame for this long has a break in it, not a queue (P4c): a frame
+ * the relay grants no stream past it waits for one (`wrapSession`). On the share bench a capped
+ * link's refused frames came 0-60 ms after an ack, a 300 ms hole's 341-432 ms.
+ */
+export const LINK_BREAK_MS = 200;
+
+/**
+ * Whether a sharer's link that last acked a frame at `lastAckAt` has a break in it at `now`
+ * (`LINK_BREAK_MS`). One that acked no frame of this share yet (-Infinity) has none: at a share's
+ * start the frames before the first ack are the link's queue (a capped link's start key), and
+ * held there they went out in a burst that cost a capped viewer 18 s of frozen picture (P4c).
+ */
+function linkBroke(lastAckAt: number, now: number): boolean {
+  return Number.isFinite(lastAckAt) && now - lastAckAt >= LINK_BREAK_MS;
+}
+
 /** A media ping's packet type (voipc_protocol VoicePacketType::Ping). */
 const PING = 0x03;
 
@@ -355,14 +373,81 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
   let idleMs = IDLE_TIMEOUT_MS;
   /** Frames whose stream has not finished writing (send-side backpressure), the paced included. */
   let framesInFlight = 0;
-  /** A frame on its way: its stream's writer once open, its writes so far in order, and when
-   *  its last bytes left the pacer (0 not yet). */
+  /** A frame on its way: its stream's writer once open (`opened` gives it), its writes so far in
+   *  order, and when its last bytes left the pacer (0 not yet). */
   type Paced = {
     writer: Promise<WritableStreamDefaultWriter<Uint8Array> | null>;
+    opened: (writer: WritableStreamDefaultWriter<Uint8Array> | null) => void;
     writes: Promise<void>;
     traced: number[] | null;
     bytes: number;
     outAt: number;
+  };
+  /**
+   * Frames whose stream is not open yet, oldest first. One opens at a time, so the relay gets
+   * them in frame order (it reads a sharer's streams in that order). The relay grants 21 frame
+   * streams at once (24 uni streams, server web/quic.rs, less the three HTTP/3 keeps), and
+   * Chromium refuses one past the grant at once where quinn's open_uni waits for it (the native
+   * sender, network/send.rs). After a break in the link (`LINK_BREAK_MS`) a refused frame is not
+   * lost: it and the frames behind it wait for the grant, tried again when a frame is acked (the
+   * relay read it and grants another) and on the pace clock. Lost, after a 300 ms hole at 60 fps
+   * the five frames past the grant each cost a viewer its reorder window's wait and a keyframe's
+   * round trip (P4b). While acks still come the link is full, not broken, and a refused frame is
+   * lost as before: frames held there went out in a burst once granted, and the relay dropped
+   * a capped viewer's frames for its window 2-40 times as often (P4c).
+   */
+  const unopened: Paced[] = [];
+  /** A stream is being asked for (the head of `unopened`). */
+  let opening = false;
+  /** Frames wait for the grant (a refusal after a break), until none waits any more. */
+  let waitForGrant = false;
+  /** When a frame of this share was last acked (performance.now() ms; -Infinity: none yet). */
+  let lastAckAt = -Infinity;
+  const openNext = (): void => {
+    if (opening) return;
+    if (closed) {
+      for (const frame of unopened.splice(0)) frame.opened(null);
+      return;
+    }
+    const frame = unopened[0];
+    if (!frame) return;
+    opening = true;
+    (wt.createUnidirectionalStream() as Promise<WritableStream<Uint8Array>>).then(
+      (stream) => {
+        opening = false;
+        unopened.shift();
+        if (TRACED && frame.traced) traceWriteStage(frame.traced, 1);
+        frame.opened(stream.getWriter());
+        openNext();
+      },
+      () => {
+        opening = false;
+        if (waitForGrant || linkBroke(lastAckAt, performance.now())) {
+          // No grant yet: asked again at the next ack, or the pace clock's next look
+          if (!waitForGrant) lookForGrant();
+          return;
+        }
+        // Refused on a full link: the frame is lost, the viewers ask for a keyframe
+        unopened.shift();
+        frame.opened(null);
+        openNext();
+      },
+    );
+  };
+  const lookForGrant = (): void => {
+    waitForGrant = true;
+    let first = true;
+    void paceClock.until(() => {
+      // Not in the same turn as the refusal: a look per tick, never a loop of refusals
+      if (first) return (first = false);
+      if (closed || unopened.length === 0) {
+        waitForGrant = false;
+        openNext();
+        return true;
+      }
+      openNext();
+      return false;
+    });
   };
   const pacer = new VideoPacer<Paced>(performance.now());
   // Each frame's ack measures what the link delivers: a find needs it steady
@@ -391,14 +476,9 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
         out.add(frame);
       }
       if (slice.first) {
-        frame.writer = (wt.createUnidirectionalStream() as Promise<WritableStream<Uint8Array>>).then(
-          (stream) => {
-            if (TRACED && frame.traced) traceWriteStage(frame.traced, 1);
-            return stream.getWriter();
-          },
-          // Stream refused: the frame is lost, the viewers ask for a keyframe
-          () => null,
-        );
+        // Its stream after the frames before it got theirs (`unopened`)
+        unopened.push(frame);
+        openNext();
       }
       frame.writes = frame.writes.then(async () => {
         try {
@@ -411,6 +491,7 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
             // the way, ours in the browser included
             await writer.close();
             const acked = performance.now();
+            lastAckAt = acked;
             delivered += frame.bytes;
             uplink.sample(acked - frame.outAt, delivered, acked);
             if (TRACED && frame.traced) traceWriteStage(frame.traced, 3);
@@ -425,6 +506,8 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
         void frame.writes.finally(() => {
           framesInFlight--;
           out.delete(frame);
+          // The relay read it: a frame waiting for a stream may get one now
+          openNext();
         });
       }
     }
@@ -438,6 +521,8 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
   const finish = (reason: string) => {
     if (closed) return;
     closed = true;
+    // Frames still waiting for a stream go nowhere now
+    openNext();
     clearTimeout(watchdog);
     try {
       wt.close();
@@ -493,10 +578,12 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
       framesInFlight++;
       const traced = TRACED ? traceWriteStart(body.length) : null;
       lastFrameAt = performance.now();
+      let opened: Paced["opened"] = () => {};
+      const writer = new Promise<WritableStreamDefaultWriter<Uint8Array> | null>((resolve) => (opened = resolve));
       // A keyframe over two of the link's round trips (its frames' least ack delay), not one burst
       pacer.push(
         body,
-        { writer: Promise.resolve(null), writes: Promise.resolve(), traced, bytes: body.length, outAt: 0 },
+        { writer, opened, writes: Promise.resolve(), traced, bytes: body.length, outAt: 0 },
         key ? keySpreadMs(uplink.least()) : 0,
       );
       pace();
@@ -508,6 +595,7 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
     uplinkReset() {
       if (TRACED) console.info(`uplink reset: least ${uplink.least()} ms`);
       uplink.reset();
+      lastAckAt = -Infinity;
     },
     uplinkTick() {
       if (closed) return false;
@@ -534,6 +622,7 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
     async close() {
       if (closed) return;
       closed = true;
+      openNext();
       clearTimeout(watchdog);
       // Closing the send side flushes queued frames (the Disconnect message)
       // before the session goes away.

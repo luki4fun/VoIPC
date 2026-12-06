@@ -105,7 +105,7 @@ class Pull implements SinkHost {
         if (f.flags & GAP) this.sink.lost();
         frameCame(f.seq, f.at);
         viewStats.came(f.at, (f.flags & GAP) !== 0);
-        // Rising within a watch: the queue numbers every frame it takes. The sharer's
+        // The queue's number for the frame comes back in `drawn` (frameDrawn); the sharer's
         // timestamp is the playout clock's (a hint)
         this.sink.push(f.data, (f.flags & KEY) !== 0, f.seq * 1000, f.captured);
       }

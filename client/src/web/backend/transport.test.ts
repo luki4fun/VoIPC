@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { connect, MEDIA_MAX_AGE_MS, openEdgeView, type EdgeViewCodec, type Transport } from "./transport.ts";
+import { connect, LINK_BREAK_MS, MEDIA_MAX_AGE_MS, openEdgeView, type EdgeViewCodec, type Transport } from "./transport.ts";
 import { CUT_FACTOR, PACE_GATE_MS, PROBE_LOST_MS } from "../../lib/video-pacer.ts";
 
 const USUAL = 150_000;
@@ -290,6 +290,114 @@ test("WebTransport: frames acked late one after another pace what follows; a big
     streams.acks.forEach((ack) => ack());
     for (let k = 0; k < 5; k++) await settle();
   } finally {
+    streams.done();
+    now.mock.restore();
+  }
+});
+
+/** Real time passing (setTimeout is mocked here; the pace clock runs on setInterval). */
+const elapse = (ms: number) =>
+  new Promise<void>((r) => {
+    const t = setInterval(() => {
+      clearInterval(t);
+      r();
+    }, ms);
+  });
+
+test("WebTransport: after a break in the link a frame past the relay's stream grant waits for it, in frame order; at a share's start and on a full link it is lost (P4c)", async () => {
+  let clock = 10_000;
+  const now = mock.method(performance, "now", () => clock);
+  const streams = holdStreams();
+  const opens = (FakeWebTransport.prototype as any).createUnidirectionalStream;
+  // The relay's grant of streams (24 uni, three of them HTTP/3's): Chromium refuses one past
+  // it at once, as here, instead of waiting for it
+  let grant = 2;
+  let refused = 0;
+  (FakeWebTransport.prototype as any).createUnidirectionalStream = function (this: unknown) {
+    if (grant === 0) {
+      refused++;
+      return Promise.reject(new TypeError("stream limit"));
+    }
+    grant--;
+    return opens.call(this);
+  };
+  const order = () => streams.written.map((w) => w[2]);
+  const turn = async () => {
+    for (let i = 0; i < 5; i++) await settle();
+  };
+  let opened: Transport | undefined;
+  try {
+    const { link } = await open({ WebTransport: FakeWebTransport, search: "", tcp: false });
+    opened = link;
+    link.uplinkPong(1, 40);
+    link.uplinkReset();
+    // A share's start: nothing acked yet, however long ago it began. Past the grant there the
+    // frames are the link's queue (a capped link's start key), and a refused one is lost
+    for (let i = 1; i <= 3; i++) assert.ok(link.sendVideoFrame(frameOf(1, i), false));
+    clock += LINK_BREAK_MS;
+    await turn();
+    assert.deepEqual(order(), [1, 2]);
+    assert.equal(link.videoBacklog(), 2, "the third lost, not waiting");
+    streams.acks[0]();
+    await turn();
+    // A break: nothing acked for LINK_BREAK_MS since, and the grant is out
+    clock += LINK_BREAK_MS;
+    for (let i = 4; i <= 5; i++) assert.ok(link.sendVideoFrame(frameOf(1, i), false), `frame ${i} taken`);
+    await turn();
+    assert.deepEqual(order(), [1, 2], "the frames past the grant wait");
+    assert.equal(link.videoBacklog(), 3, "a frame waiting for its stream is in flight");
+    // Asked again a look at a time, not in a loop
+    const before = refused;
+    await elapse(45);
+    assert.ok(refused - before <= 8, `${refused - before} refusals in 45 ms`);
+    // The relay read frame 2 and grants another stream: frame 4 gets it at the ack
+    grant++;
+    streams.acks[1]();
+    await turn();
+    assert.deepEqual(order(), [1, 2, 4], "the oldest waiting frame first");
+    // A grant that comes after the acks: the pace clock finds it, though an ack came lately
+    grant++;
+    await elapse(30);
+    assert.deepEqual(order(), [1, 2, 4, 5]);
+    assert.deepEqual(streams.written[3], [...frameOf(1, 5)], "whole");
+    streams.acks.forEach((ack) => ack());
+    await turn();
+    assert.equal(link.videoBacklog(), 0);
+    // A full link: acks still come (the last LINK_BREAK_MS - 1 ago) and the grant is out. The
+    // refused frame is lost, as before: held, it adds a burst to a full link
+    clock += LINK_BREAK_MS - 1;
+    assert.ok(link.sendVideoFrame(frameOf(1, 6), false));
+    await turn();
+    assert.equal(link.videoBacklog(), 0, "lost, not waiting");
+    grant++;
+    await elapse(30);
+    assert.equal(streams.written.length, 4, "and never written");
+    // A new share starts again: the last share's acks say nothing of its link
+    link.uplinkReset();
+    grant = 0;
+    clock += LINK_BREAK_MS;
+    assert.ok(link.sendVideoFrame(frameOf(1, 7), false));
+    await turn();
+    assert.equal(link.videoBacklog(), 0, "lost at the new share's start");
+    // Frames still waiting when the link closes leave the backlog
+    grant = 1;
+    assert.ok(link.sendVideoFrame(frameOf(1, 8), false));
+    await turn();
+    streams.acks[4]();
+    await turn();
+    clock += LINK_BREAK_MS;
+    assert.ok(link.sendVideoFrame(frameOf(1, 9), false));
+    await turn();
+    assert.equal(link.videoBacklog(), 1, "waits: the link broke");
+    const closing = link.close();
+    mock.timers.tick(500);
+    await closing;
+    await turn();
+    assert.equal(link.videoBacklog(), 0, "released at the close");
+    assert.deepEqual(order(), [1, 2, 4, 5, 8], "and never written");
+  } finally {
+    // A failed check leaves frames waiting: closed, the pace clock stops looking
+    void opened?.close();
     streams.done();
     now.mock.restore();
   }

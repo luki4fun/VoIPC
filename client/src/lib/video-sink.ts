@@ -6,13 +6,16 @@
 //
 // Render suppression, as in network.rs: after a loss or a decode error the reference chain
 // is broken, so the last good picture stays until a keyframe submitted after that point
-// comes out of the decoder.
+// comes out of the decoder. "After" is the order the chunks went in, which the sink counts
+// itself: the browser's feeder used to number chunks by the sharer's header timestamp, which
+// is not authenticated, so a relay that lowered a keyframe's got a delta decoded on the
+// broken chain drawn.
 //
 // Playout: a decoded frame is drawn when the playout clock says (playout-rules.ts), at the
 // spacing the sharer captured the frames at, a little later than it is ready.
 
-import { PLAYOUT_READY_FRAMES, PlayoutClock, heldToSound } from "./playout-rules.js";
-import { DecodeBacklog, frameTooLarge } from "./share-rules.js";
+import { PLAYOUT_READY_FRAMES, PlayoutClock, heldToSound } from "./playout-rules.ts";
+import { DecodeBacklog, frameTooLarge } from "./share-rules.ts";
 
 export type ShareCodec = "H264" | "H265" | "Vp8" | "Vp9";
 
@@ -37,7 +40,8 @@ const MAX_DECODE_FAILURES = 3;
 const MAX_READY = PLAYOUT_READY_FRAMES;
 /** A frame due within this much of an animation frame is drawn at it: half a 60 Hz frame. */
 const DRAW_SLACK_MS = 8;
-/** Capture times kept for chunks in the decoder: far past any decode queue. */
+/** Chunks in the decoder whose feeder timestamp and capture time are kept: far past any decode
+ *  queue. */
 const MAX_HINTS = 128;
 
 /** The codec string this WebView decodes `share` with, or null. */
@@ -78,25 +82,31 @@ export class VideoSink {
   /** A fresh decoder must see a key chunk first (WebCodecs refuses deltas). */
   private needKeyframe = true;
   private suppressRender = false;
-  private resumeAtTimestamp = Infinity;
+  /** The number of the keyframe that ends a suppression (`chunks`): pictures before it stay. */
+  private resumeAtChunk = Infinity;
   private decodeFailures = 0;
   /** What the decoder holds, by when it went in (share-rules.ts). */
   private readonly backlog = new DecodeBacklog();
-  /** Decoded pictures waiting for their time, oldest first. */
-  private ready: { frame: VideoFrame; due: number }[] = [];
+  /** Decoded pictures waiting for their time, oldest first, with their feeder's timestamp. */
+  private ready: { frame: VideoFrame; due: number; timestamp: number }[] = [];
   /** When each decoded picture is drawn. */
   private readonly playout = new PlayoutClock();
-  /** The sharer's capture time (ms) of each chunk in the decoder, by its chunk timestamp. */
-  private readonly captured = new Map<number, number>();
+  /** Chunks handed to the decoder, counted: a chunk's timestamp in the decoder is its number. */
+  private chunks = 0;
+  /** What each chunk in the decoder came with, by its number: the feeder's timestamp (handed
+   *  back in `drawn`) and the sharer's capture time (ms, a hint). */
+  private readonly sent = new Map<number, { timestamp: number; capturedMs?: number }>();
   private rafScheduled = false;
   private closed = false;
   /** (width << 16) | height of the last picture decoded. */
   resolution = 0;
 
-  constructor(
-    private readonly host: SinkHost,
-    private readonly codec: string,
-  ) {
+  private readonly host: SinkHost;
+  private readonly codec: string;
+
+  constructor(host: SinkHost, codec: string) {
+    this.host = host;
+    this.codec = codec;
     this.openDecoder();
   }
 
@@ -117,8 +127,9 @@ export class VideoSink {
   }
 
   /**
-   * One whole frame, in order. `timestamp` in µs, rising; `capturedMs`, the sharer's capture
-   * time (its own clock, a hint), when the feeder has it: the playout clock's input.
+   * One whole frame, in order. `timestamp`, the feeder's own number for it, handed back in
+   * `drawn` (the order is the sink's own count); `capturedMs`, the sharer's capture time (its
+   * own clock, a hint), when the feeder has it: the playout clock's input.
    */
   push(data: AllowSharedBufferSource, key: boolean, timestamp: number, capturedMs?: number): void {
     const dec = this.decoder;
@@ -141,19 +152,18 @@ export class VideoSink {
       dec.reset();
       dec.configure({ codec: this.codec, optimizeForLatency: true });
       this.backlog.clear();
-      this.captured.clear();
+      this.sent.clear();
     }
     try {
-      dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp, data }));
+      const n = ++this.chunks;
+      dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: n, data }));
       this.backlog.submitted(now);
-      if (capturedMs !== undefined) {
-        this.captured.set(timestamp, capturedMs);
-        // A chunk that never comes out (a decode that gives nothing) is forgotten in time
-        if (this.captured.size > MAX_HINTS) this.captured.delete(this.captured.keys().next().value!);
-      }
+      this.sent.set(n, { timestamp, capturedMs });
+      // A chunk that never comes out (a decode that gives nothing) is forgotten in time
+      if (this.sent.size > MAX_HINTS) this.sent.delete(this.sent.keys().next().value!);
       if (key) {
         this.needKeyframe = false;
-        if (this.suppressRender) this.resumeAtTimestamp = timestamp;
+        if (this.suppressRender) this.resumeAtChunk = n;
       }
     } catch (e) {
       this.onDecodeError(e instanceof Error ? e : new Error(String(e)));
@@ -165,7 +175,7 @@ export class VideoSink {
     this.closeDecoder();
     for (const r of this.ready) r.frame.close();
     this.ready = [];
-    this.captured.clear();
+    this.sent.clear();
     const c = this.canvas?.getContext("2d");
     if (c && this.canvas) c.clearRect(0, 0, this.canvas.width, this.canvas.height);
   }
@@ -179,7 +189,7 @@ export class VideoSink {
     dec.configure({ codec: this.codec, optimizeForLatency: true });
     this.decoder = dec;
     this.backlog.clear();
-    this.captured.clear();
+    this.sent.clear();
     this.playout.reset();
     this.needKeyframe = true;
   }
@@ -198,7 +208,7 @@ export class VideoSink {
 
   private suppress(): void {
     this.suppressRender = true;
-    this.resumeAtTimestamp = Infinity;
+    this.resumeAtChunk = Infinity;
   }
 
   private onDecodeError(e: Error): void {
@@ -235,8 +245,10 @@ export class VideoSink {
       return;
     }
     this.decodeFailures = 0;
+    const sent = this.sent.get(frame.timestamp);
+    this.sent.delete(frame.timestamp);
     if (this.suppressRender) {
-      if (frame.timestamp < this.resumeAtTimestamp) {
+      if (frame.timestamp < this.resumeAtChunk) {
         frame.close(); // a corrupted delta from before the keyframe
         return;
       }
@@ -244,11 +256,11 @@ export class VideoSink {
       console.info("render resumed after keyframe");
     }
     this.resolution = (((frame.displayWidth & 0xffff) << 16) | (frame.displayHeight & 0xffff)) >>> 0;
-    const captured = this.captured.get(frame.timestamp);
-    this.captured.delete(frame.timestamp);
+    const captured = sent?.capturedMs;
     const now = performance.now();
     const due = heldToSound(this.playout.due(captured, now), captured, this.host.soundOffset?.() ?? null, now);
-    this.ready.push({ frame, due });
+    // NaN: a chunk forgotten past MAX_HINTS, which no feeder's number matches
+    this.ready.push({ frame, due, timestamp: sent?.timestamp ?? NaN });
     if (this.ready.length > MAX_READY) {
       // Behind its own clock (or a page that draws nothing): the clock starts over from here
       while (this.ready.length > 1) this.ready.shift()?.frame.close();
@@ -280,7 +292,7 @@ export class VideoSink {
     }
     const passed = this.ready.splice(0, i + 1);
     for (const r of passed.slice(0, -1)) r.frame.close();
-    const frame = passed[passed.length - 1].frame;
+    const { frame, timestamp } = passed[passed.length - 1];
     if (this.ready.length > 0) this.scheduleDraw();
     try {
       const w = frame.displayWidth;
@@ -290,7 +302,7 @@ export class VideoSink {
         canvas.height = h;
       }
       canvas.getContext("2d")?.drawImage(frame, 0, 0, w, h);
-      this.host.drawn(frame.timestamp, w, h);
+      this.host.drawn(timestamp, w, h);
     } finally {
       frame.close();
     }

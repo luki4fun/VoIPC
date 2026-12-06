@@ -2687,8 +2687,8 @@ How to read the answers:
    - Two senders never share a key, whatever ids the relay hands out (group_key/tests.rs:586;
      voice.rs:555).
    - Nonces: the voice and position counters are per connection, the share counters process-wide, and
-     the type byte gives each kind its own domain (network.rs:581, 651; voipc-share sender.rs:100;
-     screenshare/mod.rs:116; media_keys.rs:166-176).
+     the type byte gives each kind its own domain (network/connect.rs:421, 491; voipc-share
+     sender.rs:111; screenshare/mod.rs:179; media_keys.rs:165-175).
    - Old-path media keys are ignored under the group key (network.rs:2970-2973; web session.ts:1829).
 
    Caveats:

@@ -69,11 +69,16 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   306-335 ms, against 287-385 ms with the full hold and 309-329 ms without (278-287 ms in 1.15). It keeps part of
   its smoothing there (uneven steps 18-19 ms, 14-16 with the full hold, 21-25 without). The frames a short break in
   the link held back, which then come at once, are drawn as they come and no longer raise the hold: after the
-  bench's 300 ms break a 30 fps share is on time again 18-52 ms after it, as in 1.15 (0.04 s in its one bench run);
-  at 60 fps it takes 0.12-0.35 s (0.07 s in 1.15's one run), until the keyframe that replaces the frames the break
-  kept the sharer from sending. Such a break on a moving share also makes some of the sharer's voice later than in
-  1.15: on that row 0.6-1.0 % of it reaches the viewer more than 60 ms late (0.3 % in 1.15) and at worst 0.20-0.30 s
-  late (0.12 s), while less of it is lost on the way (0.4-0.5 %, 0.8 %): voice the break used to lose now comes late.
+  bench's 300 ms break a 30 fps share is on time again 18-52 ms after it, as in 1.15 (0.04 s in its one bench run). At
+  60 fps the break held more frames than the relay lets a sharer have on their way at once (21), and a browser sharer
+  lost the ones past that: the viewer waited for them, then for a keyframe. After a break in the link it now keeps them
+  until the relay takes more (on a busy link, where acks still come, a frame past that is still dropped, as the link
+  needs): none is lost, and the picture is on time 0.04-0.06 s after the break's frames arrive (0.10-0.29 s before).
+  When they arrive is the sharer's QUIC sending them again, 0.13 s after the break in the three runs (0.02-0.13 s
+  before), so on time 0.18-0.20 s after it (0.12-0.35 s before, 0.07-0.11 s in 1.15's two runs). Such a break on a
+  moving share also makes some of the sharer's voice later than in 1.15: on that row 0.6-1.0 % of it reaches the viewer
+  more than 60 ms late (0.3-0.6 % in 1.15) and at worst 0.20-0.30 s late (0.12-0.19 s), while less of it is lost on the
+  way (0.4-0.5 %, 0.8 %): voice the break used to lose now comes late.
 - **A share sends a keyframe only when a viewer needs one.** Both sharers forced one every 4 s, the largest thing a
   share sends: on a small link the picture stopped for a quarter second each time, and the sharer's voice arrived late
   behind it. The periodic one is now a 30 s safety net; viewers ask when they start watching, when they lose a frame
@@ -183,14 +188,16 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   counted as much as the voices, and music on the front pair came out ~9.5 dB quieter than on a stereo output. The
   channels now count as in a standard stereo downmix (centre and surrounds at -3 dB, LFE left out), read from the
   output's own channel order on Linux. Stereo and mono outputs sound as before.
-- **The relay can no longer tell from a share's sound what plays, nor how long the shared film or game stays
-  quiet.** The share's sound was variable-bitrate: a silent stretch went out as 3-byte packets and every other
-  packet's length followed what played. It is now constant-bitrate on both sharers, as voice is since 1.15
-  (Chromium, for music, noise, a quiet passage and silence: every packet 320 bytes in stereo over 701 packets, 160
-  in mono over 601, against 3 to 270 bytes before), and the Windows app keeps sending silence while nothing plays,
-  where Windows hands over no sound at all. What the relay still sees there is the moment the sound stops: the
-  packets pause for 60 ms, until the app notices, then catch up. The desktop app's half arrives with its l4f-audio
-  update; the cost is none (64 kbps either way).
+- **The relay can no longer tell from a browser share's sound what plays.** The share's sound was
+  variable-bitrate: a silent stretch went out as 3-byte packets and every other packet's length followed what
+  played. The browser sharer now sends it at a constant bitrate, as voice is since 1.15 (Chromium, for music, noise,
+  a quiet passage and silence: every packet 320 bytes in stereo over 701 packets, 160 in mono over 601, against 3 to
+  270 bytes before); the cost is none (64 kbps either way). The desktop app's share sound is still variable-bitrate
+  in this version: its packet lengths still follow what plays until its l4f-audio update. The Windows app already
+  keeps the packets going while nothing plays, where Windows hands over no sound at all; with that update a pause
+  will no longer show as packets of their own size, but the relay will still see when the sound stops (the packets
+  pause for 60 ms, until the app notices, then catch up) and can tell how long it stays quiet from their rhythm
+  (silence goes out on the app's 20 ms timer, sound on the sound card's clock).
 - **Viewers no longer hear the call come back through a Windows share's sound.** The desktop app on Windows
   recorded everything the computer played, VoIPC's own playback of the call included, so every viewer heard each
   speaker a second time, about 120-150 ms late. On Windows 10 (2004) and later the share's sound now leaves out
@@ -219,6 +226,11 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
 - **A browser share no longer drops a frame of about 317 KB silently.** The size limit counted a 17-byte packet header
   where the wire has 21, so such a frame failed to encrypt and viewers kept a broken picture until the next keyframe.
   The limit now matches the wire, and a frame that cannot be encrypted asks for a keyframe like any other lost frame.
+- **A relay can no longer have a browser viewer draw a broken picture after a lost frame.** After a loss the viewer
+  shows nothing its decoder made before the next keyframe; which pictures came before it was read from the sharer's
+  timestamp in the frame's header, which is not encrypted, so a relay that lowered a keyframe's timestamp had a
+  picture decoded on the broken chain drawn (garbled pieces of the share). The viewer now goes by the order it
+  decoded the frames in, as the app's viewer already did. Since 1.13.
 
 ### Testing
 - CI runs a picture gate on every change: four small rows of the share's offline picture bench (code scrolling, a

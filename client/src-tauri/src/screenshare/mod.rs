@@ -257,11 +257,16 @@ const SILENCE_BURST: u32 = 3;
 
 /// The share's sound keeps its 20 ms clock through a pause (row 5.2): WASAPI's loopback hands
 /// over no buffer while nothing plays, so a pause showed the relay as a gap in the packets, the
-/// one thing about the shared sound a constant bitrate leaves visible. Once the capture has said
-/// nothing for `SILENCE_AFTER`, a ticker owes one silence frame per 20 ms until it speaks again.
-/// What stays visible is the pause's start: the packets stop for `SILENCE_AFTER`, then the owed
-/// frames catch up at once, so the relay learns when the sound stopped, not how long it stays
-/// quiet. Hiding that too would hold every frame `SILENCE_AFTER` before it is sent.
+/// one thing about the shared sound a constant bitrate leaves visible (l4f-audio's constant
+/// bitrate for the share's sound, b652ee2, is not in the pinned v0.1.0 yet: until the pin moves
+/// a silence frame still goes out as a 3-byte packet). Once the capture has said nothing for
+/// `SILENCE_AFTER`, a ticker owes one silence frame per 20 ms until it speaks again. What stays
+/// visible is the pause's start: the packets stop for `SILENCE_AFTER`, then the owed frames
+/// catch up at once. Its length can show too: silence goes out when the capture thread's 20 ms
+/// wait times out (plus the scheduler's slack, so in ones and twos), sound on the device's own
+/// buffer clock, and a relay that times the packets can tell the two rhythms apart (P4c E5).
+/// Hiding the start would hold every frame `SILENCE_AFTER` before it is sent; hiding the length
+/// would send sound and silence off one clock, up to a frame later.
 #[cfg(not(target_os = "android"))]
 pub(crate) struct SilenceFill {
     /// When the capture last handed over sound

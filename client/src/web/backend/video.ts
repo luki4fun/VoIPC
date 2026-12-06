@@ -174,7 +174,8 @@ export class VideoViewer implements VideoApi, SinkHost {
     this.framesReceived++;
     this.windowReceived++;
     viewStats.came(Date.now(), f.gap_before);
-    // ms -> µs; the sharer's timestamp is also the playout clock's (a hint)
+    // The sharer's timestamp (not authenticated) is only the playout clock's hint; the sink
+    // orders chunks by its own count, so the number handed back in `drawn` is just a label
     sink.push(f.frame, f.is_keyframe, f.timestamp * 1000, f.timestamp);
   }
 

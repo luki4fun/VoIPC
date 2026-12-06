@@ -407,8 +407,12 @@ impl Held {
 /// and kind of the first fragment it takes; a fragment of another starts it over.
 ///
 /// Feed it opened fragments only: their frame id is bound into the nonce, so only the sender
-/// can place a frame in the window. `fragment_count` and `timestamp` are not authenticated,
-/// and bounded here (`MAX_HELD_FRAMES`, `MAX_HELD_BYTES`).
+/// can make a frame for the window. Anyone on the way can replay one, though: a frame up to
+/// `LATE_WINDOW` behind the next one is dropped, an older one counts as ahead, and an old
+/// keyframe is given back at once (THREAT-MODEL, the relay about shares). `fragment_count` and
+/// `timestamp` are not authenticated. What they make the assembler hold is bounded here
+/// (`MAX_HELD_FRAMES`, `MAX_HELD_BYTES`), but a lowered count makes the fragments that came
+/// first a whole frame, cut short (THREAT-MODEL).
 pub struct FrameAssembler {
     sequence: Option<(u32, StreamKind)>,
     /// The frame id expected next, once the first keyframe was given back.
