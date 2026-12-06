@@ -169,6 +169,38 @@ pub struct WindowInfo {
 pub(crate) const SCREEN_AUDIO_FRAME_SIZE: usize = 960; // 20ms at 48kHz
 #[cfg(not(target_os = "android"))]
 pub(crate) const SCREEN_AUDIO_BITRATE: i32 = 64_000; // 64 kbps
+/// The share's sound in stereo (row 5.3, the owner's default): 128 kbps, constant (320-byte
+/// packets), the browser sharer's `SHARE_SOUND_STEREO_BITRATE`.
+#[cfg(not(target_os = "android"))]
+pub(crate) const SCREEN_AUDIO_STEREO_BITRATE: i32 = 128_000;
+
+/// The protocol whose relays serve only viewers that decode a share's sound in stereo.
+#[cfg(not(target_os = "android"))]
+const STEREO_SOUND_PROTOCOL: u32 = 28;
+
+/// How many channels our share's sound goes out in towards a relay on `relay_protocol` (row
+/// 5.3): stereo on protocol 28 and later, whose relays admit 1.16 apps and browsers only, all
+/// of which decode it in stereo; mono to an older relay, whose browser viewers decode a share's
+/// sound on a mono decoder and concealed every lost stereo frame 15-16 dB too quiet (skop F4).
+/// The browser sharer's rule is `shareSoundStereo` (share-sound-rules.ts).
+#[cfg(not(target_os = "android"))]
+pub(crate) fn sound_channels(relay_protocol: u32) -> usize {
+    if relay_protocol >= STEREO_SOUND_PROTOCOL {
+        2
+    } else {
+        1
+    }
+}
+
+/// The encoder of a share's sound in `channels` (1 or 2, [`sound_channels`]).
+#[cfg(not(target_os = "android"))]
+pub(crate) fn sound_encoder(channels: usize) -> anyhow::Result<l4f_audio::encoder::Encoder> {
+    if channels == 2 {
+        l4f_audio::encoder::Encoder::new_screen_audio_stereo(SCREEN_AUDIO_STEREO_BITRATE)
+    } else {
+        l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE)
+    }
+}
 
 /// Video frame_id and screen-audio sequence feed the AES-GCM nonce
 /// (session_id ‖ counter ‖ type/fragment) under the channel media key, which
@@ -196,20 +228,24 @@ pub(crate) struct AudioProcessor {
     pub channels: u32,
     pub media_key: Arc<std::sync::Mutex<voipc_crypto::MediaKeyRing>>,
     pub channel_id: Arc<AtomicU32>,
-    /// Device-rate → 48kHz resampler, lazily built when `sample_rate` isn't
-    /// 48kHz (WASAPI loopback runs at the output device's rate). Keyed by the
-    /// rate it was built for so a renegotiation rebuilds it.
-    pub resampler: Option<(u32, l4f_audio::resample::Resampler)>,
-    /// Scratch for the downmixed mono chunk before resampling.
-    pub mono_buf: Vec<f32>,
+    /// Device-rate → 48kHz resamplers, one per channel sent, lazily built when `sample_rate`
+    /// isn't 48kHz (WASAPI loopback runs at the output device's rate). Keyed by the
+    /// rate they were built for so a renegotiation rebuilds them.
+    pub resampler: Option<(u32, Vec<l4f_audio::resample::Resampler>)>,
+    /// Scratch for each downmixed side (one for mono) before resampling.
+    pub side_buf: [Vec<f32>; 2],
+    /// Channels the sound is encoded and sent in (`sound_channels`): 2 towards a protocol-28
+    /// relay, the accumulator then holds interleaved pairs, left, right
+    pub out_channels: usize,
     /// People watching; with none, capture runs for the video preview only
     /// and no screen audio is sent.
     pub viewers: Arc<AtomicU32>,
     /// Silence frames while the capture hands over nothing (`tick`)
     pub silence: SilenceFill,
-    /// How much each captured channel counts in the mono sound (`downmix`); another length
-    /// than `channels` is an equal average
-    pub weights: Vec<f32>,
+    /// How much each captured channel counts on the left and the right of the sound
+    /// (`downmix::side_weights`; a mono sound takes their mean); another length than
+    /// `channels` is an equal average
+    pub weights: Vec<[f32; 2]>,
     /// Epoch ms of the last viewer report of loss (`ShareHandles::sound_loss_ms`)
     pub sound_loss_ms: Arc<AtomicU64>,
     /// The packet sent last, repeated after the next while copies are on (`sound_copies`)
@@ -257,9 +293,8 @@ const SILENCE_BURST: u32 = 3;
 
 /// The share's sound keeps its 20 ms clock through a pause (row 5.2): WASAPI's loopback hands
 /// over no buffer while nothing plays, so a pause showed the relay as a gap in the packets, the
-/// one thing about the shared sound a constant bitrate leaves visible (l4f-audio's constant
-/// bitrate for the share's sound, b652ee2, is not in the pinned v0.1.0 yet: until the pin moves
-/// a silence frame still goes out as a 3-byte packet). Once the capture has said nothing for
+/// one thing about the shared sound a constant bitrate (l4f-audio v0.1.1: a silence frame as
+/// long as any other) leaves visible. Once the capture has said nothing for
 /// `SILENCE_AFTER`, a ticker owes one silence frame per 20 ms until it speaks again. What stays
 /// visible is the pause's start: the packets stop for `SILENCE_AFTER`, then the owed frames
 /// catch up at once. Its length can show too: silence goes out when the capture thread's 20 ms
@@ -310,7 +345,7 @@ impl SilenceFill {
 
 #[cfg(not(target_os = "android"))]
 impl AudioProcessor {
-    /// Process raw f32 audio bytes: downmix to mono, accumulate, Opus-encode, send.
+    /// Process raw f32 audio bytes: downmix to stereo or mono, accumulate, Opus-encode, send.
     pub fn process(&mut self, raw_data: &[u8]) {
         if !self.audio_enabled.load(Ordering::Relaxed) || self.viewers.load(Ordering::Relaxed) == 0
         {
@@ -338,34 +373,62 @@ impl AudioProcessor {
 
         let frame_count = sample_count / channels;
         if self.weights.len() != channels {
-            self.weights = vec![1.0 / channels as f32; channels];
+            self.weights = vec![[1.0 / channels as f32; 2]; channels];
         }
-        let weights = &self.weights;
+        let out = self.out_channels.clamp(1, 2);
+        // Mono: each channel's weight is the mean of its two sides (`downmix::mono_of`)
+        let weights: Vec<[f32; 2]> = if out == 2 {
+            self.weights.clone()
+        } else {
+            downmix::mono_of(&self.weights)
+                .into_iter()
+                .map(|m| [m, m])
+                .collect()
+        };
         // A loud surround mix can sum past full scale; Opus would clip it harder
-        let mono = |i: usize| -> f32 {
+        let side = |i: usize, s: usize| -> f32 {
             let mut sum = 0.0f32;
             for (ch, w) in weights.iter().enumerate() {
-                sum += w * sample(i * channels + ch);
+                sum += w[s] * sample(i * channels + ch);
             }
             sum.clamp(-1.0, 1.0)
         };
         let rate = self.sample_rate;
         if rate != 0 && rate != 48_000 {
             // Device delivers at its own rate (WASAPI loopback especially);
-            // Opus frames must be 48kHz — downmix, then resample into the
+            // Opus frames must be 48kHz — downmix, then resample each side into the
             // accumulator. Without this the audio plays pitch-shifted.
-            self.mono_buf.clear();
-            for i in 0..frame_count {
-                self.mono_buf.push(mono(i));
+            for (s, buf) in self.side_buf.iter_mut().enumerate().take(out) {
+                buf.clear();
+                buf.extend((0..frame_count).map(|i| side(i, s)));
             }
-            if self.resampler.as_ref().is_none_or(|(r, _)| *r != rate) {
-                self.resampler = Some((rate, l4f_audio::resample::Resampler::new(rate, 48_000)));
+            if self
+                .resampler
+                .as_ref()
+                .is_none_or(|(r, sides)| *r != rate || sides.len() != out)
+            {
+                let sides = (0..out)
+                    .map(|_| l4f_audio::resample::Resampler::new(rate, 48_000))
+                    .collect();
+                self.resampler = Some((rate, sides));
             }
-            let (_, resampler) = self.resampler.as_mut().expect("just set");
-            resampler.process(&self.mono_buf, &mut self.accumulator);
+            let (_, resamplers) = self.resampler.as_mut().expect("just set");
+            if out == 1 {
+                resamplers[0].process(&self.side_buf[0], &mut self.accumulator);
+            } else {
+                let (mut left, mut right) = (Vec::new(), Vec::new());
+                resamplers[0].process(&self.side_buf[0], &mut left);
+                resamplers[1].process(&self.side_buf[1], &mut right);
+                // One rate, one input length: both sides give the same count
+                for (l, r) in left.into_iter().zip(right) {
+                    self.accumulator.extend([l, r]);
+                }
+            }
         } else {
             for i in 0..frame_count {
-                self.accumulator.push(mono(i));
+                for s in 0..out {
+                    self.accumulator.push(side(i, s));
+                }
             }
         }
 
@@ -386,7 +449,7 @@ impl AudioProcessor {
         if owed == 0 {
             return;
         }
-        let len = self.accumulator.len() + owed * SCREEN_AUDIO_FRAME_SIZE;
+        let len = self.accumulator.len() + owed * SCREEN_AUDIO_FRAME_SIZE * self.out_channels;
         self.accumulator.resize(len, 0.0);
         self.filled_at = now;
         self.send_ready_frames();
@@ -398,9 +461,11 @@ impl AudioProcessor {
             return;
         };
         let filled_at = self.filled_at;
-        while self.accumulator.len() >= SCREEN_AUDIO_FRAME_SIZE {
-            let captured_at = first_sample_at(filled_at, self.accumulator.len());
-            let frame: Vec<f32> = self.accumulator.drain(..SCREEN_AUDIO_FRAME_SIZE).collect();
+        let out = self.out_channels.max(1);
+        let frame_len = SCREEN_AUDIO_FRAME_SIZE * out;
+        while self.accumulator.len() >= frame_len {
+            let captured_at = first_sample_at(filled_at, self.accumulator.len() / out);
+            let frame: Vec<f32> = self.accumulator.drain(..frame_len).collect();
             // Assigned per frame, never incremented locally (nonce uniqueness
             // across share sessions — see SHARE_AUDIO_SEQ).
             self.sequence = SHARE_AUDIO_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -804,10 +869,11 @@ mod sound_tests {
             media_key: Arc::default(),
             channel_id: Arc::new(AtomicU32::new(ROOM)),
             resampler: None,
-            mono_buf: Vec::new(),
+            side_buf: Default::default(),
+            out_channels: 1,
             viewers: Arc::new(AtomicU32::new(1)),
             silence: SilenceFill::new(Instant::now()),
-            weights: downmix::mono_weights(&downmix::windows_layout(6)),
+            weights: downmix::side_weights(&downmix::windows_layout(6)),
             sound_loss_ms: Arc::default(),
             last_sent: None,
             filled_at: Instant::now(),
@@ -821,6 +887,108 @@ mod sound_tests {
         assert_eq!(share.accumulator.len(), 100);
         let want = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
         assert!(share.accumulator.iter().all(|s| (s - want).abs() < 1e-6));
+    }
+
+    /// Row 5.3: towards a protocol-28 relay the share's sound goes out in stereo, 128 kbps
+    /// constant (every packet one length), and a viewer's stereo decoder hears each side where
+    /// it was: a 5.1 output's front left on the left, its centre on both at -3 dB. Towards an
+    /// older relay, mono as before.
+    #[test]
+    fn towards_a_protocol_28_relay_the_shares_sound_is_stereo_and_keeps_its_sides() {
+        assert_eq!(sound_channels(27), 1);
+        assert_eq!(sound_channels(28), 2);
+        let e1: Epoch = (1, rand::random(), rand::random());
+        let ring: Arc<std::sync::Mutex<MediaKeyRing>> = Arc::default();
+        assert!(ring
+            .lock()
+            .unwrap()
+            .install_gk(&voice_keys(1, &[e1], &[1, 2]), ROOM));
+        let (audio_tx, mut audio_rx) = mpsc::channel(256);
+        let mut share = AudioProcessor {
+            encoder: Some(sound_encoder(sound_channels(28)).unwrap()),
+            accumulator: Vec::new(),
+            sequence: 0,
+            session_id: 1,
+            start_time: Instant::now(),
+            audio_tx,
+            active: Arc::new(AtomicBool::new(true)),
+            audio_enabled: Arc::new(AtomicBool::new(true)),
+            packet_count: Arc::default(),
+            sample_rate: 48_000,
+            channels: 6,
+            media_key: ring.clone(),
+            channel_id: Arc::new(AtomicU32::new(ROOM)),
+            resampler: None,
+            side_buf: Default::default(),
+            out_channels: sound_channels(28),
+            viewers: Arc::new(AtomicU32::new(1)),
+            silence: SilenceFill::new(Instant::now()),
+            weights: downmix::side_weights(&downmix::windows_layout(6)),
+            sound_loss_ms: Arc::default(),
+            last_sent: None,
+            filled_at: Instant::now(),
+        };
+        // 5.1 (FL FR FC LFE BL BR): a tone on the front left for 20 frames, then on the centre
+        let tone = |n: usize, at: usize| -> Vec<u8> {
+            (0..SCREEN_AUDIO_FRAME_SIZE)
+                .flat_map(|i| {
+                    let s = 0.3 * ((n * SCREEN_AUDIO_FRAME_SIZE + i) as f32 * 0.05).sin();
+                    let mut frame = [0.0f32; 6];
+                    frame[at] = s;
+                    frame
+                })
+                .flat_map(f32::to_ne_bytes)
+                .collect()
+        };
+        let mut dec = l4f_audio::decoder::Decoder::new_stereo().unwrap();
+        let mut lengths = std::collections::BTreeSet::new();
+        let mut heard =
+            |share: &mut AudioProcessor, rx: &mut mpsc::Receiver<Vec<u8>>, at: usize| {
+                let (mut l, mut r) = (0.0f64, 0.0f64);
+                for n in 0..20 {
+                    share.process(&tone(n, at));
+                    while let Ok(bytes) = rx.try_recv() {
+                        let p = ScreenShareAudioPacket::from_bytes(&bytes).unwrap();
+                        let opus = crate::network::open_media(
+                            &mut ring.lock().unwrap(),
+                            ROOM,
+                            0x15,
+                            p.session_id,
+                            p.stream_id,
+                            p.key_id,
+                            (p.sequence, 0),
+                            &p.opus_data,
+                        )
+                        .unwrap()
+                        .unwrap();
+                        lengths.insert(opus.len());
+                        let pcm = dec.decode(&opus).unwrap();
+                        assert_eq!(pcm.len(), 2 * SCREEN_AUDIO_FRAME_SIZE);
+                        if n >= 4 {
+                            for pair in pcm.as_chunks::<2>().0 {
+                                l += (pair[0] as f64).powi(2);
+                                r += (pair[1] as f64).powi(2);
+                            }
+                        }
+                    }
+                }
+                (l, r)
+            };
+        let (l, r) = heard(&mut share, &mut audio_rx, 0);
+        assert!(
+            l > 1.0 && 10.0 * (l / r.max(1e-12)).log10() > 30.0,
+            "front left: {l} / {r}"
+        );
+        let (l, r) = heard(&mut share, &mut audio_rx, 2);
+        assert!(
+            l > 1.0 && (10.0 * (l / r).log10()).abs() < 0.5,
+            "centre: {l} / {r}"
+        );
+        assert_eq!(
+            lengths.into_iter().collect::<Vec<_>>(),
+            vec![SCREEN_AUDIO_STEREO_BITRATE as usize * 20 / 1000 / 8],
+            "one length: 320 bytes"
+        );
     }
 
     /// Row 5.4: while a viewer reported loss lately (`SOUND_COPIES_MS`), each packet is followed by the
@@ -861,7 +1029,8 @@ mod sound_tests {
             media_key: ring,
             channel_id: Arc::new(AtomicU32::new(ROOM)),
             resampler: None,
-            mono_buf: Vec::new(),
+            side_buf: Default::default(),
+            out_channels: 1,
             viewers: Arc::new(AtomicU32::new(1)),
             silence: SilenceFill::new(Instant::now()),
             weights: Vec::new(),
@@ -935,7 +1104,8 @@ mod sound_tests {
             media_key: ring,
             channel_id: Arc::new(AtomicU32::new(ROOM)),
             resampler: None,
-            mono_buf: Vec::new(),
+            side_buf: Default::default(),
+            out_channels: 1,
             viewers: Arc::new(AtomicU32::new(1)),
             silence: SilenceFill::new(Instant::now()),
             weights: Vec::new(),
@@ -989,7 +1159,8 @@ mod sound_tests {
             media_key: ring,
             channel_id: Arc::new(AtomicU32::new(ROOM)),
             resampler: None,
-            mono_buf: Vec::new(),
+            side_buf: Default::default(),
+            out_channels: 1,
             viewers: viewers.clone(),
             silence: SilenceFill::new(Instant::now()),
             weights: Vec::new(),
@@ -1092,7 +1263,8 @@ mod group_key_tests {
             media_key: rings[0].clone(),
             channel_id: Arc::new(AtomicU32::new(ROOM)),
             resampler: None,
-            mono_buf: Vec::new(),
+            side_buf: Default::default(),
+            out_channels: 1,
             viewers: Arc::new(AtomicU32::new(2)),
             silence: SilenceFill::new(Instant::now()),
             weights: Vec::new(),

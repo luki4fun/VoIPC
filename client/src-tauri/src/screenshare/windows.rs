@@ -13,8 +13,7 @@ use voipc_share::sender::FrameProcessor;
 use voipc_share::slot::{CapturedFrame, FrameSlot, PixFmt};
 
 use super::{
-    AudioProcessor, DisplayInfo, SharePreview, VideoTx, WindowInfo, SCREEN_AUDIO_BITRATE,
-    SCREEN_AUDIO_FRAME_SIZE,
+    AudioProcessor, DisplayInfo, SharePreview, VideoTx, WindowInfo, SCREEN_AUDIO_FRAME_SIZE,
 };
 use crate::app_state::ShareHandles;
 
@@ -378,6 +377,7 @@ fn run_capture_and_encode(
         audio_enabled,
         audio_send_count,
         sound_loss_ms,
+        sound_channels,
         video_frames_sent: frames_sent,
         video_bytes_sent: bytes_sent,
         video_going_out: going_out,
@@ -442,6 +442,7 @@ fn run_capture_and_encode(
         audio_enabled,
         audio_send_count,
         sound_loss_ms,
+        sound_channels,
         media_key.clone(),
         channel_id.clone(),
         viewers.clone(),
@@ -907,11 +908,12 @@ fn setup_loopback_audio(
     audio_enabled: Arc<AtomicBool>,
     audio_send_count: Arc<AtomicU32>,
     sound_loss_ms: Arc<AtomicU64>,
+    sound_channels: usize,
     media_key: Arc<std::sync::Mutex<voipc_crypto::MediaKeyRing>>,
     channel_id: Arc<AtomicU32>,
     viewers: Arc<AtomicU32>,
 ) -> Option<ShareSound> {
-    let encoder = match l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE) {
+    let encoder = match super::sound_encoder(sound_channels) {
         Ok(encoder) => encoder,
         Err(e) => {
             warn!("Failed to create the share sound's Opus encoder: {e}. Sharing without sound.");
@@ -934,10 +936,11 @@ fn setup_loopback_audio(
         media_key,
         channel_id,
         resampler: None,
-        mono_buf: Vec::new(),
+        side_buf: Default::default(),
+        out_channels: sound_channels,
         silence: super::SilenceFill::new(start_time),
         viewers,
-        weights: super::downmix::mono_weights(&super::downmix::windows_layout(u32::from(
+        weights: super::downmix::side_weights(&super::downmix::windows_layout(u32::from(
             super::windows_loopback::CHANNELS,
         ))),
         sound_loss_ms,
@@ -1009,7 +1012,7 @@ fn setup_loopback_audio_inner(
         processor.sample_rate = sample_rate;
         processor.channels = channels;
         // Windows orders a mix format by speaker bit: a 5.1 endpoint's centre is the third
-        processor.weights = super::downmix::mono_weights(&super::downmix::windows_layout(channels));
+        processor.weights = super::downmix::side_weights(&super::downmix::windows_layout(channels));
     }
 
     let stream_config = cpal::StreamConfig {

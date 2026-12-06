@@ -14,8 +14,7 @@ use voipc_share::sender::FrameProcessor;
 use voipc_share::slot::{CapturedFrame, FrameSlot, PixFmt};
 
 use super::{
-    AudioProcessor, DisplayInfo, SharePreview, VideoTx, WindowInfo, SCREEN_AUDIO_BITRATE,
-    SCREEN_AUDIO_FRAME_SIZE,
+    AudioProcessor, DisplayInfo, SharePreview, VideoTx, WindowInfo, SCREEN_AUDIO_FRAME_SIZE,
 };
 use crate::app_state::ShareHandles;
 
@@ -336,6 +335,7 @@ fn run_pipewire_capture(
         audio_enabled,
         audio_send_count,
         sound_loss_ms,
+        sound_channels,
         video_frames_sent: frames_sent,
         video_bytes_sent: bytes_sent,
         video_going_out: going_out,
@@ -627,7 +627,8 @@ fn run_pipewire_capture(
         media_key: media_key.clone(),
         channel_id: channel_id.clone(),
         resampler: None,
-        mono_buf: Vec::new(),
+        side_buf: Default::default(),
+        out_channels: sound_channels,
         silence: super::SilenceFill::new(start_time),
         viewers,
         weights: Vec::new(),
@@ -649,7 +650,7 @@ fn run_pipewire_capture(
                     state.sample_rate = rate;
                     state.channels = channels;
                     // The sink's own order (an ALSA 5.1 sink: FL FR RL RR FC LFE)
-                    state.weights = super::downmix::mono_weights(&layout);
+                    state.weights = super::downmix::side_weights(&layout);
                 }
 
                 if rate != 48_000 {
@@ -659,12 +660,15 @@ fn run_pipewire_capture(
                     );
                 }
 
-                match l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE) {
+                let out = user_data.borrow().out_channels;
+                match super::sound_encoder(out) {
                     Ok(enc) => {
                         user_data.borrow_mut().encoder = Some(enc);
                         info!(
-                            "PipeWire audio negotiated: {}Hz {}ch -> Opus mono 48kHz",
-                            rate, channels
+                            "PipeWire audio negotiated: {}Hz {}ch -> Opus {} 48kHz",
+                            rate,
+                            channels,
+                            if out == 2 { "stereo" } else { "mono" }
                         );
                     }
                     Err(e) => error!("Failed to create screen audio Opus encoder: {}", e),

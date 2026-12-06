@@ -11,6 +11,7 @@ import {
   PLAYOUT_READY_FRAMES,
   PlayoutClock,
   heldToSound,
+  pageSoundOffset,
   SYNC_HOLD_MAX_MS,
 } from "./playout-rules.ts";
 
@@ -290,4 +291,17 @@ test("row 5.6: the picture is held to its sound, never the sound to the picture"
   // Unauthenticated hints: at most SYNC_HOLD_MAX_MS from now, and a mapping a second later is ignored
   assert.equal(heldToSound(10_030, 5_000, 5_300, now), now + SYNC_HOLD_MAX_MS);
   assert.equal(heldToSound(10_030, 5_000, 6_500, now), 10_030);
+});
+
+test("row 5.6, desktop viewer: the app's sound offset (wall clock) is held to on the page's clock", () => {
+  // The app's mixer: frames stamped 5 000 leave the mix at epoch 1 700 000 010 080
+  const epochOffset = 1_700_000_010_080 - 5_000;
+  const timeOrigin = 1_700_000_000_000; // the page's clock started then
+  const offset = pageSoundOffset(epochOffset, timeOrigin);
+  assert.equal(offset, 5_080);
+  // So a frame captured at 5 000, due at 10 030 on the page, waits for its sound at 10 080
+  assert.equal(heldToSound(10_030, 5_000, offset, 10_000), 10_080);
+  // No sound heard lately (the app said null): the picture plays alone
+  assert.equal(pageSoundOffset(null, timeOrigin), null);
+  assert.equal(pageSoundOffset(Number.NaN, timeOrigin), null);
 });

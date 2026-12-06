@@ -551,6 +551,7 @@ pub fn run() {
             network::mixer::set_user_volume,
             network::mixer::get_user_volume,
             network::mixer::set_share_volume,
+            network::mixer::share_sound_offset,
             // Audio effects
             network::mixer::set_user_fx,
             network::mixer::get_user_fx,

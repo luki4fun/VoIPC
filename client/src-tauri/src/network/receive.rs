@@ -307,6 +307,9 @@ pub(super) async fn datagram_receiver_task(
                             key: packet.session_id | SCREEN_AUDIO_FLAG,
                             sequence: packet.sequence,
                             opus: opus_data,
+                            // The sharer's share-clock stamp: where a viewer holds the picture
+                            // to the sound (row 5.6; an unauthenticated hint)
+                            sent_ms: packet.timestamp,
                         }) {
                             if log_due(&mut source_log) {
                                 warn!("the voice mixer is not taking packets, dropping screen audio");

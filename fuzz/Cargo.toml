@@ -19,7 +19,7 @@ libfuzzer-sys = "0.4"
 voipc-opus-wasm = { path = "../crates/voipc-opus-wasm" }
 voipc-protocol = { path = "../crates/voipc-protocol" }
 voipc-crypto = { path = "../crates/voipc-crypto" }
-l4f-audio = { git = "https://github.com/luki4fun/l4f-audio.git", tag = "v0.1.0" }
+l4f-audio = { git = "https://github.com/luki4fun/l4f-audio.git", tag = "v0.1.1" }
 voipc-game = { path = "../crates/voipc-game" }
 voipc-web = { path = "../crates/voipc-web" }
 l4f-media = { git = "https://github.com/luki4fun/l4f-media.git", tag = "v0.1.0" }

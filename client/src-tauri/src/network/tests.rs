@@ -1869,6 +1869,20 @@ fn the_calls_microphone_and_a_failed_press_are_wired() {
     assert!(game.contains("MicOpener::Press") && !game.contains("MicOpener::Call"));
 }
 
+/// Row 5.3: a share's sound (its key flagged) gets a stereo lane, which plays its sides
+/// apart; a voice keeps its mono lane.
+#[test]
+fn a_shares_sound_gets_a_stereo_lane_and_a_voice_a_mono_one() {
+    use crate::network::mixer::{mix_source, MixSources, SCREEN_AUDIO_FLAG};
+    let clock = l4f_audio::mix_thread::ArrivalClock::new();
+    let mut sources = MixSources::new();
+    let mut log = None;
+    let share = mix_source(&mut sources, 7 | SCREEN_AUDIO_FLAG, &clock, &mut log).unwrap();
+    assert_eq!(share.lane.channels(), 2);
+    let voice = mix_source(&mut sources, 7, &clock, &mut log).unwrap();
+    assert_eq!(voice.lane.channels(), 1);
+}
+
 /// Row 5.7: a share's sound plays at the share sound's own volume, not at its sharer's voice
 /// volume; a voice plays at the volume set for that person, as before.
 #[test]
@@ -1920,4 +1934,42 @@ fn a_shown_picture_tells_when_its_first_frame_came_and_whether_frames_went_missi
     unshown.took(false);
     assert_eq!(unshown.shown(20_400), (20_000, true));
     assert_eq!(unshown.shown(20_433), (20_433, false), "told once");
+}
+
+/// Row 5.6: the mixer tells where a share's sound stands: a frame played from a packet sent at
+/// 1 000 ms, mixed with 60 ms queued ahead of it at wall clock E, leaves the mix at E + 60, so
+/// the share's sound stands at E + 60 - 1 000. A concealed frame (the same sender time again)
+/// says nothing; another sharer is not this one; a second without sound and it is gone.
+#[test]
+fn the_mixer_says_where_a_shares_sound_stands_as_it_leaves_the_mix() {
+    use crate::network::mixer::{SharePlayed, ShareSoundClock};
+    let clock = ShareSoundClock::default();
+    let mut played = SharePlayed::default();
+    let t0 = std::time::Instant::now();
+    let e = 1_700_000_000_000.0f64;
+    played.begin();
+    played.note(7, Some(1_000));
+    played.note(9, None);
+    played.left(2_880, e, &clock, t0);
+    assert_eq!(clock.offset(7, t0), Some(e + 60.0 - 1_000.0));
+    assert_eq!(clock.offset(9, t0), None, "no sender time: nothing");
+    // Concealed: the lane still says 1 000; nothing new is told, the old place stands
+    played.begin();
+    played.note(7, Some(1_000));
+    played.left(0, e + 20.0, &clock, t0);
+    assert_eq!(clock.offset(7, t0), Some(e + 60.0 - 1_000.0));
+    // The next packet's frame
+    played.begin();
+    played.note(7, Some(1_020));
+    played.left(2_880, e + 40.0, &clock, t0);
+    assert_eq!(clock.offset(7, t0), Some(e + 40.0 + 60.0 - 1_020.0));
+    // A mix that never reached the device tells nothing
+    played.begin();
+    played.note(7, Some(1_040));
+    played.begin();
+    played.left(0, e + 200.0, &clock, t0);
+    assert_eq!(clock.offset(7, t0), Some(e + 40.0 + 60.0 - 1_020.0));
+    // Stale after a second
+    let later = t0 + std::time::Duration::from_millis(1_001);
+    assert_eq!(clock.offset(7, later), None);
 }

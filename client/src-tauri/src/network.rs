@@ -315,12 +315,11 @@ async fn handle_server_message(msg: ServerMessage, cx: &ConnCtx) {
             )
             .await
         }
-        // The same-clock marker: no hold of the picture to the share's sound reads it yet
         ServerMessage::WatchingScreenShare {
             sharer_user_id,
             codec,
-            same_clock: _,
-        } => share::on_watching_screen_share(cx, sharer_user_id, codec).await,
+            same_clock,
+        } => share::on_watching_screen_share(cx, sharer_user_id, codec, same_clock).await,
         ServerMessage::StoppedWatchingScreenShare { reason } => {
             share::on_stopped_watching_screen_share(cx, reason).await
         }

@@ -3430,7 +3430,7 @@ dependencies = [
 [[package]]
 name = "l4f-audio"
 version = "0.1.0"
-source = "git+https://github.com/luki4fun/l4f-audio.git?tag=v0.1.0#507271cd07fcad233cfb42ffecb1f3f4893e4eb0"
+source = "git+https://github.com/luki4fun/l4f-audio.git?tag=v0.1.1#3559b88d7f7b1526d263b228f9c77e45047ac6a2"
 dependencies = [
  "anyhow",
  "audiopus",

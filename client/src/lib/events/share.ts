@@ -56,7 +56,10 @@ export const shareListeners = {
       currentFrame.set(null);
     }
   },
-  "watching-screenshare": (server: string, data: { sharer_user_id: number; codec: ShareCodec; view?: string; gen?: number }) => {
+  "watching-screenshare": (
+    server: string,
+    data: { sharer_user_id: number; codec: ShareCodec; view?: string; gen?: number; same_clock?: boolean },
+  ) => {
     if (!inVoice(server)) return;
     watchingUserId.set(data.sharer_user_id);
     currentFrame.set(null);
@@ -72,7 +75,7 @@ export const shareListeners = {
           currentFrame.set(null);
           addNotification("Screen share ended: its picture is larger than VoIPC shows", "info");
         },
-      });
+      }, { sharer: data.sharer_user_id, sameClock: data.same_clock === true });
     } else {
       stopPull();
     }
