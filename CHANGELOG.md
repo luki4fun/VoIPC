@@ -2,7 +2,7 @@
 
 All notable changes to VoIPC are documented here.
 
-## [1.16.0] - in progress
+## [1.16.0] - release candidate
 
 Protocol 28: a 1.16 relay admits only 1.16 apps, so update the apps first. A 1.16 app still talks to older relays, down
 to 1.0.
