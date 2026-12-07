@@ -7912,7 +7912,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voipc-client"
-version = "1.16.0-rc.2"
+version = "1.16.0-rc.3"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -7965,7 +7965,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-crypto"
-version = "1.16.0-rc.2"
+version = "1.16.0-rc.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7989,7 +7989,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-game"
-version = "1.16.0-rc.2"
+version = "1.16.0-rc.3"
 dependencies = [
  "anyhow",
  "l4f-audio",
@@ -8001,7 +8001,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-import"
-version = "1.16.0-rc.2"
+version = "1.16.0-rc.3"
 dependencies = [
  "postcard",
  "serde",
@@ -8012,7 +8012,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-protocol"
-version = "1.16.0-rc.2"
+version = "1.16.0-rc.3"
 dependencies = [
  "bytes",
  "postcard",
@@ -8025,7 +8025,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-accounts"
-version = "1.16.0-rc.2"
+version = "1.16.0-rc.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -8052,7 +8052,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-control"
-version = "1.16.0-rc.2"
+version = "1.16.0-rc.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -8063,7 +8063,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-files"
-version = "1.16.0-rc.2"
+version = "1.16.0-rc.3"
 dependencies = [
  "bytes",
  "rand 0.10.4",
@@ -8079,7 +8079,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-gk"
-version = "1.16.0-rc.2"
+version = "1.16.0-rc.3"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -8097,11 +8097,11 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-rate"
-version = "1.16.0-rc.2"
+version = "1.16.0-rc.3"
 
 [[package]]
 name = "voipc-server"
-version = "1.16.0-rc.2"
+version = "1.16.0-rc.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -8148,7 +8148,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-share"
-version = "1.16.0-rc.2"
+version = "1.16.0-rc.3"
 dependencies = [
  "anyhow",
  "ffmpeg-next",
