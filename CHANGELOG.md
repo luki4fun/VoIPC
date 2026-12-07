@@ -85,6 +85,12 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   drop while a viewer's app is in the background, and the relay sees it too: docs/THREAT-MODEL.md). Not yet tried on
   a real phone. Cost: one WebCodecs decoder per camera watched.
 
+### Fixed
+- **A setting changed just before quitting the desktop app is kept.** Settings (and the read marks the app hands over
+  as it quits) are written 400 ms after a change, and the desktop app's quit did not wait for that: a toggle followed
+  by the tray's Quit 26 ms later left the old value in the file on the Windows test machine. The quit now writes them
+  first. In a browser, the page going hidden as its tab closes already did. Since 0.8.0.
+
 ## [1.16.0] - release candidate
 
 Protocol 28: a 1.16 relay admits only 1.16 apps, so update the apps first. A 1.16 app still talks to older relays, down

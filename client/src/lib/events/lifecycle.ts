@@ -10,6 +10,7 @@ import { updateToast, type UpdateInfo } from "../update-rules.js";
 import { flushChatSave } from "../stores/chat-save.js";
 import { olderRelay } from "../stores/relay.js";
 import { flushMarks } from "../stores/marks.js";
+import { flushUiPrefs } from "../stores/ui-prefs.js";
 
 /** The update a toast already announced: the daily check finds it again. */
 let announcedUpdate = "";
@@ -20,11 +21,13 @@ const connectionStates = connectionState.all();
 /** The app-wide events of this area, by name (`listenAppTable`). */
 export const lifecycleAppListeners = {
   // Quitting (the tray, or closing the window without one): hand the
-  // backend the chat the debounce still holds, then let it exit and write
-  // the archive. It does not wait for us for long.
+  // backend the chat and the preferences (the read marks among them) the
+  // debounces still hold, then let it exit and write the archive. It does not
+  // wait for us for long.
   "quit-requested": async () => {
     await flushChatSave();
     flushMarks();
+    await flushUiPrefs();
     await invoke("quit_app");
   },
   // A newer VoIPC (updater.rs looks once a day): said once, and Settings
