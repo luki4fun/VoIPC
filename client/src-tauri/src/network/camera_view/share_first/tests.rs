@@ -48,6 +48,29 @@ fn no_share_report_for_a_while_is_every_picture() {
     assert_eq!(s.every(t + Duration::from_secs(9)), 2);
 }
 
+/// A slide left up after a moving share: its sharer's heartbeat still reaches the page, which
+/// reports it every 2 s, a frame or two at a time. Those reports held the step and kept it fresh,
+/// so the cameras stayed thinned for as long as the share stood still (1.17 review F3).
+#[test]
+fn a_still_share_gives_the_cameras_every_picture_back() {
+    let mut s = ShareFirst::new();
+    let t = Instant::now();
+    s.report(117, 76, t);
+    s.report(117, 76, t + Duration::from_secs(2));
+    assert_eq!(s.every(t + Duration::from_secs(2)), 3);
+    for secs in [4, 6, 8] {
+        s.report(2, 2, t + Duration::from_secs(secs));
+    }
+    assert_eq!(
+        s.every(t + Duration::from_secs(8)),
+        1,
+        "every picture while the share stands still"
+    );
+    // It moves again, drawn behind: a step from every picture
+    s.report(117, 76, t + Duration::from_secs(10));
+    assert_eq!(s.every(t + Duration::from_secs(10)), 2);
+}
+
 #[test]
 fn a_tile_shows_its_first_picture_then_every_nth() {
     let shown: Vec<u32> = (1..=9).filter(|&n| shows(n, 4)).collect();

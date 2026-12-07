@@ -4,8 +4,9 @@
 //! tile's decoder thread makes a JPEG of only those, a tile the WebView decodes marks the others
 //! `view_queue::HIDE`), n one step higher per share report (every 2 s, `report_view_timing`) up
 //! to 4, and one step lower per report once the share draws 96 % again.
-//! No report for 5 s (no share watched, or a still one) is every picture, and a machine that
-//! keeps up never thins: the desktop draws a share at 95-98 % of what arrives with no camera.
+//! No report of a moving share for 5 s (no share watched, or a still one, whose few frames say
+//! nothing) is every picture, and a machine that keeps up never thins: the desktop draws a share
+//! at 95-98 % of what arrives with no camera.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -40,8 +41,13 @@ impl ShareFirst {
         }
     }
 
-    /// The page's report on the share: `arrived` frames reached it, `drawn` drawn, at `now`.
+    /// The page's report on the share: `arrived` frames reached it, `drawn` drawn, at `now`. A
+    /// still share's few frames (its sharer's heartbeat, a second apart) say nothing of the
+    /// drawing and hold nothing: 5 s of them read as no report, every picture.
     fn report(&mut self, arrived: u32, drawn: u32, now: Instant) {
+        if arrived < LEAST_ARRIVED {
+            return;
+        }
         let every = self.every(now);
         self.every = next_every(every, arrived, drawn);
         self.reported = Some(now);
