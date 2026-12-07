@@ -8,6 +8,7 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 use crate::state::ServerState;
+use crate::video_stream::Kind;
 use crate::{accounts, bans, files, gates, lobby, restrict, session, voice_loss, web};
 
 /// The file store's sweep, for as long as the relay runs: what is past its time goes.
@@ -51,13 +52,15 @@ pub(crate) fn news(state: &Arc<ServerState>) {
         }
     });
     // What sharers hear of their viewers, each second: a count that moved, and above 8
-    // viewers how many lose frames (protocol v26). Asks for nothing while nobody shares.
+    // viewers how many lose frames (protocol v26); and what a camera's sender hears of its
+    // viewers (protocol 28). Asks for nothing while nobody shares or has a camera on.
     let ticking = state.clone();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(Duration::from_secs(1));
         loop {
             every.tick().await;
             ticking.share_tick();
+            ticking.camera_tick();
         }
     });
     // What each talker on air hears of its voice's loss, each second (protocol v27). Asks
@@ -178,9 +181,10 @@ pub(crate) fn last_minute(state: &Arc<ServerState>, udp_port: u16) {
             if drops > drops_before {
                 lines.push(format!("UDP datagrams dropped {}", drops - drops_before));
             }
-            let video = counted
-                .video_drops
-                .take_minute(|sharer| counted.share_fans.contains_key(&sharer));
+            let video = counted.video_drops.take_minute(|stream| match stream.kind {
+                Kind::Share => counted.share_fans.contains_key(&stream.sender),
+                Kind::Camera => counted.camera_fans.contains_key(&stream.sender),
+            });
             let (video_lines, video_log) = crate::video_drops::minute_lines(&video, |sharer| {
                 counted
                     .sessions

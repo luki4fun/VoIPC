@@ -36,6 +36,19 @@ const invoked = new Set(
 
 /** The browser's own: questions only it has to ask. */
 const WEB_ONLY = new Set(["can_pick_output", "get_voice_decoder"]);
+/**
+ * The camera's (1.17): the browser has them first, the desktop app gets them with its own capture
+ * (the camera brief's C3), and hides the camera button until then. Empty this set when it does.
+ */
+const NOT_NATIVE_YET = new Set([
+  "camera_devices",
+  "open_camera_preview",
+  "close_camera_preview",
+  "start_camera",
+  "stop_camera",
+  "watch_cameras",
+  "get_camera_stats",
+]);
 
 test("every invoked command exists in a backend", () => {
   assert.deepEqual([...invoked].filter((c) => !native.has(c) && !web.has(c)), []);
@@ -47,7 +60,9 @@ test("no command is answered by two of the browser's maps", () => {
 });
 
 test("the browser backend answers nothing the native app lacks", () => {
-  assert.deepEqual([...web].filter((c) => !native.has(c) && !WEB_ONLY.has(c)), []);
+  assert.deepEqual([...web].filter((c) => !native.has(c) && !WEB_ONLY.has(c) && !NOT_NATIVE_YET.has(c)), []);
+  // ...and once the desktop has one of them, it leaves that set
+  assert.deepEqual([...NOT_NATIVE_YET].filter((c) => native.has(c) || !web.has(c)), []);
 });
 
 test("the lists were read at all", () => {

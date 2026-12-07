@@ -348,22 +348,137 @@ async fn video_goes_to_viewers_only() {
     assert!(carol_media.try_recv().is_err());
 }
 
-/// A camera's fragments (protocol 28) and the types kept for droppable frames go nowhere
-/// while this relay carries no camera: never to a share's viewers, whatever the sharer sends.
+/// The types kept for droppable frames go nowhere, and a camera's fragments (protocol 28) go
+/// only to the viewers of that sender's camera: never to its share's viewers, never while
+/// its camera is off, never to a member who does not watch it.
 #[tokio::test]
-async fn camera_and_reserved_packets_reach_no_viewer() {
+async fn a_camera_reaches_only_its_viewers_and_reserved_types_reach_nobody() {
     let state = make_state();
     let (alice_sid, mut bob_media) = alice_shares_to_bob(&state).await;
-    for t in 0x16..=0x1bu8 {
-        let mut packet = video_fragment(alice_sid).to_vec();
+    let (carol_uid, carol_sid, mut carol_media) = add_user_with_media(&state, "carol");
+    put_in_channel(&state, 5, &[(carol_uid, carol_sid)]).await;
+    let camera = |t: u8, frame: u32| {
+        let mut packet = VideoPacket::encrypted_fragment(
+            t == 0x17,
+            alice_sid,
+            frame,
+            0,
+            1,
+            0,
+            1,
+            0x5EED,
+            vec![7; 100],
+        )
+        .to_bytes();
         packet[0] = t;
-        handle_packet(alice_sid, Bytes::from(packet), &state).await;
+        Bytes::from(packet)
+    };
+    for t in 0x16..=0x1bu8 {
+        handle_packet(alice_sid, camera(t, 1), &state).await;
         assert!(bob_media.try_recv().is_err(), "0x{t:02x} reached a viewer");
     }
-    // The share itself still goes
+    // Her camera on, Bob watches it and Carol does not
+    state
+        .start_camera(alice_sid, 5, camera_format())
+        .await
+        .unwrap();
+    state
+        .watch_cameras(carol_uid, 5, &[], VideoCodec::H264.bit())
+        .await;
+    let bob = 2;
+    state
+        .watch_cameras(bob, 5, &[alice_sid], VideoCodec::H264.bit())
+        .await;
+    for t in [0x17, 0x16] {
+        let packet = camera(t, 2);
+        handle_packet(alice_sid, packet.clone(), &state).await;
+        assert_eq!(bob_media.try_recv().unwrap(), packet);
+        assert!(
+            carol_media.try_recv().is_err(),
+            "0x{t:02x} reached a member not watching"
+        );
+    }
+    for t in 0x18..=0x1bu8 {
+        handle_packet(alice_sid, camera(t, 3), &state).await;
+        assert!(bob_media.try_recv().is_err(), "0x{t:02x} reached a viewer");
+    }
+    // The share itself still goes, to its viewer alone
     let packet = video_fragment(alice_sid);
     handle_packet(alice_sid, packet.clone(), &state).await;
     assert_eq!(bob_media.try_recv().unwrap(), packet);
+    assert!(carol_media.try_recv().is_err());
+    // Her camera off: its fragments go nowhere again
+    state.stop_camera(alice_sid).await.unwrap();
+    handle_packet(alice_sid, camera(0x17, 4), &state).await;
+    assert!(bob_media.try_recv().is_err());
+}
+
+/// A camera's budget is its own: a camera over it costs its sender's share nothing.
+#[tokio::test]
+async fn a_camera_over_its_budget_leaves_its_senders_share_whole() {
+    let state = make_state();
+    let (alice_sid, mut bob_media) = alice_shares_to_bob(&state).await;
+    state
+        .start_camera(alice_sid, 5, camera_format())
+        .await
+        .unwrap();
+    state
+        .watch_cameras(2, 5, &[alice_sid], VideoCodec::H264.bit())
+        .await;
+    state.sessions.get_mut(&alice_sid).unwrap().camera_budget = FrameBudget::new(2.0, 0.001);
+    let mut camera_passed = 0;
+    for frame in 0..5u32 {
+        let mut packet = VideoPacket::encrypted_fragment(
+            true,
+            alice_sid,
+            frame,
+            0,
+            1,
+            0,
+            1,
+            0x5EED,
+            vec![7; 100],
+        )
+        .to_bytes();
+        packet[0] = 0x17;
+        handle_packet(alice_sid, Bytes::from(packet), &state).await;
+        camera_passed += usize::from(bob_media.try_recv().is_ok());
+    }
+    assert_eq!(camera_passed, 2);
+    let minute = state.video_drops.take_minute(|_| true);
+    assert_eq!(
+        minute[&crate::video_stream::Stream::camera(alice_sid)]
+            .get(crate::video_drops::Why::Budget),
+        3
+    );
+    // The share's own budget is untouched
+    for frame in 0..5u32 {
+        let packet = Bytes::from(
+            VideoPacket::encrypted_fragment(
+                false,
+                alice_sid,
+                100 + frame,
+                0,
+                1,
+                0,
+                1,
+                0x5EED,
+                vec![7; 100],
+            )
+            .to_bytes(),
+        );
+        handle_packet(alice_sid, packet.clone(), &state).await;
+        assert_eq!(bob_media.try_recv().unwrap(), packet);
+    }
+}
+
+fn camera_format() -> crate::state::CameraFormat {
+    crate::state::CameraFormat {
+        codec: VideoCodec::H264,
+        width: 640,
+        height: 360,
+        same_clock: true,
+    }
 }
 
 /// Alice shares in channel 5 and Bob watches: Alice's session, and Bob's media queue.
@@ -587,7 +702,7 @@ async fn the_video_the_relay_drops_is_counted_a_frame_once_by_why_and_share() {
     handle_packet(alice_sid, fragment(4, 0, 3), &state).await;
     handle_packet(alice_sid, fragment(4, 1, 3), &state).await;
     let minute = state.video_drops.take_minute(|_| true);
-    let counts = minute[&alice_sid];
+    let counts = minute[&crate::video_stream::Stream::share(alice_sid)];
     assert_eq!(counts.get(Why::Overflow), 3, "frames 1, 2 and 3, once each");
     assert_eq!(
         counts.get(Why::Budget),
@@ -608,7 +723,7 @@ async fn the_video_the_relay_drops_is_counted_a_frame_once_by_why_and_share() {
     handle_packet(alice_sid, fragment(6, 1, 2), &state).await;
     let minute = state.video_drops.take_minute(|_| true);
     assert_eq!(
-        minute[&alice_sid].get(Why::Overflow),
+        minute[&crate::video_stream::Stream::share(alice_sid)].get(Why::Overflow),
         2,
         "frame 5 (its first piece went), frame 6: once each"
     );
@@ -617,9 +732,5 @@ async fn the_video_the_relay_drops_is_counted_a_frame_once_by_why_and_share() {
         .stop_screen_share(alice_sid, alice_sid, 5)
         .await
         .unwrap();
-    assert_eq!(
-        state.video_drops.share_ended(alice_sid),
-        None,
-        "told at the end"
-    );
+    assert_eq!(state.video_drops.ended(alice_sid), None, "told at the end");
 }

@@ -242,6 +242,71 @@ test("WebTransport: unpaced, a keyframe leaves over two of the link's round trip
   }
 });
 
+test("WebTransport: a camera frame goes whole on a stream of its own under the share's, only while nothing of the share waits, three at most on their way (1.17)", async () => {
+  let clock = 10_000;
+  const now = mock.method(performance, "now", () => clock);
+  const orders: (number | undefined)[] = [];
+  const written: number[][] = [];
+  const acks: (() => void)[] = [];
+  (FakeWebTransport.prototype as any).createUnidirectionalStream = async function (o?: { sendOrder?: number }) {
+    const i = written.length;
+    orders.push(o?.sendOrder);
+    written.push([]);
+    return new WritableStream<Uint8Array>({
+      write: (chunk) => void written[i].push(...chunk),
+      close: () => new Promise<void>((r) => void (acks[i] = r)),
+    });
+  };
+  try {
+    const { link } = await open({ WebTransport: FakeWebTransport, search: "", tcp: false });
+    link.uplinkPong(1, 40);
+    const cam = frameOf(2, 5);
+    assert.ok(link.cameraRoom(), "an idle link has room");
+    assert.ok(link.sendCameraFrame(cam));
+    for (let i = 0; i < 5; i++) await settle();
+    assert.deepEqual(orders, [-1], "under the share's send order (0)");
+    assert.deepEqual(written[0], [...cam], "whole");
+    assert.ok(link.sendCameraFrame(cam) && link.sendCameraFrame(cam));
+    for (let i = 0; i < 5; i++) await settle();
+    assert.ok(!link.cameraRoom(), "three on their way: the next yields");
+    acks.forEach((ack) => ack());
+    for (let i = 0; i < 5; i++) await settle();
+    assert.ok(link.cameraRoom(), "acked: room again");
+    // A share's keyframe is spread over two round trips: while it waits for the pacer the camera yields
+    assert.ok(link.sendVideoFrame(frameOf(90, 3), true));
+    for (let i = 0; i < 3; i++) await settle();
+    assert.ok(link.videoQueuedMs() > 0);
+    assert.ok(!link.cameraRoom(), "the share's key waits: no camera frame");
+    for (let k = 0; k < 20 && link.videoQueuedMs() > 0; k++) {
+      clock += 10;
+      link.uplinkTick();
+      for (let i = 0; i < 3; i++) await settle();
+    }
+    assert.equal(orders[3], undefined, "the share's stream at its default order");
+    assert.ok(link.cameraRoom(), "the key is out: room again");
+    acks.forEach((ack) => ack());
+    for (let i = 0; i < 5; i++) await settle();
+  } finally {
+    delete (FakeWebTransport.prototype as any).createUnidirectionalStream;
+    now.mock.restore();
+  }
+});
+
+test("the TCP fallback: a camera frame goes a record a message while the socket holds 8 KiB at most; a camera's records coming in are video (1.17)", async () => {
+  const video: number[] = [];
+  const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true }, (b) => void video.push(b[0]));
+  const ws = FakeSocket.last;
+  assert.ok(link.cameraRoom());
+  const before = ws.sent.length;
+  assert.ok(link.sendCameraFrame(frameOf(2, 5)));
+  assert.deepEqual(ws.sent.slice(before).map((m) => m.length), [1200, 1200], "one message per record");
+  ws.bufferedAmount = 8 * 1024 + 1;
+  assert.ok(!link.cameraRoom(), "behind more than 8 KiB the camera yields to voice and the share");
+  ws.bufferedAmount = 0;
+  for (const type of [0x16, 0x17, 0x13]) ws.onmessage?.({ data: new Uint8Array([type, 0, 0, 0, 1]).buffer });
+  assert.deepEqual(video, [0x16, 0x17, 0x13]);
+});
+
 test("WebTransport: frames acked late one after another pace what follows; a big frame then goes in slices, in order, whole", async () => {
   let clock = 10_000;
   const now = mock.method(performance, "now", () => clock);
@@ -689,7 +754,10 @@ const carriers = [
 /** Lets the stream readers run: the timers are mocked, this is not one of them. */
 const settle = () => new Promise((r) => setImmediate(r));
 
-async function open(wire: (typeof carriers)[number]["wire"]): Promise<{ link: Transport; closed: () => string | null }> {
+async function open(
+  wire: (typeof carriers)[number]["wire"],
+  onVideoPacket: (bytes: Uint8Array) => void = () => {},
+): Promise<{ link: Transport; closed: () => string | null }> {
   const g = globalThis as any;
   g.location = { search: wire.search };
   g.WebTransport = wire.WebTransport;
@@ -699,7 +767,7 @@ async function open(wire: (typeof carriers)[number]["wire"]): Promise<{ link: Tr
   const link = await connect("127.0.0.1", 1, {
     onControl: () => {},
     onDatagram: () => {},
-    onVideoPacket: () => {},
+    onVideoPacket,
     onClosed: (r) => void (reason = r),
   });
   await settle();

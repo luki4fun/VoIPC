@@ -17,6 +17,7 @@ import { emotesCommands } from "./commands/emotes";
 import { moderationCommands } from "./commands/moderation";
 import { voiceCommands } from "./commands/voice";
 import { shareCommands } from "./commands/share";
+import { cameraCommands } from "./commands/camera";
 import { historyCommands } from "./commands/history";
 import { soundsCommands } from "./commands/sounds";
 import { configCommands } from "./commands/config";
@@ -32,6 +33,7 @@ const handlers: Record<string, Handler> = {
   ...moderationCommands,
   ...voiceCommands,
   ...shareCommands,
+  ...cameraCommands,
   ...historyCommands,
   ...soundsCommands,
   ...configCommands,

@@ -2142,6 +2142,7 @@ async fn a_full_share_or_a_full_relay_refuses_the_next_viewer() {
                 share_viewers: 2,
                 video_egress_mbit: 10,
                 voice_room: 0,
+                ..Default::default()
             },
             ..ServerConfig::default()
         },
@@ -2188,6 +2189,7 @@ async fn a_full_share_or_a_full_relay_refuses_the_next_viewer() {
                 share_viewers: 1,
                 video_egress_mbit: 1000,
                 voice_room: 0,
+                ..Default::default()
             },
             ..ServerConfig::default()
         },

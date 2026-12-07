@@ -991,6 +991,8 @@ fn start_feed(state: &Arc<ServerState>, conn: Option<&Connection>) -> Feed {
         DatagramSink::Quic(conn.clone()),
         rx,
         video_tx,
+        // No edge carries a camera
+        None,
         KeyframeHook::Feed(state.clone()),
         true,
         None,

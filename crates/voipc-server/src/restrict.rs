@@ -263,10 +263,11 @@ fn tell(state: &ServerState, rows: &[Restriction], skip: Option<UserId>) {
 }
 
 /// Works out again what holds these sessions: whoever that changed for is told to
-/// everyone, and a share stops if they just lost their voice.
+/// everyone, and a share and a camera stop if they just lost their voice.
 pub async fn settle_all(state: &Arc<ServerState>, sessions: &[SessionId], now: i64) {
     let mut rows = Vec::new();
     let mut sharers = Vec::new();
+    let mut lost = Vec::new();
     for sid in sessions {
         let Some(mut s) = state.sessions.get_mut(sid) else {
             continue;
@@ -283,8 +284,15 @@ pub async fn settle_all(state: &Arc<ServerState>, sessions: &[SessionId], now: i
         if lost_voice && s.is_screen_sharing {
             sharers.push((*sid, s.user_id, s.control_tx.clone()));
         }
+        if lost_voice {
+            lost.push(s.user_id);
+        }
     }
     tell(state, &rows, None);
+    // A camera is for who may speak: one on stops (none on: nothing happens)
+    for uid in lost {
+        crate::session::end_camera(state, uid, crate::state::CAMERA_NOW_HELD).await;
+    }
     for (sid, uid, tx) in sharers {
         let _ = handle_stop_screen_share(state, uid, sid, &tx).await;
         // Viewers are told by that; this stops the sharer's own capture

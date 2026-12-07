@@ -22,6 +22,7 @@ use crate::settings::ServerSettings;
 use voipc_relay_control::ControlTx;
 use voipc_relay_rate::RateLimiter;
 
+mod camera;
 mod channels;
 mod gk_hooks;
 mod invites;
@@ -33,6 +34,13 @@ mod share;
 mod text;
 mod user_session;
 mod voice;
+pub(crate) use self::camera::{
+    CameraFormat, CameraNews, CAMERAS_SWITCHED_OFF, CAMERA_NOW_HELD, CAMERA_NOW_LISTEN_ONLY,
+};
+#[cfg(test)]
+pub(crate) use self::camera::{
+    CAMERAS_FULL, CAMERAS_OFF, CAMERA_HELD, CAMERA_LISTEN_ONLY, CAMERA_NOT_HERE,
+};
 pub(crate) use self::channels::{slow_mode_wait, Channel};
 pub(crate) use self::names::{account_shown, channel_seen_as, is_pseudonym, pick_name};
 use self::names::{alias_anywhere, mint_pseudonym};
@@ -159,6 +167,9 @@ pub struct ServerState {
     /// Where each screen share's packets go, by sharer (`Fan`). The video path reads this
     /// and never `channels`.
     pub share_fans: DashMap<UserId, Fan>,
+    /// Where each camera's packets go, by its sender (`camera`, protocol 28). The video path
+    /// reads this and never `channels`.
+    pub camera_fans: DashMap<UserId, Fan<CameraNews>>,
     /// The share video this relay drops, by why and by share (`video_drops`): counted where
     /// it drops, told each minute and when a share ends.
     pub video_drops: crate::video_drops::VideoDrops,
@@ -229,6 +240,7 @@ impl ServerState {
                 invited_users: HashSet::new(),
                 summons: HashMap::new(),
                 screen_shares: HashMap::new(),
+                cameras: HashMap::new(),
                 persistent: false,
                 pseudonyms: HashMap::new(),
                 log_conv: String::new(),
@@ -305,6 +317,7 @@ impl ServerState {
             files: None,
             emotes: None,
             share_fans: DashMap::new(),
+            camera_fans: DashMap::new(),
             video_drops: Default::default(),
             voice_on_air: Default::default(),
             started: Instant::now(),
@@ -406,6 +419,8 @@ impl ServerState {
                 }
             }
         }
+        // Its camera and its watching of others' too, as for a share
+        self.cameras_session_gone(&mut channels, session.user_id);
         // Not swept from everybody else's `key_relay_rate` and `session_asked` here: a walk
         // of every session under this lock stalled every voice packet at each disconnect.
         // Those prune themselves (`may_relay_key_to`, `MAX_ASKED`).
@@ -488,6 +503,7 @@ pub(crate) mod test_support {
             invited_users: HashSet::new(),
             summons: HashMap::new(),
             screen_shares: HashMap::new(),
+            cameras: HashMap::new(),
             persistent: false,
             pseudonyms: HashMap::new(),
             log_conv: String::new(),

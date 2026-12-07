@@ -116,6 +116,26 @@ function linkBroke(lastAckAt: number, now: number): boolean {
 
 /** A media ping's packet type (voipc_protocol VoicePacketType::Ping). */
 const PING = 0x03;
+/** A camera's fragment types (protocol 28): routed as video, kept apart by the session. */
+const CAMERA_DELTA = 0x16;
+const CAMERA_KEY = 0x17;
+/**
+ * Our camera's frames on their way at once (1.17), each on a stream of its own: at 30 fps a link
+ * with a round trip under about 100 ms. Past it the next frame yields; the camera steps down.
+ */
+export const CAMERA_FRAMES_IN_FLIGHT = 3;
+/**
+ * The frame streams the relay grants at once (`unopened` below: 24 uni streams, less HTTP/3's
+ * three). A camera frame takes one only while the share leaves this many and more free.
+ */
+const FRAME_STREAMS_GRANTED = 21;
+/**
+ * A camera's send order on WebTransport, under the share's (0, the default) and so under its
+ * sound and voice (datagrams): a camera's bytes leave only when the share's have.
+ */
+const CAMERA_SEND_ORDER = -1;
+/** On the TCP fallback a camera frame goes only while the socket holds less than this. */
+const TUNNEL_CAMERA_BACKLOG = 8 * 1024;
 
 /**
  * Lets out what `letOut` has due now, and looks again on the pace clock until nothing waits:
@@ -157,7 +177,7 @@ export interface TransportHandlers {
   onControl(payload: Uint8Array): void;
   /** One raw media datagram (byte 0 = packet type). */
   onDatagram(bytes: Uint8Array): void;
-  /** One raw video packet (0x13/0x14) from a per-frame unidirectional stream. */
+  /** One raw video packet (0x13/0x14, a camera's 0x16/0x17) from a per-frame unidirectional stream. */
   onVideoPacket(bytes: Uint8Array): void;
   /** The session ended for any reason other than close(); called at most once. */
   onClosed(reason: string): void;
@@ -190,6 +210,19 @@ export interface Transport {
    * Taken frames go out whole and in order: as they come, or paced once the uplink queued.
    */
   sendVideoFrame(body: Uint8Array, key: boolean): boolean;
+  /**
+   * Whether our camera's next frame would go now (1.17): the camera yields to the share and to
+   * voice (rule 6). Not while the share's pacer holds anything or its frames wait for a stream,
+   * nor past CAMERA_FRAMES_IN_FLIGHT of the camera's own; on the TCP fallback, not behind more
+   * than TUNNEL_CAMERA_BACKLOG in the socket.
+   */
+  cameraRoom(): boolean;
+  /**
+   * Our camera's frame, `body` as `sendVideoFrame`'s (0x16/0x17 records): on a stream of its own
+   * under the share's in send order. Its encode asked `cameraRoom` first; false only past a hard
+   * bound (twice the frames in flight; on the TCP fallback, a delta's backlog).
+   */
+  sendCameraFrame(body: Uint8Array): boolean;
   /** Frames whose stream has not finished writing (only ever compared to 0). */
   videoBacklog(): number;
   /**
@@ -373,6 +406,8 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
   let idleMs = IDLE_TIMEOUT_MS;
   /** Frames whose stream has not finished writing (send-side backpressure), the paced included. */
   let framesInFlight = 0;
+  /** Our camera's frames whose stream has not finished writing (`CAMERA_FRAMES_IN_FLIGHT`). */
+  let camerasInFlight = 0;
   /** A frame on its way: its stream's writer once open (`opened` gives it), its writes so far in
    *  order, and when its last bytes left the pacer (0 not yet). */
   type Paced = {
@@ -589,6 +624,32 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
       pace();
       return true;
     },
+    cameraRoom: () =>
+      !closed &&
+      camerasInFlight < CAMERA_FRAMES_IN_FLIGHT &&
+      pacer.empty() &&
+      unopened.length === 0 &&
+      !waitForGrant &&
+      framesInFlight + camerasInFlight + CAMERA_FRAMES_IN_FLIGHT < FRAME_STREAMS_GRANTED,
+    sendCameraFrame(body) {
+      if (closed || camerasInFlight >= 2 * CAMERA_FRAMES_IN_FLIGHT) return false;
+      camerasInFlight++;
+      // A stream of its own, under the share's: written whole and closed, or lost (a refused
+      // stream, a reset), which its viewers ask a keyframe for
+      void (async () => {
+        try {
+          const stream = (await wt.createUnidirectionalStream({ sendOrder: CAMERA_SEND_ORDER })) as WritableStream<Uint8Array>;
+          const writer = stream.getWriter();
+          await writer.write(body);
+          await writer.close();
+        } catch {
+          // lost
+        } finally {
+          camerasInFlight--;
+        }
+      })();
+      return true;
+    },
     videoBacklog: () => framesInFlight,
     videoQueuedMs: () => pacer.queuedMs(performance.now()),
     uplinkQueuedAt: () => uplink.queuedAt,
@@ -755,7 +816,9 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
     const bytes = new Uint8Array(ev.data);
     if (bytes.length === 0) return;
     if (bytes[0] === 0x00) pushControl(bytes.subarray(1));
-    else if (bytes[0] === 0x13 || bytes[0] === 0x14) handlers.onVideoPacket(bytes);
+    else if (bytes[0] === 0x13 || bytes[0] === 0x14 || bytes[0] === CAMERA_DELTA || bytes[0] === CAMERA_KEY) {
+      handlers.onVideoPacket(bytes);
+    }
     else handlers.onDatagram(bytes);
   };
   ws.onclose = (ev) => finish(ev.code === 1000 ? "Server closed connection" : `Connection lost (code ${ev.code})`);
@@ -824,6 +887,21 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
       return true;
     },
     datagramsPending: () => 0,
+    // One queue for all: a camera's frame only into a socket that is near empty, with nothing
+    // of the share's waiting for the pacer
+    cameraRoom: () => !closed && pacer.empty() && ws.bufferedAmount <= TUNNEL_CAMERA_BACKLOG,
+    sendCameraFrame(body) {
+      if (closed || ws.bufferedAmount > TUNNEL_MAX_DELTA_BACKLOG) return false;
+      let off = 0;
+      while (off + 2 <= body.length) {
+        const len = (body[off] << 8) | body[off + 1];
+        off += 2;
+        if (len === 0 || off + len > body.length) break;
+        send(body.subarray(off, off + len));
+        off += len;
+      }
+      return true;
+    },
     videoBacklog: () => (ws.bufferedAmount > 0 || !pacer.empty() ? 1 : 0),
     videoQueuedMs: () => pacer.queuedMs(performance.now()) + socketWaitMs(performance.now()),
     uplinkQueuedAt: () => uplink.queuedAt,

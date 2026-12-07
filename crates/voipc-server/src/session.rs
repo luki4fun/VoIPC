@@ -42,6 +42,7 @@ mod share;
 mod wire;
 pub(crate) use self::admin::{admin_error, ban_reason, banned_by, eject, force_disconnect};
 use self::auth::authenticate;
+pub(crate) use self::camera::{cleanup_and_notify_cameras, end_camera, end_cameras_in};
 use self::channel_admin::{channel_error, start_channel_delete_timer};
 pub(crate) use self::channel_admin::{channel_updated, evict};
 use self::dispatch::{handle_message, Cx};
@@ -399,6 +400,7 @@ async fn cleanup_session(state: &Arc<ServerState>, user_id: UserId, session_id: 
 
     if channel_id != 0 {
         cleanup_and_notify_screen_shares(state, user_id, session_id, channel_id).await;
+        cleanup_and_notify_cameras(state, user_id).await;
     }
 
     // Text subscriptions go first: they are not the channel the session names,

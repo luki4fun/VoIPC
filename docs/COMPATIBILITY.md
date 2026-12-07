@@ -198,6 +198,10 @@ new-incarnation`, belongs to every restore of the database ([OPERATING.md](OPERA
 - **One channel message holds at most 16 KiB** on every path, the key on or off, voice rooms too: a
   1.12 relay let a voice room's chat run to its 60 KiB frame. Direct messages keep that.
 
+**What changed in 1.17:** `cameras_per_channel` (16) and `cameras_watched` (9) in `[media]`. The relay
+carries cameras on protocol 28, which 1.16 already spoke (a 1.16 relay refuses a camera start in
+words), so 1.16 and 1.17 apps and relays mix. An older relay refuses each of the new keys.
+
 **An older relay on a newer config:** it refuses the unknown key, never ignores it, so a relay
 cannot silently run without a setting it was given. The JSON files stay lenient: a rewrite of
 `channels.json` keeps keys it does not know.

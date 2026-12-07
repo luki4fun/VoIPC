@@ -335,12 +335,18 @@ CTL_Q=""
 [ "${STALL_MS:-0}" != 0 ] && CTL_Q+="&stall_ms=$STALL_MS&stall_at_ms=${STALL_AT_MS:-12000}"
 ALICE_Q="selftest=1&$SCENE_Q$AUDIO_Q$PIC_Q$CTL_Q&channel=bench&name=alice&role=talker&share=1&trace=1&duration=$((DURATION + 5000))&talk_ms=$TALK_MS$([ "$TALK" = 0 ] && echo '&talk=0' || true)"
 BOB_Q="selftest=1&$SCENE_Q$PIC_Q&channel=bench&role=listener&watch=1&trace=1&duration=$DURATION&watch_delay_ms=$WATCH_DELAY$([ "${PROBE:-1}" = 0 ] && echo '&probe=0' || true)"
+# CAMERA=1 (1.17): alice's camera on beside her share for the whole run (Chromium's fake device),
+# bob watching it, so a row reads against the same row without it (camera brief rule 6)
+if [ "${CAMERA:-0}" = 1 ]; then
+  ALICE_Q+="&camera=1&camera_secs=600"
+  BOB_Q+="&watch_camera=1"
+fi
 export CHROME PORT DURATION ALICE_Q BOB_Q BENCH_ASSETS HOLE_AT
 cat > "$RUN/run.json" <<JSON
 {"profile":"$PROFILE","qdisc":"$(qdisc_of "$PROFILE")","queue":"$(child_of "$PROFILE")","scene":"$SCENE","scene_w":$SW,"scene_h":$SH,"scene_fps":$SFPS,
  "sound":"$SOUND","res":$RES,"secs":$SECS,"probe":${PROBE:-1},"pic_every":${PIC_EVERY:-0},"talk":$TALK,
  "watch_delay_ms":$WATCH_DELAY,"duration_ms":$DURATION,"pace":"${PACE:-auto}","judder_ms":${JUDDER_MS:-0},
- "stall_ms":${STALL_MS:-0},"stall_at_ms":${STALL_AT_MS:-12000},"av_offset_ms":$AV_OFFSET_MS,"mono":$MONO,"chrome":"$("$CHROME" --version 2>/dev/null || echo unknown)",
+ "camera":${CAMERA:-0},"stall_ms":${STALL_MS:-0},"stall_at_ms":${STALL_AT_MS:-12000},"av_offset_ms":$AV_OFFSET_MS,"mono":$MONO,"chrome":"$("$CHROME" --version 2>/dev/null || echo unknown)",
  "commit":"$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)","dirty_files":$(git -C "$ROOT" status --porcelain 2>/dev/null | wc -l)}
 JSON
 

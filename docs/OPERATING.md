@@ -772,6 +772,11 @@ HD viewers on 10 Gbit/s (§10a). Two things keep that in hand.
   8000 on a 10 Gbit port.
 - A viewer past either is told the share is full, or that the server is sending all the video it can, with a Retry.
   Nothing else changes, and the sharer's own share goes on.
+- **Cameras** (1.17): `cameras_per_channel` (16) cameras on at once in a voice room, and `cameras_watched` (9) cameras
+  one viewer watches at once. Each camera a viewer watches counts 0.7 Mbit/s against `video_egress_mbit`; cameras take
+  what the shares leave (a share's viewer is never refused for cameras), and a camera past it is simply not sent to that
+  viewer. Anyone who may speak in a room may turn a camera on while the room's cameras option is on. No edge carries a
+  camera: a viewer gets its cameras from the relay, wherever it watches a share from.
 
 **Media edges** (`[pool]`, 1.14) carry more. An edge is the same `voipc-server` binary, run as `voipc-server -c edge.toml
 edge`, best on a machine and a port of its own. It links to the relay over the relay's own UDP port, proves itself with a
@@ -1141,6 +1146,8 @@ The [setup page](https://voipc.l4f.cc/config.html) shows the same list.
 | `[media] share_viewers` (1.14) | `100` |  | Viewers of one screen share this relay serves itself; one more is told it is full. With media edges, this is the relay's own part of a share, not the whole. [more](#10b-big-screen-shares) |
 | `[media] video_egress_mbit` (1.14) | `1000` |  | Video this relay sends, all shares together, counted at each share's resolution. 7.5 Mbit/s a viewer at 1080p, 4 at 720p, 2 below, one copy per edge fed. Give it what the port carries with room for voice: about 8000 on a 10 Gbit port. [more](#10b-big-screen-shares) |
 | `[media] voice_room` (1.14) | `250` |  | People in a voice room that names no limit of its own; 0 for none. Each joiner trades keys with every member and every voice packet goes to each: 250 is a 15 s join. Routed rooms keep no such cap. [more](#13-configuration-files) |
+| `[media] cameras_per_channel` (1.17) | `16` |  | Cameras on at once in one voice room; one more is refused. Anyone who may speak in a room may turn a camera on while the room's cameras option is on. [more](#10b-big-screen-shares) |
+| `[media] cameras_watched` (1.17) | `9` |  | Cameras one viewer watches at once, the tiles a screen shows. Each camera watched costs up to 0.7 Mbit/s of video_egress_mbit; a viewer's cameras take what the shares leave, and no edge carries them. [more](#10b-big-screen-shares) |
 | `[accounts] mode` | `"off"` | off, optional, required | off: no database at all. optional: accounts beside guests. required: everybody signs in. With accounts the relay keeps a database: names, sign-ins, who wrote where and when, and ciphertext it cannot open. `--accounts` overrides it. [more](ACCOUNTS.md#turning-accounts-on) |
 | `[accounts] database` | `"sqlite://voipc.db"` |  | sqlite://<file> for a small server, postgres://user:password@host/db for a big one. Give a SQLite file a full path, or start the relay in its directory: from another working directory a relative one opens a new, empty database. Use sslmode=verify-full when Postgres is on another host. `--database` overrides it. [more](ACCOUNTS.md#turning-accounts-on) |
 | `[accounts] registration` | `"invite"` | open, invite, closed; with accounts on | Who may make an account: anyone, with an admin's invite code, or only with a code made for that one name. `voipc-server admin invite` prints a code, `--for <name>` one for a closed server. [more](ACCOUNTS.md#the-first-admin) |

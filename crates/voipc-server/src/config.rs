@@ -181,8 +181,8 @@ pub fn edge_name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// `[media]`: what screen shares may cost this relay. One HD viewer is about 7.5 Mbit/s
-/// out, so a 1 Gbit port carries about 130 of them, whichever shares they watch.
+/// `[media]`: what screen shares and cameras may cost this relay. One HD viewer is about
+/// 7.5 Mbit/s out, so a 1 Gbit port carries about 130 of them, whichever shares they watch.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(serde::Serialize))]
 #[serde(default, deny_unknown_fields)]
@@ -196,6 +196,11 @@ pub struct MediaConfig {
     /// keys with every member, and every voice packet goes to each: 250 is a 15 s join.
     /// Routed (proximity) rooms send each packet only to who is near and keep no such cap.
     pub voice_room: u32,
+    /// Cameras on at once in one voice room: one more is refused (1.17).
+    pub cameras_per_channel: u32,
+    /// Cameras one viewer watches at once, the tiles a screen shows: past it the rest of its
+    /// `WatchCameras` is not carried. Each costs up to 0.7 Mbit/s of `video_egress_mbit`.
+    pub cameras_watched: u32,
 }
 
 impl Default for MediaConfig {
@@ -204,6 +209,8 @@ impl Default for MediaConfig {
             share_viewers: 100,
             video_egress_mbit: 1000,
             voice_room: 250,
+            cameras_per_channel: 16,
+            cameras_watched: 9,
         }
     }
 }

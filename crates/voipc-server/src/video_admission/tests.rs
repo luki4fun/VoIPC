@@ -134,7 +134,10 @@ fn each_dropped_frame_is_noted_once_with_its_share_and_why() {
         false,
         true,
     );
-    assert_eq!(noted(&mut admission), vec![(7, Why::Admission, 1)]);
+    assert_eq!(
+        noted(&mut admission),
+        vec![(Stream::share(7), Why::Admission, 1)]
+    );
     // The deltas after it, given up until the keyframe
     decide(
         &mut admission,
@@ -152,7 +155,10 @@ fn each_dropped_frame_is_noted_once_with_its_share_and_why() {
     );
     assert_eq!(
         noted(&mut admission),
-        vec![(7, Why::GiveUp, 1), (7, Why::GiveUp, 1)]
+        vec![
+            (Stream::share(7), Why::GiveUp, 1),
+            (Stream::share(7), Why::GiveUp, 1)
+        ]
     );
     // The keyframe passes and notes nothing; a delta while behind is refused for that
     assert_eq!(
@@ -166,7 +172,10 @@ fn each_dropped_frame_is_noted_once_with_its_share_and_why() {
         true,
         true,
     );
-    assert_eq!(noted(&mut admission), vec![(7, Why::Behind, 1)]);
+    assert_eq!(
+        noted(&mut admission),
+        vec![(Stream::share(7), Why::Behind, 1)]
+    );
 
     // Frames waiting for the window: past two whole frames the deltas go (overflow), and a
     // wait that ran out drops every frame waiting (window)
@@ -186,7 +195,9 @@ fn each_dropped_frame_is_noted_once_with_its_share_and_why() {
     let overflow = noted(&mut admission);
     assert!(!overflow.is_empty());
     assert!(
-        overflow.iter().all(|&d| d == (7, Why::Overflow, 1)),
+        overflow
+            .iter()
+            .all(|&d| d == (Stream::share(7), Why::Overflow, 1)),
         "{overflow:?}"
     );
     let mut admission = VideoAdmission::default();
@@ -203,6 +214,61 @@ fn each_dropped_frame_is_noted_once_with_its_share_and_why() {
     assert_eq!(admission.drop_all_waiting(), Some(7));
     assert_eq!(
         noted(&mut admission),
-        vec![(7, Why::Window, 1), (7, Why::Window, 1)]
+        vec![
+            (Stream::share(7), Why::Window, 1),
+            (Stream::share(7), Why::Window, 1)
+        ]
+    );
+}
+
+/// 1.17: a camera's frames never wait for the viewer's window. One that would wait is refused
+/// (yield) and its deltas after it until a keyframe; it starts on a keyframe (a viewer joins a
+/// camera mid-stream); and its drops are the camera's, not its sender's share's.
+#[test]
+fn a_cameras_frame_never_waits_it_yields_until_a_keyframe() {
+    use crate::video_drops::Why;
+    let fragment = |key: bool, id: u32, index: u8, count: u8| {
+        let mut bytes =
+            VideoPacket::encrypted_fragment(key, 7, id, index, count, 0, 1, 0x5EED, vec![0; 16])
+                .to_bytes();
+        // The camera's types: 0x16 delta, 0x17 key
+        bytes[0] = if key { 0x17 } else { 0x16 };
+        Bytes::from(bytes)
+    };
+    let now = tokio::time::Instant::now();
+    let plenty = 512;
+    let mut admission = VideoAdmission::camera();
+    let mut decide =
+        |packet: &Bytes, fits: bool| admission.decide(packet, plenty, now, || false, |_| fits);
+
+    // Joined mid-stream: a delta waits for the first keyframe
+    assert_eq!(decide(&fragment(false, 1, 0, 2), true), Admit::Refused);
+    assert_eq!(decide(&fragment(true, 2, 0, 2), true), Admit::Pass);
+    assert_eq!(
+        decide(&fragment(true, 2, 1, 2), false),
+        Admit::Pass,
+        "a frame let in is finished"
+    );
+    assert_eq!(decide(&fragment(false, 3, 0, 1), true), Admit::Pass);
+    // No room beside the share: refused, never kept to wait, and so is a keyframe
+    assert_eq!(decide(&fragment(false, 4, 0, 1), false), Admit::Refused);
+    assert_eq!(
+        decide(&fragment(false, 5, 0, 1), true),
+        Admit::Refused,
+        "given up to a key"
+    );
+    assert_eq!(decide(&fragment(true, 6, 0, 1), false), Admit::Refused);
+    assert_eq!(decide(&fragment(true, 7, 0, 1), true), Admit::Pass);
+    assert!(!admission.is_waiting());
+    let noted: Vec<_> = admission.take_drops().collect();
+    let camera = Stream::camera(7);
+    assert_eq!(
+        noted,
+        vec![
+            (camera, Why::GiveUp, 1),
+            (camera, Why::Yield, 1),
+            (camera, Why::GiveUp, 1),
+            (camera, Why::Yield, 1),
+        ]
     );
 }

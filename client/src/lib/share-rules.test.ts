@@ -146,7 +146,7 @@ test("W1-R3: a frame that does not go out owes a key; only a full uplink or an o
 });
 
 test("3.3: an encoder that keeps failing falls to the next of the probe list with the same codec", () => {
-  // web/backend/share.ts ENCODER_CANDIDATES
+  // web/backend/video-encode.ts ENCODER_CANDIDATES (the share's and the camera's)
   const list = [
     { codec: "H264", webCodec: "avc1.640033" },
     { codec: "H264", webCodec: "avc1.4d0033" },
@@ -159,10 +159,10 @@ test("3.3: an encoder that keeps failing falls to the next of the probe list wit
   assert.equal(nextEncoder(list, "vp09.00.10.08"), null);
   assert.equal(nextEncoder(list, "vp8"), null);
   assert.equal(nextEncoder(list, "av01.0.08M.08"), null, "not in the list");
-  // The probe list as share.ts has it: every fall stays on the share's codec
-  const src = readFileSync(new URL("../web/backend/share.ts", import.meta.url), "utf8");
+  // The probe list as video-encode.ts has it: every fall stays on the share's codec
+  const src = readFileSync(new URL("../web/backend/video-encode.ts", import.meta.url), "utf8");
   const listed = [...src.matchAll(/\{ codec: "(\w+)", webCodec: "([^"]+)" \}/g)].map((m) => ({ codec: m[1], webCodec: m[2] }));
-  assert.deepEqual(listed, list, "share.ts's probe list");
+  assert.deepEqual(listed, list, "video-encode.ts's probe list");
 });
 
 test("the sharer's frame limit is the wire's: every larger frame would fail to seal", () => {

@@ -4,6 +4,11 @@
 use super::*;
 use crate::video_link::ViewerLink;
 
+/// A viewer's camera queue (1.17), in fragments, apart from the share's and as large: a delta
+/// is let in only with room left for a whole keyframe behind it (`VideoAdmission`), and nine
+/// cameras' frames come interleaved.
+pub(crate) const CAMERA_QUEUE: usize = 512;
+
 /// What every client session starts from, whichever transport carries it
 /// (this QUIC bridge or the TCP tunnel): the control handler on one end of an
 /// in-process duplex, the relay's queue of media for this client, and the
@@ -84,6 +89,8 @@ pub(super) async fn run_session(connection: Connection, state: Arc<ServerState>,
     } = start_session(&label, peer.ip(), &state, quic_binding(&connection));
 
     let (video_tx, video_rx) = mpsc::channel::<Bytes>(512);
+    // Its cameras' own queue and writer (1.17), so a camera never takes the share's room
+    let (camera_tx, camera_rx) = mpsc::channel::<Bytes>(CAMERA_QUEUE);
     // The control leg is kept apart from the media pumps: it is the one that
     // still has something to deliver when a session ends, and waiting for
     // "any pump" would not wait for it. On a kick the media relay ends first
@@ -96,6 +103,7 @@ pub(super) async fn run_session(connection: Connection, state: Arc<ServerState>,
         DatagramSink::Quic(connection.clone()),
         media_rx,
         video_tx,
+        Some(camera_tx),
         KeyframeHook::Core(state.clone()),
         false,
         Some(link.clone()),
@@ -103,6 +111,11 @@ pub(super) async fn run_session(connection: Connection, state: Arc<ServerState>,
     pumps.spawn(pump_video_streams(
         connection.clone(),
         video_rx,
+        Some(link.clone()),
+    ));
+    pumps.spawn(pump_camera_streams(
+        connection.clone(),
+        camera_rx,
         Some(link.clone()),
     ));
     pumps.spawn(pump_media_in(connection.clone(), sid_rx, state));

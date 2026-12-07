@@ -173,6 +173,7 @@ async fn a_viewers_drops_ask_within_its_gap_and_its_time_admission_ends_at_its_k
         DatagramSink::Tunnel(lane_tx),
         media_rx,
         video_tx,
+        None,
         hook,
         false,
         Some(link.clone()),
@@ -197,8 +198,8 @@ async fn a_viewers_drops_ask_within_its_gap_and_its_time_admission_ends_at_its_k
     send(frame(false, 3, 1)).await;
     // Gone (given up: no rate sample, so no window, which these tiny frames would not tell
     // anything): no longer behind, but the deltas wait for a keyframe
-    link.delivered(1, tokio::time::Instant::now(), false);
-    link.delivered(2, tokio::time::Instant::now(), false);
+    link.delivered(of_7(1), tokio::time::Instant::now(), false);
+    link.delivered(of_7(2), tokio::time::Instant::now(), false);
     send(frame(false, 4, 1)).await;
     send(frame(true, 5, 1)).await;
     send(frame(false, 6, 1)).await;
@@ -258,6 +259,7 @@ async fn a_drop_on_a_path_with_room_is_asked_for_again_each_time_its_gap_opens()
         DatagramSink::Tunnel(lane_tx),
         media_rx,
         video_tx,
+        None,
         hook,
         false,
         Some(link.clone()),
@@ -297,6 +299,7 @@ async fn a_viewers_wait_for_its_first_keyframe_asks_nobody() {
         DatagramSink::Tunnel(lane_tx),
         media_rx,
         video_tx,
+        None,
         hook,
         true,
         Some(link.clone()),
@@ -380,6 +383,7 @@ async fn a_feeds_drops_are_the_relays_counted_by_why_and_an_edge_counts_frames()
                 DatagramSink::Tunnel(lane_tx),
                 media_rx,
                 video_tx,
+                None,
                 hook,
                 false,
                 None,
@@ -390,7 +394,10 @@ async fn a_feeds_drops_are_the_relays_counted_by_why_and_an_edge_counts_frames()
     let state = Arc::new(crate::state::test_support::make_state());
     run(KeyframeHook::Feed(state.clone())).await;
     let minute = state.video_drops.take_minute(|_| true);
-    let counts = minute.get(&7).copied().unwrap_or_default();
+    let counts = minute
+        .get(&crate::video_stream::Stream::share(7))
+        .copied()
+        .unwrap_or_default();
     assert_eq!(counts.line(), "admission 2, give-up 1");
     assert_eq!(
         state
@@ -449,6 +456,7 @@ impl WindowRig {
             DatagramSink::Tunnel(lane_tx),
             media_rx,
             video_tx,
+            None,
             hook,
             false,
             Some(link.clone()),
@@ -498,7 +506,8 @@ impl WindowRig {
     async fn delivered(&self, id: u32) {
         self.queued();
         for id in 1..=id {
-            self.link.delivered(id, tokio::time::Instant::now(), true);
+            self.link
+                .delivered(of_7(id), tokio::time::Instant::now(), true);
         }
         Self::settle().await;
     }
@@ -687,11 +696,14 @@ async fn each_frame_is_reported_as_its_stream_completes() {
     let (done_tx, done_rx) = mpsc::channel::<super::pumps::Written>(8);
     let (first_tx, first_rx) = oneshot::channel::<()>();
     done_tx
-        .send((1, Some(Box::pin(async move { first_rx.await.is_ok() }))))
+        .send((
+            1.into(),
+            Some(Box::pin(async move { first_rx.await.is_ok() })),
+        ))
         .await
         .unwrap();
     done_tx
-        .send((2, Some(Box::pin(async { true }))))
+        .send((2.into(), Some(Box::pin(async { true }))))
         .await
         .unwrap();
     let watched = link.clone();
@@ -734,7 +746,7 @@ async fn a_viewers_frames_are_in_flight_until_their_streams_are_acked() {
         Some(link.clone()),
     ));
     for id in 1..=3 {
-        link.admitted(id, 1000, id == 1, start);
+        link.admitted(of_7(id), 1000, id == 1, start);
         for packet in frame(id == 1, id, 2) {
             video_tx.send(packet).await.unwrap();
         }
@@ -1336,6 +1348,14 @@ fn fragment(key: bool, id: u32, index: u8, count: u8) -> Bytes {
         .into()
 }
 
+/// Frame `id` of `fragment`'s share (session 7), as the link knows it.
+fn of_7(id: u32) -> crate::video_stream::FrameKey {
+    crate::video_stream::FrameKey {
+        stream: crate::video_stream::Stream::share(7),
+        id,
+    }
+}
+
 /// A whole frame of `count` fragments.
 fn frame(key: bool, id: u32, count: u8) -> Vec<Bytes> {
     (0..count).map(|i| fragment(key, id, i, count)).collect()
@@ -1381,6 +1401,7 @@ async fn pumped_for(
         DatagramSink::Tunnel(lane_tx),
         media_rx,
         video_tx,
+        None,
         hook,
         start_on_key,
         link,
@@ -1641,6 +1662,7 @@ async fn a_relay_viewers_drops_are_counted_for_the_share_by_why() {
         DatagramSink::Tunnel(lane_tx),
         media_rx,
         video_tx,
+        None,
         KeyframeHook::Core(state.clone()),
         false,
         Some(link.clone()),
@@ -1667,7 +1689,10 @@ async fn a_relay_viewers_drops_are_counted_for_the_share_by_why() {
     // The keyframe ends the drop; nothing more is counted
     send(frame(true, 6, 1)).await;
     let minute = state.video_drops.take_minute(|_| true);
-    let counts = minute.get(&7).copied().unwrap_or_default();
+    let counts = minute
+        .get(&crate::video_stream::Stream::share(7))
+        .copied()
+        .unwrap_or_default();
     assert_eq!(
         (
             counts.get(Why::Behind),
@@ -1678,4 +1703,167 @@ async fn a_relay_viewers_drops_are_counted_for_the_share_by_why() {
     );
     drop(media_tx);
     pump.await.unwrap();
+}
+
+/// A camera's fragment (protocol 28) from `sender`: the share's header, the camera's types.
+fn camera_fragment(key: bool, sender: u32, id: u32, index: u8, count: u8) -> Bytes {
+    let mut bytes =
+        VideoPacket::encrypted_fragment(key, sender, id, index, count, 0, 1, 0x5EED, vec![0; 16])
+            .to_bytes();
+    bytes[0] = if key { 0x17 } else { 0x16 };
+    bytes.into()
+}
+
+/// What a pump for a relay viewer (`link`) made of `packets`: the share's queue and the
+/// cameras' queue, each as (sender, frame id) per fragment.
+async fn pumped_with_cameras(
+    state: &Arc<ServerState>,
+    packets: Vec<Bytes>,
+    link: Arc<ViewerLink>,
+) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
+    let (media_tx, media_rx) = mpsc::channel(packets.len());
+    let (video_tx, mut video_rx) = mpsc::channel(1024);
+    let (camera_tx, mut camera_rx) = mpsc::channel(crate::web::CAMERA_QUEUE);
+    let (lane_tx, _lane_rx) = crate::tunnel::DatagramLane::channel(16);
+    for packet in packets {
+        media_tx.send(packet).await.unwrap();
+    }
+    drop(media_tx);
+    pump_media_out(
+        DatagramSink::Tunnel(lane_tx),
+        media_rx,
+        video_tx,
+        Some(camera_tx),
+        KeyframeHook::Core(state.clone()),
+        false,
+        Some(link),
+    )
+    .await;
+    let seen = |packet: Bytes| {
+        (
+            u32::from_be_bytes(packet[1..5].try_into().unwrap()),
+            u32::from_be_bytes(packet[5..9].try_into().unwrap()),
+        )
+    };
+    let mut share = Vec::new();
+    while let Ok(packet) = video_rx.try_recv() {
+        share.push(seen(packet));
+    }
+    let mut cameras = Vec::new();
+    while let Ok(packet) = camera_rx.try_recv() {
+        cameras.push(seen(packet));
+    }
+    (share, cameras)
+}
+
+/// 1.17: cameras go to their own queue, never the share's, each camera through its own
+/// admission, which starts on its keyframe (the viewer joined it mid-stream) whatever the
+/// others do; a camera's frame ids are its own, apart from the share's of the same sender.
+#[tokio::test]
+async fn cameras_go_to_their_own_queue_each_from_its_own_keyframe() {
+    let state = Arc::new(crate::state::test_support::make_state());
+    let link = Arc::new(ViewerLink::default());
+    let packets = vec![
+        camera_fragment(false, 8, 1, 0, 1),
+        fragment(true, 1, 0, 2),
+        camera_fragment(true, 8, 2, 0, 2),
+        camera_fragment(true, 9, 1, 0, 1),
+        fragment(true, 1, 1, 2),
+        camera_fragment(true, 8, 2, 1, 2),
+        camera_fragment(false, 9, 2, 0, 1),
+        // The same id as the share's frame, of the same sender (7): its own frame
+        camera_fragment(true, 7, 1, 0, 1),
+    ];
+    let (share, cameras) = pumped_with_cameras(&state, packets, link).await;
+    assert_eq!(share, [(7, 1), (7, 1)]);
+    assert_eq!(cameras, [(8, 2), (9, 1), (8, 2), (9, 2), (7, 1)]);
+    let minute = state.video_drops.take_minute(|_| true);
+    assert_eq!(
+        minute[&crate::video_stream::Stream::camera(8)].line(),
+        "give-up 1",
+        "its delta before its first keyframe"
+    );
+    assert!(!minute.contains_key(&crate::video_stream::Stream::share(7)));
+}
+
+/// 1.17: a camera yields first. While the viewer's path is held to its window (it showed a
+/// queue), a camera's frame is refused rather than kept waiting, and so are its deltas after
+/// it until a keyframe; the share's frames go on by the window as before. The camera's drops
+/// count for that camera alone, never in the share's link counts; its frames in flight count
+/// in the link's flight (they are on the path).
+#[tokio::test(start_paused = true)]
+async fn a_camera_yields_while_the_path_is_held_and_its_drops_are_its_own() {
+    let state = Arc::new(crate::state::test_support::make_state());
+    let link = Arc::new(ViewerLink::default());
+    link.track_deliveries();
+    let t0 = tokio::time::Instant::now();
+    link.saw_rtt(Duration::from_millis(50), t0);
+    // A rate sample: 10 kB in 10 ms
+    link.admitted(u32::MAX, 10_000, false, t0);
+    link.delivered(u32::MAX, t0 + Duration::from_millis(10), true);
+    tokio::time::advance(Duration::from_millis(20)).await;
+
+    // The path has room: a camera's keyframe and delta go, and count in the flight
+    let (_, cameras) = pumped_with_cameras(
+        &state,
+        vec![
+            camera_fragment(true, 8, 1, 0, 1),
+            camera_fragment(false, 8, 2, 0, 1),
+        ],
+        link.clone(),
+    )
+    .await;
+    assert_eq!(cameras, [(8, 1), (8, 2)]);
+    assert!(link.in_flight_bytes() > 0);
+    let now = tokio::time::Instant::now();
+    link.delivered(
+        crate::video_stream::FrameKey {
+            stream: crate::video_stream::Stream::camera(8),
+            id: 1,
+        },
+        now,
+        true,
+    );
+    link.delivered(
+        crate::video_stream::FrameKey {
+            stream: crate::video_stream::Stream::camera(8),
+            id: 2,
+        },
+        now,
+        true,
+    );
+    assert_eq!(
+        link.in_flight_bytes(),
+        0,
+        "the camera's frames, not the share's"
+    );
+
+    // The path shows a queue: held to its window
+    link.saw_rtt(Duration::from_millis(150), now);
+    assert!(link.window(now).is_some());
+    let (share, cameras) = pumped_with_cameras(
+        &state,
+        vec![
+            camera_fragment(true, 8, 3, 0, 1),
+            fragment(true, 5, 0, 1),
+            camera_fragment(false, 8, 4, 0, 1),
+        ],
+        link.clone(),
+    )
+    .await;
+    assert_eq!(share, [(7, 5)], "the share goes by its window");
+    assert!(cameras.is_empty(), "the camera yields: {cameras:?}");
+    let now = tokio::time::Instant::now();
+    assert!(link.camera_dropped_lately(8, now));
+    assert!(
+        !link.dropped_lately(now),
+        "never in the share's link counts"
+    );
+    let minute = state.video_drops.take_minute(|_| true);
+    assert_eq!(
+        minute[&crate::video_stream::Stream::camera(8)].line(),
+        "give-up 1, yield 1"
+    );
+    link.forget_camera(8);
+    assert_eq!(link.cameras_kept(), 0);
 }

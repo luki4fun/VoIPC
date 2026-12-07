@@ -1,0 +1,281 @@
+// The cameras we watch on one connection (1.17): whose camera is on in our room, which of them we
+// ask the relay for (`WatchCameras`: the tiles on screen, at most nine), and per tile its frames
+// into a decoder and onto its canvas, each tile with its own assembler, decoder and playout clock
+// (video-feed.ts, lib/video-sink.ts). Our own camera is camera.ts.
+
+import { probeCodec, VideoSink, type SinkHost } from "../../lib/video-sink";
+import { camerasToWatch } from "../../lib/camera-rules";
+import { gapHoldsForKey } from "../../lib/share-rules";
+import { VideoFeed } from "./video-feed";
+import { wasm, type AssembledFrame } from "./wasm";
+import type { Session } from "./session";
+import type { VideoCodec } from "./types";
+
+/** Fields of a decoded ServerMessage variant. */
+type Body = Record<string, any>;
+
+/** A tile asks for its camera's keyframe at most this often (the relay spaces them too). */
+const KEYFRAME_REQUEST_INTERVAL_MS = 1_000;
+/** Each tile's loss window, reported to its sender through the relay as counts. */
+const LOSS_REPORT_INTERVAL_MS = 2_000;
+/** A new set of tiles waits this long for the next before it is told (`WatchCameras` has a budget). */
+const WATCH_SETTLE_MS = 200;
+
+/**
+ * The canvas each camera's tile draws on, by its user id: the page hands them over through the
+ * bridge below (components never import src/web), whichever connection carries the call.
+ */
+const canvases = new Map<number, HTMLCanvasElement>();
+/** The views to tell when a canvas comes or goes. */
+const views = new Set<CameraView>();
+
+/** One camera we watch: its fragments into whole frames, its decoder, its counts. */
+class Tile implements SinkHost {
+  readonly feed: VideoFeed;
+  readonly sink: VideoSink;
+  framesReceived = 0;
+  framesDropped = 0;
+  framesDrawn = 0;
+  bytesReceived = 0;
+  resolution = 0;
+  private windowDropped = 0;
+  private windowReceived = 0;
+  private lastKeyAsk = -Infinity;
+  private readonly timers: ReturnType<typeof setInterval>[] = [];
+
+  constructor(
+    private readonly view: CameraView,
+    readonly userId: number,
+    decoderCodec: string,
+  ) {
+    this.sink = new VideoSink(this, decoderCodec);
+    this.sink.setCanvas(canvases.get(userId) ?? null);
+    this.feed = new VideoFeed(wasm().newCameraAssembler(), (f) => this.onFrame(f));
+    // A key at once, and again each second while none came; the loss window every 2 s
+    this.requestKeyframe();
+    this.timers.push(
+      setInterval(() => {
+        if (this.sink.waitingForKey) this.requestKeyframe();
+      }, KEYFRAME_REQUEST_INTERVAL_MS),
+      setInterval(() => this.sendLossReport(), LOSS_REPORT_INTERVAL_MS),
+    );
+  }
+
+  push(bytes: Uint8Array): void {
+    const s = this.view.s;
+    this.bytesReceived += bytes.length;
+    if (!s.mediaKeys.hasChannel(s.channelId)) return; // no key: the fragment is dropped
+    let r;
+    try {
+      r = this.feed.push(s.mediaKeys, s.channelId, bytes);
+    } catch (e) {
+      console.warn(`camera ${this.userId}: decryption failed:`, e);
+      this.framesDropped++;
+      return;
+    }
+    if (this.sink.waitingForKey && !r.is_keyframe) this.requestKeyframe();
+  }
+
+  private onFrame(f: AssembledFrame): void {
+    if (f.gap_before) {
+      this.framesDropped++;
+      this.windowDropped++;
+      if (gapHoldsForKey(f.is_keyframe)) this.sink.lost();
+    }
+    this.framesReceived++;
+    this.windowReceived++;
+    // The sender's stamp (not authenticated) is only the playout clock's hint
+    this.sink.push(f.frame, f.is_keyframe, f.timestamp * 1000, f.timestamp);
+  }
+
+  close(): void {
+    for (const t of this.timers) clearInterval(t);
+    this.feed.close();
+    this.sink.close();
+  }
+
+  // ── SinkHost ──
+
+  requestKeyframe(): void {
+    const now = performance.now();
+    if (now - this.lastKeyAsk < KEYFRAME_REQUEST_INTERVAL_MS) return;
+    this.lastKeyAsk = now;
+    this.view.s.sendControl({ RequestCameraKeyframe: { user_id: this.userId } });
+  }
+
+  failed(why: "unsupported" | "too-large"): void {
+    this.view.tileFailed(this.userId, why);
+  }
+
+  drawn(_timestamp: number, width: number, height: number): void {
+    this.framesDrawn++;
+    this.resolution = (((width & 0xffff) << 16) | (height & 0xffff)) >>> 0;
+    if (this.framesDrawn === 1) this.view.s.emit("camera-frame", { user_id: this.userId });
+  }
+
+  private sendLossReport(): void {
+    const dropped = this.windowDropped;
+    const received = this.windowReceived;
+    this.windowDropped = 0;
+    this.windowReceived = 0;
+    if (dropped === 0) return;
+    this.view.s.sendControl({
+      CameraLossReport: { user_id: this.userId, frames_dropped: dropped, frames_received: received },
+    });
+  }
+}
+
+export class CameraView {
+  readonly s: Session;
+  /** The cameras on in our room, ours included, by user: their codec. */
+  private readonly on = new Map<number, VideoCodec>();
+  /** The tiles the page shows, in its order (`watch`). */
+  private onScreen: number[] = [];
+  /** The set last told to the relay. */
+  private told: number[] = [];
+  private readonly tiles = new Map<number, Tile>();
+  /** Tiles whose decoder is being looked for. */
+  private readonly opening = new Set<number>();
+  /** Cameras this browser cannot decode: not asked for again in this room. */
+  private readonly undecodable = new Set<number>();
+  private settle: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(s: Session) {
+    this.s = s;
+    views.add(this);
+  }
+
+  /** The cameras on in our room, others' and ours. */
+  camerasOn(): number[] {
+    return [...this.on.keys()];
+  }
+
+  /** The tiles the page shows now, in its order: the cameras among them are watched. */
+  watch(userIds: number[]): void {
+    this.onScreen = userIds;
+    this.rewatch();
+  }
+
+  handleCameraStarted(b: Body): void {
+    this.on.set(b.user_id, b.codec);
+    this.s.emit("camera-started", { user_id: b.user_id, width: b.width, height: b.height });
+    if (b.user_id === this.s.userId) this.s.camera.onStarted();
+    else this.rewatch();
+  }
+
+  handleCameraStopped(b: Body): void {
+    this.on.delete(b.user_id);
+    this.undecodable.delete(b.user_id);
+    this.s.emit("camera-stopped", { user_id: b.user_id });
+    if (b.user_id === this.s.userId) this.s.camera.onStoppedByRelay();
+    else this.rewatch();
+  }
+
+  /** A fragment of a camera (0x16/0x17), to its tile by its sender; none watched, dropped. */
+  onPacket(bytes: Uint8Array): void {
+    if (bytes.length < 5) return;
+    const sender = ((bytes[1] << 24) | (bytes[2] << 16) | (bytes[3] << 8) | bytes[4]) >>> 0;
+    this.tiles.get(sender)?.push(bytes);
+  }
+
+  /** A move to another room, or the call gone: every camera we knew belonged to the old one. */
+  forget(): void {
+    this.on.clear();
+    this.undecodable.clear();
+    this.told = [];
+    this.closeTiles();
+  }
+
+  /** The connection ends. */
+  close(): void {
+    this.forget();
+    views.delete(this);
+  }
+
+  /** What each tile got and drew (the stats, a test build's lane). */
+  getStats(): { user_id: number; frames_recv: number; frames_dropped: number; frames_drawn: number; bytes_recv: number; width: number; height: number }[] {
+    return [...this.tiles.values()].map((t) => ({
+      user_id: t.userId,
+      frames_recv: t.framesReceived,
+      frames_dropped: t.framesDropped,
+      frames_drawn: t.framesDrawn,
+      bytes_recv: t.bytesReceived,
+      width: t.resolution >>> 16,
+      height: t.resolution & 0xffff,
+    }));
+  }
+
+  /** A tile's canvas came or went. */
+  canvasFor(userId: number, canvas: HTMLCanvasElement | null): void {
+    this.tiles.get(userId)?.sink.setCanvas(canvas);
+  }
+
+  tileFailed(userId: number, why: "unsupported" | "too-large"): void {
+    this.undecodable.add(userId);
+    this.s.emit("camera-error", {
+      user_id: userId,
+      reason: why === "unsupported" ? "This browser cannot decode this camera" : "This camera's picture is larger than VoIPC shows",
+    });
+    this.rewatch();
+  }
+
+  /** The set to ask for: told to the relay once it settles, and the tiles made to match. */
+  private rewatch(): void {
+    if (this.settle !== null) return;
+    this.settle = setTimeout(() => {
+      this.settle = null;
+      this.apply();
+    }, WATCH_SETTLE_MS);
+  }
+
+  private apply(): void {
+    const s = this.s;
+    const others = new Set([...this.on.keys()].filter((id) => !this.undecodable.has(id)));
+    // Only the connection that carries the call watches
+    const next = s.carriesVoice() && !s.ended ? camerasToWatch(this.onScreen, others, s.userId) : [];
+    for (const [id, tile] of this.tiles) {
+      if (!next.includes(id)) {
+        tile.close();
+        this.tiles.delete(id);
+      }
+    }
+    if (next.length !== this.told.length || next.some((id, i) => id !== this.told[i])) {
+      this.told = next;
+      s.sendControl({ WatchCameras: { user_ids: next, decodes: 0 } });
+    }
+    for (const id of next) if (!this.tiles.has(id)) void this.openTile(id);
+  }
+
+  private async openTile(userId: number): Promise<void> {
+    const codec = this.on.get(userId);
+    if (codec === undefined || this.opening.has(userId)) return;
+    this.opening.add(userId);
+    const decoder = codec === "Av1" ? null : await probeCodec(codec);
+    this.opening.delete(userId);
+    // Still wanted: on, told, no tile yet
+    if (this.on.get(userId) !== codec || !this.told.includes(userId) || this.tiles.has(userId)) return;
+    if (!decoder) return this.tileFailed(userId, "unsupported");
+    this.tiles.set(userId, new Tile(this, userId, decoder));
+  }
+
+  private closeTiles(): void {
+    if (this.settle !== null) clearTimeout(this.settle);
+    this.settle = null;
+    for (const tile of this.tiles.values()) tile.close();
+    this.tiles.clear();
+  }
+}
+
+// The bridge from the Svelte layer (components never import src/web): a tile hands over its
+// <canvas> by the camera's user id, and our own tile shows the preview's stream.
+if (typeof window !== "undefined") {
+  const w = window as unknown as { __voipc_web?: Record<string, unknown> };
+  w.__voipc_web = {
+    ...w.__voipc_web,
+    setCameraCanvas: (userId: number, canvas: HTMLCanvasElement | null) => {
+      if (canvas) canvases.set(userId, canvas);
+      else canvases.delete(userId);
+      for (const v of views) v.canvasFor(userId, canvas);
+    },
+  };
+}

@@ -58,6 +58,12 @@ admin_token = "<generate>"
 # People in a voice room that names no limit of its own; 0 for none.
 # voice_room = 250
 
+# Cameras on at once in one voice room; one more is refused.
+# cameras_per_channel = 16
+
+# Cameras one viewer watches at once, the tiles a screen shows.
+# cameras_watched = 9
+
 [accounts]
 
 # off: no database at all. optional: accounts beside guests. required:

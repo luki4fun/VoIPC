@@ -106,6 +106,7 @@ impl ServerState {
                 invited_users: HashSet::new(),
                 summons: HashMap::new(),
                 screen_shares: HashMap::new(),
+                cameras: HashMap::new(),
                 persistent: false,
                 pseudonyms: HashMap::new(),
                 log_conv: String::new(),
@@ -151,8 +152,9 @@ impl ServerState {
         Ok(())
     }
 
-    /// Takes `channel_id` out of `channels`, with every share still in it: of a sharer moved
-    /// out before that move's cleanup ran, or of one who came in while it was being emptied.
+    /// Takes `channel_id` out of `channels`, with every share (and camera) still in it: of a
+    /// sharer moved out before that move's cleanup ran, or of one who came in while it was
+    /// being emptied.
     /// Each ends as a stop ends it, but for the room's own messages, since everyone who
     /// could see the channel is told it is gone: its edges let it go (`end_share`), its fan
     /// goes, its sharer may share again, and a viewer still watching it is told it stopped.
@@ -188,6 +190,13 @@ impl ServerState {
                     }
                 }
             }
+        }
+        // Its cameras end as a stop ends them; their senders and viewers are told the channel
+        // is gone, as for a share
+        for (&sender, camera) in &gone.cameras {
+            self.camera_fans
+                .remove_if(&sender, |_, fan| fan.channel_id == channel_id);
+            self.camera_ended(sender, camera);
         }
         // A text channel's group goes with it, retired as a moved one is and followed by
         // nobody: a delete takes its followers out in bulk (layout's, with no word to the
@@ -318,9 +327,7 @@ impl ServerState {
             announce,
             slow_mode_secs,
             nsfw,
-            // Kept once this relay carries cameras; until then every voice room says yes
-            // and every camera start is refused (`session::camera`)
-            cameras: _,
+            cameras,
         } = request;
         if channel_id == 0 {
             anyhow::bail!("cannot modify the General channel");
@@ -365,6 +372,11 @@ impl ServerState {
         if let Some(v) = screen_share.filter(|_| voice) {
             changed.any |= channel.info.screen_share != v;
             channel.info.screen_share = v;
+        }
+        // A text channel carries no camera, as no share
+        if let Some(v) = cameras.filter(|_| voice) {
+            changed.any |= channel.info.cameras != v;
+            channel.info.cameras = v;
         }
         if let Some(v) = hide_members {
             changed.any |= channel.info.hide_members != v;
@@ -473,6 +485,8 @@ pub struct Channel {
     pub summons: HashMap<UserId, UserId>,
     /// Active screen shares: sharer_user_id -> ScreenShareSession.
     pub screen_shares: HashMap<UserId, ScreenShareSession>,
+    /// The cameras on here (protocol 28, `camera`): sender -> its camera.
+    pub cameras: HashMap<UserId, super::camera::CameraSession>,
     /// Whether this channel was loaded from channels.json and cannot be auto-deleted.
     pub persistent: bool,
     /// The name each member is known by here while the channel is anonymous.
@@ -567,6 +581,7 @@ impl Channel {
             invited_users: HashSet::new(),
             summons: HashMap::new(),
             screen_shares: HashMap::new(),
+            cameras: HashMap::new(),
             persistent: true,
             pseudonyms: HashMap::new(),
             log_conv: if logs {

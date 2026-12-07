@@ -294,7 +294,11 @@ impl ServerState {
         let Some(link) = self.sessions.get(&viewer).map(|s| s.video_link.clone()) else {
             return;
         };
-        if link.overflowed(frame_id) {
+        let frame = crate::video_stream::FrameKey {
+            stream: crate::video_stream::Stream::share(sharer_sid),
+            id: frame_id,
+        };
+        if link.overflowed(frame) {
             self.video_drops
                 .count(sharer_sid, crate::video_drops::Why::Overflow, 1);
         }
@@ -832,7 +836,7 @@ impl ScreenShareSession {
 /// and feed of the share go. Every path that removes a share from its channel comes here.
 pub(super) fn end_share(state: &ServerState, share: &ScreenShareSession) {
     // What the relay dropped of it, once, for its operator (row 6.2): counts by why only
-    if let Some(dropped) = state.video_drops.share_ended(share.sharer_session_id) {
+    if let Some(dropped) = state.video_drops.ended(share.sharer_session_id) {
         tracing::info!(
             sharer = share.sharer_session_id,
             "share ended; video the relay dropped of it: {}",
@@ -923,7 +927,10 @@ pub(super) fn avoided(list: &mut Vec<(String, Instant)>, now: Instant) -> Vec<St
 ///
 /// Each half is swapped whole and read by cloning the `Arc`, so a packet goes to the list as
 /// it was when the packet came in.
-pub struct Fan {
+///
+/// A camera's too (`ServerState::camera_fans`, 1.17), with what its sender hears of its
+/// viewers as `N` (`camera::CameraNews`); no edge carries a camera, so its `feeds` stay empty.
+pub struct Fan<N = ShareNews> {
     /// The channel the share is in. A packet goes out only while its sharer is still there:
     /// a kick moves the sharer to General under the lock, and the share is ended after.
     pub channel_id: ChannelId,
@@ -942,7 +949,7 @@ pub struct Fan {
     /// What the sharer is told of its viewers. Here and not under `channels`, so a loss
     /// report, of which a big share's viewers send up to a thousand a second, takes no
     /// `channels` lock.
-    pub news: Mutex<ShareNews>,
+    pub news: Mutex<N>,
     /// The last frame an edge's full feed lost a piece of, as its id + 1 (0: none): counted
     /// once a frame (`ServerState::feed_overflowed`).
     feed_overflow: AtomicU64,
@@ -950,12 +957,19 @@ pub struct Fan {
 
 impl Fan {
     pub(super) fn new(channel_id: ChannelId, sharer_tx: ControlTx) -> Self {
+        Self::with_news(channel_id, ShareNews::new(sharer_tx))
+    }
+}
+
+impl<N> Fan<N> {
+    /// A fan of no viewer yet, whose sender is told `news`.
+    pub(super) fn with_news(channel_id: ChannelId, news: N) -> Self {
         Self {
             channel_id,
             local: Arc::from(Vec::new()),
             feeds: Arc::from(Vec::new()),
             last_packet_ms: Arc::default(),
-            news: Mutex::new(ShareNews::new(sharer_tx)),
+            news: Mutex::new(news),
             feed_overflow: AtomicU64::new(0),
         }
     }

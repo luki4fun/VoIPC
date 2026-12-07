@@ -1,4 +1,4 @@
-//! Media relay (SFU). Voice, screen-share video and screen audio packets
+//! Media relay (SFU). Voice, screen-share video, screen audio and camera packets
 //! arrive on a session's QUIC connection (datagrams or per-frame streams)
 //! and are fanned out to the right peers through their `media_tx` queues.
 //! Only the packet header is parsed — payloads are end-to-end encrypted and
@@ -17,8 +17,8 @@ use voipc_protocol::voice::{VoicePacketType, POSITION_PACKET_SIZE, VOICE_HEADER_
 use crate::state::ServerState;
 
 mod budget;
-pub use self::budget::ShareBudget;
 use self::budget::Spent;
+pub use self::budget::{FrameBudget, ShareBudget};
 
 /// Largest media packet accepted (video fragments are at most 1280 bytes).
 pub const MAX_PACKET_SIZE: usize = 1500;
@@ -53,8 +53,9 @@ pub async fn handle_packet(session_id: SessionId, data: Bytes, state: &ServerSta
         0x02 | 0x03 | 0x05 | 0x06 => handle_voice_packet(session_id, data, state).await,
         // Encrypted video fragments (0x13, 0x14) + encrypted screen audio (0x15)
         0x13..=0x15 => handle_video_packet(session_id, data, state).await,
-        // The rest, the camera's 0x16/0x17 (protocol 28; no camera here yet) and the types
-        // kept for droppable frames (0x18-0x1B) included
+        // Encrypted camera fragments (0x16, 0x17; protocol 28)
+        0x16 | 0x17 => handle_camera_packet(session_id, data, state),
+        // The rest, the types kept for droppable frames (0x18-0x1B) included
         other => debug!(session_id, "dropping media packet type: 0x{other:02x}"),
     }
 }
@@ -275,6 +276,54 @@ async fn handle_video_packet(session_id: SessionId, data: Bytes, state: &ServerS
         let frame = crate::video_admission::frame_id(&data);
         state.feed_overflowed(sharer_user_id, session_id, frame);
         state.relay_keyframe_request(session_id);
+    }
+}
+
+/// Camera: forward ONLY to the viewers of this sender's camera, through its `Fan`, as a
+/// share's video, on the sender's camera budget (`FrameBudget::camera`), never its share's.
+/// A packet the relay drops itself breaks its frame: over the budget, the camera's sender is
+/// asked for the keyframe that ends it (within the camera's own keyframe budget); a viewer's
+/// full queue, as that viewer's ask, within its gap for that camera.
+fn handle_camera_packet(session_id: SessionId, data: Bytes, state: &ServerState) {
+    let spent = state
+        .sessions
+        .get_mut(&session_id)
+        .map_or(Spent::Rest, |mut s| s.camera_budget.spend(&data));
+    match spent {
+        Spent::Pass => {}
+        Spent::Refused => {
+            trace!(
+                session_id,
+                "camera over its budget, dropping the rest of its frame"
+            );
+            state.video_drops.count(
+                crate::video_stream::Stream::camera(session_id),
+                crate::video_drops::Why::Budget,
+                1,
+            );
+            state.relay_camera_keyframe_request(session_id);
+            return;
+        }
+        Spent::Rest | Spent::Malformed => return,
+    }
+    // A user's session id is their user id; the fan says where its camera is on, and a
+    // packet goes out only while its sender is still there (a move ends it right after)
+    let Some(channel_id) = state.sessions.get(&session_id).map(|s| s.channel_id) else {
+        return;
+    };
+    let Some(local) = state
+        .camera_fans
+        .get(&session_id)
+        .and_then(|fan| (fan.channel_id == channel_id).then(|| fan.local.clone()))
+    else {
+        return;
+    };
+    for (viewer, tx) in local.iter() {
+        // A full queue drops the packet, as UDP would: the viewer's drop
+        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(data.clone()) {
+            let frame = crate::video_admission::frame_id(&data);
+            state.camera_dropped_for(*viewer, session_id, frame);
+        }
     }
 }
 

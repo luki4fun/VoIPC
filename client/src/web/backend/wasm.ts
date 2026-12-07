@@ -590,6 +590,8 @@ export interface WasmApi {
   qrSvg(text: string): string | undefined;
   newMediaKeys(): MediaKeys;
   newVideoAssembler(): VideoAssembler;
+  /** One sender's camera's assembler (protocol 28): it takes only 0x16/0x17. */
+  newCameraAssembler(): VideoAssembler;
   /** Largest opaque blob the relay will re-wrap and forward. */
   maxRelayCiphertext(): number;
   /** Whether a channel post of `len` envelope bytes, sealed as it goes (`underKey`: under the
@@ -697,6 +699,15 @@ export interface WasmApi {
     isKeyframe: boolean,
     frame: Uint8Array,
   ): Uint8Array;
+  /** A camera's frame as its stream's body, as `buildVideoFrameStream`, on 0x16/0x17. */
+  buildCameraFrameStream(
+    keys: MediaKeys,
+    sessionId: number,
+    frameId: number,
+    timestamp: number,
+    isKeyframe: boolean,
+    frame: Uint8Array,
+  ): Uint8Array;
 }
 
 let api: WasmApi | null = null;
@@ -739,6 +750,7 @@ export async function loadWasm(): Promise<WasmApi> {
     qrSvg: (text) => mod.qrSvg(text),
     newMediaKeys: () => new mod.MediaKeys(),
     newVideoAssembler: () => new mod.VideoAssembler(),
+    newCameraAssembler: () => mod.VideoAssembler.camera(),
     maxRelayCiphertext: () => mod.maxRelayCiphertext(),
     postFits: (len, underKey) => mod.postFits(len, underKey),
     maxPostSealed: () => mod.maxPostSealed(),
@@ -781,6 +793,7 @@ export async function loadWasm(): Promise<WasmApi> {
     parseScreenAudioPacket: (keys, c, b) => mod.parseScreenAudioPacket(keys, c, b),
     buildScreenAudioPacket: (keys, s, q, t, o) => mod.buildScreenAudioPacket(keys, s, q, t, o),
     buildVideoFrameStream: (keys, s, f, t, k, d) => mod.buildVideoFrameStream(keys, s, f, t, k, d),
+    buildCameraFrameStream: (keys, s, f, t, k, d) => mod.buildCameraFrameStream(keys, s, f, t, k, d),
   };
   return api;
 }

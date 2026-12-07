@@ -10,6 +10,9 @@
 //! has it (deciding a whole frame by its first fragment's count, as first proposed, would let
 //! a sharer that claims one fragment send any number). The share's sound (0x15) spends from a
 //! bucket of its own, so a share's video at its budget no longer silences its sound.
+//!
+//! A camera (0x16, 0x17; 1.17) spends from a budget of its own by the same frame rule
+//! (`FrameBudget::camera`), so a camera can never eat its sender's share's picture or sound.
 
 use voipc_protocol::video::VIDEO_HEADER_SIZE;
 use voipc_relay_rate::RateLimiter;
@@ -34,9 +37,7 @@ pub struct ShareBudget {
     /// Video fragments (0x13, 0x14): 1200 a second ≈ 12 Mbit/s of 1280-byte fragments, which
     /// covers 1080p60 (~7.5 Mbit/s) with headroom; a burst of 400 takes a whole keyframe (up
     /// to 255 fragments).
-    video: RateLimiter,
-    /// The frame one of whose fragments was refused last: the rest of it goes nowhere.
-    refused_frame: Option<u32>,
+    video: FrameBudget,
     /// Share sound (0x15): one Opus frame per 20 ms is 50 a second; 120 leaves room for a
     /// delayed copy of each while loss is reported (row 5.4), the burst 2 s of it.
     sound: RateLimiter,
@@ -45,8 +46,7 @@ pub struct ShareBudget {
 impl Default for ShareBudget {
     fn default() -> Self {
         Self {
-            video: RateLimiter::new(400.0, 1200.0),
-            refused_frame: None,
+            video: FrameBudget::new(400.0, 1200.0),
             sound: RateLimiter::new(100.0, 120.0),
         }
     }
@@ -57,8 +57,7 @@ impl ShareBudget {
     #[cfg(test)]
     pub fn with(video: (f64, f64), sound: (f64, f64)) -> Self {
         Self {
-            video: RateLimiter::new(video.0, video.1),
-            refused_frame: None,
+            video: FrameBudget::new(video.0, video.1),
             sound: RateLimiter::new(sound.0, sound.1),
         }
     }
@@ -74,6 +73,37 @@ impl ShareBudget {
                 Spent::Rest
             };
         }
+        self.video.spend(packet)
+    }
+}
+
+/// One kind of video's fragments, one token each; once a fragment of a frame is refused, the
+/// rest of that frame is refused too, without spending.
+pub struct FrameBudget {
+    bucket: RateLimiter,
+    /// The frame one of whose fragments was refused last: the rest of it goes nowhere.
+    refused_frame: Option<u32>,
+}
+
+impl FrameBudget {
+    /// A bucket of `burst` fragments refilled at `per_second`.
+    pub fn new(burst: f64, per_second: f64) -> Self {
+        Self {
+            bucket: RateLimiter::new(burst, per_second),
+            refused_frame: None,
+        }
+    }
+
+    /// A camera's (`UserSession::camera_budget`): 150 fragments a second ≈ 1.5 Mbit/s of
+    /// 1280-byte fragments, over twice a camera's top (640x360 at 30 fps, ~600 kbit/s); a burst
+    /// of 100 takes a camera's keyframe (some 20-40 fragments) twice over.
+    pub fn camera() -> Self {
+        Self::new(100.0, 150.0)
+    }
+
+    /// Spend for `packet`, a video fragment. Reads only `frame_id` (bytes 5..9),
+    /// `fragment_index` (9) and `fragment_count` (10).
+    pub fn spend(&mut self, packet: &[u8]) -> Spent {
         if packet.len() < VIDEO_HEADER_SIZE || packet[9] >= packet[10] {
             return Spent::Malformed;
         }
@@ -81,7 +111,7 @@ impl ShareBudget {
         if self.refused_frame == Some(frame) {
             return Spent::Rest;
         }
-        if self.video.try_consume() {
+        if self.bucket.try_consume() {
             Spent::Pass
         } else {
             self.refused_frame = Some(frame);

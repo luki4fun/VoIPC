@@ -82,15 +82,16 @@ use self::page::{owned, plain};
 pub(crate) use self::page::{serve_h2, WtInfo};
 use self::pumps::pump_media_in;
 pub(crate) use self::pumps::{
-    pump_media_out, pump_video_streams, DatagramSink, KeyframeHook, MAX_FRAME_STREAM_BYTES,
+    pump_camera_streams, pump_media_out, pump_video_streams, DatagramSink, KeyframeHook,
+    MAX_FRAME_STREAM_BYTES,
 };
 pub(crate) use self::quic::udp_drops;
 use self::quic::{server_config, udp_socket};
-pub(crate) use self::quic_session::read_frame;
 use self::quic_session::run_session;
 #[cfg(test)]
 use self::quic_session::LINGER;
 pub(crate) use self::quic_session::{quic_binding, start_session, tls_binding, SessionStart};
+pub(crate) use self::quic_session::{read_frame, CAMERA_QUEUE};
 #[cfg(test)]
 use self::transport::SESSION_PATH;
 pub(crate) use self::transport::{Role, Routes, WebTransport};

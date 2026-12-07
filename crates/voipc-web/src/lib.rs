@@ -1339,6 +1339,28 @@ pub fn build_video_frame_stream(
     .map_err(js_err)
 }
 
+/// A camera's frame (protocol 28) as the body of its own stream, as `buildVideoFrameStream`
+/// for a share's, on the camera's packet types (0x16/0x17).
+#[wasm_bindgen(js_name = buildCameraFrameStream)]
+pub fn build_camera_frame_stream(
+    keys: &MediaKeys,
+    session_id: u32,
+    frame_id: u32,
+    timestamp: u32,
+    is_keyframe: bool,
+    frame: &[u8],
+) -> Result<Vec<u8>, JsError> {
+    media::build_camera_frame_stream(
+        &keys.inner,
+        session_id,
+        frame_id,
+        timestamp,
+        is_keyframe,
+        frame,
+    )
+    .map_err(js_err)
+}
+
 /// `{ session_id, sequence, timestamp, opus }` from an encrypted screen-share
 /// audio packet (0x15).
 #[wasm_bindgen(js_name = parseScreenAudioPacket)]
@@ -1357,7 +1379,8 @@ pub fn parse_screen_audio_packet(
     ]))
 }
 
-/// Reassembles encrypted video fragments (0x13/0x14) into whole frames, in frame id order.
+/// Reassembles encrypted video fragments into whole frames, in frame id order: a share's
+/// (0x13/0x14), or with `camera()` one sender's camera (0x16/0x17).
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct VideoAssembler {
@@ -1383,6 +1406,13 @@ impl VideoAssembler {
     #[wasm_bindgen(constructor)]
     pub fn new() -> VideoAssembler {
         Self::default()
+    }
+
+    /// One sender's camera's (protocol 28): it takes only 0x16/0x17.
+    pub fn camera() -> VideoAssembler {
+        VideoAssembler {
+            core: media::VideoAssemblerCore::camera(),
+        }
     }
 
     /// One fragment at `now_ms` (`performance.now()`):

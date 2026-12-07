@@ -1,6 +1,6 @@
 // One connection to a relay in the browser: its transport and control stream, signing in, and
-// the parts it holds (roster.ts, gk.ts, live-path.ts, e2e.ts, messaging.ts, share-watch.ts;
-// dispatch.ts routes to them). Which connections are open is sessions.ts; opening and closing
+// the parts it holds (roster.ts, gk.ts, live-path.ts, e2e.ts, messaging.ts, share-watch.ts,
+// camera.ts, camera-view.ts; dispatch.ts routes to them). Which connections are open is sessions.ts; opening and closing
 // them, connecting.ts. It ports the connection of client/src-tauri/src/network.rs; media packets
 // go to audio.ts and video.ts, which see it only through the SessionContext interface.
 
@@ -22,6 +22,8 @@ import { gkPosts, gkRuns } from "./live";
 import { E2e } from "./e2e";
 import { Messaging } from "./messaging";
 import { ShareWatch } from "./share-watch";
+import { Camera } from "./camera";
+import { CameraView } from "./camera-view";
 import { handlers } from "./dispatch";
 import { sessions } from "./sessions";
 import { voiceOwner, detachVoice } from "./call";
@@ -69,6 +71,10 @@ export class Session implements SessionContext, AccountHost {
   readonly messaging = new Messaging(this);
   /** Watching a share: whose, from where (the relay or an edge), and its frames. */
   readonly watch = new ShareWatch(this);
+  /** Our own camera: its device, preview, encode and ladder (1.17). */
+  readonly camera = new Camera(this);
+  /** The cameras we watch: who has one on, the tiles asked for, their frames (1.17). */
+  readonly cameras = new CameraView(this);
 
   sessionId = 0;
   /** Current voice channel (0 = none: the server parks us there). Confirmed by UserList. */
@@ -94,6 +100,8 @@ export class Session implements SessionContext, AccountHost {
   /** Same rule for our own share's frames and screen audio (SHARE_FRAME_ID / SHARE_AUDIO_SEQ). */
   private videoFrameId = 0;
   private screenAudioSequence = 0;
+  /** Our camera's frame ids: its own counter, under its own packet types (invariant 4). */
+  private cameraFrameId = 0;
   auth: { resolve(): void; reject(e: Error): void; wait(ms: number): void } | null = null;
   /** Authenticated came and was taken: until then only the sign-in's frames count (`frameGoesOn`). */
   signedIn = false;
@@ -186,6 +194,12 @@ export class Session implements SessionContext, AccountHost {
     return id;
   }
 
+  nextCameraFrameId(): number {
+    const id = this.cameraFrameId;
+    this.cameraFrameId = (id + 1) >>> 0;
+    return id;
+  }
+
   nextScreenAudioSequence(): number {
     const seq = this.screenAudioSequence;
     this.screenAudioSequence = (seq + 1) >>> 0;
@@ -203,6 +217,15 @@ export class Session implements SessionContext, AccountHost {
 
   datagramsPending(): number {
     return this.transport?.datagramsPending() ?? 0;
+  }
+
+  /** Whether our camera's next frame would go now (transport.ts `cameraRoom`: it yields). */
+  cameraRoom(): boolean {
+    return this.transport?.cameraRoom() ?? false;
+  }
+
+  sendCameraFrame(body: Uint8Array): boolean {
+    return this.transport?.sendCameraFrame(body) ?? false;
   }
 
   videoBacklog(): number {
@@ -390,6 +413,9 @@ export class Session implements SessionContext, AccountHost {
     clearInterval(this.keepalive);
     this.live.stop();
     this.watch.closeEdge();
+    // The camera's device closes with the connection; the relay ends it there by itself
+    this.camera.stop(false);
+    this.cameras.close();
     this.files?.close();
     this.emotes?.close();
     if (voiceOwner === this) {
@@ -486,8 +512,11 @@ export class Session implements SessionContext, AccountHost {
     if (!this.ended && this.signal.liveHasWork()) this.live.pump.wake();
   }
 
+  /** A record of a video stream: a camera's (0x16/0x17) to its tile, a share's to the viewer. */
   onVideoPacket(bytes: Uint8Array): void {
-    if (this === voiceOwner) video.onVideoPacket(bytes);
+    if (this !== voiceOwner) return;
+    if (bytes[0] === 0x16 || bytes[0] === 0x17) this.cameras.onPacket(bytes);
+    else video.onVideoPacket(bytes);
   }
 
   /**

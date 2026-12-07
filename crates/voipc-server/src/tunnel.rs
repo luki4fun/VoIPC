@@ -17,7 +17,7 @@
 //! What QUIC did by itself, and a TCP stream does not, is done here:
 //! - **Priority.** quinn sends datagrams ahead of stream data and the control
 //!   stream ahead of video; the writer takes datagrams (voice) first, then
-//!   control, then video, one message at a time.
+//!   control, then the share's video, then cameras, one message at a time.
 //! - **No queue behind the priority.** Every message is flushed as it is
 //!   written: when the socket is full, tokio-rustls would otherwise take up
 //!   to 64 KiB more into rustls's own buffer, first in, first out.
@@ -113,6 +113,9 @@ fn media_too_old(queued: Instant, packet: &[u8]) -> bool {
 /// Video lane, in fragments. `VideoAdmission` admits a delta only with room
 /// left for a whole keyframe (255 fragments) behind it, as in the QUIC bridge.
 const VIDEO_LANE: usize = 512;
+/// Camera lane (1.17), in fragments, as the QUIC bridge's camera queue: the writer takes it
+/// after the share's video, so a camera never goes ahead of the share.
+const CAMERA_LANE: usize = crate::web::CAMERA_QUEUE;
 /// How long each side of a closing session waits for the other.
 const DRAIN: Duration = Duration::from_secs(2);
 
@@ -293,6 +296,7 @@ async fn run<S>(
     let (stream_read, stream_write) = tokio::io::split(stream);
     let (datagram_tx, datagram_rx) = DatagramLane::channel(DATAGRAM_LANE);
     let (video_tx, video_rx) = mpsc::channel(VIDEO_LANE);
+    let (camera_tx, camera_rx) = mpsc::channel(CAMERA_LANE);
 
     let mut reader = tokio::spawn(read_side(
         stream_read,
@@ -301,13 +305,20 @@ async fn run<S>(
         sid_rx,
         state.clone(),
     ));
-    let mut writer = tokio::spawn(write_side(stream_write, bridge_read, datagram_rx, video_rx));
+    let mut writer = tokio::spawn(write_side(
+        stream_write,
+        bridge_read,
+        datagram_rx,
+        video_rx,
+        camera_rx,
+    ));
     // Ends only with the session (cleanup drops its media queue) or with the
     // writer (the lanes close), so nothing waits on it.
     let media = tokio::spawn(web::pump_media_out(
         DatagramSink::Tunnel(datagram_tx),
         media_rx,
         video_tx,
+        Some(camera_tx),
         KeyframeHook::Core(state),
         false,
         // Its keyframe asks; never behind: the tunnel's writer has no per-frame acks
@@ -431,9 +442,10 @@ async fn write_side<W: AsyncWrite + Unpin>(
     mut bridge: ReadHalf<DuplexStream>,
     mut datagrams: mpsc::Receiver<(Instant, Bytes)>,
     mut video: mpsc::Receiver<Bytes>,
+    mut cameras: mpsc::Receiver<Bytes>,
 ) {
     let mut control = vec![0u8; CONTROL_CHUNK];
-    let (mut datagrams_open, mut video_open) = (true, true);
+    let (mut datagrams_open, mut video_open, mut cameras_open) = (true, true, true);
     let mut out = Vec::with_capacity(CONTROL_CHUNK + 16);
     loop {
         out.clear();
@@ -462,6 +474,15 @@ async fn write_side<W: AsyncWrite + Unpin>(
                 Some(packet) => ws::encode_frame(&mut out, ws::OP_BINARY, &[&packet], None),
                 None => {
                     video_open = false;
+                    continue;
+                }
+            },
+            // Cameras last: each fragment is a record of its own, so theirs may come between
+            // a share frame's
+            packet = cameras.recv(), if cameras_open => match packet {
+                Some(packet) => ws::encode_frame(&mut out, ws::OP_BINARY, &[&packet], None),
+                None => {
+                    cameras_open = false;
                     continue;
                 }
             },

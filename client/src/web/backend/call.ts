@@ -34,6 +34,9 @@ export function detachVoice(): void {
   if (!voiceOwner) return;
   // Its frames go to the media modules, which move or stop now
   voiceOwner.watch.closeEdge();
+  // Our camera is the call's: its device closes when the call leaves this connection
+  voiceOwner.camera.stop();
+  voiceOwner.cameras.forget();
   voiceOwner = null;
   audio.detach();
   video.detach();

@@ -2,6 +2,35 @@
 
 All notable changes to VoIPC are documented here.
 
+## [1.17.0] - in progress
+
+Camera: people in a voice room can turn a camera on and see each other's, in the browser and the desktop app
+(Android shows them), inside the end-to-end encryption: the relay forwards sealed frames and learns whose camera is on
+and who watches whose, never the picture. A camera yields first, so voice and the screen share do not get worse.
+
+Protocol 28, as 1.16: the camera's messages and packet types were on the wire already, so 1.16 and 1.17 apps and relays
+mix (a 1.16 relay refuses a camera start in words, and the app hides its camera button there).
+
+### Added
+- **A 1.17 relay carries cameras.** Anyone who may speak in a voice room may turn a camera on while the room's
+  `cameras` option is on (on by default; switching it off ends the cameras on there, and a camera ends too when its
+  sender may only listen or is restricted), up to `[media] cameras_per_channel` (16) in a room; a viewer watches up to
+  `cameras_watched` (9), each counted 0.7 Mbit/s against `video_egress_mbit` after the shares. A camera has its own
+  budget at the relay (150 fragments a second) and its own queue and writer to each viewer, and a viewer short of room
+  loses camera frames before share frames, whose frame streams also leave first: the share's own path is unchanged
+  (1643 relay tests pass, every share test among them as before, and the browser lane's share and voice over QUIC and
+  over the TCP fallback). Nothing measured live yet: no app sends a camera before the browser's step. Cost: per
+  viewer, one more frame writer and one small admission per watched camera at the relay.
+- **The browser sends and shows cameras** (its buttons and tiles come with the UI step). A camera opens to a local
+  preview first and goes out only after "Turn on"; it is encoded only while someone watches (640x360 at up to 30 fps,
+  600 kbps at most) and steps down by itself (480x270, 320x180, 15 fps, then a pause) when its viewers' links or its
+  own uplink fall short, before the share would have to. Its device is closed when it is turned off, on a refusal, on
+  leaving or switching the room and on disconnect. Each camera watched has its own decoder, asked for only while its
+  tile is on screen, nine at most. Bench, a share and voice with a camera on against the same rows without: no share
+  or voice figure moved beyond the bench's floor on a clean link or on a 6 Mbit/s one; on the capped link the camera
+  paused for most of the run (14-35 pictures in 25 s) to leave the share its room. A camera's picture is not yet held
+  to its sender's voice. Cost: one more encoder in the sending page, one decoder per watched camera.
+
 ## [1.16.0] - release candidate
 
 Protocol 28: a 1.16 relay admits only 1.16 apps, so update the apps first. A 1.16 app still talks to older relays, down

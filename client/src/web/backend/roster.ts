@@ -263,6 +263,9 @@ export class Roster {
       this.s.watch.forceStop();
       // Our own share belonged to the old channel's members and its media key
       if (this.s === voiceOwner && share.sharing) share.stop();
+      // So did our camera (never on again by itself) and the cameras we watched
+      this.s.camera.stop();
+      this.s.cameras.forget();
     }
     // A fresh attach starts flat, so the room's mode is set even when the
     // channel id itself did not change.

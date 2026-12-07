@@ -336,7 +336,14 @@ async fn the_writer_sends_voice_then_control_then_video() {
         .unwrap();
 
     let (mut client, server) = tokio::io::duplex(1 << 16);
-    let writer = tokio::spawn(write_side(server, bridge_read, datagram_rx, video_rx));
+    let (_cameras_tx, cameras_rx) = mpsc::channel(1);
+    let writer = tokio::spawn(write_side(
+        server,
+        bridge_read,
+        datagram_rx,
+        video_rx,
+        cameras_rx,
+    ));
     let mut decoder = Decoder::new(false, MAX_MESSAGE);
     let mut got = Vec::new();
     let mut chunk = [0u8; 1024];
@@ -398,7 +405,14 @@ async fn the_writer_drops_voice_that_waited_too_long() {
         .unwrap();
 
     let (mut client, server) = tokio::io::duplex(1 << 16);
-    let _writer = tokio::spawn(write_side(server, bridge_read, datagram_rx, video_rx));
+    let (_cameras_tx, cameras_rx) = mpsc::channel(1);
+    let _writer = tokio::spawn(write_side(
+        server,
+        bridge_read,
+        datagram_rx,
+        video_rx,
+        cameras_rx,
+    ));
     let mut decoder = Decoder::new(false, MAX_MESSAGE);
     let mut got = Vec::new();
     let mut chunk = [0u8; 1024];

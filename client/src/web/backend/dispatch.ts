@@ -68,15 +68,16 @@ export const handlers: Record<string, Handler> = {
   ShareLinkSummary: (s, b) => {
     if (s.carriesVoice()) share.onLinkSummary(b.viewers, b.dropped, b.behind);
   },
-  // Protocol 28's codec set and cameras: this page sends no camera and picks no codec by its
-  // viewers yet
+  // Protocol 28's codec set: this page picks no codec by its viewers yet
   ShareViewerCodecs: () => {},
-  CameraStarted: () => {},
-  CameraStopped: () => {},
-  CameraViewerCount: () => {},
-  CameraKeyframeRequested: () => {},
-  CameraLinkSummary: () => {},
-  CameraRefused: () => {},
+  // Cameras (1.17): whose is on in our room (camera-view.ts), and what the relay says of ours
+  // (camera.ts). Only the connection that carries the call has a camera, or watches one
+  CameraStarted: (s, b) => s.cameras.handleCameraStarted(b),
+  CameraStopped: (s, b) => s.cameras.handleCameraStopped(b),
+  CameraViewerCount: (s, b) => s.camera.onViewerCount(b.count),
+  CameraKeyframeRequested: (s) => s.camera.onKeyframeRequested(),
+  CameraLinkSummary: (s, b) => s.camera.onLinkSummary(b.viewers, b.reporters, b.dropped, b.behind),
+  CameraRefused: (s, b) => s.camera.onRefused(b.reason),
   ScreenShareError: (s, b) => s.handleScreenShareError(b),
   PreKeyBundle: (s, b) => s.e2e.handlePreKeyBundle(b),
   TextJoined: (s, b, payload) => s.handleTextJoined(b, payload),

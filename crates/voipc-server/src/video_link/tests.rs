@@ -472,3 +472,105 @@ fn a_drop_while_held_keeps_the_window_until_its_keyframe_is_delivered() {
     other.dropped(t0);
     assert_eq!(other.window(t0), None);
 }
+
+/// 1.17: a camera's frames share the link's flight (they are on the path) but none of the
+/// share's own: a camera's keyframe is no keyframe of the share's (it ends no drop hold), a
+/// camera's frame of the same id is another frame, and its drops and keyframe asks are its
+/// own, per camera, never in the share's link counts or gap.
+#[test]
+fn a_cameras_frames_share_the_flight_but_not_the_shares_drops_or_gap() {
+    use crate::video_stream::{FrameKey, Stream};
+    let link = ViewerLink::default();
+    link.track_deliveries();
+    let t0 = Instant::now();
+    let camera = |id| FrameKey {
+        stream: Stream::camera(8),
+        id,
+    };
+    let share = |id| FrameKey {
+        stream: Stream::share(7),
+        id,
+    };
+    link.admitted(share(1), 1000, false, t0);
+    link.admitted(camera(1), 500, true, t0);
+    assert_eq!(link.in_flight_bytes(), 1500);
+    // The camera's frame 1 delivered: the share's frame 1 is still in flight
+    link.delivered(camera(1), t0 + Duration::from_millis(10), true);
+    assert_eq!(link.in_flight_bytes(), 1000);
+    link.delivered(share(1), t0 + Duration::from_millis(20), true);
+    assert_eq!(link.in_flight_bytes(), 0);
+
+    // A camera's drop is that camera's, not the share's
+    let t1 = t0 + Duration::from_millis(30);
+    link.camera_dropped(8, t1);
+    assert!(link.camera_dropped_lately(8, t1));
+    assert!(!link.camera_dropped_lately(9, t1));
+    assert!(!link.dropped_lately(t1));
+    assert!(!link.camera_dropped_lately(8, t1 + DROPPED_LATELY));
+
+    // Asks: each camera its own gap, apart from the share's
+    let mut sent = 0;
+    assert!(link.ask_camera_keyframe(8, t1, || {
+        sent += 1;
+        true
+    }));
+    assert!(
+        !link.ask_camera_keyframe(8, t1, || unreachable!()),
+        "within its gap"
+    );
+    assert!(link.ask_camera_keyframe(9, t1, || {
+        sent += 1;
+        true
+    }));
+    assert!(link.ask_keyframe(7, t1, || {
+        sent += 1;
+        true
+    }));
+    assert_eq!(sent, 3);
+    // An ask its sender's budget refused costs the viewer no gap
+    assert!(!link.ask_camera_keyframe(10, t1, || false));
+    assert!(link.ask_camera_keyframe(10, t1, || true));
+    assert_eq!(link.cameras_kept(), 3);
+    link.forget_camera(8);
+    assert_eq!(link.cameras_kept(), 2);
+    assert!(
+        link.ask_camera_keyframe(8, t1, || true),
+        "forgotten: a fresh gap"
+    );
+}
+
+/// 1.17: a camera's keyframe in flight is none of the share's: a drop's hold waits for the
+/// share's keyframe, not a camera's.
+#[test]
+fn a_cameras_keyframe_ends_no_drop_hold_of_the_shares() {
+    use crate::video_stream::{FrameKey, Stream};
+    let link = ViewerLink::default();
+    link.track_deliveries();
+    let t0 = Instant::now();
+    link.saw_rtt(Duration::from_millis(50), t0);
+    // A rate, then a queue: the path is held, and a drop holds it
+    link.admitted(FrameKey::from(100), 10_000, false, t0);
+    link.delivered(FrameKey::from(100), t0 + Duration::from_millis(10), true);
+    let t1 = t0 + Duration::from_millis(20);
+    link.saw_rtt(Duration::from_millis(150), t1);
+    link.dropped(t1);
+    let camera_key = FrameKey {
+        stream: Stream::camera(8),
+        id: 1,
+    };
+    link.admitted(camera_key, 500, true, t1);
+    link.delivered(camera_key, t1 + Duration::from_millis(5), true);
+    // Long past the queue: still held, the share's keyframe has not come
+    let later = t1 + HELD_FOR * 3;
+    assert!(
+        link.window(later).is_some(),
+        "a camera's keyframe ended the share's hold"
+    );
+    link.admitted(FrameKey::from(101), 1000, true, later);
+    link.delivered(FrameKey::from(101), later + Duration::from_millis(5), true);
+    assert!(
+        link.window(later + Duration::from_millis(5) + HELD_FOR)
+            .is_none(),
+        "the share's keyframe ends it"
+    );
+}

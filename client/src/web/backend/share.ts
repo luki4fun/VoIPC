@@ -52,15 +52,17 @@ import type { ShareStats } from "../../lib/share-stats";
 import { audio } from "./audio";
 import { PACE_GATE_MS } from "../../lib/video-pacer";
 import { traceFrame, traceShareClockStart } from "./share-trace";
-
-/** Encoder candidates in preference order: first one that really encodes wins. */
-const ENCODER_CANDIDATES: { codec: VideoCodec; webCodec: string }[] = [
-  // High profile, level 5.1 — what Chromium uses for a 1080p screen share.
-  { codec: "H264", webCodec: "avc1.640033" },
-  { codec: "H264", webCodec: "avc1.4d0033" },
-  { codec: "Vp9", webCodec: "vp09.00.10.08" },
-  { codec: "Vp8", webCodec: "vp8" },
-];
+import {
+  ENCODER_CANDIDATES,
+  closeEncoder,
+  drawnAt,
+  frameOf,
+  hasTrackProcessor,
+  playing,
+  pickEncoder,
+  readTrack,
+  stopStream,
+} from "./video-encode";
 
 /** Bitrate per resolution, kbps — l4f_video::Resolution::bitrate_kbps_at. */
 const BITRATE_KBPS: Record<number, number> = { 480: 1500, 720: 3000, 1080: 5000 };
@@ -78,12 +80,6 @@ const LADDER_STEPS_KEPT = 64;
  * one after a step waits this long for the step before to show.
  */
 const UPLINK_STEP_HOLD_MS = 1000;
-
-/** Chromium reads the capture track directly; Firefox goes through a <video>. */
-function hasTrackProcessor(): boolean {
-  return typeof (globalThis as { MediaStreamTrackProcessor?: unknown }).MediaStreamTrackProcessor
-    !== "undefined";
-}
 
 export class ShareSender implements ShareApi {
   private ctx: SessionContext | null = null;
@@ -226,7 +222,7 @@ export class ShareSender implements ShareApi {
     }
 
     try {
-      picked = await this.pickCodec();
+      picked = await pickEncoder();
     } catch (e) {
       stopStream(stream);
       this.starting = false;
@@ -357,8 +353,19 @@ export class ShareSender implements ShareApi {
     this.closeEncoder();
 
     const track = this.stream.getVideoTracks()[0];
-    if (track && hasTrackProcessor()) this.readTrack(track);
-    else this.readVideoElement();
+    // Off the capture track until the encoding stops (Chromium)
+    if (track && hasTrackProcessor()) {
+      this.frameReader = readTrack(track, (frame) => {
+        if (!this.encoding) {
+          frame.close();
+          return false;
+        }
+        this.onFrame(frame);
+        return true;
+      });
+    }
+    // Firefox: a hidden <video> sampled on a worker clock
+    else this.videoEl = playing(this.stream, "share preview");
     // Both paths tick: Firefox samples its <video> on it, and on Chromium it
     // is what still encodes once the capture track goes quiet.
     const worker = new Worker(new URL("./worklets/tick-worker.js", import.meta.url), {
@@ -457,48 +464,6 @@ export class ShareSender implements ShareApi {
   }
 
   /**
-   * Chromium: frames straight off the capture track. Not throttled when the
-   * tab is hidden, and no <video> decode in between.
-   * bernd: runs on the main thread; move the reader into a worker if a
-   * hidden tab ever starves it.
-   */
-  private readTrack(track: MediaStreamTrack): void {
-    type Processor = new (init: { track: MediaStreamTrack }) => {
-      readable: ReadableStream<VideoFrame>;
-    };
-    const Ctor = (globalThis as unknown as { MediaStreamTrackProcessor: Processor })
-      .MediaStreamTrackProcessor;
-    const reader = new Ctor({ track }).readable.getReader();
-    this.frameReader = reader;
-    void (async () => {
-      try {
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) return;
-          if (!this.encoding) {
-            value.close();
-            return;
-          }
-          this.onFrame(value);
-        }
-      } catch {
-        // Cancelled by stopEncoding, or the track ended.
-      }
-    })();
-  }
-
-  /** Firefox: a hidden <video> sampled on a worker clock. */
-  private readVideoElement(): void {
-    const video = document.createElement("video");
-    video.autoplay = true;
-    video.muted = true;
-    video.playsInline = true;
-    video.srcObject = this.stream;
-    void video.play().catch((e) => console.warn("share preview play failed:", e));
-    this.videoEl = video;
-  }
-
-  /**
    * One worker tick. Firefox: grab the current <video> frame and hand it on.
    * Then, on either path, work on the newest frame when nothing newer came
    * (share-rules.ts tickEncode): Chromium's track is damage-driven, so a
@@ -509,18 +474,8 @@ export class ShareSender implements ShareApi {
     if (!this.encoding) return;
     // The uplink's judge and pacer on this clock too, which a hidden tab does not clamp
     this.ctx?.uplinkTick();
-    const video = this.videoEl;
-    if (video && video.readyState >= 2) {
-      let frame: VideoFrame | null = null;
-      try {
-        frame = new VideoFrame(video, {
-          timestamp: Math.round((performance.now() - this.startedAt) * 1000),
-        });
-      } catch (e) {
-        console.warn("could not capture a frame:", e);
-      }
-      if (frame) this.onFrame(frame);
-    }
+    const frame = this.videoEl ? frameOf(this.videoEl, this.startedAt) : null;
+    if (frame) this.onFrame(frame);
     const last = this.lastFrame;
     if (!last) return;
     const now = performance.now();
@@ -620,7 +575,7 @@ export class ShareSender implements ShareApi {
     // to scale what it encodes
     let scaled: VideoFrame | null = null;
     try {
-      scaled = this.scaledFrame(frame);
+      scaled = drawnAt(frame, this.encWidth, this.encHeight);
       encoder.encode(scaled ?? frame, { keyFrame });
       if (__SELFTEST__) {
         this.askedKeys.set(frame.timestamp, keyFrame);
@@ -640,14 +595,6 @@ export class ShareSender implements ShareApi {
     } finally {
       scaled?.close();
     }
-  }
-
-  /** `frame` drawn at the encoder's size when a rung shrinks the picture; null at full size. */
-  private scaledFrame(frame: VideoFrame): VideoFrame | null {
-    if (this.encWidth === frame.displayWidth && this.encHeight === frame.displayHeight) return null;
-    const canvas = new OffscreenCanvas(this.encWidth, this.encHeight);
-    canvas.getContext("2d")?.drawImage(frame, 0, 0, this.encWidth, this.encHeight);
-    return new VideoFrame(canvas, { timestamp: frame.timestamp });
   }
 
   /**
@@ -772,13 +719,7 @@ export class ShareSender implements ShareApi {
   private closeEncoder(): void {
     const enc = this.encoder;
     this.encoder = null;
-    if (enc && enc.state !== "closed") {
-      try {
-        enc.close();
-      } catch {
-        // already closed
-      }
-    }
+    closeEncoder(enc);
   }
 
   /**
@@ -796,34 +737,6 @@ export class ShareSender implements ShareApi {
     } catch (e) {
       console.warn("could not apply the new quality level:", e);
     }
-  }
-
-  /**
-   * Encode one frame with each candidate until one produces a chunk.
-   * `isConfigSupported` alone is not enough: Firefox answers true for H.264 and
-   * the encoder then fails, so the probe has to do a real encode.
-   */
-  private async pickCodec(): Promise<{ codec: VideoCodec; webCodec: string } | null> {
-    for (const candidate of ENCODER_CANDIDATES) {
-      const config: VideoEncoderConfig = {
-        codec: candidate.webCodec,
-        width: 64,
-        height: 64,
-        bitrate: 200_000,
-        framerate: 30,
-        latencyMode: "realtime",
-        ...(candidate.codec === "H264" ? { avc: { format: "annexb" as const } } : {}),
-      };
-      try {
-        const support = await VideoEncoder.isConfigSupported(config);
-        if (!support.supported) continue;
-      } catch {
-        continue;
-      }
-      if (await trialEncode(config)) return candidate;
-      console.info(`${candidate.webCodec}: reported as supported but could not encode`);
-    }
-    return null;
   }
 
   /** Step the quality ladder when the loss picture changed (voipc-share sender.rs adapt). */
@@ -980,54 +893,11 @@ export class ShareSender implements ShareApi {
   }
 }
 
-/** Configure, encode one frame, and see whether anything comes out. */
 /**
  * A screen is text: keep detail over motion. +1.3 dB on text for H.264 in
  * Chromium, fewer bits for VP9 (H3-16). Not in TypeScript's DOM types yet, and
  * a browser that does not know it ignores it.
  */
 const CONTENT_HINT = { contentHint: "detail" } as const;
-
-async function trialEncode(config: VideoEncoderConfig): Promise<boolean> {
-  let chunks = 0;
-  let failed = false;
-  let encoder: VideoEncoder;
-  try {
-    encoder = new VideoEncoder({
-      output: () => {
-        chunks++;
-      },
-      error: () => {
-        failed = true;
-      },
-    });
-    encoder.configure(config);
-  } catch {
-    return false;
-  }
-  try {
-    const canvas = document.createElement("canvas");
-    canvas.width = config.width;
-    canvas.height = config.height;
-    const frame = new VideoFrame(canvas, { timestamp: 0 });
-    encoder.encode(frame, { keyFrame: true });
-    frame.close();
-    await Promise.race([encoder.flush(), sleep(1000)]);
-  } catch {
-    failed = true;
-  }
-  try {
-    if (encoder.state !== "closed") encoder.close();
-  } catch {
-    // already closed by the error
-  }
-  return chunks > 0 && !failed;
-}
-
-function stopStream(stream: MediaStream): void {
-  for (const track of stream.getTracks()) track.stop();
-}
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export const share: ShareApi = new ShareSender();

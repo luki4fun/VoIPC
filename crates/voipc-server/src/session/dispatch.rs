@@ -211,11 +211,24 @@ pub(super) async fn handle_message(
             sharer_user_id,
             placement,
         } => share::on_edge_failed(&cx, sharer_user_id, placement).await?,
-        msg @ (ClientMessage::StartCamera { .. }
-        | ClientMessage::StopCamera
-        | ClientMessage::WatchCameras { .. }
-        | ClientMessage::RequestCameraKeyframe { .. }
-        | ClientMessage::CameraLossReport { .. }) => camera::on_message(&cx, msg),
+        ClientMessage::StartCamera {
+            codec,
+            width,
+            height,
+            same_clock,
+        } => camera::on_start_camera(&cx, codec, width, height, same_clock).await?,
+        ClientMessage::StopCamera => camera::on_stop_camera(&cx).await?,
+        ClientMessage::WatchCameras { user_ids, decodes } => {
+            camera::on_watch_cameras(&cx, user_ids, decodes).await?
+        }
+        ClientMessage::RequestCameraKeyframe { user_id } => {
+            camera::on_request_camera_keyframe(&cx, user_id)?
+        }
+        ClientMessage::CameraLossReport {
+            user_id,
+            frames_dropped,
+            frames_received,
+        } => camera::on_camera_loss_report(&cx, user_id, frames_dropped, frames_received)?,
         ClientMessage::EpochPost {
             channel_id,
             group,

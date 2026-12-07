@@ -217,6 +217,7 @@ pub(super) async fn handle_set_channel_options(
     {
         Ok((updated_info, changed)) => {
             let sharing_off = !updated_info.screen_share;
+            let cameras_off = !updated_info.cameras;
             // Nothing moved means nothing to tell anybody, and this one goes
             // to every session on the server: a client re-sending the options
             // a channel already has must not cost a fan-out each time.
@@ -253,6 +254,12 @@ pub(super) async fn handle_set_channel_options(
                         );
                     }
                 }
+            }
+
+            // Switching cameras off ends the ones on, as for shares: each sender is told
+            // why and closes its camera
+            if cameras_off {
+                end_cameras_in(state, channel_id).await;
             }
 
             // Anonymity changed the names the members go by, and their client
@@ -391,6 +398,7 @@ pub(super) async fn after_kick(
     // its viewers stuck. A text channel carries neither.
     if !is_text {
         cleanup_and_notify_screen_shares(state, target_id, target_session_id, channel_id).await;
+        cleanup_and_notify_cameras(state, target_id).await;
     }
 
     // Notify the kicked user. A kick leaves a mark and they stay out, and a lost gate leaves

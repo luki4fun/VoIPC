@@ -1,8 +1,10 @@
 //! Whether a viewer's video frame goes to its stream writer now, waits whole for room in its
 //! window, or is dropped whole until the next keyframe, and why it was dropped
 //! (`VideoAdmission`), read from the frame id and fragment count of its fragments' headers.
+//! One admission per stream a viewer gets: its share's, and each camera's (1.17), which never
+//! waits.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use bytes::Bytes;
 use tokio::time::Instant;
@@ -10,6 +12,7 @@ use voipc_protocol::types::SessionId;
 use voipc_protocol::video::{MAX_FRAGMENTS_PER_FRAME, VIDEO_HEADER_SIZE};
 
 use crate::video_drops::Why;
+use crate::video_stream::{FrameKey, Stream};
 
 /// Whole-frame admission of video fragments into one viewer's stream queue.
 ///
@@ -32,6 +35,10 @@ use crate::video_drops::Why;
 /// wait behind it, and deltas are refused until the next keyframe (`drop_all_waiting`). A keyframe
 /// waits as long as it takes and never splits; one that arrives ends the wait of every frame
 /// before it, which it makes needless.
+///
+/// A camera's (`yields`, 1.17): a frame that would wait is refused instead (`Why::Yield`), so a
+/// viewer short of room loses its cameras' frames before its share's, and the frames waiting
+/// for the window are only ever the share's.
 #[derive(Default)]
 pub(crate) struct VideoAdmission {
     /// (frame_id, verdict) of the frame being queued.
@@ -45,8 +52,10 @@ pub(crate) struct VideoAdmission {
     waiting: VecDeque<Waiting>,
     /// Their fragments.
     waiting_fragments: usize,
-    /// The frames dropped since `take_drops`: whose share, why, how many (row 6.2).
-    drops: Vec<(SessionId, Why, u64)>,
+    /// The frames dropped since `take_drops`: whose stream, why, how many (row 6.2).
+    drops: Vec<(Stream, Why, u64)>,
+    /// A camera's: nothing waits, a frame that would is refused (`Why::Yield`).
+    yields: bool,
 }
 
 /// What `VideoAdmission::admit` made of a fragment's frame.
@@ -65,12 +74,22 @@ pub(crate) struct Waiting {
     pub(crate) id: u32,
     pub(crate) key: bool,
     pub(crate) bytes: u64,
-    /// Whose share, for the keyframe its drop asks for.
-    sharer: SessionId,
+    /// Whose stream, for the keyframe its drop asks for.
+    stream: Stream,
     /// When it began to wait.
     since: Instant,
     /// Its fragments so far.
     pub(crate) packets: Vec<Bytes>,
+}
+
+impl Waiting {
+    /// Which frame it is, among every stream its viewer gets.
+    pub(crate) fn frame(&self) -> FrameKey {
+        FrameKey {
+            stream: self.stream,
+            id: self.id,
+        }
+    }
 }
 
 /// Fragments waiting at most: past it a waiting keyframe keeps only itself, and the deltas
@@ -83,6 +102,16 @@ impl VideoAdmission {
     pub(crate) fn new(start_on_key: bool) -> Self {
         Self {
             await_key: start_on_key,
+            ..Self::default()
+        }
+    }
+
+    /// A camera's, for a viewer that starts watching it mid-stream: deltas are refused until
+    /// its first keyframe, and nothing waits (`yields`).
+    pub(crate) fn camera() -> Self {
+        Self {
+            await_key: true,
+            yields: true,
             ..Self::default()
         }
     }
@@ -124,7 +153,7 @@ impl VideoAdmission {
                 return verdict;
             }
         }
-        let key = packet[0] == 0x14;
+        let key = matches!(packet[0], 0x14 | 0x17);
         let need = packet[10] as usize + if key { 0 } else { MAX_FRAGMENTS_PER_FRAME };
         if key {
             // Every frame before it is needless now
@@ -141,15 +170,22 @@ impl VideoAdmission {
         } else {
             None
         };
-        let verdict = if refused.is_some() {
+        let mut verdict = if refused.is_some() {
             Admit::Refused
         } else if !self.waiting.is_empty() || !fits(frame_bytes(packet)) {
             Admit::Waits
         } else {
             Admit::Pass
         };
+        // A camera's frame never waits: it yields to the share's
+        let refused = if verdict == Admit::Waits && self.yields {
+            verdict = Admit::Refused;
+            Some(Why::Yield)
+        } else {
+            refused
+        };
         if let Some(why) = refused {
-            self.drops.push((sharer_of(packet), why, 1));
+            self.drops.push((Stream::of(packet), why, 1));
         }
         self.asks |= verdict == Admit::Refused && !self.await_key;
         self.await_key = verdict == Admit::Refused;
@@ -159,7 +195,7 @@ impl VideoAdmission {
                 id: frame_id,
                 key,
                 bytes: frame_bytes(packet),
-                sharer: sharer_of(packet),
+                stream: Stream::of(packet),
                 since: now,
                 packets: Vec::new(),
             });
@@ -190,7 +226,7 @@ impl VideoAdmission {
             if self.current.is_some_and(|(id, _)| id == frame.id) {
                 self.current = Some((frame.id, Admit::Refused));
             }
-            self.drops.push((frame.sharer, why, 1));
+            self.drops.push((frame.stream, why, 1));
         }
         self.asks |= !self.await_key;
         self.await_key = true;
@@ -245,14 +281,14 @@ impl VideoAdmission {
     /// refused until a keyframe, and the sharer the drop asks is returned (none if nothing
     /// waited).
     pub(crate) fn drop_all_waiting(&mut self) -> Option<SessionId> {
-        let sharer = self.waiting.front()?.sharer;
+        let sharer = self.waiting.front()?.stream.sender;
         self.drop_waiting(0, Why::Window);
         Some(sharer)
     }
 
-    /// The frames dropped since the last call, whose share each was and why (row 6.2):
+    /// The frames dropped since the last call, whose stream each was and why (row 6.2):
     /// the pump counts them where the relay keeps its counts (`video_drops`).
-    pub(crate) fn take_drops(&mut self) -> std::vec::Drain<'_, (SessionId, Why, u64)> {
+    pub(crate) fn take_drops(&mut self) -> std::vec::Drain<'_, (Stream, Why, u64)> {
         self.drops.drain(..)
     }
 
@@ -260,6 +296,39 @@ impl VideoAdmission {
     pub(crate) fn starts_frame(&self, packet: &[u8]) -> bool {
         packet.len() >= VIDEO_HEADER_SIZE
             && self.current.is_none_or(|(id, _)| id != frame_id(packet))
+    }
+}
+
+/// Each camera's admission for one viewer (1.17), by its sender: made at the camera's first
+/// fragment (`VideoAdmission::camera`, so it starts on a keyframe), the one quiet longest
+/// forgotten past `MAX_CAMERAS`.
+#[derive(Default)]
+pub(crate) struct CameraAdmissions {
+    by_sender: HashMap<SessionId, (VideoAdmission, Instant)>,
+}
+
+/// Camera admissions kept at most: a viewer watches `[media] cameras_watched` (9 by default).
+const MAX_CAMERAS: usize = 32;
+
+impl CameraAdmissions {
+    /// `sender`'s camera's admission, used `now`.
+    pub(crate) fn of(&mut self, sender: SessionId, now: Instant) -> &mut VideoAdmission {
+        if !self.by_sender.contains_key(&sender) && self.by_sender.len() >= MAX_CAMERAS {
+            let quiet = self
+                .by_sender
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(&id, _)| id);
+            if let Some(quiet) = quiet {
+                self.by_sender.remove(&quiet);
+            }
+        }
+        let entry = self
+            .by_sender
+            .entry(sender)
+            .or_insert_with(|| (VideoAdmission::camera(), now));
+        entry.1 = now;
+        &mut entry.0
     }
 }
 

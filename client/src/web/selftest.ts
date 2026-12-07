@@ -55,6 +55,7 @@
 //                        record the share's sound; pic_every=N keeps every Nth frame as a PNG;
 //                        watch_delay_ms=<ms> watches that long after the share started (late
 //                        viewer); talk=0 keeps the talker silent (sound runs); no voice effects
+//   camera=1, watch_camera=1  the camera lane (selftest-camera.ts): send a camera, or watch one
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -76,6 +77,7 @@ import {
 } from "./backend/share-trace";
 import { installBench } from "./selftest-bench";
 import { installShareBench } from "./selftest-share-bench";
+import { CAMERA_EVENTS, installCamera } from "./selftest-camera";
 
 interface ChannelInfo { channel_id: number; name: string; text?: boolean }
 interface UserInfo { user_id: number; username: string; channel_id: number; is_screen_sharing?: boolean }
@@ -322,6 +324,8 @@ export async function run(params: URLSearchParams): Promise<void> {
   const bench = params.get("bench") === "1" ? installBench(role, params, () => myUserId, log) : null;
   // The share bench, before connect too: the scene is loaded while nothing is connected
   const shareBench = params.get("sharebench") === "1" ? installShareBench(role, params, log) : null;
+  // The camera lane (test-web.sh CAMERA=1)
+  const camera = installCamera(params, log);
   const watchDelayMs = Number(params.get("watch_delay_ms") ?? 0);
   const mayTalk = params.get("talk") !== "0";
   /** When this side first knew a peer shares (the viewer's late-watch clock). */
@@ -350,6 +354,7 @@ export async function run(params: URLSearchParams): Promise<void> {
     // The group key's lines (stores/gk.ts `gkListeners`): who holds a channel's keys, a post
     // held or dropped, new readers, a new generation, a warning
     "gk-state", "gk-post-dropped", "gk-readers", "gk-keyholders", "gk-anew", "gk-warning",
+    ...CAMERA_EVENTS,
   ];
   // Every other event comes as {server, data}; the lines below log and read
   // `data`, so what test-web.sh greps for is what it always was.
@@ -358,6 +363,7 @@ export async function run(params: URLSearchParams): Promise<void> {
     await listen(ev, (raw: { payload: unknown }) => {
       const e = { payload: bare.has(ev) ? raw.payload : (raw.payload as { data: unknown }).data };
       if (ev !== "latency-update") log(`event ${ev}`, e.payload);
+      camera?.onEvent(ev, e.payload, myUserId);
       if (ev === "channel-list") channels = e.payload as ChannelInfo[];
       // The full list is sent once, at login; a channel made afterwards
       // arrives on its own, and the sidebar folds it in (App.svelte upsertById)
@@ -778,6 +784,7 @@ export async function run(params: URLSearchParams): Promise<void> {
         }
       }
     }
+    await camera?.tick(Date.now() - started, peers.length);
     if (role === "talker" && mayTalk && !talked && peers.length > 0 && Date.now() - started > 5000) {
       talked = true;
       try {
@@ -921,6 +928,7 @@ export async function run(params: URLSearchParams): Promise<void> {
     log("kick-observed", { kicked });
   }
 
+  await camera?.finish();
   try {
     await invoke("disconnect", { server });
   } catch {

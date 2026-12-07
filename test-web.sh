@@ -35,6 +35,12 @@
 # it, and bob, the share's first viewer, is sent there. He must report the edge ready, never
 # failed, and decode alice's frames, which then came through the edge.
 #
+# CAMERA=1 is the camera lane (1.17, selftest-camera.ts): alice turns her camera on with
+# Chromium's fake device (its preview first, then "Turn on") beside her share, bob watches it
+# 3 s later on a canvas of his own. Her camera must send nothing before he watches, then frames
+# he draws; its device must be closed after she turns it off, and after she turns it on again
+# and leaves voice at the end.
+#
 # The relays run with the group key on (group_key's default): text channels and voice
 # rooms take their keys from it, and the run checks a text post and a voice join under it.
 # With alice in Chromium her page is hidden (DevTools: a blank tab of her own browser in
@@ -183,6 +189,9 @@ DURATION="${DURATION:-15000}"
 SHARE_PARAMS="&share_res=${SHARE_RES:-480}&share_fps=${SHARE_FPS:-15}&share_noise=${SHARE_NOISE:-0}"
 # The capped-link lane also prints what its share and voice did on the way (share-trace.ts)
 if [ "${EXPECT_LADDER:-}" = 1 ]; then SHARE_PARAMS="$SHARE_PARAMS&trace=1"; fi
+# The camera lane: alice sends a camera, bob watches it
+CAMERA_ALICE=""; CAMERA_BOB=""
+if [ "${CAMERA:-}" = 1 ]; then CAMERA_ALICE="&camera=1"; CAMERA_BOB="&watch_camera=1"; fi
 # alice sends bob a file this size (KiB) while she talks; 0 sends none
 FILE_KIB="${FILE_KIB:-10240}"
 WORK="$(mktemp -d)"
@@ -425,7 +434,7 @@ start_page() { # as run_browser
 # alice creates the channel, becomes admin at the end and kicks bob; bob joins
 # through an invite-link fragment (#channel=…) and expects the kick
 # alice also shares her (synthetic) screen; bob watches it
-start_page alice talker "&channel=e2e&textchannel=e2e-text&dm=bob&admin=e2e-admin-token-0001&kick=bob&share=1$SHARE_PARAMS&proximity=2d&pos=3,0,0&spatialtest=3d&file=$FILE_KIB&talk_ms=${TALK_MS:-4000}$(via "$TRANSPORT_ALICE")" \
+start_page alice talker "&channel=e2e&textchannel=e2e-text&dm=bob&admin=e2e-admin-token-0001&kick=bob&share=1$SHARE_PARAMS&proximity=2d&pos=3,0,0&spatialtest=3d&file=$FILE_KIB&talk_ms=${TALK_MS:-4000}$CAMERA_ALICE$(via "$TRANSPORT_ALICE")" \
   "$WORK/alice.log" "$BROWSER_ALICE"
 # Not a fixed stagger: the run asserts that a message alice sent *before* bob
 # arrived reaches him as channel history, so the harness has to make "before"
@@ -458,7 +467,7 @@ if [ "$GK" = 1 ] && [ "$BROWSER_ALICE" = chromium ] && [ "${EXPECT_LADDER:-}" !=
   grep -qa 'SELFTEST page-visibility.*hidden' "$WORK/alice.log" ||
     echo "warning: alice's page never said it was hidden — bob starts anyway"
 fi
-start_page bob listener "&textchannel=e2e-text&dm=alice&expect_kick=1$([ "$FILE_KIB" != 0 ] && printf '&expect_file=1')&watch=1$SHARE_PARAMS&pos=-3,0,0$(via "$TRANSPORT_BOB")#channel=e2e" \
+start_page bob listener "&textchannel=e2e-text&dm=alice&expect_kick=1$([ "$FILE_KIB" != 0 ] && printf '&expect_file=1')&watch=1$SHARE_PARAMS&pos=-3,0,0$CAMERA_BOB$(via "$TRANSPORT_BOB")#channel=e2e" \
   "$WORK/bob.log" "$BROWSER_BOB"
 
 deadline=$(( $(date +%s) + DURATION / 1000 + 30 ))
@@ -594,6 +603,19 @@ check "alice sent video frames"         "$WORK/alice.txt" 'screenshare-stats.*"f
 check "bob watched the share"           "$WORK/bob.txt"   'watching-screenshare'
 check "bob decoded video frames"        "$WORK/bob.txt"   'screenshare-stats.*"frames_recv":[1-9]'
 check "bob drew a frame on the canvas"  "$WORK/bob.txt"   'screenshare-stats.*"frames_drawn":[1-9]'
+if [ "${CAMERA:-}" = 1 ]; then
+  check "alice opened her camera's preview"           "$WORK/alice.txt" 'SELFTEST camera-preview {"live":true}'
+  check "alice's camera sent nothing before a viewer" "$WORK/alice.txt" 'SELFTEST camera-before-viewer {"frames_sent":0,"viewers":0}'
+  check "alice's camera sent frames"                  "$WORK/alice.txt" 'SELFTEST camera-sent .*"frames_sent":[1-9]'
+  check "bob watched alice's camera"                  "$WORK/bob.txt"   'SELFTEST camera-watch-requested'
+  check "bob drew alice's camera"                     "$WORK/bob.txt"   'SELFTEST camera-view .*"frames_drawn":[1-9]'
+  check "alice's camera closed when she turned it off" "$WORK/alice.txt" 'SELFTEST camera-stopped-device {"ended":true}'
+  check "alice's camera closed when she left voice"   "$WORK/alice.txt" 'SELFTEST camera-left-device {"ended":true}'
+  if grep -q 'event camera-refused\|event camera-error' "$WORK/alice.txt" "$WORK/bob.txt"; then
+    echo "FAIL a camera was refused or failed:" | tee -a "$WORK/fails.txt"
+    grep -h 'event camera-refused\|event camera-error' "$WORK/alice.txt" "$WORK/bob.txt" | tee -a "$WORK/fails.txt"; fail=1
+  fi
+fi
 if [ "${EDGE:-}" = 1 ]; then
   # Only a relay that lost him (an EdgeFailed, the edge gone) would feed bob itself: then
   # his frames above did not come through the edge

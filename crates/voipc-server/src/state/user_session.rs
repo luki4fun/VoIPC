@@ -57,6 +57,8 @@ pub struct UserSession {
     /// What it may fan out as a sharer: share video per fragment, share sound on its own
     /// (`media::ShareBudget`).
     pub share_budget: crate::media::ShareBudget,
+    /// What it may fan out of its camera (`media::FrameBudget::camera`), apart from its share.
+    pub camera_budget: crate::media::FrameBudget,
     /// Global rate limiter for all TCP messages (50 msg/s burst).
     pub global_rate: RateLimiter,
     /// Rate limiter for channel password attempts (3 burst, 1/s refill).
@@ -85,6 +87,14 @@ pub struct UserSession {
     pub keyframe_relay_rate: RateLimiter,
     /// Rate limiter for this user's frame-loss reports as a viewer.
     pub loss_report_rate: RateLimiter,
+    /// Keyframe requests relayed to this user as a camera's sender: per camera, as
+    /// `keyframe_relay_rate` is per share.
+    pub camera_key_rate: RateLimiter,
+    /// This user's `CameraLossReport`s as a viewer: one per watched camera every 2 s.
+    pub camera_loss_rate: RateLimiter,
+    /// This user's `WatchCameras`: each refans the cameras it changes. An app sends one as
+    /// its tiles come on and off screen.
+    pub camera_watch_rate: RateLimiter,
     /// Rate limiter for the flags a client sets about itself — muted,
     /// deafened, history sharing, its audio filter, its channel's options.
     /// None of them is expensive to store; every one of them makes the server
@@ -163,6 +173,9 @@ pub struct UserSession {
     pub silence: crate::restrict::Silence,
     /// The user_id of the screenshare this user is currently watching (if any).
     pub watching_screenshare: Option<UserId>,
+    /// The cameras this user watches (`WatchCameras`, at most `[media] cameras_watched`), in
+    /// its channel.
+    pub watching_cameras: HashSet<UserId>,
     /// This connection is the TCP tunnel (`tunnel.rs`): it reaches no edge, since what keeps
     /// it off UDP to the relay keeps it off UDP to an edge too, so it watches from here.
     pub tunnel: bool,
@@ -347,6 +360,7 @@ impl UserSession {
             position_rate: RateLimiter::new(12.0, 12.0),
             // Its numbers and why, beside the rules that spend it
             share_budget: Default::default(),
+            camera_budget: crate::media::FrameBudget::camera(),
             // The one budget both ends know about: clients pace themselves
             // just under it (codec.rs CONTROL_MSGS_PER_SEC).
             global_rate: RateLimiter::new(
@@ -362,6 +376,10 @@ impl UserSession {
             archive_search_rate: RateLimiter::new(10.0, 1.0),
             keyframe_relay_rate: RateLimiter::new(2.0, 1.0),
             loss_report_rate: RateLimiter::new(2.0, 1.0),
+            camera_key_rate: RateLimiter::new(2.0, 1.0),
+            // Nine cameras each every 2 s, with room to spare
+            camera_loss_rate: RateLimiter::new(9.0, 6.0),
+            camera_watch_rate: RateLimiter::new(10.0, 4.0),
             // Everything a client says about itself — muted, deafened, sharing
             // history, its audio filter, its channel's options — is cheap to
             // store and expensive to announce. 8 in a burst covers a client
@@ -406,6 +424,7 @@ impl UserSession {
             listen_only: HashSet::new(),
             silence: Default::default(),
             watching_screenshare: None,
+            watching_cameras: HashSet::new(),
             tunnel: false,
             voice_link: Default::default(),
             video_link: Default::default(),

@@ -50,6 +50,13 @@
 //!   tunnel's writer has no per-frame acks, and its kernel keeps at most `TCP_NOTSENT_LOWAT`
 //!   unsent).
 //!
+//! - **cameras** (1.17): a viewer's cameras come over the same link. Their frames count in its
+//!   flight and its rate (they are on its path), keyed by stream (`FrameKey`) so no camera's
+//!   frame is taken for the share's; a camera's keyframe is none of the share's (it ends no
+//!   drop hold and holds no wait), and a camera's drops and keyframe asks are counted per camera
+//!   (`cameras`), never in the share's link counts or its gap: a share's loss never steps a
+//!   camera, nor the other way round.
+//!
 //! The trade, said out loud: a viewer on a lossy link with room waits up to `KEY_GAP_ROOM` for
 //! its next keyframe after a loss instead of ~1 s, and a viewer whose link cannot carry the
 //! share sees a keyframe and what fits behind it in its window, then nothing until the next
@@ -69,6 +76,10 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tracing::debug;
 use voipc_protocol::types::SessionId;
+
+use crate::video_stream::FrameKey;
+
+mod cameras;
 
 /// A viewer is behind when its oldest frame not yet delivered was admitted longer ago than
 /// this past its least round trip (FA-3 P6b: the bound is this plus the round trip) ...
@@ -164,7 +175,9 @@ struct Inner {
     keys: KeyAsks,
     /// The last frame a fragment of which was dropped at the viewer's full media queue
     /// (`overflowed`).
-    overflow_frame: Option<u32>,
+    overflow_frame: Option<FrameKey>,
+    /// Each camera it watches: its drops lately and its keyframe asks' gap (`cameras`).
+    cameras: cameras::CameraLinks,
 }
 
 impl Inner {
@@ -196,8 +209,8 @@ impl Inner {
 
     /// A frame left the flight without being acked (stopped, given up, forgotten): if it was
     /// the keyframe a drop's hold waits for, the hold waits for the next one.
-    fn lost(&mut self, frame_id: u32) {
-        if self.drop_hold == DropHold::Key(frame_id) {
+    fn lost(&mut self, frame: FrameKey) {
+        if self.drop_hold == DropHold::Key(frame) {
             self.drop_hold = DropHold::Dropped;
         }
     }
@@ -217,12 +230,13 @@ enum DropHold {
     /// A drop goes on: no keyframe was handed over since it began.
     Dropped,
     /// The keyframe that ends it is in flight.
-    Key(u32),
+    Key(FrameKey),
 }
 
 /// A frame handed to the viewer's connection and not yet delivered.
 struct InFlight {
-    id: u32,
+    id: FrameKey,
+    /// A share's keyframe (a camera's counts as none, `admitted`).
     key: bool,
     /// When it was handed over, on the relay's clock.
     at: Instant,
@@ -297,7 +311,8 @@ impl ViewerLink {
 
     /// A fragment of `frame_id` was dropped at the viewer's full media queue: whether it is
     /// that frame's first so dropped (the relay counts frames, `video_drops`).
-    pub fn overflowed(&self, frame_id: u32) -> bool {
+    pub fn overflowed(&self, frame_id: impl Into<FrameKey>) -> bool {
+        let frame_id = frame_id.into();
         let mut inner = self.lock();
         let first = inner.overflow_frame != Some(frame_id);
         inner.overflow_frame = Some(frame_id);
@@ -312,8 +327,11 @@ impl ViewerLink {
     }
 
     /// A frame (`key`: a keyframe) of `bytes` was handed to the viewer's connection: it is in
-    /// flight until `delivered`.
-    pub fn admitted(&self, frame_id: u32, bytes: u64, key: bool, now: Instant) {
+    /// flight until `delivered`. A camera's keyframe is kept as none: it is not what ends a
+    /// drop of the share's, nor what the share's waiting deltas wait for (`wait_ends`).
+    pub fn admitted(&self, frame_id: impl Into<FrameKey>, bytes: u64, key: bool, now: Instant) {
+        let frame_id = frame_id.into();
+        let key = key && !frame_id.stream.is_camera();
         let mut inner = self.lock();
         if !inner.tracked {
             return;
@@ -348,7 +366,8 @@ impl ViewerLink {
     /// its sharer): its time in flight, and its rate sample, start here. Before, it waited
     /// for its sharer, not for the viewer's path (a sharer on a capped link sends a frame over
     /// tens of milliseconds).
-    pub fn complete(&self, frame_id: u32, now: Instant) {
+    pub fn complete(&self, frame_id: impl Into<FrameKey>, now: Instant) {
+        let frame_id = frame_id.into();
         let mut inner = self.lock();
         let alone = inner.in_flight.len() == 1;
         let (delivered, delivered_at) = (inner.delivered, inner.delivered_at);
@@ -376,7 +395,8 @@ impl ViewerLink {
     /// others); a frame never reported is forgotten `FORGET_AFTER` after it went. An acked
     /// frame is a rate sample: the bytes delivered since just before it was handed over, over
     /// that time.
-    pub fn delivered(&self, frame_id: u32, now: Instant, acked: bool) {
+    pub fn delivered(&self, frame_id: impl Into<FrameKey>, now: Instant, acked: bool) {
+        let frame_id = frame_id.into();
         let mut inner = self.lock();
         let forget = now.checked_sub(FORGET_AFTER);
         let mut changed = false;

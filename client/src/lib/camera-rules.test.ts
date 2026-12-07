@@ -1,0 +1,96 @@
+// A camera's rules (camera-rules.ts): the face ladder, its keys, the watched set.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  CAMERA_CLIMB_AFTER_MS,
+  CAMERA_KEY_NET_MS,
+  CAMERA_KEY_SPACING_MS,
+  CAMERA_LEVELS,
+  CAMERA_PAUSED,
+  CAMERA_STEP_HOLD_MS,
+  CAMERAS_WATCHED_MAX,
+  cameraLinkTrouble,
+  cameraNextLevel,
+  cameraRung,
+  cameraSize,
+  cameraWantsKey,
+  camerasToWatch,
+  relayHasNoCameras,
+} from "./camera-rules.ts";
+
+test("the face ladder keeps 30 fps while it shrinks, then halves the rate, then pauses", () => {
+  assert.deepEqual(
+    CAMERA_LEVELS.map((l) => `${l.width}x${l.height}@${l.fps} ${l.kbps}k`),
+    ["640x360@30 600k", "480x270@30 350k", "320x180@30 200k", "320x180@15 120k"],
+  );
+  assert.equal(cameraRung(CAMERA_PAUSED), null);
+  assert.equal(cameraRung(0)?.width, 640);
+  // Every rung costs less than the one above it
+  for (let i = 1; i < CAMERA_LEVELS.length; i++) assert.ok(CAMERA_LEVELS[i].kbps < CAMERA_LEVELS[i - 1].kbps);
+});
+
+test("trouble steps one rung at a time, held between steps, down to the pause and no further", () => {
+  // Fresh trouble, long after the last change: one step
+  assert.equal(cameraNextLevel(0, 0, 10_000), 1);
+  // Trouble again right after the step: held
+  assert.equal(cameraNextLevel(1, 0, CAMERA_STEP_HOLD_MS - 1), 1);
+  assert.equal(cameraNextLevel(1, 0, CAMERA_STEP_HOLD_MS), 2);
+  // Trouble from before the last change is what that change answered
+  assert.equal(cameraNextLevel(2, 5_000, 3_000), 2);
+  // The pause is the bottom
+  assert.equal(cameraNextLevel(CAMERA_PAUSED, 0, 60_000), CAMERA_PAUSED);
+});
+
+test("a quiet camera climbs one rung after the climb wait, a paused one comes back", () => {
+  assert.equal(cameraNextLevel(2, CAMERA_CLIMB_AFTER_MS - 1, CAMERA_CLIMB_AFTER_MS - 1), 2);
+  assert.equal(cameraNextLevel(2, CAMERA_CLIMB_AFTER_MS, CAMERA_CLIMB_AFTER_MS), 1);
+  assert.equal(cameraNextLevel(2, 60_000, CAMERA_CLIMB_AFTER_MS - 1), 2);
+  assert.equal(cameraNextLevel(CAMERA_PAUSED, 60_000, 60_000), CAMERA_PAUSED - 1);
+  // Never past the top; a camera that never had trouble stays there
+  assert.equal(cameraNextLevel(0, Infinity, Infinity), 0);
+});
+
+test("the link summary is trouble when most viewers dropped, fell behind or reported loss", () => {
+  assert.equal(cameraLinkTrouble(0, 0, 0, 0), false);
+  assert.equal(cameraLinkTrouble(1, 0, 1, 0), true);
+  assert.equal(cameraLinkTrouble(4, 2, 0, 0), false);
+  assert.equal(cameraLinkTrouble(4, 0, 0, 3), true);
+  assert.equal(cameraLinkTrouble(3, 2, 0, 0), true);
+});
+
+test("a camera's keys: the first, an ask spaced from the last forced one, and the 20 s net", () => {
+  assert.equal(cameraWantsKey(false, Infinity, Infinity), true);
+  assert.equal(cameraWantsKey(false, 1_000, 1_000), false);
+  assert.equal(cameraWantsKey(true, 1_000, CAMERA_KEY_SPACING_MS - 1), false);
+  assert.equal(cameraWantsKey(true, 1_000, CAMERA_KEY_SPACING_MS), true);
+  assert.equal(cameraWantsKey(false, CAMERA_KEY_NET_MS, 0), true);
+  // Never the share's 4 s timer
+  assert.equal(cameraWantsKey(false, 4_000, 4_000), false);
+});
+
+test("the watched set is the on-screen tiles of others whose camera is on, at most nine", () => {
+  const on = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  assert.deepEqual(camerasToWatch([3, 99, 3, 5, 7], on, 7), [3, 5]);
+  const all = Array.from({ length: 12 }, (_, i) => i + 1);
+  assert.equal(camerasToWatch(all, on, 0).length, CAMERAS_WATCHED_MAX);
+  assert.deepEqual(camerasToWatch(all, on, 0), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(camerasToWatch([], on, 0), []);
+});
+
+test("only the 1.16 relay's refusal says the relay carries no camera", () => {
+  assert.equal(relayHasNoCameras("This server does not carry cameras yet."), true);
+  assert.equal(relayHasNoCameras("Cameras are off in this channel."), false);
+});
+
+test("a camera sends its source's shape within the rung, never scaled up, in even numbers", () => {
+  assert.deepEqual(cameraSize(640, 360, 0), [640, 360]);
+  assert.deepEqual(cameraSize(1280, 720, 0), [640, 360]);
+  assert.deepEqual(cameraSize(1280, 720, 1), [480, 270]);
+  // A 4:3 webcam keeps 4:3 inside the 16:9 box
+  assert.deepEqual(cameraSize(640, 480, 0), [480, 360]);
+  assert.deepEqual(cameraSize(320, 240, 0), [320, 240]);
+  // Odd results are rounded to even
+  assert.deepEqual(cameraSize(1000, 563, 2), [320, 180]);
+  assert.deepEqual(cameraSize(640, 360, CAMERA_PAUSED), [0, 0]);
+});

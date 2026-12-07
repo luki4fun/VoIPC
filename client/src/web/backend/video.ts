@@ -12,7 +12,8 @@ import { share } from "./share";
 import { audio } from "./audio";
 import { wasm } from "./wasm";
 import { traceDraw } from "./share-trace";
-import type { AssembledFrame, VideoAssembler } from "./wasm";
+import { VideoFeed } from "./video-feed";
+import type { AssembledFrame } from "./wasm";
 import type { SessionContext, VideoApi, VideoCodec } from "./types";
 
 /** What to tell the user when their browser has no decoder for this share. */
@@ -32,7 +33,8 @@ export class VideoViewer implements VideoApi, SinkHost {
   private sink: VideoSink | null = null;
   /** Codec of the share we are watching, from WatchingScreenShare. */
   private shareCodec: VideoCodec = "H264";
-  private assembler: VideoAssembler | null = null;
+  /** The share's fragments into whole frames (video-feed.ts). */
+  private feed: VideoFeed | null = null;
   private sharerUserId = 0;
   /** The sharer stamps sound and picture off one clock (WatchingScreenShare.same_clock, row 5.6). */
   private sameClock = false;
@@ -56,8 +58,6 @@ export class VideoViewer implements VideoApi, SinkHost {
   private lossReportTimer: ReturnType<typeof setInterval> | null = null;
   /** Asks again each second while no keyframe came: a still share sends nothing to ask on. */
   private keyAskTimer: ReturnType<typeof setInterval> | null = null;
-  /** Gives up a frame that is missing, when no fragment comes to do it (`assembler.deadline()`). */
-  private reorderTimer: ReturnType<typeof setTimeout> | null = null;
 
   attach(ctx: SessionContext): void {
     this.ctx = ctx;
@@ -95,8 +95,9 @@ export class VideoViewer implements VideoApi, SinkHost {
     const decoderCodec = codec === "Av1" ? null : await probeCodec(codec);
     if (gen !== this.watchGen) return; // stopped, or started again, meanwhile
     if (!decoderCodec) return this.unsupported();
-    this.assembler = wasm().newVideoAssembler();
-    this.sink = new VideoSink(this, decoderCodec);
+    const sink = new VideoSink(this, decoderCodec);
+    this.sink = sink;
+    this.feed = new VideoFeed(wasm().newVideoAssembler(), (f) => this.onFrame(sink, f));
     this.sink.setCanvas(this.canvas);
     this.windowDropped = 0;
     this.windowReceived = 0;
@@ -124,10 +125,6 @@ export class VideoViewer implements VideoApi, SinkHost {
       clearInterval(this.keyAskTimer);
       this.keyAskTimer = null;
     }
-    if (this.reorderTimer !== null) {
-      clearTimeout(this.reorderTimer);
-      this.reorderTimer = null;
-    }
     this.windowDropped = 0;
     this.windowReceived = 0;
     // A fresh watch must be able to ask for its keyframe right away, even if
@@ -137,30 +134,29 @@ export class VideoViewer implements VideoApi, SinkHost {
     this.lastKeyframeRequest = -Infinity;
     this.sink?.close();
     this.sink = null;
-    this.assembler?.free();
-    this.assembler = null;
+    this.feed?.close();
+    this.feed = null;
   }
 
   onVideoPacket(bytes: Uint8Array): void {
     const sink = this.sink;
-    if (!this.watching || !sink || !this.assembler) return;
+    const feed = this.feed;
+    if (!this.watching || !sink || !feed) return;
     this.bytesReceived += bytes.length;
     const c = this.ctx;
     if (!c?.mediaKeys.hasChannel(c.channelId)) return; // no key: the fragment is dropped
     let r;
     try {
-      r = this.assembler.push(c.mediaKeys, c.channelId, bytes, performance.now());
+      r = feed.push(c.mediaKeys, c.channelId, bytes);
     } catch (e) {
       console.warn("video decryption failed:", e);
       this.framesDropped++;
       return;
     }
-    for (const f of r.frames) this.onFrame(sink, f);
     // Asked on every delta while waiting: the assembler hides every delta until
     // the first keyframe without flagging a drop, and the server rate-limits
     // keyframe relays and relies on the client asking again.
     if (sink.waitingForKey && !r.is_keyframe) this.requestKeyframe();
-    this.armReorderTimer();
   }
 
   /** One whole frame, in frame id order. */
@@ -178,22 +174,6 @@ export class VideoViewer implements VideoApi, SinkHost {
     // The sharer's timestamp (not authenticated) is only the playout clock's hint; the sink
     // orders chunks by its own count, so the number handed back in `drawn` is just a label
     sink.push(f.frame, f.is_keyframe, f.timestamp * 1000, f.timestamp);
-  }
-
-  /** A whole frame waits for a missing one: give it up at the assembler's deadline if no
-   *  fragment comes first (a still screen sends nothing for seconds). */
-  private armReorderTimer(): void {
-    if (this.reorderTimer !== null) clearTimeout(this.reorderTimer);
-    this.reorderTimer = null;
-    const at = this.assembler?.deadline();
-    if (at === undefined) return;
-    this.reorderTimer = setTimeout(() => {
-      this.reorderTimer = null;
-      const sink = this.sink;
-      if (!this.watching || !sink || !this.assembler) return;
-      for (const f of this.assembler.poll(performance.now())) this.onFrame(sink, f);
-      this.armReorderTimer();
-    }, Math.max(0, at - performance.now()));
   }
 
   getStats(): Pick<ShareStats, "frames_recv" | "frames_dropped" | "bytes_recv" | "resolution"> {
@@ -274,7 +254,9 @@ export const video: VideoApi = new VideoViewer();
 // import src/web): the viewer component hands over its <canvas>, and the
 // sharer's preview borrows the stream being captured.
 if (typeof window !== "undefined") {
-  (window as unknown as { __voipc_web: unknown }).__voipc_web = {
+  const w = window as unknown as { __voipc_web?: Record<string, unknown> };
+  w.__voipc_web = {
+    ...w.__voipc_web,
     setVideoCanvas: (canvas: HTMLCanvasElement | null) => video.setCanvas(canvas),
     shareStream: (): MediaStream | null => share.previewStream,
   };

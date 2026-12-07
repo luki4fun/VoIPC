@@ -85,6 +85,8 @@ pub(super) async fn run(connection: Connection, edge: Arc<Edge>, peer: SocketAdd
             DatagramSink::Quic(connection.clone()),
             media,
             video_tx,
+            // No edge carries a camera
+            None,
             edge.keyframe_hook(),
             true,
             Some(link.clone()),
