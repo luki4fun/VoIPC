@@ -163,14 +163,67 @@ pub(super) const KEY_SPREAD_RTTS: u32 = 2;
 pub(super) const KEY_SPREAD_MAX: std::time::Duration = std::time::Duration::from_millis(100);
 /// ...and its first fragments at once, as the browser's pacer lets out its burst (PACE_MIN_BURST).
 pub(super) const KEY_SPREAD_BURST: u32 = 4;
+/// ...but only a key of this many of our frames or more (their mean over the last
+/// `HANDED_WINDOW`, `HandedFrames`; lib/video-pacer.ts KEY_BURST_FRAMES) is spread: a key the size
+/// of the frames around it is no burst, and none is a share's first, with no frames around it.
+/// Every key was spread until rc.3, and the browser's encoder makes keys on its own, 4-8 at a
+/// share's start and in runs of 8-9 of a delta's size: on a capped link they piled 200-330 ms of
+/// video up before the link, then burst, voice 100-150 ms late behind it, and the browser's uplink
+/// was found queued seconds late. Ours makes only the keys asked for, under the same rule.
+pub(super) const KEY_BURST_FRAMES: usize = 2;
+/// The frames a key is weighed against: those that came in the last this long.
+pub(super) const HANDED_WINDOW: std::time::Duration = std::time::Duration::from_millis(1000);
 
-/// How long a keyframe takes to leave on a path whose least round trip is `least_rtt`
-/// (lib/video-pacer.ts keySpreadMs): KEY_SPREAD_RTTS of it, at most KEY_SPREAD_MAX; none (at
-/// once) before the path showed one.
-pub(super) fn key_spread(least_rtt: Option<std::time::Duration>) -> std::time::Duration {
+/// How long a keyframe of `bytes` takes to leave on a path whose least round trip is
+/// `least_rtt`, from a share whose frames that came lately were `mean_bytes` each
+/// (lib/video-pacer.ts keySpreadMs): KEY_SPREAD_RTTS of the round trip, at most KEY_SPREAD_MAX,
+/// for a key of KEY_BURST_FRAMES of them or more; else none (at once), as with no frames lately
+/// (`mean_bytes` 0) or before the path showed a round trip.
+pub(super) fn key_spread(
+    least_rtt: Option<std::time::Duration>,
+    bytes: usize,
+    mean_bytes: usize,
+) -> std::time::Duration {
     match least_rtt {
-        Some(rtt) if !rtt.is_zero() => (rtt * KEY_SPREAD_RTTS).min(KEY_SPREAD_MAX),
+        Some(rtt) if !rtt.is_zero() && mean_bytes > 0 && bytes >= KEY_BURST_FRAMES * mean_bytes => {
+            (rtt * KEY_SPREAD_RTTS).min(KEY_SPREAD_MAX)
+        }
         _ => std::time::Duration::ZERO,
+    }
+}
+
+/// Our frames that came to the stream writer lately (`key_spread`; lib/video-pacer.ts
+/// HandedFrames): their mean size over the last `HANDED_WINDOW`.
+#[derive(Default)]
+pub(super) struct HandedFrames {
+    /// When each frame came and its bytes, oldest first.
+    came: std::collections::VecDeque<(std::time::Instant, usize)>,
+}
+
+impl HandedFrames {
+    /// A frame of `bytes` came at `now`.
+    pub(super) fn add(&mut self, bytes: usize, now: std::time::Instant) {
+        self.came.push_back((now, bytes));
+        self.prune(now);
+    }
+
+    /// Their mean size in bytes at `now`, 0 with none come in the window.
+    pub(super) fn mean_bytes(&mut self, now: std::time::Instant) -> usize {
+        self.prune(now);
+        if self.came.is_empty() {
+            return 0;
+        }
+        self.came.iter().map(|&(_, b)| b).sum::<usize>() / self.came.len()
+    }
+
+    fn prune(&mut self, now: std::time::Instant) {
+        while self
+            .came
+            .front()
+            .is_some_and(|&(at, _)| now.saturating_duration_since(at) >= HANDED_WINDOW)
+        {
+            self.came.pop_front();
+        }
     }
 }
 
@@ -285,10 +338,11 @@ impl VideoInFlight {
 
 /// Video fragments → one unidirectional stream per frame, each fragment
 /// prefixed with its u16-BE length (fragments exceed the datagram MTU).
-/// Mirror of the server's stream writer. A keyframe's fragments are spread over two of the
-/// path's round trips (`key_spread`; QUIC's least smoothed RTT seen here), the frames behind it
-/// after it; voice is its own task's datagrams and never waits behind it. Each frame is in
-/// `in_flight` from its stream's FIN until all of it is acked.
+/// Mirror of the server's stream writer. A keyframe that is a burst among our frames
+/// (`HandedFrames`) has its fragments spread over two of the path's round trips (`key_spread`;
+/// QUIC's least smoothed RTT seen here), the frames behind it after it; voice is its own task's
+/// datagrams and never waits behind it. Each frame is in `in_flight` from its stream's FIN until
+/// all of it is acked.
 pub(super) async fn video_stream_sender_task(
     connection: Connection,
     mut rx: mpsc::Receiver<Vec<u8>>,
@@ -300,19 +354,24 @@ pub(super) async fn video_stream_sender_task(
     let mut frame_at = tokio::time::Instant::now();
     let mut spread = std::time::Duration::ZERO;
     let mut placed: u32 = 0;
+    let mut handed = HandedFrames::default();
     while let Some(packet) = rx.recv().await {
         let Some(place) = grouper.place(&packet) else {
             continue;
         };
         if place.new_frame {
             let least_rtt = Some(in_flight.saw_rtt(connection.quic_connection().rtt()));
+            // Its bytes: its fragments, none longer than its first
+            let bytes = usize::from(packet[10]) * packet.len();
+            let came = std::time::Instant::now();
             spread = if packet[0]
                 == voipc_protocol::video::VideoPacketType::EncryptedVideoKeyframeFragment as u8
             {
-                key_spread(least_rtt)
+                key_spread(least_rtt, bytes, handed.mean_bytes(came))
             } else {
                 std::time::Duration::ZERO
             };
+            handed.add(bytes, came);
             frame_at = tokio::time::Instant::now();
             placed = 0;
         }

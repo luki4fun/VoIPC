@@ -114,7 +114,8 @@ use self::seat::{voice_ask_fresh, VOICE_ASK_TTL_MS};
 #[cfg(test)]
 use self::send::{
     congested, fragment_due, key_spread, link_counts_step_down, majority_reached,
-    send_position_parts, PathSample, KEY_SPREAD_BURST, KEY_SPREAD_MAX,
+    send_position_parts, HandedFrames, PathSample, HANDED_WINDOW, KEY_BURST_FRAMES,
+    KEY_SPREAD_BURST, KEY_SPREAD_MAX,
 };
 use self::send::{
     congestion_task, datagram_sender_task, latency_task, link_summary_steps_down,

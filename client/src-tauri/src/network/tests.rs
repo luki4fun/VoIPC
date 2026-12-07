@@ -1036,20 +1036,24 @@ fn a_relay_moving_the_call_needs_an_ask_too() {
 #[test]
 fn a_keyframe_is_spread_over_two_round_trips_and_a_delta_goes_at_once() {
     let ms = Duration::from_millis;
-    assert_eq!(key_spread(Some(ms(40))), ms(80));
+    // A 72 KB key among 13 KB frames: a burst
+    assert_eq!(key_spread(Some(ms(40)), 72_000, 13_000), ms(80));
     assert_eq!(
-        key_spread(Some(ms(300))),
+        key_spread(Some(ms(300)), 72_000, 13_000),
         KEY_SPREAD_MAX,
         "a far path: 100 ms at most"
     );
     assert_eq!(
-        key_spread(None),
+        key_spread(None, 72_000, 13_000),
         Duration::ZERO,
         "no round trip yet: at once"
     );
-    assert_eq!(key_spread(Some(Duration::ZERO)), Duration::ZERO);
+    assert_eq!(
+        key_spread(Some(Duration::ZERO), 72_000, 13_000),
+        Duration::ZERO
+    );
     // A 60-fragment key on a 40 ms path: the burst at once, the last near 80 ms, evenly between
-    let spread = key_spread(Some(ms(40)));
+    let spread = key_spread(Some(ms(40)), 72_000, 13_000);
     let due: Vec<Duration> = (0..60).map(|i| fragment_due(i, 60, spread)).collect();
     assert!(due[..KEY_SPREAD_BURST as usize].iter().all(|d| d.is_zero()));
     assert_eq!(due[30], ms(40), "half of it by half the spread");
@@ -1059,6 +1063,55 @@ fn a_keyframe_is_spread_over_two_round_trips_and_a_delta_goes_at_once() {
     assert!((0..60).all(|i| fragment_due(i, 60, Duration::ZERO).is_zero()));
     // A malformed count never divides by zero
     assert!(fragment_due(10, 0, spread).is_zero());
+}
+
+/// rc.3: only a key that is a burst among our frames is spread (lib/video-pacer.ts keySpreadMs,
+/// the same numbers): a share's first key, and a key of a delta's size (the browser's encoder makes
+/// them in runs), go at once; held two round trips each, they kept the frames behind them back to
+/// leave in one burst. A key twice our frames' size or more still spreads over the round trips.
+#[test]
+fn only_a_key_that_is_a_burst_among_our_frames_is_spread() {
+    let ms = Duration::from_millis;
+    let t0 = std::time::Instant::now();
+    let mut handed = HandedFrames::default();
+    assert_eq!(handed.mean_bytes(t0), 0, "nothing came: no frames");
+    assert_eq!(
+        key_spread(Some(ms(43)), 72_000, handed.mean_bytes(t0)),
+        Duration::ZERO,
+        "a share's first key: at once, whatever its size"
+    );
+    // A second of 13 KB frames at 30 fps
+    for i in 0..30u32 {
+        handed.add(13_000, t0 + ms(33) * i);
+    }
+    let now = t0 + ms(990);
+    assert_eq!(handed.mean_bytes(now), 13_000);
+    assert_eq!(
+        key_spread(Some(ms(43)), 16_000, handed.mean_bytes(now)),
+        Duration::ZERO,
+        "a key of a delta's size: at once"
+    );
+    assert_eq!(
+        key_spread(
+            Some(ms(43)),
+            KEY_BURST_FRAMES * 13_000 - 1,
+            handed.mean_bytes(now)
+        ),
+        Duration::ZERO
+    );
+    assert_eq!(
+        key_spread(
+            Some(ms(43)),
+            KEY_BURST_FRAMES * 13_000,
+            handed.mean_bytes(now)
+        ),
+        ms(86),
+        "twice their size: a burst, spread"
+    );
+    // Frames older than the window no longer count; a still share has none
+    handed.add(16_000, t0 + ms(1254));
+    assert_eq!(handed.mean_bytes(t0 + ms(1253) + HANDED_WINDOW), 16_000);
+    assert_eq!(handed.mean_bytes(t0 + HANDED_WINDOW * 3), 0);
 }
 
 /// W3f review R2: what of our video the connection took and has not delivered. A frame waits

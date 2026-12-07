@@ -8,6 +8,9 @@ import {
   CUT_FACTOR,
   DRAIN_FACTOR,
   DRAIN_MAX_MS,
+  HANDED_WINDOW_MS,
+  HandedFrames,
+  KEY_BURST_FRAMES,
   KEY_SPREAD_MAX_MS,
   keySpreadMs,
   MIN_RATE_BPS,
@@ -61,14 +64,15 @@ test("with no rate set a frame goes out whole at once", () => {
 });
 
 test("unpaced, a keyframe leaves over two of the link's round trips, at most KEY_SPREAD_MAX_MS; the frames behind it after it", () => {
-  assert.equal(keySpreadMs(40), 2 * 40);
-  assert.equal(keySpreadMs(300), KEY_SPREAD_MAX_MS, "a far link: within the gate");
-  assert.equal(keySpreadMs(Infinity), 0, "no round trip known yet: at once");
-  assert.equal(keySpreadMs(0), 0);
+  // A 72 KB key in a share of 13 KB frames: a burst among them
+  assert.equal(keySpreadMs(40, 72_000, 13_000), 2 * 40);
+  assert.equal(keySpreadMs(300, 72_000, 13_000), KEY_SPREAD_MAX_MS, "a far link: within the gate");
+  assert.equal(keySpreadMs(Infinity, 72_000, 13_000), 0, "no round trip known yet: at once");
+  assert.equal(keySpreadMs(0, 72_000, 13_000), 0);
   assert.equal(KEY_SPREAD_MAX_MS, PACE_GATE_MS);
   const p = new VideoPacer<string>(0);
   const key = body(60); // 72 KB
-  const spread = keySpreadMs(40); // 80 ms
+  const spread = keySpreadMs(40, key.length, 13_000); // 80 ms
   p.push(key, "key", spread);
   p.push(body(2), "delta");
   let sent = 0;
@@ -111,6 +115,66 @@ test("unpaced, a keyframe leaves over two of the link's round trips, at most KEY
   let paced = 0;
   for (const x of s.take(0)) paced += x.bytes.length;
   assert.ok(paced < 72_000 && paced > due(0) + 1202, `paced at its rate, not the spread's: ${paced}`);
+});
+
+test("rc.3: only a key that is a burst among the share's frames is spread; a share's first key, and one their size, go at once (network/send.rs the same)", () => {
+  const h = new HandedFrames();
+  assert.equal(h.meanBytes(0), 0, "nothing handed: no frames to weigh a key against");
+  assert.equal(keySpreadMs(43, 72_000, h.meanBytes(0)), 0, "a share's first key: at once, whatever its size");
+  // A second of 13 KB frames at 30 fps
+  for (let i = 0; i < 30; i++) h.add(13_000, 33 * i);
+  assert.equal(h.meanBytes(990), 13_000);
+  assert.equal(keySpreadMs(43, 16_000, h.meanBytes(990)), 0, "a key of a delta's size (Chromium's own): at once");
+  assert.equal(keySpreadMs(43, KEY_BURST_FRAMES * 13_000 - 1, h.meanBytes(990)), 0);
+  assert.equal(keySpreadMs(43, KEY_BURST_FRAMES * 13_000, h.meanBytes(990)), 86, "twice their size: a burst, spread");
+  assert.equal(keySpreadMs(43, 72_000, h.meanBytes(990)), 86);
+  // A run of such keys weighs the next against the keys too
+  for (let i = 30; i < 39; i++) h.add(16_000, 33 * i);
+  assert.ok(Math.abs(h.meanBytes(1270) - (21 * 13_000 + 9 * 16_000) / 30) < 1, `${h.meanBytes(1270)}`);
+  // Frames older than the window no longer count; a still share has none
+  assert.equal(h.meanBytes(1253 + HANDED_WINDOW_MS), 16_000, "only the newest, a key, is left");
+  assert.equal(h.meanBytes(3 * HANDED_WINDOW_MS), 0);
+  h.add(13_000, 5000);
+  h.reset();
+  assert.equal(h.meanBytes(5000), 0, "a share's start: nothing handed yet");
+});
+
+test("rc.3: Chromium's own keys (4-8 at a share's start, runs of a delta's size later) leave as they come, not piled up behind two round trips each", () => {
+  const roundTrips = Math.min(KEY_SPREAD_MAX_MS, 2 * 43); // the rule until rc.3
+  // 720p30 on a busy picture, as the capped lane's sharer made it: five keys within 45 ms as the
+  // share starts, 13 KB deltas, then 9 keys of 16 KB in a row from 1 s; a 43 ms link
+  const frames: [number, number, boolean][] = [0, 2, 5, 18, 45].map((t) => [t, 15_000, true]);
+  for (let i = 3; i < 90; i++) frames.push([Math.round((i * 1000) / 30), i >= 30 && i < 39 ? 16_000 : 13_000, i >= 30 && i < 39]);
+  const run = (withRate: boolean) => {
+    const p = new VideoPacer<number>(0);
+    const h = new HandedFrames();
+    let start = 0;
+    let later = 0;
+    let next = 0;
+    for (let t = 0; t <= 3500; t++) {
+      while (next < frames.length && frames[next][0] <= t) {
+        const [, bytes, key] = frames[next];
+        const n = Math.ceil(bytes / 1202);
+        p.push(body(n), next, key ? (withRate ? keySpreadMs(43, n * 1202, h.meanBytes(t)) : roundTrips) : 0);
+        h.add(n * 1202, t);
+        next++;
+      }
+      for (const s of p.take(t)) {
+        if (!s.last) continue;
+        const waited = t - frames[s.tag][0];
+        if (frames[s.tag][0] < 500) start = Math.max(start, waited);
+        else later = Math.max(later, waited);
+      }
+    }
+    assert.equal(p.queuedBytes(), 0);
+    return { start, later };
+  };
+  const now = run(true);
+  // Every frame as it comes: none of these keys is a burst among the share's frames
+  assert.ok(now.start <= 1 && now.later <= 1, `a frame waited ${now.start} / ${now.later} ms in the pacer`);
+  // The round trips alone (1.16 until rc.3): both piled up, the frames behind waiting
+  const before = run(false);
+  assert.ok(before.start > 200 && before.later > 200, `the round trips alone: ${before.start} / ${before.later} ms`);
 });
 
 test("a frame under the burst goes out at once; a big one at the rate, in whole records", () => {

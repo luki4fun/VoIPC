@@ -86,10 +86,11 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   desktop sharer sharpens it with a few small frames, and both sharers then send one small frame a second. On the
   share bench's capped link a text share no longer freezes (7 freezes over 200 ms in 25 s before), sends 1 keyframe
   instead of 9 and 45 % fewer bits, and the sharer's voice is late (over 60 ms) 2-3 times instead of 56-63; a still
-  screen from the desktop app keeps VMAF 84-85 where it decayed to 50-76. A keyframe also no longer leaves in one
-  burst: both sharers spread it over two of the link's round trips (at most 0.1 s), the frames behind it after it,
-  voice never behind it (on the capped link voice stays on time: late 0.2 %). The cost: with fewer bits on the
-  quarter-bitrate level and at 720p, colour there is a little less exact (the colour chart's error at NVENC's
+  screen from the desktop app keeps VMAF 84-85 where it decayed to 50-76. A keyframe twice the size of the share's
+  frames or more also no longer leaves in one burst: both sharers spread it over two of the link's round trips (at
+  most 0.1 s), the frames behind it after it, voice never behind it (on the capped link voice stays on time: late
+  0.2 %). The cost: with fewer bits on the quarter-bitrate level and at 720p, colour there is a little less exact
+  (the colour chart's error at NVENC's
   quarter-bitrate 1080p level 0.30 -> 0.54 ΔE00, where a person notices about 1-2; chroma 0.2-0.8 dB lower on that
   level of a moving share and of NVENC's code and dragged-window rows, and 4.3-6.5 dB lower on NVENC's typed document
   there, which still scores 51.7-54.6 dB; one coloured text label 2-8 characters in 100 more often misread), while
@@ -182,6 +183,17 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
 - **The desktop app on Windows no longer crashes as a share starts.** Any share, a window or a whole screen, closed
   the app in its first second: starting the share's sound freed the process loopback's parameters twice (heap
   corruption). Since 1.16.0-rc.1.
+- **Voice no longer comes late while a browser share starts on a small upload** (rc.1, rc.2). Since rc.1 the browser
+  sharer spread every keyframe over two of its link's round trips, and Chromium's encoder makes keyframes on its
+  own: 4-8 as a share starts, and runs of 8-9 the size of an ordinary frame on a busy picture. Held two round trips
+  each, they piled up to a third of a second of the share and then left together, and the sharer found its upload
+  full seconds late, so its quality stepped down late: on the CI's capped link (6 Mbit/s, 720p30) the viewer lost
+  4-5 of the ~190 voice packets of the share's first 4 s in 3 of 12 runs (1.15: at most 2), and heard the sharer
+  100-150 ms late behind each burst. Now only a keyframe at least twice the size of the share's recent frames is
+  spread, on both sharers (the desktop app's encoder makes no keyframe it is not asked for); the others, and a
+  share's first, leave as they come, as in 1.15. On that link, run locally: voice lost in those 4 s 0 or 1 in each
+  of 10 runs (before: 0-5, over 2 in 2 of 8), and the quality's first step down after 0.7-1.4 s in 9 of them
+  (before: 0.8-4.4 s).
 - **A browser share no longer sends its sound while nobody watches.** It went out from the share's start, 64 kbps
   and 50 packets a second beside your voice on your upload, for the relay to throw away; now, as from the desktop
   app, only once someone watches.

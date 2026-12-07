@@ -23,12 +23,14 @@
 // A sharer's frames go out as they come while the link carries them, on either carrier. Once
 // its uplink queues (lib/video-pacer.ts UplinkControl: a frame's ack on WebTransport, a ping
 // through the tunnel), they go out paced at what the link delivers, a big frame spread over
-// time, until a spell with no queue lets them go as they come again; a keyframe always leaves over
-// about two round trips (keySpreadMs); voice and control never wait behind the pacer. Its clock
-// is a worker's, as a hidden tab clamps the page's own timers. After a break in the link a frame
-// past the relay's grant of streams waits for it, in frame order, as the native sender's does (P4c).
+// time, until a spell with no queue lets them go as they come again; a keyframe that is a burst
+// among the share's frames leaves over about two round trips (keySpreadMs); voice and control
+// never wait behind the pacer. Its clock is a worker's, as a hidden tab clamps the page's own
+// timers. After a break in the link a frame past the relay's grant of streams waits for it, in
+// frame order, as the native sender's does (P4c).
 
 import {
+  HandedFrames,
   keySpreadMs,
   PACE_LOOK_MS,
   PROBE_EVERY_MS,
@@ -452,6 +454,8 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
   const pacer = new VideoPacer<Paced>(performance.now());
   // Each frame's ack measures what the link delivers: a find needs it steady
   const uplink = new UplinkControl(UPLINK_FLOOR_FRAMES, true);
+  // The share's frames lately: a key spread only if it is a burst among them (keySpreadMs)
+  const handed = new HandedFrames();
   /** Frames out of the pacer and not acked yet, oldest first. */
   const out = new Set<Paced>();
   /** Video the peer acked so far, bytes. */
@@ -580,12 +584,14 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
       lastFrameAt = performance.now();
       let opened: Paced["opened"] = () => {};
       const writer = new Promise<WritableStreamDefaultWriter<Uint8Array> | null>((resolve) => (opened = resolve));
-      // A keyframe over two of the link's round trips (its frames' least ack delay), not one burst
+      // A keyframe that is a burst among the share's frames leaves over two of the link's round
+      // trips (its frames' least ack delay), not at once
       pacer.push(
         body,
         { writer, opened, writes: Promise.resolve(), traced, bytes: body.length, outAt: 0 },
-        key ? keySpreadMs(uplink.least()) : 0,
+        key ? keySpreadMs(uplink.least(), body.length, handed.meanBytes(lastFrameAt)) : 0,
       );
+      handed.add(body.length, lastFrameAt);
       pace();
       return true;
     },
@@ -596,6 +602,7 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
       if (TRACED) console.info(`uplink reset: least ${uplink.least()} ms`);
       uplink.reset();
       lastAckAt = -Infinity;
+      handed.reset();
     },
     uplinkTick() {
       if (closed) return false;
@@ -695,6 +702,8 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
   // The socket is one queue in send order, and the kernel's part of it shows in no counter
   // here: a ping through it waits behind every byte sent before, so its round trip is that queue
   const uplink = new UplinkControl(UPLINK_FLOOR_PROBES, false);
+  // The share's frames lately: a key spread only if it is a burst among them (keySpreadMs)
+  const handed = new HandedFrames();
   /** Video handed to the socket so far, bytes... */
   let sentVideo = 0;
   /** ...and when the first of it since the last ping was (NaN: none yet). */
@@ -818,8 +827,10 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
       // (PACE_GATE_MS), and counted in bytes it refused deltas on a link with room
       if (ws.bufferedAmount > (key ? TUNNEL_MAX_KEY_BACKLOG : TUNNEL_MAX_DELTA_BACKLOG)) return false;
       lastFrameAt = performance.now();
-      // A keyframe over two of the link's round trips (its pings' least), not one burst
-      pacer.push(body, null, key ? keySpreadMs(uplink.least()) : 0);
+      // A keyframe that is a burst among the share's frames leaves over two of the link's round
+      // trips (its pings' least), not at once
+      pacer.push(body, null, key ? keySpreadMs(uplink.least(), body.length, handed.meanBytes(lastFrameAt)) : 0);
+      handed.add(body.length, lastFrameAt);
       pace();
       return true;
     },
@@ -829,6 +840,7 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
     uplinkQueuedAt: () => uplink.queuedAt,
     uplinkReset() {
       uplink.reset(sentVideo);
+      handed.reset();
       probesFrom = performance.now();
       // The last share's video, sent after its last ping, is not this share's first
       firstSince = NaN;
