@@ -37,6 +37,7 @@
   } from "../stores/voice.js";
   import type { VoiceMode } from "../stores/voice.js";
   import ScreenShareControls from "./ScreenShareControls.svelte";
+  import CameraButton from "./CameraButton.svelte";
   import { isMobile } from "../stores/platform.js";
   import { centreView, currentProximity } from "../stores/room.js";
   import Icon from "./Icons.svelte";
@@ -269,6 +270,10 @@
 
   {#if !$isMobile}
     <ScreenShareControls />
+  {/if}
+  <!-- A phone's browser can send a camera too; the button knows where it shows -->
+  {#if !voiceDisabled}
+    <CameraButton />
   {/if}
 
   <div class="divider"></div>

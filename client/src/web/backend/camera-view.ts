@@ -41,6 +41,8 @@ class Tile implements SinkHost {
   private windowDropped = 0;
   private windowReceived = 0;
   private lastKeyAsk = -Infinity;
+  /** The canvas whose first picture was told (`camera-frame`). */
+  private announced: HTMLCanvasElement | null = null;
   private readonly timers: ReturnType<typeof setInterval>[] = [];
 
   constructor(
@@ -110,7 +112,12 @@ class Tile implements SinkHost {
   drawn(_timestamp: number, width: number, height: number): void {
     this.framesDrawn++;
     this.resolution = (((width & 0xffff) << 16) | (height & 0xffff)) >>> 0;
-    if (this.framesDrawn === 1) this.view.s.emit("camera-frame", { user_id: this.userId });
+    // The first picture on each canvas the page handed over: the tile shows it from then on
+    const canvas = canvases.get(this.userId) ?? null;
+    if (canvas !== null && canvas !== this.announced) {
+      this.announced = canvas;
+      this.view.s.emit("camera-frame", { user_id: this.userId });
+    }
   }
 
   private sendLossReport(): void {

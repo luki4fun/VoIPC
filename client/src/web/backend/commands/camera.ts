@@ -13,6 +13,8 @@ function deviceId(v: unknown): string | null {
 }
 
 export const cameraCommands: Record<string, Handler> = {
+  // What this host can do: the page shows the camera button and draws cameras by it
+  camera_support: () => Camera.support(),
   camera_devices: () => Camera.devices(),
   // The preview: the device opens, nothing goes out (privacy rule 2)
   open_camera_preview: ({ deviceId: id }) => voice().camera.openPreview(deviceId(id)),

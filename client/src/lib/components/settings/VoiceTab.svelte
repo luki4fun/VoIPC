@@ -14,6 +14,7 @@
     audioSetupRequested,
   } from "../../stores/settings.js";
   import { voiceMode, setVoiceMode, type VoiceMode } from "../../stores/voice.js";
+  import { cameraSupport, incomingCameras } from "../../stores/camera.js";
   import { isDeafened } from "../../stores/connection.js";
   import { addNotification } from "../../stores/notifications.js";
   import { isMobile, isWeb, volumeKeyPtt } from "../../stores/platform.js";
@@ -28,8 +29,9 @@
   import { micTestLevel, micTesting, startMicTest, stopMicTest } from "../../stores/mic-test.js";
   import { KeyCapture, shadows } from "../../keybind.js";
   // Settings, Voice & video tab: devices, the mic test, how you talk (push-to-talk, voice
-  // activity, keys), effects, screen share and spatial sound. The spatial test is the panel's:
-  // it runs on while other tabs are open and stops when the panel closes.
+  // activity, keys), effects, screen share, other people's cameras and spatial sound. The
+  // spatial test is the panel's: it runs on while other tabs are open and stops when the panel
+  // closes.
 
   let {
     onclose,
@@ -398,6 +400,20 @@
   <span class="toggle-hint">
     Browsers decode H.265 only on Windows and macOS, and Firefox nowhere. Applies to your next share.
   </span>
+</div>
+{/if}
+
+{#if $cameraSupport.view}
+<div class="section">
+  <h4>Cameras</h4>
+  <label class="toggle-row">
+    <input type="checkbox" checked={!$incomingCameras} onchange={(e) => incomingCameras.set(!(e.target as HTMLInputElement).checked)} data-camera-saver />
+    <span class="toggle-label">Don't show other people's cameras</span>
+    <span class="toggle-hint">
+      Saves data on this device: their tiles show their avatar instead, and none of their cameras is sent to you.
+      Your own camera is not affected.
+    </span>
+  </label>
 </div>
 {/if}
 

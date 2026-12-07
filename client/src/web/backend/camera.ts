@@ -111,6 +111,16 @@ export class Camera {
     };
   }
 
+  /** What this browser can do with a camera (`camera_support`): send needs the camera and
+   *  WebCodecs' encoder, view its decoder. */
+  static support(): { send: boolean; view: boolean } {
+    const canOpen = typeof navigator !== "undefined" && !!navigator.mediaDevices?.getUserMedia;
+    return {
+      send: canOpen && typeof VideoEncoder !== "undefined" && typeof VideoFrame !== "undefined",
+      view: typeof VideoDecoder !== "undefined",
+    };
+  }
+
   /** The cameras this browser has (labels once a camera was allowed). */
   static async devices(): Promise<{ deviceId: string; label: string }[]> {
     const all = (await navigator.mediaDevices?.enumerateDevices?.()) ?? [];

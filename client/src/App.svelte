@@ -17,6 +17,7 @@
   import StageShell from "./lib/components/stage/StageShell.svelte";
   import UserContextMenu from "./lib/components/UserContextMenu.svelte";
   import SharePreview from "./lib/components/SharePreview.svelte";
+  import CameraPreview from "./lib/components/CameraPreview.svelte";
   import ChannelDialogs from "./lib/components/ChannelDialogs.svelte";
   import AccountPrompts from "./lib/components/AccountPrompts.svelte";
   import AdminDialogs from "./lib/components/AdminDialogs.svelte";
@@ -160,6 +161,7 @@
   import { messagingAppListeners, messagingListeners } from "./lib/events/messaging.js";
   import { invitesListeners } from "./lib/events/invites.js";
   import { shareAppListeners, shareListeners } from "./lib/events/share.js";
+  import { cameraListeners } from "./lib/events/camera.js";
   import { sdkAppListeners } from "./lib/events/sdk.js";
   import { voiceAppListeners } from "./lib/events/voice.js";
   import { lifecycleAppListeners } from "./lib/events/lifecycle.js";
@@ -644,6 +646,7 @@
       ...listenTable(messagingListeners),
       ...listenTable(invitesListeners),
       ...listenTable(shareListeners),
+      ...listenTable(cameraListeners),
       ...listenAppTable(messagingAppListeners),
       ...listenAppTable(shareAppListeners),
       ...listenAppTable(sdkAppListeners),
@@ -757,6 +760,8 @@
 {#if $isSharingScreen && $uiPrefs.share_preview && $streamStage !== "preview" && !showSettings}
   <SharePreview />
 {/if}
+<!-- Our camera's preview before it goes live (privacy rule 2) -->
+<CameraPreview />
 <ChannelDialogs />
 <AccountPrompts />
 <AdminDialogs />

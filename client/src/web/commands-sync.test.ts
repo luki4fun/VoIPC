@@ -41,6 +41,7 @@ const WEB_ONLY = new Set(["can_pick_output", "get_voice_decoder"]);
  * (the camera brief's C3), and hides the camera button until then. Empty this set when it does.
  */
 const NOT_NATIVE_YET = new Set([
+  "camera_support",
   "camera_devices",
   "open_camera_preview",
   "close_camera_preview",

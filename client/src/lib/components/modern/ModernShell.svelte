@@ -23,7 +23,8 @@
   import { centreView, currentProximity } from "../../stores/room.js";
   import { streamStage } from "../../stores/screenshare.js";
   import { micLane } from "../../stores/mixer.js";
-  import { voice } from "../../stores/channels.js";
+  import { viewingVoice, voice } from "../../stores/channels.js";
+  import { camerasOn, ownCamera } from "../../stores/camera.js";
   import { showConnectDialog } from "../../connect.js";
   import { pushLayer } from "../../stores/back-stack.js";
   import { shellContextMenu } from "../../context-menu.js";
@@ -146,6 +147,20 @@
   // The talk button is for the call: out of voice there is nothing it could
   // open, and the space it takes goes back to the chat.
   const showPtt = $derived($isMobile && $voice !== null);
+
+  // This layout has no stage of tiles: the call's cameras are a view of their
+  // own, its button there while a camera is on. Turning ours on opens it, so
+  // our own tile shows what goes out (privacy rule 3)
+  const camerasHere = $derived($viewingVoice && $camerasOn.size > 0);
+  let ownWasOn = false;
+  $effect(() => {
+    const on = $ownCamera.on;
+    if (on && !ownWasOn && $viewingVoice) centreView.set("cameras");
+    ownWasOn = on;
+  });
+  $effect(() => {
+    if ($centreView === "cameras" && !$viewingVoice) centreView.set("chat");
+  });
 </script>
 
 <svelte:window {onkeydown} />
@@ -289,6 +304,19 @@
       aria-pressed={$centreView === "room"}
     >
       <Icon name="room" size={18} />
+    </button>
+  {/if}
+  {#if camerasHere}
+    <button
+      class="header-btn"
+      class:on={$centreView === "cameras"}
+      onclick={() => centreView.set($centreView === "cameras" ? "chat" : "cameras")}
+      title={$centreView === "cameras" ? "Close the cameras" : "Show the cameras"}
+      aria-label="Cameras"
+      aria-pressed={$centreView === "cameras"}
+      data-cameras-view
+    >
+      <Icon name="camera" size={18} />
     </button>
   {/if}
   <button

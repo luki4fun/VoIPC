@@ -8,7 +8,13 @@
   // The menu's trigger is the person (`.who`), stretched over the whole tile,
   // and Watch is a button beside it, not inside it: the children of a button
   // are not there for a screen reader, so Watch could not be reached (R5-06).
+  //
+  // A camera replaces the avatar (1.17): ours shows our own preview while it
+  // is on, someone else's is drawn by the backend on this tile's canvas once
+  // its first picture came (the avatar until then). Which tiles show one:
+  // stores/camera.ts; a tile on screen asks for its camera (camera-watch.ts).
 
+  import { untrack } from "svelte";
   import { avatarStyle } from "../../avatar.js";
   import { shortName } from "../../username.js";
   import { isDeafened, isMuted, userId } from "../../stores/connection.js";
@@ -25,6 +31,9 @@
   import MemberName from "../MemberName.svelte";
   import AvatarPicture from "../AvatarPicture.svelte";
   import type { UserInfo } from "../../types.js";
+  import { cameraFrames, camerasOn, camerasShownNow, ownCamera, ownCameraStream, setCameraCanvas } from "../../stores/camera.js";
+  import { cameraTile } from "../../stores/camera-watch.js";
+  import { mediaStream } from "../../actions/media-stream.js";
 
   interface Props {
     user: UserInfo;
@@ -40,13 +49,36 @@
   const culled = $derived(isCulled(user.user_id, $audibleIds, $userId, false));
   const watched = $derived($watchingUserId === user.user_id);
 
-  const state = $derived(
+  const camera = $derived($camerasShownNow.has(user.user_id));
+  // Ours: the preview's stream, read again whenever the device opens or closes
+  const ownStream = $derived.by(() => {
+    void $ownCamera.preview;
+    return self && camera ? ownCameraStream() : null;
+  });
+  // Someone else's: this tile's canvas, handed to the backend while it is here
+  let canvasEl = $state<HTMLCanvasElement | null>(null);
+  /** The camera's pictures-on-a-new-canvas count when this canvas was handed over. */
+  let framesBefore = $state(0);
+  $effect(() => {
+    const id = user.user_id;
+    const canvas = canvasEl;
+    if (!canvas) return;
+    framesBefore = untrack(() => $cameraFrames.get(id) ?? 0);
+    setCameraCanvas(id, canvas);
+    return () => setCameraCanvas(id, null);
+  });
+  const picture = $derived(
+    camera && (self ? ownStream !== null : canvasEl !== null && ($cameraFrames.get(user.user_id) ?? 0) > framesBefore),
+  );
+
+  const doing = $derived(
     [
       talking ? "talking" : null,
       marks.muted ? "muted" : null,
       marks.deafened ? "deafened" : null,
       $restrictions.has(user.user_id) ? "held back on this server" : null,
       user.is_screen_sharing ? "sharing their screen" : null,
+      $camerasOn.has(user.user_id) ? "camera on" : null,
       culled ? "out of earshot in the game" : null,
     ]
       .filter(Boolean)
@@ -54,11 +86,30 @@
   );
 </script>
 
-<div class="tile" class:small class:talking class:culled data-stage-tile={user.user_id}>
+<div
+  class="tile"
+  class:small
+  class:talking
+  class:culled
+  class:camera
+  class:picture
+  data-stage-tile={user.user_id}
+  use:cameraTile={user.user_id}
+>
+  {#if camera}
+    <div class="picture-layer" aria-hidden="true">
+      {#if self}
+        <!-- Mirrored, as a mirror shows you; the room sees it the right way round -->
+        {#if ownStream}<video class="own" use:mediaStream={ownStream} autoplay muted playsinline></video>{/if}
+      {:else}
+        <canvas bind:this={canvasEl} data-camera-canvas={user.user_id}></canvas>
+      {/if}
+    </div>
+  {/if}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="who"
-    aria-label="{shortName(user.username)}{self ? ' (you)' : ''}{state ? `, ${state}` : ''}"
+    aria-label="{shortName(user.username)}{self ? ' (you)' : ''}{doing ? `, ${doing}` : ''}"
     use:memberMenu={{ user, idle: false, self }}
   >
     <span class="avatar" style={avatarStyle(user.username)} aria-hidden="true"
@@ -71,6 +122,7 @@
       {#if marks.muted}<span class="mark" title="Muted"><Icon name="mic-off" size={small ? 12 : 14} /></span>{/if}
       {#if $restrictions.has(user.user_id)}{@const held = markTitle($restrictions.get(user.user_id)!, Date.now())}<span class="mark restricted-mark" role="img" title={held} aria-label={held}><Icon name="hourglass" size={small ? 12 : 14} /></span>{/if}
       {#if marks.deafened}<span class="mark" title="Deafened"><Icon name="headphones-off" size={small ? 12 : 14} /></span>{/if}
+      {#if $camerasOn.has(user.user_id) && !picture}<span class="mark camera-mark" title="Camera on"><Icon name="camera" size={small ? 12 : 14} /></span>{/if}
     </span>
   </div>
   {#if user.is_screen_sharing && !watched}
@@ -194,6 +246,10 @@
     display: inline-flex;
   }
 
+  .mark.camera-mark {
+    color: var(--speaking);
+  }
+
   .tile.culled {
     color: var(--text-muted);
   }
@@ -220,6 +276,76 @@
     height: 6px;
     border-radius: 50%;
     background: currentColor;
+  }
+
+  /* A camera (1.17): the picture fills the tile under the name and the
+     marks; the avatar stays until the first picture came. The name moves
+     to the bottom corner, and the menu's layer still spans the tile */
+  .tile.camera {
+    overflow: hidden;
+  }
+
+  .picture-layer {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+  }
+
+  .tile.picture .picture-layer {
+    background: var(--well);
+  }
+
+  .picture-layer video,
+  .picture-layer canvas {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .picture-layer video.own {
+    transform: scaleX(-1);
+  }
+
+  .tile.picture {
+    justify-content: flex-end;
+    align-items: flex-start;
+    padding: var(--sp-2);
+  }
+
+  .tile.picture .who {
+    align-items: flex-start;
+  }
+
+  .tile.picture .avatar {
+    display: none;
+  }
+
+  .tile.picture .name {
+    padding: 2px 8px;
+    border-radius: var(--r-pill);
+    background: color-mix(in srgb, var(--bg-primary) 75%, transparent);
+    font-size: var(--fs-sm);
+  }
+
+  .tile.picture .marks {
+    padding: 2px 4px;
+    border-radius: var(--r-pill);
+    background: color-mix(in srgb, var(--bg-primary) 75%, transparent);
+  }
+
+  /* The ring moves to the tile's edge: the face is the picture now */
+  .tile.picture.talking {
+    border-color: var(--speaking);
+    outline: 2px solid var(--speaking);
+    outline-offset: -2px;
+  }
+
+  .tile.picture .live {
+    position: absolute;
+    top: var(--sp-2);
+    left: var(--sp-2);
   }
 
   /* The filmstrip under a share */

@@ -30,6 +30,16 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   or voice figure moved beyond the bench's floor on a clean link or on a 6 Mbit/s one; on the capped link the camera
   paused for most of the run (14-35 pictures in 25 s) to leave the share its room. A camera's picture is not yet held
   to its sender's voice. Cost: one more encoder in the sending page, one decoder per watched camera.
+- **A camera button, camera tiles and a data saver.** The voice bar has a camera button beside mute and share (in the
+  browser; the desktop app shows it once its own camera capture lands): it opens a preview with the choice of camera,
+  and only "Turn on" sends. While on it is lit, says how many watch and "Paused" when the link has no room, and a click
+  turns the camera off. In the Stage layout a camera takes the place of its person's avatar on their tile, and while a
+  share holds the stage the cameras go to a strip beside it; the Modern layout has a Cameras view (its header button,
+  and it opens when you turn yours on, so you see what goes out). A camera mark shows beside whoever has one on.
+  Admins can switch cameras off for a channel in its settings, and Settings, Voice & video, "Don't show other people's
+  cameras" saves data on this device (their tiles keep the avatar and none of their cameras is sent to it). A refusal
+  is said in plain words, and on a 1.16 relay the button goes. Only tiles on screen are asked for, so a camera
+  scrolled away costs nothing. Not benched: the picture path is the browser step's. Cost: none while no camera is on.
 
 ## [1.16.0] - release candidate
 

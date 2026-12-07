@@ -51,7 +51,9 @@
 # GK=0 runs the relays with the key off (group_key = false): the old paths, still tested.
 #
 # UI_TEST=0 skips test-ui.mjs. It drives its own Chromium and reads none of the
-# settings above, so CI runs it only where the network differs.
+# settings above, so CI runs it only where the network differs. UI_LANES="ui" (names
+# from add_lane below, space-separated) runs only those of the browser lanes, for a
+# change that touches one of them; unset runs them all.
 #
 # FILE_KIB (default 10240) is the file alice sends bob while she talks, which
 # bob fetches and checks byte for byte; FILE_KIB=0 sends none, for comparing
@@ -764,6 +766,7 @@ elif [ "$BROWSER_ALICE" = chromium ] || [ "$BROWSER_BOB" = chromium ]; then
   lanes=()
   declare -A lane_args lane_heading lane_passed lane_failed lane_pid
   add_lane() { # name "script args" heading says-when-passed says-when-failed
+    if [ -n "${UI_LANES:-}" ] && [[ " $UI_LANES " != *" $1 "* ]]; then return; fi
     lanes+=("$1"); lane_args[$1]=$2; lane_heading[$1]=$3; lane_passed[$1]=$4; lane_failed[$1]=$5
   }
   add_lane ui "test-ui.mjs $TCP_PORT $UI_CDP $TCP_PORT2 $TCP_PORT3 $((UI_CDP + 1))" "UI regression (test-ui.mjs)" \

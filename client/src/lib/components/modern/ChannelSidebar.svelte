@@ -81,6 +81,7 @@
   import AvatarPicture from "../AvatarPicture.svelte";
   import ChannelTags from "../ChannelTags.svelte";
   import type { ChannelInfo, UserInfo } from "../../types.js";
+  import { camerasOn } from "../../stores/camera.js";
 
 
   // Text above voice, the way Discord groups them. A text channel has no
@@ -279,6 +280,10 @@
               {/if}
               {#if marks.deafened}
                 <span class="status-icon deafened" title="Deafened"><Icon name="headphones-off" size={12} /></span>
+              {/if}
+              {#if joined && $viewingVoice && $camerasOn.has(member.user_id)}
+                <!-- Only the call's room is told whose camera is on -->
+                <span class="status-icon camera-mark" role="img" title="Camera on" aria-label="Camera on"><Icon name="camera" size={12} /></span>
               {/if}
               {#if member.is_screen_sharing}
                 <!-- One click watches, in the call we are in; elsewhere a marker -->
@@ -736,6 +741,10 @@
 
   .status-icon.deafened {
     color: var(--warning);
+  }
+
+  .status-icon.camera-mark {
+    color: var(--speaking);
   }
 
   /* A share going out is live, so mint, filled: the same pill as Stage's

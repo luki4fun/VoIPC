@@ -741,6 +741,8 @@ export const settingsProximity = writable<ProximityMode>("off");
 export const settingsHidden = writable(false);
 export const settingsAnonymous = writable(false);
 export const settingsScreenShare = writable(true);
+/** Cameras may be turned on here (protocol 28; voice rooms only). */
+export const settingsCameras = writable(true);
 export const settingsHideMembers = writable(false);
 export const settingsRouted = writable(false);
 /** Seconds a message written here lives; 0 is no timer. */
@@ -762,6 +764,7 @@ const OPTIONS: [Writable<any>, string, boolean | number][] = [
   [settingsHidden, "hidden", false],
   [settingsAnonymous, "anonymous", false],
   [settingsScreenShare, "screen_share", true],
+  [settingsCameras, "cameras", true],
   [settingsHideMembers, "hide_members", false],
   [settingsRouted, "routed", false],
   [settingsMessageTtl, "message_ttl_secs", 0],

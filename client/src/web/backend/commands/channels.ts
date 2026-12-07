@@ -108,6 +108,7 @@ export const channelsCommands: Record<string, Handler> = {
           announce: flag("announce"),
           slow_mode_secs: secs("slow_mode_secs"),
           nsfw: flag("nsfw"),
+          cameras: flag("cameras"),
         },
       },
     });

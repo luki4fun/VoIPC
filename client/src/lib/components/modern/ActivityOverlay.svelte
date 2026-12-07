@@ -1,5 +1,6 @@
 <script lang="ts">
-  // The virtual room, the mixing desk and a screen share, full screen.
+  // The virtual room, the mixing desk, the call's cameras and a screen share,
+  // full screen.
   //
   // VoIPC's centre column is a slot the classic layout swaps between chat, room
   // and mixer. This layout has no such column and nothing equivalent, so
@@ -21,6 +22,7 @@
   import RoomView from "../RoomView.svelte";
   import MixerView from "../MixerView.svelte";
   import StreamStage from "../StreamStage.svelte";
+  import CameraGallery from "../CameraGallery.svelte";
   import Icon from "../Icons.svelte";
 
   interface Props {
@@ -33,7 +35,8 @@
   const watching = $derived($streamStage === "watch");
   const showRoom = $derived($centreView === "room" && $currentProximity !== "off");
   const showMixer = $derived($centreView === "mixer");
-  const open = $derived($streamStage !== null || showRoom || showMixer);
+  const showCameras = $derived($centreView === "cameras");
+  const open = $derived($streamStage !== null || showRoom || showMixer || showCameras);
 
   const title = $derived(
     watching
@@ -44,7 +47,9 @@
           ? "Virtual room"
           : showMixer
             ? "Mixing desk"
-            : "",
+            : showCameras
+              ? "Cameras"
+              : "",
   );
 
   function close() {
@@ -97,6 +102,8 @@
         <RoomView />
       {:else if showMixer}
         <MixerView />
+      {:else if showCameras}
+        <CameraGallery />
       {/if}
     </div>
   </div>

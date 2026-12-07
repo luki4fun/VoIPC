@@ -1343,6 +1343,38 @@ check(
     `document.querySelectorAll("[data-stage-grid] [data-stage-tile]").length >= 1`,
   ));
   check("the voice bar is the dock under it", await seen(alice, `!!document.querySelector(".dock .voice-controls")`));
+  // Cameras (1.17, camera brief C5): the button opens a preview and nothing is on before "Turn
+  // on"; then the button is lit and our own tile shows our camera; the button turns it off and the
+  // device is closed (privacy rules 2 and 3). Chromium's fake device stands in for a camera.
+  const cameraLive = `(() => { const s = window.__voipc_web?.cameraStream?.(); return !!s && s.getVideoTracks().some((t) => t.readyState === "live"); })()`;
+  const cameraPressed = (v) => `document.querySelector(".dock [data-camera-button]")?.getAttribute("aria-pressed") === "${v}"`;
+  check("the voice bar has a camera button", await seen(alice, `!!document.querySelector(".dock [data-camera-button]")`));
+  await realClick(alice, ".dock [data-camera-button]");
+  check("the camera button opens its preview, with the camera's picture", await seen(alice,
+    `!!document.querySelector("[data-camera-preview] video") && ${cameraLive}`,
+  ));
+  check("nothing is on before Turn on", await alice.evaluate(
+    `${cameraPressed("false")} && !document.querySelector("[data-stage-tile].picture")`,
+  ));
+  await realClick(alice, "[data-camera-turn-on]");
+  check("Turn on closes the preview and lights the button", await seen(alice,
+    `!document.querySelector("[data-camera-preview]") && ${cameraPressed("true")}`,
+  ));
+  check("our own tile shows our camera while it is on", await seen(alice,
+    `!!document.querySelector("[data-stage-grid] [data-stage-tile].picture video.own")`,
+  ));
+  await alice.evaluate(`window.__cameraTrack = window.__voipc_web.cameraStream().getVideoTracks()[0]`);
+  await realClick(alice, ".dock [data-camera-button]");
+  check("the button turns it off: the device is closed and the tile shows the avatar again", await seen(alice,
+    `window.__cameraTrack?.readyState === "ended" && !window.__voipc_web.cameraStream() && ${cameraPressed("false")} && !document.querySelector("[data-stage-tile].picture")`,
+  ));
+  await realClick(alice, ".dock [data-camera-button]");
+  await waitFor(alice, cameraLive).catch(() => {});
+  await alice.evaluate(`window.__cameraTrack = window.__voipc_web.cameraStream()?.getVideoTracks()[0]`);
+  await realClick(alice, ".camera-preview .btn-secondary");
+  check("a preview closed without Turn on closes the device", await seen(alice,
+    `!document.querySelector("[data-camera-preview]") && window.__cameraTrack?.readyState === "ended" && !window.__voipc_web.cameraStream() && ${cameraPressed("false")}`,
+  ));
   // StageShell: the chat is open only from the stored panels or a new request, both read at mount
   check("the chat starts closed", await alice.evaluate(`!document.querySelector("[data-stage-chat]")`));
   await realClick(alice, "[data-stage-chat-toggle]");

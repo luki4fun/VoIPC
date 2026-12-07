@@ -51,6 +51,7 @@
   import AvatarPicture from "../AvatarPicture.svelte";
   import MemberName from "../MemberName.svelte";
   import type { UserInfo } from "../../types.js";
+  import { camerasOn } from "../../stores/camera.js";
 
   // The lobby on a big relay (protocol 25): its rows come a page at a time as the list
   // scrolls, how many stand there comes counted, and a search asks the relay by name.
@@ -240,6 +241,10 @@
     {/if}
     {#if marks.deafened}
       <span class="status-icon deafened" title="Deafened"><Icon name="headphones-off" size={14} /></span>
+    {/if}
+    <!-- Cameras are the call's room's: the relay tells nobody else -->
+    {#if inCall && $camerasOn.has(user.user_id)}
+      <span class="status-icon camera-mark" role="img" title="Camera on" aria-label="Camera on"><Icon name="camera" size={14} /></span>
     {/if}
     <!-- Watching is the call's, as in the menu: one click instead of two -->
     {#if user.is_screen_sharing && inCall}
@@ -458,6 +463,10 @@
 
   .status-icon.muted {
     color: var(--danger);
+  }
+
+  .status-icon.camera-mark {
+    color: var(--speaking);
   }
 
   .status-icon.deafened {

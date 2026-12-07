@@ -15,6 +15,7 @@
   import { heldLine } from "../../restrict-rules.js";
   import { serverEntries } from "../../connect.js";
   import ScreenShareControls from "../ScreenShareControls.svelte";
+  import CameraButton from "../CameraButton.svelte";
   import CallStatsPanel from "./CallStatsPanel.svelte";
   import Icon from "../Icons.svelte";
 
@@ -76,9 +77,10 @@
         <Icon name="hourglass" size={14} /> {heldLine($voiceRestriction, "voice", Date.now())}
       </div>
     {/if}
-    {#if !$isMobile}
-      <div class="share-row"><ScreenShareControls /></div>
-    {/if}
+    <div class="share-row">
+      {#if !$isMobile}<ScreenShareControls />{/if}
+      <CameraButton />
+    </div>
   </div>
 {/if}
 
