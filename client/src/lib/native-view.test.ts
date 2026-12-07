@@ -4,6 +4,7 @@
 // takes the share over from the main window, which then starts no pull of its own and says why
 // when the pop-out's pull ends the share as too large. The picture waits for its sound by where
 // the app's mixer says it stands, placed on the page's clock by the two clocks as they stand now.
+// A new watch's pull starts its stats without the last watch's picture size.
 
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
@@ -38,9 +39,9 @@ Object.assign(globalThis, {
 const answers = new Map<string, unknown>();
 Object.assign(globalThis, { __answer: (command: string) => answers.get(command) });
 const { emitted, invoked } = await import("./stores/node-stores.mjs");
-const { offerWebViewDecoding, soundOnPage, takeShareView, tellMainWindowTooLarge } = await import(
-  "./native-view.ts"
-);
+const { offerWebViewDecoding, soundOnPage, startPull, stopPull, takeShareView, tellMainWindowTooLarge } =
+  await import("./native-view.ts");
+const { frameCame, setViewResolution } = await import("./view-timing.ts");
 const { poppedOut, watchingUserId } = await import("./stores/screenshare.ts");
 const { voice } = await import("./stores/channels.ts");
 const { shareAppListeners, shareListeners } = await import("./events/share.ts");
@@ -151,4 +152,30 @@ test("the share's sound is placed on the page's clock by the two clocks as they 
     mock.timers.reset();
     mock.restoreAll();
   }
+});
+
+// A switch from one share to another the WebView also decodes is no change of path: the next
+// share's reports carried the last one's picture size into its stats until it drew (Android since
+// 1.13, Windows with row 2.6)
+test("a new watch's pull starts its stats without the last watch's picture size", async () => {
+  mock.timers.enable({ apis: ["setInterval"] });
+  const before = invoked().length;
+  // Share A, drawn at 1080p
+  for (let seq = 3000; seq < 3025; seq++) frameCame(seq, Date.now(), "decoder");
+  setViewResolution((1920 << 16) | 1080);
+  mock.timers.tick(2000);
+  // Share B's pull, and its first frames, before it drew any
+  startPull(15, "vp8", events);
+  for (let seq = 3100; seq < 3125; seq++) frameCame(seq, Date.now(), "decoder");
+  mock.timers.tick(2000);
+  const sizes = invoked()
+    .slice(before)
+    .filter(([command]: [string]) => command === "report_view_timing")
+    .map(([, a]: [string, { report: { resolution: number } }]) => a.report.resolution);
+  assert.deepEqual(sizes, [(1920 << 16) | 1080, 0]);
+  stopPull();
+  // Nothing comes for a whole report: the reports stop under the mock that started them
+  mock.timers.tick(2000);
+  mock.timers.reset();
+  await settle();
 });

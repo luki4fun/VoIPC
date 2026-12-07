@@ -67,6 +67,12 @@ export function setViewResolution(packed: number): void {
   resolution = packed >>> 0;
 }
 
+/** A new watch's pull starts (native-view.ts): the size the last watch drew is not its, and its
+ *  reports carry none until it draws (a report also counts the last watch's frames that came). */
+export function viewStarts(): void {
+  resolution = 0;
+}
+
 /** The number of the newest frame that arrived, for a draw that starts now; -1 for none. */
 export function latestFrame(): number {
   return tally?.latest() ?? -1;

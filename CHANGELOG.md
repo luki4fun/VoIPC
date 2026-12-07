@@ -130,6 +130,9 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   picture could be held up to 120 ms behind its sound, or not held at all. Each answer of the app's mixer is now
   placed by the two clocks as they stand when it comes. Since 1.16 on Android; reachable on Windows now that it
   decodes in its window.
+- **A new watch's stats show its own picture size.** Switching from one share to another the window also decodes, the
+  share's stats showed the last share's picture size until the new one drew its first picture (up to 2 s). Since
+  1.13 on Android; reachable on Windows now that it decodes in its window.
 
 ## [1.16.0] - release candidate
 

@@ -12,7 +12,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { emitTo } from "@tauri-apps/api/event";
 import { writable } from "svelte/store";
 import { decodableCodecs, probeCodec, VideoSink, type ShareCodec, type SinkHost } from "./video-sink.js";
-import { frameCame, frameDrawn, setViewResolution } from "./view-timing.js";
+import { frameCame, frameDrawn, setViewResolution, viewStarts } from "./view-timing.js";
 import { viewStats } from "./share-view-stats.js";
 import { GAP, KEY, records } from "./frame-records.js";
 import { pageSoundOffset } from "./playout-rules.js";
@@ -68,6 +68,7 @@ export interface PullSync {
 /** A watch through the WebView: `gen` from its `watching-screenshare` event. */
 export function startPull(gen: number, codec: ShareCodec, events: PullEvents, sync?: PullSync): void {
   stopPull();
+  viewStarts();
   current = new Pull(gen, codec, events, sync);
   void current.run();
 }
