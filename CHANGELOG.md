@@ -124,6 +124,12 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   and one still holding an earlier watch of the same share decoded it against that watch's pictures: a broken picture
   until the sharer's next periodic keyframe (up to 30 s). The app now holds the picture and asks for a keyframe at
   once. Since 1.13 on Android; reachable on Windows now that it decodes in its window.
+- **A share's picture waits for its sound by the clock of now.** The app's window placed where the share's sound plays
+  on its own clock through the moment the window opened, so every clock adjustment since (time sync, a resume, a
+  change by hand) moved that place: in a window open for days, as the Windows main window in the tray is, the
+  picture could be held up to 120 ms behind its sound, or not held at all. Each answer of the app's mixer is now
+  placed by the two clocks as they stand when it comes. Since 1.16 on Android; reachable on Windows now that it
+  decodes in its window.
 
 ## [1.16.0] - release candidate
 

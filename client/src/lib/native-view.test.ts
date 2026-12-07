@@ -2,9 +2,10 @@
 // where the app says its host's WebView decodes well and safely (a WebKitGTK that renders without
 // DMA-BUF, as the desktop app runs it, loses the whole page to the probe), and the share's pop-out
 // takes the share over from the main window, which then starts no pull of its own and says why
-// when the pop-out's pull ends the share as too large.
+// when the pop-out's pull ends the share as too large. The picture waits for its sound by where
+// the app's mixer says it stands, placed on the page's clock by the two clocks as they stand now.
 
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 
 /** Every codec string the page asked about, and every frame pull it made. */
@@ -37,7 +38,9 @@ Object.assign(globalThis, {
 const answers = new Map<string, unknown>();
 Object.assign(globalThis, { __answer: (command: string) => answers.get(command) });
 const { emitted, invoked } = await import("./stores/node-stores.mjs");
-const { offerWebViewDecoding, takeShareView, tellMainWindowTooLarge } = await import("./native-view.ts");
+const { offerWebViewDecoding, soundOnPage, takeShareView, tellMainWindowTooLarge } = await import(
+  "./native-view.ts"
+);
 const { poppedOut, watchingUserId } = await import("./stores/screenshare.ts");
 const { voice } = await import("./stores/channels.ts");
 const { shareAppListeners, shareListeners } = await import("./events/share.ts");
@@ -127,4 +130,25 @@ test("a share too large for the pop-out ends with the main window's words", () =
   );
   removeNotification(line.id);
   poppedOut.set(false);
+});
+
+// The picture is held to where the app's mixer plays the share's sound, which the app says on the
+// wall clock: mapped through `performance.timeOrigin`, a page that lived for days (the Windows
+// main window in the tray) put every clock adjustment since its load on the hold, up to 120 ms
+// of picture behind its sound, or no hold at all (1.17 review F6)
+test("the share's sound is placed on the page's clock by the two clocks as they stand now", () => {
+  // A day into the page's life, the wall clock 400 ms ahead of where its load says it should be
+  const pageNow = 86_400_000;
+  const wallNow = performance.timeOrigin + pageNow + 400;
+  mock.timers.enable({ apis: ["Date"], now: wallNow });
+  mock.method(performance, "now", () => pageNow);
+  try {
+    // Frames stamped 5 000 leave the app's mix 80 ms from now
+    const offset = soundOnPage(wallNow + 80 - 5_000);
+    assert.equal(offset === null ? null : 5_000 + offset, pageNow + 80, "heard 80 ms from now on this page");
+    assert.equal(soundOnPage(null), null, "no sound heard lately");
+  } finally {
+    mock.timers.reset();
+    mock.restoreAll();
+  }
 });

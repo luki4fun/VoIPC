@@ -66,11 +66,13 @@ export const SYNC_TRUST_MS = 1_000;
 /**
  * Row 5.6, the desktop viewer: the app's mixer says where a share's sound stands on the wall
  * clock (epoch ms its frames leave the mix, minus their sender ms; network/mixer.rs
- * `share_sound_offset`); on this page's clock that is the same less the page's time origin.
+ * `share_sound_offset`); on this page's clock that is the same less `pageZero`, the wall clock
+ * at the page clock's zero as the two clocks stand now (`Date.now() - performance.now()`, never
+ * `performance.timeOrigin`, which the wall clock drifts off over a long-lived page).
  * Null stays null (no sound heard in the last second).
  */
-export function pageSoundOffset(epochOffset: number | null, timeOrigin: number): number | null {
-  return epochOffset === null || !Number.isFinite(epochOffset) ? null : epochOffset - timeOrigin;
+export function pageSoundOffset(epochOffset: number | null, pageZero: number): number | null {
+  return epochOffset === null || !Number.isFinite(epochOffset) ? null : epochOffset - pageZero;
 }
 
 /**

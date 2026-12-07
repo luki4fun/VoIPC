@@ -114,6 +114,17 @@ export function tellMainWindowTooLarge(): void {
   emitTo("main", POPOUT_TOO_LARGE_EVENT).catch(() => {});
 }
 
+/**
+ * Where the share's sound stands on this page's clock (`soundOffset`), from the app's answer on
+ * the wall clock (`share_sound_offset`), by the two clocks as they stand when it comes:
+ * `performance.timeOrigin` is the wall clock when the page loaded, and every clock adjustment
+ * since moves the wall clock off it, on a page that lives for days (the Windows main window in
+ * the tray).
+ */
+export function soundOnPage(epoch: number | null): number | null {
+  return pageSoundOffset(epoch, Date.now() - performance.now());
+}
+
 class Pull implements SinkHost {
   sink: VideoSink | null = null;
   private stopped = false;
@@ -144,7 +155,7 @@ class Pull implements SinkHost {
   private askSound(sharer: number): void {
     invoke<number | null>("share_sound_offset", { sharer })
       .then((epoch) => {
-        const offset = pageSoundOffset(epoch, performance.timeOrigin);
+        const offset = soundOnPage(epoch);
         this.sound = offset === null ? null : { offset, at: performance.now() };
       })
       .catch(() => {
