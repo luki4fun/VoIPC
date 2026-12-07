@@ -1,7 +1,9 @@
 //! The camera's rules on the desktop, the twin of the page's `client/src/lib/camera-rules.ts`
 //! (keep them equal, as `ladder.rs` and `share-rules.ts` are): its face ladder and when it steps,
-//! how many of its frames may be on their way, when it sends a keyframe, and which cameras a
-//! viewer asks the relay for.
+//! how many of its frames may be on their way, when it sends a keyframe, which cameras a viewer
+//! asks the relay for, and which frames a viewer's new tile no longer takes (`ShownFloors`).
+
+use std::collections::HashMap;
 
 #[cfg(test)]
 mod tests;
@@ -156,4 +158,64 @@ pub fn cameras_to_watch(on_screen: &[u32], cameras_on: impl Fn(u32) -> bool, own
         }
     }
     out
+}
+
+/// Floors a viewer keeps at most, over every sender and stream: past it they start over. A
+/// sender's stream ids are its own to make up; a floor lost only narrows less
+/// (`CAMERA_SHOWN_FLOORS_MAX` on the page).
+pub const SHOWN_FLOORS_MAX: usize = 1024;
+
+/// What a camera viewer has shown of each sender (cam-e2e-review E2, narrowed, not closed): per
+/// sender and stream, the highest camera frame id it handed to a tile, kept by the view, not the
+/// tile, until the room is left ([`ShownFloors::forget`]). A tile made later (scrolled back, the
+/// page shown again, the camera started again) opens with its sender's floors
+/// ([`ShownFloors::floor_of`]) and drops every frame at or below them, so a relay replaying a run
+/// this viewer already showed puts none of it on screen. A restarted sender always shows: its
+/// frame ids start over only with a new stream id (each connection's media key ring draws a
+/// random nonce prefix of its own; the desktop's counter is process-wide, the browser's per
+/// connection), never under a stream a floor names. Frames sealed while this viewer had no tile
+/// are new to it, and an older keyframe inside one tile's life is its assembler's (the 1.16
+/// review's E4): closing those needs a signed "now" (protocol 29). `ShownFloors` on the page.
+#[derive(Debug, Default)]
+pub struct ShownFloors {
+    highest: HashMap<(u32, u32), u32>,
+}
+
+impl ShownFloors {
+    /// A frame (`frame_id`) of `sender`'s `stream` went to its tile, opened.
+    pub fn handed(&mut self, sender: u32, stream: u32, frame_id: u32) {
+        if self.highest.len() >= SHOWN_FLOORS_MAX && !self.highest.contains_key(&(sender, stream)) {
+            self.highest.clear();
+        }
+        let floor = self.highest.entry((sender, stream)).or_insert(frame_id);
+        *floor = (*floor).max(frame_id);
+    }
+
+    /// The floors a new tile of `sender`'s camera opens with.
+    pub fn floor_of(&self, sender: u32) -> TileFloor {
+        TileFloor(
+            self.highest
+                .iter()
+                .filter(|((from, _), _)| *from == sender)
+                .map(|(&(_, stream), &id)| (stream, id))
+                .collect(),
+        )
+    }
+
+    /// The room was left: what was shown in it counts for nothing in the next.
+    pub fn forget(&mut self) {
+        self.highest.clear();
+    }
+}
+
+/// A tile's floors, as its view had them when it opened: per stream, the frame id at or below
+/// which a frame is one this viewer already showed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TileFloor(Vec<(u32, u32)>);
+
+impl TileFloor {
+    /// Whether frame `frame_id` of `stream` is at or below the floor: shown already, dropped.
+    pub fn replayed(&self, stream: u32, frame_id: u32) -> bool {
+        self.0.iter().any(|&(s, id)| s == stream && frame_id <= id)
+    }
 }

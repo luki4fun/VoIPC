@@ -46,6 +46,10 @@ fn the_rules_numbers_are_the_pages() {
     assert_eq!(page_number("CAMERA_IN_FLIGHT_MIN"), IN_FLIGHT_MIN as f64);
     assert_eq!(page_number("CAMERA_IN_FLIGHT_MAX"), IN_FLIGHT_MAX as f64);
     assert_eq!(page_number("CAMERA_ACK_MARGIN_MS"), ACK_MARGIN_MS as f64);
+    assert_eq!(
+        page_number("CAMERA_SHOWN_FLOORS_MAX"),
+        SHOWN_FLOORS_MAX as f64
+    );
     let sender = include_str!("../../../../client/src/web/backend/camera.ts");
     assert!(
         sender.contains(&format!("const YIELDS_FOR_TROUBLE = {YIELDS_FOR_TROUBLE};")),
@@ -153,4 +157,59 @@ fn a_key_on_a_fresh_encoder_on_an_ask_spaced_and_on_the_net() {
     assert!(wants_key(true, Some(1_000), None), "the first ask");
     assert!(!wants_key(true, Some(1_000), Some(100)), "asks are spaced");
     assert!(wants_key(true, Some(1_000), Some(KEY_SPACING_MS)));
+}
+
+// The replay floor (cam-e2e-review E2): the same cases as camera-rules.test.ts's
+
+#[test]
+fn a_new_tile_drops_what_its_view_showed_of_that_stream_and_nothing_newer() {
+    let mut shown = ShownFloors::default();
+    for id in 100..=110 {
+        shown.handed(7, 0xAB, id);
+    }
+    let floor = shown.floor_of(7);
+    assert!(
+        floor.replayed(0xAB, 100) && floor.replayed(0xAB, 110),
+        "shown already"
+    );
+    assert!(floor.replayed(0xAB, 3), "an older run of the same stream");
+    assert!(!floor.replayed(0xAB, 111), "the live frames after it");
+    // A floor is the highest handed, whatever order they came in
+    shown.handed(7, 0xAB, 105);
+    assert!(!shown.floor_of(7).replayed(0xAB, 111));
+}
+
+#[test]
+fn a_restarted_sender_shows_under_its_new_stream_and_others_are_not_held() {
+    let mut shown = ShownFloors::default();
+    shown.handed(7, 0xAB, 5_000);
+    let floor = shown.floor_of(7);
+    // A new ring (new app, new connection): a new random stream id, ids from 0
+    assert!(!floor.replayed(0xAC, 0));
+    // Another sender's camera, the same stream id even, is its own
+    assert!(!shown.floor_of(8).replayed(0xAB, 1));
+    // A tile keeps the floor it opened with
+    shown.handed(7, 0xAB, 6_000);
+    assert!(!floor.replayed(0xAB, 5_500), "taken as it opened");
+    assert!(shown.floor_of(7).replayed(0xAB, 5_500));
+}
+
+#[test]
+fn leaving_the_room_forgets_every_floor_and_too_many_start_over() {
+    let mut shown = ShownFloors::default();
+    shown.handed(7, 0xAB, 50);
+    shown.forget();
+    assert_eq!(shown.floor_of(7), TileFloor::default());
+    // Past the cap a new stream starts the floors over; a known one only moves
+    for stream in 0..SHOWN_FLOORS_MAX as u32 {
+        shown.handed(9, stream, 10);
+    }
+    shown.handed(9, 0, 11);
+    assert!(
+        shown.floor_of(9).replayed(1, 10),
+        "a known stream moved, nothing lost"
+    );
+    shown.handed(9, u32::MAX, 1);
+    assert!(!shown.floor_of(9).replayed(1, 10), "started over");
+    assert!(shown.floor_of(9).replayed(u32::MAX, 1));
 }

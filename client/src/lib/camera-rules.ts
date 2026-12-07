@@ -1,6 +1,8 @@
 // A camera's rules (1.17), pure: its face ladder and when it steps, how many of its frames may be
-// on their way, when it sends a keyframe, and which cameras a viewer watches. The browser's sender and viewer (web/backend/camera.ts,
-// camera-view.ts) run them; the desktop's (C3) are to follow them.
+// on their way, when it sends a keyframe, which cameras a viewer watches, and which frames a
+// viewer's new tile no longer takes (`ShownFloors`). The browser's sender and viewer
+// (web/backend/camera.ts, camera-view.ts) run them; the desktop's twin is voipc-share's camera.rs
+// (keep them equal).
 
 /**
  * The face ladder (camera-c0 "Sender"): a face keeps its frame rate and gives up size first,
@@ -118,4 +120,69 @@ export const NO_CAMERAS_YET = "This server does not carry cameras yet.";
 /** Whether a refusal says this relay carries no camera at all: the button goes for that server. */
 export function relayHasNoCameras(reason: string): boolean {
   return reason === NO_CAMERAS_YET;
+}
+
+/** Floors a viewer keeps at most, over every sender and stream: past it they start over. A
+ *  sender's stream ids are its own to make up; a floor lost only narrows less
+ *  (voipc-share `SHOWN_FLOORS_MAX`). */
+export const CAMERA_SHOWN_FLOORS_MAX = 1024;
+
+/**
+ * What a camera viewer has shown of each sender (cam-e2e-review E2, narrowed, not closed): per
+ * sender and stream, the highest camera frame id it handed to a tile, kept by the view, not the
+ * tile, until the room is left (`forget`). A tile made later (scrolled back, the page shown again,
+ * the camera started again) opens with its sender's floors (`floorOf`) and drops every frame at
+ * or below them, so a relay replaying a run this viewer already showed puts none of it on screen.
+ * A restarted sender always shows: its frame ids start over only with a new stream id (each
+ * connection's media key ring draws a random nonce prefix of its own; the desktop's counter is
+ * process-wide, the browser's per connection), never under a stream a floor names. Closing the
+ * rest needs a signed "now" (protocol 29). voipc-share's `ShownFloors` is the desktop's twin.
+ */
+export class ShownFloors {
+  /** By sender, by stream: the highest frame id handed to a tile. */
+  private readonly highest = new Map<number, Map<number, number>>();
+  private count = 0;
+
+  /** A frame (`frameId`) of `sender`'s `stream` went to its tile, opened. */
+  handed(sender: number, stream: number, frameId: number): void {
+    let streams = this.highest.get(sender);
+    if (this.count >= CAMERA_SHOWN_FLOORS_MAX && streams?.has(stream) !== true) {
+      this.forget();
+      streams = undefined;
+    }
+    if (streams === undefined) {
+      streams = new Map();
+      this.highest.set(sender, streams);
+    }
+    const floor = streams.get(stream);
+    if (floor === undefined) this.count++;
+    streams.set(stream, floor === undefined ? frameId : Math.max(floor, frameId));
+  }
+
+  /** The floors a new tile of `sender`'s camera opens with. */
+  floorOf(sender: number): TileFloor {
+    return new TileFloor(new Map(this.highest.get(sender) ?? []));
+  }
+
+  /** The room was left: what was shown in it counts for nothing in the next. */
+  forget(): void {
+    this.highest.clear();
+    this.count = 0;
+  }
+}
+
+/** A tile's floors, as its view had them when it opened: per stream, the frame id at or below
+ *  which a frame is one this viewer already showed. */
+export class TileFloor {
+  private readonly streams: ReadonlyMap<number, number>;
+
+  constructor(streams: ReadonlyMap<number, number> = new Map()) {
+    this.streams = streams;
+  }
+
+  /** Whether frame `frameId` of `stream` is at or below the floor: shown already, dropped. */
+  replayed(stream: number, frameId: number): boolean {
+    const floor = this.streams.get(stream);
+    return floor !== undefined && frameId <= floor;
+  }
 }

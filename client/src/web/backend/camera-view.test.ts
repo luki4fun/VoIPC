@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 
 await import("../../lib/stores/node-stores.mjs");
 /** The codecs the stand-in decoder was opened for, in order, and how many tiles closed. */
-(globalThis as any).__sinks = { opened: [] as string[], closed: 0, waiting: true };
+(globalThis as any).__sinks = { opened: [] as string[], closed: 0, waiting: true, fed: [] as Uint8Array[], refuse: false };
 registerHooks({
   load(url, context, next) {
     if (url.endsWith("/web/backend/wasm.ts")) {
@@ -22,7 +22,8 @@ registerHooks({
     if (url.endsWith("/web/backend/video-feed.ts")) {
       return {
         format: "module",
-        source: "export class VideoFeed { constructor() {} push(_k, _c, b) { return { is_keyframe: b[0] === 0x17 }; } close() {} }",
+        // Records what reached the feed; refuses to open while `__sinks.refuse` (a forged fragment)
+        source: "export class VideoFeed { constructor() {} push(_k, _c, b) { if (globalThis.__sinks.refuse) throw new Error('no'); globalThis.__sinks.fed.push(b); return { is_keyframe: b[0] === 0x17 }; } close() {} }",
         shortCircuit: true,
       };
     }
@@ -49,7 +50,7 @@ registerHooks({
   },
 });
 const { CameraView } = await import("./camera-view.ts");
-const sinks = (globalThis as any).__sinks as { opened: string[]; closed: number; waiting: boolean };
+const sinks = (globalThis as any).__sinks as { opened: string[]; closed: number; waiting: boolean; fed: Uint8Array[]; refuse: boolean };
 
 const ALICE = 7;
 
@@ -160,5 +161,85 @@ test("a camera started again in another codec gets a decoder for that codec (F9)
   await settle();
   assert.deepEqual(sinks.opened, ["dec-H264", "dec-Vp9"], "a new decoder for the new codec");
   assert.equal(sinks.closed, closedBefore + 1, "the old tile closed");
+  v.close();
+});
+
+// The replay floor (cam-e2e-review E2): the view keeps the highest frame id it handed a tile, per
+// sender and stream, and a tile made later drops what it already showed.
+
+/** A sealed camera fragment of ALICE's `stream`, one fragment per frame (header as video.rs). */
+function sealed(stream: number, frameId: number, key: boolean): Uint8Array {
+  const b = new Uint8Array(21 + 8);
+  const v = new DataView(b.buffer);
+  b[0] = key ? 0x17 : 0x16;
+  v.setUint32(1, ALICE);
+  v.setUint32(5, frameId);
+  b[9] = 0;
+  b[10] = 1;
+  v.setUint32(17, stream);
+  return b;
+}
+/** Hands ALICE's tile the frames `from..=to` of `stream`, the first a keyframe; how many reached it. */
+function hand(v: { onPacket(b: Uint8Array): void }, stream: number, from: number, to: number): number {
+  const before = sinks.fed.length;
+  for (let id = from; id <= to; id++) v.onPacket(sealed(stream, id, id === from));
+  return sinks.fed.length - before;
+}
+const STREAM = 0x5eed0001;
+
+test("a run this view showed is dropped by a tile made after it; the live frames show (E2)", async (t) => {
+  clocks(t);
+  const { v } = view();
+  v.watch([ALICE]);
+  v.handleCameraStarted({ user_id: ALICE, codec: "H264", width: 640, height: 360 });
+  await settle();
+  assert.equal(hand(v, STREAM, 1, 10), 10);
+  // Scrolled away and back: a new tile
+  v.watch([]);
+  await settle();
+  v.watch([ALICE]);
+  await settle();
+  assert.equal(hand(v, STREAM, 1, 10), 0, "a replay of what was shown");
+  assert.equal(hand(v, STREAM, 5, 10), 0);
+  // The camera went on while no tile watched; back on screen, its live frames show
+  assert.equal(hand(v, STREAM, 31, 40), 10);
+  v.close();
+});
+
+test("a restarted sender under its new stream shows; a fragment that did not open raises no floor (E2)", async (t) => {
+  clocks(t);
+  const { v } = view();
+  v.watch([ALICE]);
+  v.handleCameraStarted({ user_id: ALICE, codec: "H264", width: 640, height: 360 });
+  await settle();
+  assert.equal(hand(v, STREAM, 1, 500), 500);
+  // A forged fragment far ahead: it does not open, so it moves no floor
+  sinks.refuse = true;
+  hand(v, STREAM + 7, 1_000_000, 1_000_000);
+  sinks.refuse = false;
+  // Its app restarted: a new ring, a new random stream id, ids from 0; the relay says stop, then
+  // start (seconds apart: the tile closes, and a new one is made)
+  v.handleCameraStopped({ user_id: ALICE });
+  await settle();
+  v.handleCameraStarted({ user_id: ALICE, codec: "H264", width: 640, height: 360 });
+  await settle();
+  assert.equal(hand(v, STREAM + 1, 0, 9), 10, "never held under the old stream's floor");
+  assert.equal(hand(v, STREAM + 7, 10, 12), 3, "the forged fragment's stream has no floor");
+  assert.equal(hand(v, STREAM, 1, 500), 0, "the old stream's run stays dropped");
+  v.close();
+});
+
+test("a room left forgets what it showed (E2)", async (t) => {
+  clocks(t);
+  const { v } = view();
+  v.watch([ALICE]);
+  v.handleCameraStarted({ user_id: ALICE, codec: "H264", width: 640, height: 360 });
+  await settle();
+  assert.equal(hand(v, STREAM, 1, 10), 10);
+  v.forget();
+  v.watch([ALICE]);
+  v.handleCameraStarted({ user_id: ALICE, codec: "H264", width: 640, height: 360 });
+  await settle();
+  assert.equal(hand(v, STREAM, 1, 10), 10, "a new room starts with no floor");
   v.close();
 });

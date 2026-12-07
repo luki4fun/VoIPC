@@ -19,6 +19,8 @@ import {
   cameraSize,
   cameraWantsKey,
   camerasToWatch,
+  CAMERA_SHOWN_FLOORS_MAX,
+  ShownFloors,
   relayHasNoCameras,
 } from "./camera-rules.ts";
 
@@ -109,4 +111,46 @@ test("a camera's frames on their way follow the link's round trip, so a long one
   assert.equal(cameraInFlightCap(15, 200), 4);
   // Never more than its share of the relay's grant
   assert.equal(cameraInFlightCap(30, 1000), CAMERA_IN_FLIGHT_MAX);
+});
+
+// The replay floor (cam-e2e-review E2): the same cases as voipc-share's camera/tests.rs
+
+test("a new tile drops what its view showed of that stream, and nothing newer", () => {
+  const shown = new ShownFloors();
+  for (let id = 100; id <= 110; id++) shown.handed(7, 0xab, id);
+  const floor = shown.floorOf(7);
+  assert.ok(floor.replayed(0xab, 100) && floor.replayed(0xab, 110), "shown already");
+  assert.ok(floor.replayed(0xab, 3), "an older run of the same stream");
+  assert.ok(!floor.replayed(0xab, 111), "the live frames after it");
+  // A floor is the highest handed, whatever order they came in
+  shown.handed(7, 0xab, 105);
+  assert.ok(!shown.floorOf(7).replayed(0xab, 111));
+});
+
+test("a restarted sender shows under its new stream, and others are not held", () => {
+  const shown = new ShownFloors();
+  shown.handed(7, 0xab, 5_000);
+  const floor = shown.floorOf(7);
+  // A new ring (new app, new connection): a new random stream id, ids from 0
+  assert.ok(!floor.replayed(0xac, 0));
+  // Another sender's camera, the same stream id even, is its own
+  assert.ok(!shown.floorOf(8).replayed(0xab, 1));
+  // A tile keeps the floor it opened with
+  shown.handed(7, 0xab, 6_000);
+  assert.ok(!floor.replayed(0xab, 5_500), "taken as it opened");
+  assert.ok(shown.floorOf(7).replayed(0xab, 5_500));
+});
+
+test("leaving the room forgets every floor, and too many start over", () => {
+  const shown = new ShownFloors();
+  shown.handed(7, 0xab, 50);
+  shown.forget();
+  assert.ok(!shown.floorOf(7).replayed(0xab, 50));
+  // Past the cap a new stream starts the floors over; a known one only moves
+  for (let stream = 0; stream < CAMERA_SHOWN_FLOORS_MAX; stream++) shown.handed(9, stream, 10);
+  shown.handed(9, 0, 11);
+  assert.ok(shown.floorOf(9).replayed(1, 10), "a known stream moved, nothing lost");
+  shown.handed(9, 0xffffffff, 1);
+  assert.ok(!shown.floorOf(9).replayed(1, 10), "started over");
+  assert.ok(shown.floorOf(9).replayed(0xffffffff, 1));
 });

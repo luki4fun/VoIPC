@@ -83,6 +83,11 @@ impl Scene {
 
 /// An opened camera fragment: one whole frame of one fragment.
 fn camera_frame(sender: u32, frame_id: u32, key: bool) -> VideoPacket {
+    camera_frame_on(sender, 0, frame_id, key)
+}
+
+/// An opened camera fragment of the sender's `stream` (its ring's nonce prefix).
+fn camera_frame_on(sender: u32, stream: u32, frame_id: u32, key: bool) -> VideoPacket {
     VideoPacket {
         packet_type: if key {
             VideoPacketType::EncryptedCameraKeyframeFragment
@@ -96,7 +101,7 @@ fn camera_frame(sender: u32, frame_id: u32, key: bool) -> VideoPacket {
         timestamp: frame_id * 33,
         payload: vec![0; 64],
         key_id: 0,
-        stream_id: 0,
+        stream_id: stream,
     }
 }
 
@@ -203,7 +208,13 @@ fn a_move_forgets_every_camera_and_closes_every_tile() {
 #[test]
 fn a_closed_tiles_decoder_hands_the_page_nothing_more() {
     // EB E5: a late picture of a tile that is gone would land on whoever has that tile next
-    let tile = Tile::open(3, VideoCodec::H264, Arc::new(|_, _| {}), Instant::now());
+    let tile = Tile::open(
+        3,
+        VideoCodec::H264,
+        Arc::new(|_, _| {}),
+        Instant::now(),
+        voipc_share::camera::TileFloor::default(),
+    );
     let counts = tile.counts.clone();
     let mut shown = 0;
     assert!(counts.show(|| shown += 1));
@@ -434,3 +445,112 @@ fn a_webview_tile_scrolled_away_ends_its_pull() {
 
 const KEYFRAME_REASK_FOR_TESTS: Duration = tile::KEYFRAME_REASK;
 const LOSS_WINDOW_FOR_TESTS: Duration = tile::LOSS_WINDOW;
+
+// ── The replay floor (cam-e2e-review E2): what this view showed, a tile made later drops ──
+
+/// Hands `user`'s tile the frames `ids` of `stream` (the first a keyframe); how many it took.
+fn hand(s: &Scene, user: u32, stream: u32, ids: std::ops::RangeInclusive<u32>) -> u32 {
+    let before = s.received(user);
+    let first = *ids.start();
+    for id in ids {
+        s.view
+            .packet(&camera_frame_on(user, stream, id, id == first), 100, 0);
+    }
+    s.received(user) - before
+}
+
+impl Scene {
+    /// Whole frames `user`'s tile took.
+    fn received(&self, user: u32) -> u32 {
+        self.view.inner().tiles[&user]
+            .counts
+            .received
+            .load(Ordering::Relaxed)
+    }
+
+    fn watch_settled(&self, users: Vec<u32>) {
+        self.view.watch(users);
+        self.settle();
+    }
+}
+
+const STREAM: u32 = 0x5eed_0001;
+
+#[test]
+fn a_run_this_view_showed_is_dropped_by_a_tile_made_after_it() {
+    let s = scene();
+    s.view.started(3, VideoCodec::H264, 640, 360);
+    s.watch_settled(vec![3]);
+    assert_eq!(hand(&s, 3, STREAM, 1..=10), 10);
+    // Scrolled away and back: a new tile
+    s.watch_settled(vec![]);
+    s.watch_settled(vec![3]);
+    // The relay plays the same run again, keyframe first: none of it reaches the tile
+    assert_eq!(hand(&s, 3, STREAM, 1..=10), 0, "a replay of what was shown");
+    assert_eq!(hand(&s, 3, STREAM, 5..=10), 0);
+    // Also after the relay says the camera stopped and, later, started again
+    s.view.stopped(3);
+    s.settle();
+    s.view.started(3, VideoCodec::H264, 640, 360);
+    s.settle();
+    assert_eq!(hand(&s, 3, STREAM, 1..=10), 0);
+}
+
+#[test]
+fn a_tile_made_again_after_scrolling_shows_the_live_frames() {
+    let s = scene();
+    s.view.started(3, VideoCodec::H264, 640, 360);
+    s.watch_settled(vec![3]);
+    assert_eq!(hand(&s, 3, STREAM, 1..=20), 20);
+    s.watch_settled(vec![]);
+    // Frames 21..=30 went on while no tile watched (none came here); back on screen, the
+    // camera goes on from its next keyframe
+    s.watch_settled(vec![3]);
+    assert_eq!(hand(&s, 3, STREAM, 31..=40), 10, "live frames show");
+}
+
+#[test]
+fn a_restarted_sender_under_its_new_stream_shows() {
+    let s = scene();
+    s.view.started(3, VideoCodec::H264, 640, 360);
+    s.watch_settled(vec![3]);
+    assert_eq!(hand(&s, 3, STREAM, 1..=500), 500);
+    // Its app restarted (or reconnected): a new media key ring, so a new random stream id, and
+    // its frame ids start over at 0. The relay may even give it the same session id. Seconds
+    // apart: the tile closes at the stop, a new one is made at the start
+    s.view.stopped(3);
+    s.settle();
+    assert!(s.tiles().is_empty());
+    s.view.started(3, VideoCodec::H264, 640, 360);
+    s.settle();
+    assert_eq!(
+        hand(&s, 3, STREAM + 1, 0..=9),
+        10,
+        "never held under the old stream's floor"
+    );
+    assert_eq!(
+        hand(&s, 3, STREAM, 1..=500),
+        0,
+        "the old stream's run stays dropped"
+    );
+    // Another sender's floor is not this one's
+    s.view.started(4, VideoCodec::H264, 640, 360);
+    s.watch_settled(vec![3, 4]);
+    assert_eq!(hand(&s, 4, STREAM, 1..=10), 10);
+}
+
+#[test]
+fn a_room_left_forgets_what_it_showed() {
+    let s = scene();
+    s.view.started(3, VideoCodec::H264, 640, 360);
+    s.watch_settled(vec![3]);
+    assert_eq!(hand(&s, 3, STREAM, 1..=10), 10);
+    s.view.forget();
+    s.view.started(3, VideoCodec::H264, 640, 360);
+    s.watch_settled(vec![3]);
+    assert_eq!(
+        hand(&s, 3, STREAM, 1..=10),
+        10,
+        "a new room starts with no floor"
+    );
+}

@@ -1,6 +1,7 @@
 //! One camera we watch: its fragments into whole frames in frame id order (its own assembler and
-//! frame budget, `voipc_share::viewer`), handed to what makes its pictures, with what the tile
-//! tells the relay of it (keyframe asks, its loss window). Its pictures are made by a decoder
+//! frame budget, `voipc_share::viewer`; none its view showed before it was made, its
+//! `TileFloor`), handed to what makes its pictures, with what the tile tells the relay of it
+//! (keyframe asks, its loss window). Its pictures are made by a decoder
 //! thread of its own (`tile/jpeg.rs`), or, for a codec the WebView decodes (the Android app), by
 //! the WebView from a stream of the tile's own (`view_queue.rs`). The browser's `Tile` in
 //! `web/backend/camera-view.ts`.
@@ -16,6 +17,7 @@ use tracing::warn;
 use voipc_protocol::messages::ClientMessage;
 use voipc_protocol::types::VideoCodec;
 use voipc_protocol::video::{AssembledFrame, VideoPacket};
+use voipc_share::camera::TileFloor;
 use voipc_share::viewer::{Assembly, FrameBudget};
 
 use super::timing;
@@ -98,6 +100,9 @@ pub(super) struct Tile {
     /// Where the decoder thread's pictures go, kept for a WebView that hands the tile back.
     picture: PictureOut,
     pub(super) counts: Arc<Counts>,
+    /// What its view showed of this camera before the tile was made: frames at or below it
+    /// are a replay (`camera_view.rs` drops them before they reach the tile).
+    pub(super) floor: TileFloor,
     /// A frame went missing since the last one handed on.
     gap: bool,
     window_started: Instant,
@@ -108,9 +113,15 @@ pub(super) struct Tile {
 }
 
 impl Tile {
-    /// A tile for `user`'s camera in `codec`: to the WebView when it decodes `codec`, else to a
-    /// decoder thread of its own, started here.
-    pub(super) fn open(user: u32, codec: VideoCodec, picture: PictureOut, now: Instant) -> Self {
+    /// A tile for `user`'s camera in `codec`, past `floor` (what its view showed already): to
+    /// the WebView when it decodes `codec`, else to a decoder thread of its own, started here.
+    pub(super) fn open(
+        user: u32,
+        codec: VideoCodec,
+        picture: PictureOut,
+        now: Instant,
+        floor: TileFloor,
+    ) -> Self {
         let counts = Arc::new(Counts {
             waiting: AtomicBool::new(true),
             ..Counts::default()
@@ -127,6 +138,7 @@ impl Tile {
             out,
             picture,
             counts,
+            floor,
             gap: false,
             window_started: now,
             window_dropped: 0,

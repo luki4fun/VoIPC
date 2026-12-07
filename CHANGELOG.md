@@ -30,7 +30,9 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   at 320x180), and on the TCP fallback it waits while the link shows a queue and goes into the socket a little at a
   time behind the share, never more than 8 KiB of it ahead of voice. Its device is closed when it is turned off, on a
   refusal, on leaving or switching the room and on disconnect. Each camera watched has its own decoder, asked for only
-  while its tile is on screen, nine at most. Bench, a share and voice with a camera on against the same rows without:
+  while its tile is on screen, nine at most, and a tile made again (scrolled back, the page shown again) takes no frame
+  its viewer showed already, so a relay cannot play a camera's earlier pictures to it as live a second time (the
+  desktop app does the same; narrowed, not closed: docs/THREAT-MODEL.md). Bench, a share and voice with a camera on against the same rows without:
   no share or voice figure moved beyond the bench's floor on a clean link, on a 6 Mbit/s one or on the TCP fallback
   over a 6 Mbit/s one (three runs a side, interleaved); on the capped link the camera paused for most of the run
   (14-49 pictures in 25 s) to leave the share its room, 124-203 at 320x180 on the TCP fallback. A camera's picture is

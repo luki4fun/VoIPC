@@ -1,10 +1,11 @@
 // The cameras we watch on one connection (1.17): whose camera is on in our room, which of them we
 // ask the relay for (`WatchCameras`: the tiles on screen, at most nine), and per tile its frames
 // into a decoder and onto its canvas, each tile with its own assembler, decoder and playout clock
-// (video-feed.ts, lib/video-sink.ts). Our own camera is camera.ts.
+// (video-feed.ts, lib/video-sink.ts), none of what the view showed before the tile was made
+// (`ShownFloors`). Our own camera is camera.ts.
 
 import { probeCodec, VideoSink, type SinkHost } from "../../lib/video-sink";
-import { camerasToWatch } from "../../lib/camera-rules";
+import { camerasToWatch, ShownFloors, type TileFloor } from "../../lib/camera-rules";
 import { gapHoldsForKey } from "../../lib/share-rules";
 import { VideoFeed } from "./video-feed";
 import { wasm, type AssembledFrame } from "./wasm";
@@ -33,6 +34,16 @@ const canvases = new Map<number, HTMLCanvasElement>();
 /** The views to tell when a canvas comes or goes. */
 const views = new Set<CameraView>();
 
+/** A camera fragment's frame id and stream id, from its header (voipc-protocol video.rs
+ *  `VideoPacket::to_bytes`: type, sender, frame id from byte 5, ..., stream id from byte 17, 21
+ *  bytes in all); null for one too short to be sealed. Both make its nonce, so a fragment that
+ *  opens carries its sender's own. */
+function cameraIds(bytes: Uint8Array): { frameId: number; stream: number } | null {
+  if (bytes.length < 21) return null;
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return { frameId: v.getUint32(5), stream: v.getUint32(17) };
+}
+
 /** One camera we watch: its fragments into whole frames, its decoder, its counts. */
 class Tile implements SinkHost {
   readonly feed: VideoFeed;
@@ -53,6 +64,9 @@ class Tile implements SinkHost {
     private readonly view: CameraView,
     readonly userId: number,
     decoderCodec: string,
+    /** What the view showed of this camera before the tile was made: a frame at or below it is a
+     *  replay, dropped (cam-e2e-review E2). */
+    private readonly floor: TileFloor,
   ) {
     this.sink = new VideoSink(this, decoderCodec);
     this.sink.setCanvas(canvases.get(userId) ?? null);
@@ -71,6 +85,8 @@ class Tile implements SinkHost {
   push(bytes: Uint8Array): void {
     const s = this.view.s;
     this.bytesReceived += bytes.length;
+    const ids = cameraIds(bytes);
+    if (ids !== null && this.floor.replayed(ids.stream, ids.frameId)) return; // shown already
     if (!s.mediaKeys.hasChannel(s.channelId)) return; // no key: the fragment is dropped
     let r;
     try {
@@ -80,6 +96,8 @@ class Tile implements SinkHost {
       this.framesDropped++;
       return;
     }
+    // It opened: its ids are the sender's own
+    if (ids !== null) this.view.shown.handed(this.userId, ids.stream, ids.frameId);
     if (this.sink.waitingForKey && !r.is_keyframe) this.requestKeyframe();
   }
 
@@ -146,6 +164,9 @@ export class CameraView {
   /** The set last told to the relay. */
   private told: number[] = [];
   private readonly tiles = new Map<number, Tile>();
+  /** The highest frame id handed to a tile, per sender and stream, until the room is left: a
+   *  tile made later drops what this view already showed (cam-e2e-review E2). */
+  readonly shown = new ShownFloors();
   /** Tiles whose decoder is being looked for. */
   private readonly opening = new Set<number>();
   /** Cameras this browser cannot decode: not asked for again in this room. */
@@ -205,6 +226,7 @@ export class CameraView {
     this.on.clear();
     this.undecodable.clear();
     this.told = [];
+    this.shown.forget();
     this.closeTiles();
   }
 
@@ -277,7 +299,7 @@ export class CameraView {
     // Still wanted: on, told, no tile yet
     if (this.on.get(userId) !== codec || !this.told.includes(userId) || this.tiles.has(userId)) return;
     if (!decoder) return this.tileFailed(userId, "unsupported");
-    this.tiles.set(userId, new Tile(this, userId, decoder));
+    this.tiles.set(userId, new Tile(this, userId, decoder, this.shown.floorOf(userId)));
   }
 
   private closeTiles(): void {

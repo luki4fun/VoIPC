@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 use voipc_protocol::messages::ClientMessage;
 use voipc_protocol::types::{UserId, VideoCodec};
 use voipc_protocol::video::VideoPacket;
-use voipc_share::camera::cameras_to_watch;
+use voipc_share::camera::{cameras_to_watch, ShownFloors};
 
 pub(crate) use self::tile::PictureOut;
 use self::tile::Tile;
@@ -65,6 +65,9 @@ struct Inner {
     undecodable: HashSet<UserId>,
     /// A change waits to be told until then.
     settle_at: Option<Instant>,
+    /// The highest frame id handed to a tile, per sender and stream, until the room is left: a
+    /// tile made later drops what this view already showed (cam-e2e-review E2, `ShownFloors`).
+    shown: ShownFloors,
 }
 
 /// What a tile got and drew (`get_camera_stats`, the page's `CameraView.getStats`).
@@ -159,6 +162,7 @@ impl CameraView {
             inner.undecodable.clear();
             inner.told.clear();
             inner.settle_at = None;
+            inner.shown.forget();
             std::mem::take(&mut inner.tiles)
         };
         // Outside the lock: each tile's decoder thread ends as its queue closes
@@ -171,14 +175,21 @@ impl CameraView {
     }
 
     /// One camera fragment, opened, `wire_len` bytes on the wire, at `now_ms` on the video
-    /// receiver's clock: to its sender's tile.
+    /// receiver's clock: to its sender's tile, unless that tile was made after this view showed
+    /// it (a replay, `TileFloor`). Its ids are the sealed ones: the frame id and the stream id
+    /// make the nonce, so a fragment that opened carries the sender's own.
     pub(crate) fn packet(&self, packet: &VideoPacket, wire_len: usize, now_ms: u64) {
         let mut inner = self.inner();
-        if let Some(tile) = inner.tiles.get_mut(&packet.session_id) {
+        let Inner { tiles, shown, .. } = &mut *inner;
+        if let Some(tile) = tiles.get_mut(&packet.session_id) {
             tile.counts
                 .bytes
                 .fetch_add(wire_len as u64, Ordering::Relaxed);
+            if tile.floor.replayed(packet.stream_id, packet.frame_id) {
+                return;
+            }
             tile.add(packet, now_ms, &self.tcp_tx);
+            shown.handed(packet.session_id, packet.stream_id, packet.frame_id);
         }
     }
 
@@ -296,7 +307,8 @@ impl CameraView {
                 continue;
             }
             if let Some(&codec) = inner.on.get(&id) {
-                let tile = Tile::open(id, codec, self.picture.clone(), now);
+                let floor = inner.shown.floor_of(id);
+                let tile = Tile::open(id, codec, self.picture.clone(), now, floor);
                 if let Some(gen) = tile.webview() {
                     pulls.push((id, gen, codec));
                 }
