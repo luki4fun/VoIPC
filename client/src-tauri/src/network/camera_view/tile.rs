@@ -2,9 +2,10 @@
 //! frame budget, `voipc_share::viewer`; none its view showed before it was made, its
 //! `TileFloor`), handed to what makes its pictures, with what the tile tells the relay of it
 //! (keyframe asks, its loss window). Its pictures are made by a decoder
-//! thread of its own (`tile/jpeg.rs`), or, for a codec the WebView decodes (the Android app), by
-//! the WebView from a stream of the tile's own (`view_queue.rs`). The browser's `Tile` in
-//! `web/backend/camera-view.ts`.
+//! thread of its own (`tile/jpeg.rs`), or, for a codec the WebView decodes (`view_queue.rs`
+//! `host_decodes`), by the WebView from a stream of the tile's own, which marks the frames it
+//! need not draw while a watched share is drawn behind (`share_first.rs`). The browser's `Tile`
+//! in `web/backend/camera-view.ts`.
 
 mod jpeg;
 
@@ -20,7 +21,7 @@ use voipc_protocol::video::{AssembledFrame, VideoPacket};
 use voipc_share::camera::TileFloor;
 use voipc_share::viewer::{Assembly, FrameBudget};
 
-use super::timing;
+use super::{share_first, timing};
 use crate::network::ControlTx;
 use crate::view_queue::{self, CameraFeed, Pushed};
 
@@ -110,6 +111,8 @@ pub(super) struct Tile {
     window_received: u32,
     last_key_ask: Option<Instant>,
     opened: Instant,
+    /// Frames handed to the WebView, which a watched share drawn behind thins (`share_first.rs`).
+    handed: u32,
 }
 
 impl Tile {
@@ -145,6 +148,7 @@ impl Tile {
             window_received: 0,
             last_key_ask: None,
             opened: now,
+            handed: 0,
         }
     }
 
@@ -261,6 +265,12 @@ impl Tile {
             return;
         }
         let (key, gap) = (frame.is_keyframe, self.gap);
+        // A watched share drawn behind gets the page's time first (rule 6): the WebView decodes
+        // every frame and draws every n-th, as the decoder thread makes a JPEG of every n-th
+        let hide = matches!(self.out, Out::WebView(_)) && {
+            self.handed = self.handed.wrapping_add(1);
+            !share_first::shows(self.handed, share_first::picture_every())
+        };
         match &self.out {
             Out::Native(to_decoder) => match to_decoder.try_send(Whole {
                 data: frame.data,
@@ -280,10 +290,14 @@ impl Tile {
                     key,
                     gap,
                     captured_ms: frame.timestamp,
+                    hide,
                 }) {
                     Pushed::Queued => {
                         self.gap = false;
                         timing::to_webview(len);
+                        if hide {
+                            timing::gave_way();
+                        }
                     }
                     // A keyframe past the caps (the queue keeps the gap), or a feed already over
                     Pushed::TooLarge | Pushed::Native(_) => self.lost(),

@@ -1,8 +1,9 @@
 // One WebCodecs viewer for both clients (1.13): decodes a share's frames in order and draws
 // the newest to a <canvas> once per animation frame. The browser feeds it from its wasm
 // assembler (web/backend/video.ts), the apps from the frames their Rust side puts together
-// (native-view.ts, view_queue.rs). Where frames come from, and how a keyframe is asked for,
-// is the feeder's; the decoder's rules are here.
+// (native-view.ts, view_queue.rs). Where frames come from, how a keyframe is asked for, and
+// which frames are decoded without being drawn (a camera tile giving way to a share), is the
+// feeder's; the decoder's rules are here.
 //
 // Render suppression, as in network.rs: after a loss or a decode error the reference chain
 // is broken, so the last good picture stays until a keyframe submitted after that point
@@ -94,8 +95,8 @@ export class VideoSink {
   /** Chunks handed to the decoder, counted: a chunk's timestamp in the decoder is its number. */
   private chunks = 0;
   /** What each chunk in the decoder came with, by its number: the feeder's timestamp (handed
-   *  back in `drawn`) and the sharer's capture time (ms, a hint). */
-  private readonly sent = new Map<number, { timestamp: number; capturedMs?: number }>();
+   *  back in `drawn`), the sharer's capture time (ms, a hint), and whether to draw its picture. */
+  private readonly sent = new Map<number, { timestamp: number; capturedMs?: number; draw: boolean }>();
   private rafScheduled = false;
   private closed = false;
   /** (width << 16) | height of the last picture decoded. */
@@ -129,9 +130,10 @@ export class VideoSink {
   /**
    * One whole frame, in order. `timestamp`, the feeder's own number for it, handed back in
    * `drawn` (the order is the sink's own count); `capturedMs`, the sharer's capture time (its
-   * own clock, a hint), when the feeder has it: the playout clock's input.
+   * own clock, a hint), when the feeder has it: the playout clock's input; `draw` false: decoded
+   * for the frames after it, its picture passed over.
    */
-  push(data: AllowSharedBufferSource, key: boolean, timestamp: number, capturedMs?: number): void {
+  push(data: AllowSharedBufferSource, key: boolean, timestamp: number, capturedMs?: number, draw = true): void {
     const dec = this.decoder;
     if (this.closed || !dec) return;
     if (this.needKeyframe && !key) {
@@ -158,7 +160,7 @@ export class VideoSink {
       const n = ++this.chunks;
       dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: n, data }));
       this.backlog.submitted(now);
-      this.sent.set(n, { timestamp, capturedMs });
+      this.sent.set(n, { timestamp, capturedMs, draw });
       // A chunk that never comes out (a decode that gives nothing) is forgotten in time
       if (this.sent.size > MAX_HINTS) this.sent.delete(this.sent.keys().next().value!);
       if (key) {
@@ -256,6 +258,11 @@ export class VideoSink {
       console.info("render resumed after keyframe");
     }
     this.resolution = (((frame.displayWidth & 0xffff) << 16) | (frame.displayHeight & 0xffff)) >>> 0;
+    // Decoded for the frames after it; its feeder draws nothing of it
+    if (sent?.draw === false) {
+      frame.close();
+      return;
+    }
     const captured = sent?.capturedMs;
     const now = performance.now();
     const due = heldToSound(this.playout.due(captured, now), captured, this.host.soundOffset?.() ?? null, now);

@@ -646,6 +646,8 @@ impl Watched<'_> {
             key: is_keyframe,
             gap,
             captured_ms: frame.timestamp,
+            // The share's own frames are all drawn
+            hide: false,
         }) {
             crate::view_queue::Pushed::Queued => self.gap = false,
             crate::view_queue::Pushed::TooLarge => {

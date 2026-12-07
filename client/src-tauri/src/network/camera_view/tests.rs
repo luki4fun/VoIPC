@@ -587,3 +587,46 @@ fn a_room_left_forgets_what_it_showed() {
         "a new room starts with no floor"
     );
 }
+
+#[test]
+fn a_webview_tile_gives_way_to_a_share_drawn_behind_every_frame_decoded_every_nth_drawn() {
+    crate::view_queue::set_codecs(&["Vp8".to_string()]);
+    let hidden = |frames: &[(u8, Vec<u8>)]| -> Vec<bool> {
+        frames
+            .iter()
+            .map(|f| f.0 & crate::view_queue::HIDE != 0)
+            .collect()
+    };
+    // The share is drawn behind: every 4th picture
+    share_first::every_for_tests(Some(4));
+    let s = scene();
+    s.view.started(3, VideoCodec::Vp8, 640, 360);
+    s.view.watch(vec![3]);
+    s.settle();
+    let (_, gen, _) = pulls(&s)[0].clone();
+    for id in 1..=8 {
+        s.view
+            .packet(&camera_frame(3, id, id == 1), 100, u64::from(id) * 33);
+    }
+    let (status, frames) = pull(gen, false);
+    assert_eq!(status, 200);
+    assert_eq!(
+        frames.len(),
+        8,
+        "every frame goes to the WebView: it decodes them all"
+    );
+    assert_eq!(
+        hidden(&frames),
+        [false, true, true, true, false, true, true, true],
+        "the first drawn, then every 4th"
+    );
+    // The share keeps up again: every picture drawn
+    share_first::every_for_tests(Some(1));
+    for id in 9..=11 {
+        s.view
+            .packet(&camera_frame(3, id, false), 100, u64::from(id) * 33);
+    }
+    let (_, frames) = pull(gen, false);
+    assert_eq!(hidden(&frames), [false, false, false]);
+    share_first::every_for_tests(None);
+}

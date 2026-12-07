@@ -101,10 +101,14 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   runs a side, alternated), for 89-95 % of one core instead of 111-116, and a frame is on screen 20-21 ms after it
   came whole instead of about 31. The share's pop-out draws the same way (it takes the share over from the main
   window), and the picture now waits for the share's sound there too (a share with sound: picture 111-113 ms after
-  it came whole, as on Android). Four camera tiles beside the share still cost it 9.85 fps there (44.2 against
-  54.05). Linux keeps the JPEG path: WebKitGTK (2.54) aborts the whole page the moment a WebCodecs decoder is made
-  while its DMA-BUF renderer is off, which the app turns off by default on Linux (the NVIDIA Wayland workaround); with
-  the renderer on (`WEBKIT_DISABLE_DMABUF_RENDERER=0`) the window decodes, not yet measured against the JPEG path.
+  it came whole, as on Android). Camera tiles the window decodes give way to a share drawn behind as the app's own
+  do (each draws only every second to fourth picture while the share falls behind; every picture is still decoded):
+  four tiles beside the share cost it 6.3 fps there (47.8 against 54.1; 9.85 before they gave way), against 5.75 on
+  the JPEG path (43.0 against 48.75), so on that machine a share beside cameras still draws worse than without them.
+  The Android app's camera tiles give way the same way now. Linux keeps the JPEG path: WebKitGTK (2.54) aborts the
+  whole page the moment a WebCodecs decoder is made while its DMA-BUF renderer is off, which the app turns off by
+  default on Linux (the NVIDIA Wayland workaround); with the renderer on (`WEBKIT_DISABLE_DMABUF_RENDERER=0`) the
+  window decodes, not yet measured against the JPEG path.
   The app's `share view:` log line says which path drew ("webview decoder" or "webview jpeg"), and a camera tile the
   window decodes now counts the pictures it drew and their size in the camera stats (they read 0 and 0x0).
   Cost: none new; the window's decoder does the work the app's did.

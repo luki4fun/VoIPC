@@ -7,6 +7,8 @@ export const HEADER = 21;
 export const KEY = 1;
 /** A frame went missing just before this one. */
 export const GAP = 2;
+/** Decode it, draw nothing of it: a camera tile giving way to a share drawn behind. */
+export const HIDE = 4;
 
 export interface FrameRecord {
   flags: number;

@@ -1,8 +1,9 @@
 //! Camera tiles give way to a watched share whose drawing falls behind (rule 6 on a weak
 //! machine): while the page draws under 93 % of the share's frames that reach it, each camera
-//! tile's decoder thread hands the page only every n-th picture it decodes (decoding stays
-//! complete: the frames after it need it), n one step higher per share report (every 2 s,
-//! `report_view_timing`) up to 4, and one step lower per report once the share draws 96 % again.
+//! tile shows only every n-th picture (decoding stays complete: the frames after it need it; a
+//! tile's decoder thread makes a JPEG of only those, a tile the WebView decodes marks the others
+//! `view_queue::HIDE`), n one step higher per share report (every 2 s, `report_view_timing`) up
+//! to 4, and one step lower per report once the share draws 96 % again.
 //! No report for 5 s (no share watched, or a still one) is every picture, and a machine that
 //! keeps up never thins: the desktop draws a share at 95-98 % of what arrives with no camera.
 
@@ -86,8 +87,24 @@ pub(crate) fn share_drew(arrived: u32, drawn: u32) {
         .report(arrived, drawn, Instant::now());
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own step, on its own thread: the global is every test's at once.
+    static EVERY_FOR_TESTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// This test thread's step (None: the global's).
+#[cfg(test)]
+pub(crate) fn every_for_tests(every: Option<u32>) {
+    EVERY_FOR_TESTS.with(|e| e.set(every));
+}
+
 /// Every how many decoded pictures a camera tile hands the page now.
 pub(super) fn picture_every() -> u32 {
+    #[cfg(test)]
+    if let Some(every) = EVERY_FOR_TESTS.with(std::cell::Cell::get) {
+        return every;
+    }
     NOW.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .every(Instant::now())

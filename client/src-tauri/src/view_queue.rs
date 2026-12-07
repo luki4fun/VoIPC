@@ -34,6 +34,9 @@ const PULL_WAIT: Duration = Duration::from_millis(250);
 pub const KEY: u8 = 1;
 /// A frame went missing just before this one: the decoder's chain is broken.
 pub const GAP: u8 = 2;
+/// Decode it, draw nothing of it: a camera tile giving way to a watched share drawn behind
+/// (`share_first.rs`); the frames after it need it decoded.
+pub const HIDE: u8 = 4;
 /// `[u32 len][u8 flags][u32 seq][u64 assembled_ms][u32 captured_ms]`, little-endian, then `len`
 /// bytes. `captured_ms` is the sharer's timestamp (ms since its share started; a hint, not
 /// authenticated), which the WebView's playout clock draws frames by (playout-rules.ts).
@@ -134,6 +137,7 @@ impl Queue {
             key,
             gap,
             captured_ms,
+            hide,
         } = f;
         let Some(codec) = self.codec.filter(|_| self.gen != 0) else {
             return Pushed::Native(data);
@@ -154,7 +158,9 @@ impl Queue {
                 self.gap = true;
             }
         }
-        let flags = if key { KEY } else { 0 } | if gap || self.gap { GAP } else { 0 };
+        let flags = if key { KEY } else { 0 }
+            | if gap || self.gap { GAP } else { 0 }
+            | if hide { HIDE } else { 0 };
         self.gap = false;
         self.seq = self.seq.wrapping_add(1);
         self.frames.push_back(Frame {
@@ -320,12 +326,14 @@ pub fn wants_key() -> bool {
 }
 
 /// A whole frame for the WebView: its bytes, whether it is a keyframe, whether one went
-/// missing before it, and the sharer's timestamp.
+/// missing before it, the sharer's timestamp, and whether the WebView decodes it without
+/// drawing it (`HIDE`).
 pub struct Whole {
     pub data: Vec<u8>,
     pub key: bool,
     pub gap: bool,
     pub captured_ms: u32,
+    pub hide: bool,
 }
 
 /// A frame put together: queued for the WebView, or handed back for the native decoder.
@@ -541,6 +549,7 @@ mod tests {
             key,
             gap,
             captured_ms: 0,
+            hide: false,
         }
     }
 

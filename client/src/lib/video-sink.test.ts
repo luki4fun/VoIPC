@@ -134,3 +134,14 @@ test("a delta before any keyframe is not decoded and asks for one", () => {
   s.close();
   assert.deepEqual(drawn, [2_000]);
 });
+
+test("a frame its feeder says not to draw is decoded and its picture passed over", () => {
+  // A camera tile giving way to a share drawn behind (view_queue.rs HIDE): every frame decoded, every 4th drawn
+  const { sink: s, drawn } = sink();
+  for (let n = 0; n < 8; n++) {
+    s.push(data, n === 0, n, undefined, n % 4 === 0);
+    nextPicture();
+  }
+  s.close();
+  assert.deepEqual(drawn, [0, 4]);
+});

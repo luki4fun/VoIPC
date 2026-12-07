@@ -11,7 +11,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { probeCodec, VideoSink, type ShareCodec, type SinkHost } from "./video-sink.js";
-import { GAP, KEY, records } from "./frame-records.js";
+import { GAP, HIDE, KEY, records } from "./frame-records.js";
 import { gapHoldsForKey } from "./share-rules.js";
 
 /** How often the page tells the app what it drew. */
@@ -190,8 +190,9 @@ class Pull implements SinkHost {
         // A keyframe needs nothing before it (as the browser's tiles)
         if (f.flags & GAP && gapHoldsForKey(key)) this.sink.lost();
         came++;
-        // The sender's stamp (not authenticated) is only the playout clock's hint
-        this.sink.push(f.data, key, f.seq, f.captured);
+        // The sender's stamp (not authenticated) is only the playout clock's hint; a frame the app
+        // marks HIDE is decoded and not drawn: the tile gives way to a share drawn behind
+        this.sink.push(f.data, key, f.seq, f.captured, (f.flags & HIDE) === 0);
       }
     }
   }
