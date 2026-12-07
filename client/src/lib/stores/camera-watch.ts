@@ -1,6 +1,7 @@
 // Which cameras this page asks for (1.17): the tiles on screen that can show one, in the page's
 // order, handed to the backend (`watch_cameras`), which asks the relay for those whose camera is on
-// (at most nine). An off-screen tile is not asked for; none is while the data saver is on.
+// (at most nine). An off-screen tile is not asked for; none is while the data saver is on or while
+// the page is hidden (the phone app in the background, a tab not shown).
 
 import { invoke } from "@tauri-apps/api/core";
 import { get } from "svelte/store";
@@ -45,7 +46,8 @@ function tell(): void {
   const ordered = [...onScreen.entries()]
     .sort(([a], [b]) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))
     .map(([, user]) => user);
-  const userIds = tilesToWatch(ordered, get(incomingCameras), support.view);
+  const shown = typeof document === "undefined" || document.visibilityState !== "hidden";
+  const userIds = tilesToWatch(ordered, get(incomingCameras), support.view, shown);
   const key = userIds.join(",");
   if (key === told) return;
   told = key;
@@ -62,6 +64,8 @@ voice.subscribe(() => {
 });
 incomingCameras.subscribe(() => tellSoon());
 cameraSupport.subscribe(() => tellSoon());
+// Hidden, the page's tiles are on no screen; shown again, the ones on screen are asked for again
+if (typeof document !== "undefined") document.addEventListener("visibilitychange", () => tellSoon());
 
 /** A tile that can show `user`'s camera: watched while it is on screen (`use:cameraTile`). */
 export function cameraTile(node: HTMLElement, user: number) {

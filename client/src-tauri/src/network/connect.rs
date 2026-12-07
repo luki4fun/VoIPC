@@ -336,6 +336,75 @@ pub async fn connect_to_server(
         is_voice: is_voice.clone(),
     };
     let gk_handle = tokio::spawn(crate::gk_net::gk_task(gk.clone()));
+    // The cameras we watch (1.17): their tiles, and the task that tells the relay
+    let cameras = super::camera_view::CameraView::new(
+        user_id,
+        tcp_tx.clone(),
+        is_voice.clone(),
+        super::camera_view::emit_of(&app_handle, &server),
+        super::camera_view::picture_out(&app_handle, &server),
+    );
+    let cameras_handle = tokio::spawn(super::camera_view::tick_task(cameras.clone()));
+    // How long the TCP fallback's socket holds our video: the camera's lane times it with
+    // pings, whose pongs the datagram receiver hands back (camera/probe.rs)
+    let tunnel_probes = Arc::new(super::camera::probe::TunnelProbes::default());
+    // Our own camera (1.17): its frames on their own lane under the share's, and the watch on
+    // its device
+    #[cfg(not(target_os = "android"))]
+    let (camera, camera_handles) = {
+        use super::camera::{camera_stream_task, camera_tunnel_task, CameraLane, Tunnel, Way};
+        let (camera_tx, camera_rx) = mpsc::channel(super::camera::FRAMES_QUEUED);
+        let camera_in_flight = Arc::new(super::VideoInFlight::default());
+        let (send, way) = match &conn {
+            Conn::Quic(quic) => (
+                tokio::spawn(camera_stream_task(
+                    quic.connection.clone(),
+                    camera_rx,
+                    camera_in_flight.clone(),
+                )),
+                Way::Streams,
+            ),
+            Conn::Tunnel(lanes) => (
+                tokio::spawn(camera_tunnel_task(lanes.video.clone(), camera_rx)),
+                Way::Tunnel(Tunnel {
+                    lane: lanes.video.clone(),
+                    probes: tunnel_probes.clone(),
+                    pings: voice_tx.clone(),
+                    session_id,
+                }),
+            ),
+        };
+        let camera = super::camera::OwnCamera::new(
+            super::camera_view::emit_of(&app_handle, &server),
+            tcp_tx.clone(),
+            is_voice.clone(),
+            current_channel_id.clone(),
+            super::camera::Sending {
+                session_id,
+                media_key: current_media_key.clone(),
+                lane: CameraLane {
+                    tx: camera_tx,
+                    share_tx: video_tx.clone(),
+                    share_in_flight: screen.video_in_flight.clone(),
+                    in_flight: camera_in_flight,
+                    way,
+                },
+                preview: super::camera::own_picture_out(&app_handle, &server),
+            },
+        );
+        let watch = tokio::spawn(super::camera::device_task(camera.clone()));
+        (camera, [send, watch])
+    };
+    #[cfg(target_os = "android")]
+    let (camera, camera_handles) = (
+        super::camera::OwnCamera::new(
+            super::camera_view::emit_of(&app_handle, &server),
+            tcp_tx.clone(),
+            is_voice.clone(),
+            current_channel_id.clone(),
+        ),
+        [],
+    );
     let cx = ConnCtx {
         app: app_handle.clone(),
         server: server.clone(),
@@ -345,6 +414,8 @@ pub async fn connect_to_server(
         signal: signal.clone(),
         tcp_tx: tcp_tx.clone(),
         screen: screen.clone(),
+        cameras: cameras.clone(),
+        camera: camera.clone(),
         spatial: spatial.clone(),
         channels: channels_snapshot.clone(),
         is_voice: is_voice.clone(),
@@ -404,6 +475,7 @@ pub async fn connect_to_server(
         spatial.clone(),
         server.clone(),
         is_voice.clone(),
+        tunnel.then_some(tunnel_probes),
     ));
     let video_recv_handle = tokio::spawn(video_stream_receiver_task(
         video_in,
@@ -418,6 +490,7 @@ pub async fn connect_to_server(
         tcp_tx.clone(),
         screen.watching_user_id.clone(),
         screen.needs_keyframe.clone(),
+        cameras.clone(),
     ));
 
     // A ping every 10 s on the media path, either transport: its pong is
@@ -489,8 +562,10 @@ pub async fn connect_to_server(
             beacon_handle,
             edge_handle,
             gk_handle,
+            cameras_handle,
         ]
         .into_iter()
+        .chain(camera_handles)
         .chain(congestion_handle)
         .chain(live_handle)
         .collect(),
@@ -508,6 +583,8 @@ pub async fn connect_to_server(
         watching_user_id: None,
         capture_session: None,
         screen,
+        cameras,
+        camera,
         current_media_key,
         current_channel_id,
         voice_mode: state.voice_mode.clone(),

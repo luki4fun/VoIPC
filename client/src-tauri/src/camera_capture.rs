@@ -1,0 +1,344 @@
+//! The camera device on the desktop (1.17): a device opened, its pictures handed to the camera's
+//! thread through a one-picture slot, and the device closed when its [`Capture`] drops, on a
+//! thread of its own so a slow device holds nobody ([`close_apart`]). Each OS
+//! opens it its own way: Linux through the xdg camera portal to a PipeWire node
+//! (`camera_capture/linux.rs`), Windows through Media Foundation (`camera_capture/windows.rs`).
+//! Nothing here decides when a camera opens: `network/camera.rs` does, on a click only.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use voipc_share::camera_send::CameraFrame;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "windows")]
+mod windows;
+
+#[cfg(test)]
+mod tests;
+
+/// The size and rate a camera is asked for: the face ladder's top rung (camera-c0, the
+/// browser's `getUserMedia` ideal).
+pub(crate) const WANT_WIDTH: u32 = 640;
+pub(crate) const WANT_HEIGHT: u32 = 360;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const WANT_FPS: u32 = 30;
+
+/// A camera the page may choose in the preview (`CameraDevice` on the page).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(crate) struct CameraDevice {
+    #[serde(rename = "deviceId")]
+    pub id: String,
+    pub label: String,
+}
+
+/// The cameras the last open saw: their names come once a camera was allowed (the portal's
+/// grant), as a browser's labels do.
+static KNOWN: Mutex<Vec<CameraDevice>> = Mutex::new(Vec::new());
+
+/// The cameras known now (none before the first open on Linux).
+pub(crate) fn known_devices() -> Vec<CameraDevice> {
+    KNOWN.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+pub(crate) fn remember_devices(devices: Vec<CameraDevice>) {
+    *KNOWN.lock().unwrap_or_else(PoisonError::into_inner) = devices;
+}
+
+/// The newest picture from the device, which a newer one overwrites: the capture thread never
+/// waits for the camera's thread.
+pub(crate) struct PictureSlot {
+    picture: Mutex<Option<CameraFrame>>,
+    came: Condvar,
+    /// Cleared when the device closes: a waiting take returns at once.
+    open: AtomicBool,
+}
+
+impl PictureSlot {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(PictureSlot {
+            picture: Mutex::new(None),
+            came: Condvar::new(),
+            open: AtomicBool::new(true),
+        })
+    }
+
+    /// A new picture from the device.
+    pub(crate) fn put(&self, frame: CameraFrame) {
+        *self.picture.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+        self.came.notify_one();
+    }
+
+    /// The newest picture, waiting up to `timeout` for one; None on a timeout or once closed.
+    pub(crate) fn take(&self, timeout: Duration) -> Option<CameraFrame> {
+        let deadline = Instant::now() + timeout;
+        let mut slot = self.picture.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if !self.open.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(frame) = slot.take() {
+                return Some(frame);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            slot = self
+                .came
+                .wait_timeout(slot, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// The device closed: no picture comes any more.
+    pub(crate) fn close(&self) {
+        self.open.store(false, Ordering::Relaxed);
+        self.came.notify_all();
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.load(Ordering::Relaxed)
+    }
+}
+
+/// An open camera device. Dropping it closes the device: its thread is told to stop and is
+/// waited for, so the OS's camera light goes out before the drop returns (privacy rule 3). The
+/// camera closes one with [`close_apart`], so that wait never holds a caller.
+pub(crate) struct Capture {
+    stop: Arc<AtomicBool>,
+    /// Called on drop after the stop flag: ends a read that waits on the device (Windows: the
+    /// source shut down from here, so a stalled `ReadSample` returns).
+    unblock: Option<Box<dyn FnOnce() + Send>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    slot: Arc<PictureSlot>,
+}
+
+impl Capture {
+    fn new(
+        stop: Arc<AtomicBool>,
+        thread: std::thread::JoinHandle<()>,
+        slot: Arc<PictureSlot>,
+    ) -> Self {
+        Capture {
+            stop,
+            unblock: None,
+            thread: Some(thread),
+            slot,
+        }
+    }
+
+    /// What ends a read waiting on the device when the capture drops.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn unblocked_by(mut self, unblock: impl FnOnce() + Send + 'static) -> Self {
+        self.unblock = Some(Box::new(unblock));
+        self
+    }
+
+    /// Whether the device still delivers (it was not unplugged or taken by the OS).
+    pub(crate) fn alive(&self) -> bool {
+        self.slot.is_open() && self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(unblock) = self.unblock.take() {
+            unblock();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.slot.close();
+    }
+}
+
+/// How long a camera's close is waited for before it is left behind, as the microphone's
+/// capture task is (`stop_capture`, `teardown`: 2 s).
+pub(crate) const CLOSE_WITHIN: Duration = Duration::from_secs(2);
+
+/// Closes `capture` on a thread of its own and calls `then` once it closed (true), or once
+/// `within` passed with it still closing (false: left behind, it closes when its device lets
+/// it). Returns at once: a device's close (PipeWire's disconnect, a Media Foundation read that
+/// waits for a stalled camera) never holds the caller, nor the locks it holds (cam-b review F1).
+pub(crate) fn close_apart(
+    capture: Capture,
+    within: Duration,
+    then: impl FnOnce(bool) + Send + 'static,
+) {
+    let close = move || {
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let dropping = std::thread::Builder::new()
+            .name("camera-close".into())
+            .spawn(move || {
+                drop(capture);
+                let _ = done_tx.send(());
+            });
+        // A thread that did not start dropped the capture with its closure, here
+        let closed = dropping.is_err() || done.recv_timeout(within).is_ok();
+        if !closed {
+            tracing::warn!(
+                "the camera device did not close within {} ms, leaving it behind",
+                within.as_millis()
+            );
+        }
+        then(closed);
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("camera-closing".into())
+        .spawn(close)
+    {
+        // The closure, and the capture in it, dropped with the error: closed here
+        tracing::warn!("camera close: no thread ({e}), closed in place");
+    }
+}
+
+/// Opens the camera `device` (None: the system's choice) for `slot`: on Linux the portal asks
+/// the person first. Err with the words the preview shows.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) async fn open(
+    device: Option<String>,
+    slot: Arc<PictureSlot>,
+) -> Result<Capture, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::open(device, slot).await
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::open(device, slot).await
+    }
+}
+
+/// No capture on this OS.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub(crate) async fn open(
+    device: Option<String>,
+    slot: Arc<PictureSlot>,
+) -> Result<Capture, String> {
+    let _ = (device, slot);
+    Err("This device cannot send a camera.".into())
+}
+
+/// Whether this OS can send a camera (`camera_support`).
+pub(crate) const CAN_CAPTURE: bool = cfg!(any(target_os = "linux", target_os = "windows"));
+
+/// Which of the cameras found (their ids, in the OS's order) to open: the one `wanted`, or the
+/// first for the system's choice. A chosen camera that is gone is an error, never another one
+/// opened in its place without a word (cam-b review F7): the preview then falls back to the
+/// system's choice in view, as the browser's does on its `exact` device id.
+pub(crate) fn choose<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    wanted: Option<&str>,
+) -> Result<usize, String> {
+    let mut ids = ids.into_iter();
+    match wanted {
+        Some(want) => ids
+            .position(|id| id == want)
+            .ok_or_else(|| GONE.to_string()),
+        None => ids
+            .next()
+            .map(|_| 0)
+            .ok_or_else(|| "No camera was found.".to_string()),
+    }
+}
+
+/// The words for a chosen camera that is not there.
+pub(crate) const GONE: &str = "That camera is not there any more.";
+
+/// One of a device's own picture modes: its size and frame rate.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Mode {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+}
+
+/// The mode to ask a device for (Media Foundation lists them; PipeWire negotiates the same
+/// wish itself): at least 25 frames a second where there is one, then the smallest that holds
+/// the top rung's 640x360 (a larger picture is scaled down, never one scaled up), else the
+/// largest smaller one. None for an empty list.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn pick_mode(modes: &[Mode]) -> Option<usize> {
+    let fluid = |m: &Mode| m.fps >= 25.0;
+    let holds = |m: &Mode| m.width >= WANT_WIDTH && m.height >= WANT_HEIGHT;
+    let area = |m: &Mode| u64::from(m.width) * u64::from(m.height);
+    let pool: Vec<usize> = if modes.iter().any(fluid) {
+        (0..modes.len()).filter(|&i| fluid(&modes[i])).collect()
+    } else {
+        (0..modes.len()).collect()
+    };
+    let big = pool
+        .iter()
+        .copied()
+        .filter(|&i| holds(&modes[i]))
+        .min_by_key(|&i| (area(&modes[i]), (1000.0 / modes[i].fps.max(1.0)) as u64));
+    big.or_else(|| pool.iter().copied().max_by_key(|&i| area(&modes[i])))
+}
+
+/// A stand-in device for tests: a grey 640x360 YUY2 picture every 10 ms until it is closed. The
+/// flag says when its thread ended (the device closed).
+#[cfg(test)]
+pub(crate) fn stand_in(slot: Arc<PictureSlot>) -> (Capture, Arc<AtomicBool>) {
+    stand_in_stalling(slot, Duration::ZERO)
+}
+
+/// The stand-in, with a device that takes `stall` to close once told to (a stalled driver).
+#[cfg(test)]
+pub(crate) fn stand_in_stalling(
+    slot: Arc<PictureSlot>,
+    stall: Duration,
+) -> (Capture, Arc<AtomicBool>) {
+    use voipc_share::camera_send::CameraPixels;
+    let stop = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
+    let thread = std::thread::spawn({
+        let (slot, stop, closed) = (slot.clone(), stop.clone(), closed.clone());
+        move || {
+            while !stop.load(Ordering::Relaxed) {
+                slot.put(CameraFrame {
+                    data: vec![0x80; CameraPixels::Yuyv.len(WANT_WIDTH, WANT_HEIGHT)],
+                    width: WANT_WIDTH,
+                    height: WANT_HEIGHT,
+                    pixels: CameraPixels::Yuyv,
+                    full_range: false,
+                    at: Instant::now(),
+                });
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(stall);
+            closed.store(true, Ordering::Relaxed);
+        }
+    });
+    (Capture::new(stop, thread, slot), closed)
+}
+
+/// Packs `rows` rows of `row` bytes each, `stride` apart in `src` from `offset`, tight onto
+/// `out`. False when `src` is too short for them.
+pub(crate) fn pack_rows(
+    out: &mut Vec<u8>,
+    src: &[u8],
+    offset: usize,
+    stride: usize,
+    row: usize,
+    rows: usize,
+) -> bool {
+    if rows == 0 {
+        return true;
+    }
+    let stride = stride.max(row);
+    let end = offset + stride * (rows - 1) + row;
+    if end > src.len() {
+        return false;
+    }
+    for r in 0..rows {
+        let at = offset + r * stride;
+        out.extend_from_slice(&src[at..at + row]);
+    }
+    true
+}

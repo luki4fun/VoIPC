@@ -172,6 +172,10 @@ pub(crate) struct ConnCtx {
     pub(crate) tcp_tx: ControlTx,
     /// The screen share's handles: ours, and whose share we watch (0: none) with its codec.
     pub(crate) screen: crate::app_state::ShareHandles,
+    /// The cameras we watch on this connection.
+    pub(crate) cameras: Arc<super::camera_view::CameraView>,
+    /// Our own camera on this connection.
+    pub(crate) camera: Arc<super::camera::OwnCamera>,
     pub(crate) spatial: Arc<std::sync::Mutex<crate::app_state::SpatialState>>,
     /// The channel list as the relay last sent it.
     pub(crate) channels: Arc<std::sync::Mutex<Vec<ChannelInfo>>>,

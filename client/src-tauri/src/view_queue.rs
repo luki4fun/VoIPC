@@ -1,15 +1,18 @@
-//! A watched share's frames for a WebView that decodes them itself (1.13): put together,
-//! decrypted and size-checked here, pulled by the WebView over a URI scheme of the app's own,
-//! decoded there with WebCodecs. Tauri's IPC carries no binary on Android (events are JSON in
-//! an eval, a raw response a number array), so a scheme is the one way in for bytes.
+//! A watched stream's frames for a WebView that decodes them itself (the share's, 1.13; each
+//! camera tile's, 1.17): put together, decrypted and size-checked here, pulled by the WebView
+//! over a URI scheme of the app's own, decoded there with WebCodecs. Tauri's IPC carries no
+//! binary on Android (events are JSON in an eval, a raw response a number array), so a scheme
+//! is the one way in for bytes.
 //!
 //! The WebView says once which codecs it decodes (`set_view_decoder`). Each watch of one of
 //! them takes this path from its first frame, under a generation its pulls name; any other
 //! watch, or one the WebView gave up on (`view_fallback`), goes to the native decoder.
-//! One share is watched at a time, so one queue serves.
+//! One share is watched at a time, so one queue serves it (`/next`); each camera tile in such a
+//! codec has a stream of its own (`CameraFeed`, `/camera`), gone with its tile.
 
-use std::collections::VecDeque;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::http::{header, Request, Response, StatusCode};
@@ -17,7 +20,7 @@ use tokio::sync::Notify;
 use voipc_protocol::types::VideoCodec;
 
 /// The scheme: `voipcframe://localhost/next` on Linux and macOS, `http://voipcframe.localhost/next`
-/// on Android and Windows (`convertFileSrc` picks).
+/// on Android and Windows (`convertFileSrc` picks); a camera tile's `/camera`.
 pub const SCHEME: &str = "voipcframe";
 /// Frames held for a WebView that has not pulled: past it the oldest goes.
 const MOST_QUEUED: usize = 8;
@@ -152,8 +155,24 @@ impl Queue {
 static QUEUE: LazyLock<Mutex<Queue>> = LazyLock::new(Default::default);
 static ARRIVED: LazyLock<Notify> = LazyLock::new(Notify::new);
 
-fn queue() -> std::sync::MutexGuard<'static, Queue> {
+/// The camera tiles watched through the WebView, by the generation their pulls name.
+static CAMERAS: LazyLock<Mutex<HashMap<u64, Arc<CameraStream>>>> = LazyLock::new(Default::default);
+/// The last generation a camera tile was given (never reused, so an old tile's pull is over).
+static CAMERA_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn queue() -> MutexGuard<'static, Queue> {
     QUEUE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn cameras() -> MutexGuard<'static, HashMap<u64, Arc<CameraStream>>> {
+    CAMERAS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Wall-clock ms: when a frame was whole.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// The codecs the WebView decodes, by `VideoCodec` name; unknown names are left out.
@@ -204,14 +223,86 @@ pub struct Whole {
 
 /// A frame put together: queued for the WebView, or handed back for the native decoder.
 pub fn push(frame: Whole) -> Pushed {
-    let assembled_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
-    let pushed = queue().push(frame, assembled_ms);
+    let pushed = queue().push(frame, now_ms());
     if pushed == Pushed::Queued {
         ARRIVED.notify_one();
     }
     pushed
+}
+
+/// One camera tile's queue and the pull waiting on it (one pull in flight per tile).
+struct CameraStream {
+    queue: Mutex<Queue>,
+    arrived: Notify,
+}
+
+impl CameraStream {
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One camera tile's frames for the WebView (1.17): pulled under its generation until it is
+/// dropped, after which a pull of it is over (410).
+pub struct CameraFeed {
+    gen: u64,
+    stream: Arc<CameraStream>,
+}
+
+/// A camera tile in `codec` through the WebView, when the WebView decodes that codec; None
+/// for the native decoder.
+pub fn camera(codec: VideoCodec) -> Option<CameraFeed> {
+    let codecs = queue().codecs;
+    camera_of(codecs, codec)
+}
+
+fn camera_of(codecs: u8, codec: VideoCodec) -> Option<CameraFeed> {
+    if codecs & (1 << codec as u8) == 0 {
+        return None;
+    }
+    let gen = CAMERA_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let stream = Arc::new(CameraStream {
+        queue: Mutex::new(Queue {
+            gen,
+            last_gen: gen,
+            codec: Some(codec),
+            codecs,
+            ..Default::default()
+        }),
+        arrived: Notify::new(),
+    });
+    cameras().insert(gen, stream.clone());
+    Some(CameraFeed { gen, stream })
+}
+
+impl CameraFeed {
+    /// The generation the WebView's pulls of this tile name.
+    pub fn gen(&self) -> u64 {
+        self.gen
+    }
+
+    /// A frame put together: queued for the WebView (`Native` never: the feed is the tile's).
+    pub fn push(&self, frame: Whole) -> Pushed {
+        let pushed = self.stream.queue().push(frame, now_ms());
+        if pushed == Pushed::Queued {
+            self.stream.arrived.notify_one();
+        }
+        pushed
+    }
+
+    /// Whether the WebView's sink waits for a keyframe (its last pull said so).
+    pub fn wants_key(&self) -> bool {
+        self.stream.queue().want_key
+    }
+}
+
+impl Drop for CameraFeed {
+    /// The tile closed, or went back to the native decoder: its pull is over.
+    fn drop(&mut self) {
+        cameras().remove(&self.gen);
+        self.stream.queue().native();
+        self.stream.arrived.notify_one();
+    }
 }
 
 fn reply(status: StatusCode, body: Vec<u8>) -> Response<Vec<u8>> {
@@ -225,12 +316,10 @@ fn reply(status: StatusCode, body: Vec<u8>) -> Response<Vec<u8>> {
         .unwrap_or_default()
 }
 
-/// `GET /next?gen=<watch>&key=0|1`: every frame queued for that watch in one body, or, after
-/// a short wait for one, 204. 410 for a watch that is over: the WebView stops pulling.
+/// `GET /next?gen=<watch>&key=0|1` (the share) or `GET /camera?gen=<tile>&key=0|1` (a camera
+/// tile): every frame queued for it in one body, or, after a short wait for one, 204. 410 for
+/// a watch or a tile that is over: the WebView stops pulling.
 pub async fn serve(request: Request<Vec<u8>>) -> Response<Vec<u8>> {
-    if request.uri().path() != "/next" {
-        return reply(StatusCode::NOT_FOUND, Vec::new());
-    }
     let (mut gen, mut key) = (0u64, false);
     for pair in request.uri().query().unwrap_or("").split('&') {
         match pair.split_once('=') {
@@ -239,15 +328,40 @@ pub async fn serve(request: Request<Vec<u8>>) -> Response<Vec<u8>> {
             _ => {}
         }
     }
-    {
-        let mut q = queue();
-        if q.gen == gen && gen != 0 {
-            q.want_key = key;
+    match request.uri().path() {
+        "/next" => {
+            {
+                let mut q = queue();
+                if q.gen == gen && gen != 0 {
+                    q.want_key = key;
+                }
+            }
+            pull(|| queue().take(gen), &ARRIVED).await
         }
+        "/camera" => {
+            let Some(stream) = cameras().get(&gen).cloned() else {
+                return reply(StatusCode::GONE, Vec::new());
+            };
+            {
+                let mut q = stream.queue();
+                if q.gen == gen {
+                    q.want_key = key;
+                }
+            }
+            pull(|| stream.queue().take(gen), &stream.arrived).await
+        }
+        _ => reply(StatusCode::NOT_FOUND, Vec::new()),
     }
+}
+
+/// What `take` finds, or what it finds once `arrived` wakes it within the pull's wait.
+async fn pull(
+    mut take: impl FnMut() -> Result<Option<Vec<u8>>, ()>,
+    arrived: &Notify,
+) -> Response<Vec<u8>> {
     let deadline = Instant::now() + PULL_WAIT;
     loop {
-        match queue().take(gen) {
+        match take() {
             Err(()) => return reply(StatusCode::GONE, Vec::new()),
             Ok(Some(body)) => return reply(StatusCode::OK, body),
             Ok(None) => {}
@@ -256,7 +370,7 @@ pub async fn serve(request: Request<Vec<u8>>) -> Response<Vec<u8>> {
         if left.is_zero() {
             return reply(StatusCode::NO_CONTENT, Vec::new());
         }
-        let _ = tokio::time::timeout(left, ARRIVED.notified()).await;
+        let _ = tokio::time::timeout(left, arrived.notified()).await;
     }
 }
 
@@ -374,6 +488,99 @@ mod tests {
             frames(&q.take(gen).unwrap().unwrap()),
             vec![(KEY | GAP, 1, 0, ok)]
         );
+    }
+
+    /// `GET path` on the scheme: its status and body.
+    async fn get(path: String) -> (StatusCode, Vec<u8>) {
+        let request = Request::builder()
+            .uri(format!("http://voipcframe.localhost{path}"))
+            .body(Vec::new())
+            .unwrap();
+        let r = serve(request).await;
+        (r.status(), r.body().clone())
+    }
+
+    const H264: u8 = 1 << VideoCodec::H264 as u8;
+
+    #[test]
+    fn a_camera_tile_goes_to_the_webview_only_in_a_codec_it_decodes() {
+        assert!(camera_of(1 << VideoCodec::Vp9 as u8, VideoCodec::H264).is_none());
+        let a = camera_of(H264, VideoCodec::H264).unwrap();
+        let b = camera_of(H264, VideoCodec::H264).unwrap();
+        assert_ne!(a.gen(), b.gen(), "each tile a stream of its own");
+        assert!(a.gen() > 0 && b.gen() > 0);
+    }
+
+    #[tokio::test]
+    async fn a_camera_tiles_pull_takes_only_its_own_frames_and_ends_with_its_tile() {
+        let a = camera_of(H264, VideoCodec::H264).unwrap();
+        let b = camera_of(H264, VideoCodec::H264).unwrap();
+        let mut first = whole(vec![1, 1], true, false);
+        first.captured_ms = 33;
+        assert_eq!(a.push(first), Pushed::Queued);
+        assert_eq!(b.push(whole(vec![2], false, true)), Pushed::Queued);
+        // The sink waits for a key: its pull says so, and the tile asks the sender
+        assert!(!a.wants_key());
+        let (status, body) = get(format!("/camera?gen={}&key=1", a.gen())).await;
+        assert_eq!(status, StatusCode::OK);
+        let got = stamped(&body);
+        assert_eq!(got.len(), 1, "b's frame is not a's");
+        assert_eq!(
+            ((got[0].0).0, (got[0].0).1, &(got[0].0).3, got[0].1),
+            (KEY, 1, &vec![1, 1], 33)
+        );
+        assert!(a.wants_key());
+        let (_, body) = get(format!("/camera?gen={}&key=0", b.gen())).await;
+        assert_eq!(
+            frames(&body)
+                .iter()
+                .map(|f| (f.0, f.3.clone()))
+                .collect::<Vec<_>>(),
+            [(GAP, vec![2])]
+        );
+        // Nothing queued: a short wait, then 204
+        let (status, _) = get(format!("/camera?gen={}&key=0", a.gen())).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(!a.wants_key(), "the last pull said its sink has its key");
+        // The tile closes: its pull is over, the other's goes on
+        let gone = a.gen();
+        drop(a);
+        assert_eq!(
+            get(format!("/camera?gen={gone}&key=0")).await.0,
+            StatusCode::GONE
+        );
+        b.push(whole(vec![3], false, false));
+        assert_eq!(
+            get(format!("/camera?gen={}&key=0", b.gen())).await.0,
+            StatusCode::OK
+        );
+        // A generation never given, and the share's path for a camera's generation
+        assert_eq!(get("/camera?gen=0&key=0".into()).await.0, StatusCode::GONE);
+        assert_eq!(
+            get(format!("/next?gen={}&key=0", b.gen())).await.0,
+            StatusCode::GONE
+        );
+    }
+
+    #[tokio::test]
+    async fn a_frame_wakes_the_pull_waiting_on_its_tile_and_a_closed_tile_ends_it() {
+        let a = Arc::new(camera_of(H264, VideoCodec::H264).unwrap());
+        let gen = a.gen();
+        let started = Instant::now();
+        let waiting = tokio::spawn(get(format!("/camera?gen={gen}&key=0")));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        a.push(whole(vec![9], false, false));
+        let (status, body) = waiting.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(frames(&body)[0].3, vec![9]);
+        assert!(started.elapsed() < PULL_WAIT, "woken, not timed out");
+        // A pull waiting when its tile closes ends at once with 410
+        let waiting = tokio::spawn(get(format!("/camera?gen={gen}&key=0")));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let closed = Instant::now();
+        drop(Arc::into_inner(a).unwrap());
+        assert_eq!(waiting.await.unwrap().0, StatusCode::GONE);
+        assert!(closed.elapsed() < PULL_WAIT);
     }
 
     #[test]

@@ -228,6 +228,9 @@ jobs:
       - name: clippy
         run: |
           bash tools/ci-run.sh "clippy" cargo clippy --workspace --all-targets --locked -- -D warnings
+          # The lane's camera past the portal (a test build's only) is built here too, or it rots unseen
+          bash tools/ci-run.sh "clippy test-camera" \
+            cargo clippy -p voipc-client --features test-camera --all-targets --locked -- -D warnings
           for d in crates/voipc-web crates/voipc-opus-wasm crates/voipc-media-wasm; do
             (cd "$d" && bash ../../tools/ci-run.sh "clippy $d" \
               cargo clippy --locked --target wasm32-unknown-unknown --all-targets -- -D warnings)

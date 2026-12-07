@@ -293,6 +293,10 @@ pub(super) async fn on_user_list(cx: &ConnCtx, channel_id: ChannelId, users: Vec
             let _ = send_tcp_message(tcp_tx, &ClientMessage::StopWatchingScreenShare).await;
             emit_server(app_handle, server, "screen-share-force-stopped", ());
         }
+        // So did the cameras we watched: the new room's come with its own `CameraStarted`
+        cx.cameras.forget();
+        // And our camera: its device closes, never on again by itself (privacy rules 1, 3)
+        cx.camera.stop(true);
 
         // Voice follows the latest voice channel any server confirms.
         // Before `on_channel_changed`, so what that tells a game comes

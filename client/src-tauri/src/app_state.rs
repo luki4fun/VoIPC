@@ -686,6 +686,10 @@ pub struct ActiveConnection {
     pub capture_session: Option<crate::screenshare::CaptureSession>,
     /// The screen share's handles every task of this connection shares (`ShareHandles`).
     pub screen: ShareHandles,
+    /// The cameras we watch on this connection (`network/camera_view.rs`).
+    pub cameras: Arc<crate::network::camera_view::CameraView>,
+    /// Our own camera on this connection (`network/camera.rs`).
+    pub camera: Arc<crate::network::camera::OwnCamera>,
     /// Current channel's media encryption key (shared with capture/receive tasks).
     /// Updated when the user joins a channel or receives a new media key.
     pub current_media_key: Arc<std::sync::Mutex<MediaKeyRing>>,

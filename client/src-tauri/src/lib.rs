@@ -16,6 +16,8 @@ const _: () = {
 
 mod account;
 mod app_state;
+#[cfg(not(target_os = "android"))]
+mod camera_capture;
 mod chat_history;
 mod commands;
 mod config;
@@ -152,7 +154,8 @@ pub fn run() {
                 .on_navigation(|_, url| page_may_open(url))
                 .build(),
         )
-        // A watched share's frames, as bytes, for a WebView that decodes them (1.13)
+        // A watched share's frames, and each camera tile's, as bytes, for a WebView that decodes
+        // them (1.13, cameras 1.17)
         .register_asynchronous_uri_scheme_protocol(view_queue::SCHEME, |_, request, responder| {
             tauri::async_runtime::spawn(async move {
                 responder.respond(view_queue::serve(request).await);
@@ -299,6 +302,8 @@ pub fn run() {
                     if let Some(window) = app.get_webview_window("main") {
                         if window.is_visible().unwrap_or(false) {
                             let _ = window.hide();
+                            // Gone to the tray: our camera goes off (privacy rule 3)
+                            network::camera::main_window_hidden(app);
                         } else {
                             let _ = window.show();
                             let _ = window.set_focus();
@@ -380,6 +385,8 @@ pub fn run() {
                 {
                     api.prevent_close();
                     let _ = window.hide();
+                    // Closed to the tray: our camera goes off, the call keeps running
+                    network::camera::main_window_hidden(window.app_handle());
                 } else if window.label() == "main" {
                     // Closing the window is quitting: let the chat save first
                     api.prevent_close();
@@ -530,6 +537,16 @@ pub fn run() {
             screenshare::control::stop_screen_share,
             screenshare::control::switch_screen_share_source,
             network::share::watch_screen_share,
+            network::camera::camera_support,
+            network::camera::camera_devices,
+            network::camera::open_camera_preview,
+            network::camera::close_camera_preview,
+            network::camera::start_camera,
+            network::camera::stop_camera,
+            network::camera::get_camera_stats,
+            network::camera_view::watch_cameras,
+            network::camera_view::report_camera_view,
+            network::camera_view::camera_view_fallback,
             network::share::stop_watching_screen_share,
             screenshare::control::start_screen_capture,
             screenshare::control::stop_screen_capture,

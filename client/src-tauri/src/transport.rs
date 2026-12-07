@@ -47,7 +47,7 @@ use wtransport::config::{DnsLookupFuture, DnsResolver, QuicTransportConfig};
 use wtransport::endpoint::endpoint_side::Client;
 use wtransport::tls::client::ServerHashVerification;
 use wtransport::tls::Sha256Digest;
-use wtransport::{ClientConfig, Connection, Endpoint, RecvStream, VarInt};
+use wtransport::{ClientConfig, Connection, Endpoint, VarInt};
 
 use voipc_protocol::pool::VIEW_PATH;
 use voipc_protocol::video::RecordReader;
@@ -455,68 +455,102 @@ impl DatagramIn {
     }
 }
 
-/// Server → client video records (`[u16 len]`-framed packets), in arrival
-/// order: QUIC's per-frame streams read one after another, or the tunnel's
-/// messages, one record each.
+/// Server → client video records (`[u16 len]`-framed packets), in arrival order: QUIC's
+/// per-frame streams read side by side by a task of their own ([`read_side_by_side`]), or the
+/// tunnel's messages, one record each.
 pub enum VideoIn {
     Quic {
-        connection: Connection,
-        /// The frame stream being read, its record reader and its size so far.
-        frame: Option<(RecvStream, RecordReader, u64)>,
-        chunk: Vec<u8>,
+        /// Each read's whole records, one stream's at a time.
+        records: mpsc::Receiver<Vec<Vec<u8>>>,
+        /// The task that accepts and reads the streams; it ends with this input.
+        _reader: AbortOnDrop,
     },
     Tunnel(mpsc::Receiver<Vec<u8>>),
 }
 
+/// Batches of records waiting for the video receiver.
+const VIDEO_BATCHES_QUEUED: usize = 64;
+
 impl VideoIn {
     pub fn quic(connection: Connection) -> Self {
+        let (tx, records) = mpsc::channel(VIDEO_BATCHES_QUEUED);
+        let accept = move || {
+            let connection = connection.clone();
+            async move {
+                connection
+                    .accept_uni()
+                    .await
+                    .map_err(|e| info!("video stream accept ended: {e}"))
+                    .ok()
+            }
+        };
         VideoIn::Quic {
-            connection,
-            frame: None,
-            chunk: vec![0; 16 * 1024],
+            records,
+            _reader: AbortOnDrop(tokio::spawn(read_side_by_side(accept, tx))),
         }
     }
 
-    /// The records that arrived next — none, when a read ended mid-record —
-    /// or `None` once the link is gone. Records are handed on as they arrive:
-    /// waiting for a frame's FIN would add its whole transmission time to the
-    /// latency.
+    /// The records that arrived next, or `None` once the link is gone. Records are handed on
+    /// as they arrive: waiting for a frame's FIN would add its whole transmission time to the
+    /// latency. Cancel-safe: what was read waits in the queue.
     pub async fn next(&mut self) -> Option<Vec<Vec<u8>>> {
-        let (connection, frame, chunk) = match self {
-            VideoIn::Tunnel(rx) => return rx.recv().await.map(|record| vec![record]),
-            VideoIn::Quic {
-                connection,
-                frame,
-                chunk,
-            } => (connection, frame, chunk),
+        match self {
+            VideoIn::Tunnel(rx) => rx.recv().await.map(|record| vec![record]),
+            VideoIn::Quic { records, .. } => records.recv().await,
+        }
+    }
+}
+
+/// A task that ends when this is dropped.
+pub struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Takes each frame stream `accept` gives and reads it on a task of its own, its records to
+/// `out` as they come; ends when `accept` gives none (the link is gone), its readers with it.
+/// The relay sends a frame's stream per frame, a camera's under the share's priority: read
+/// one after another, a share frame whose bytes had come waited behind a camera frame whose
+/// stream was accepted first, until that one's last byte (cam-b review F4). How many are read
+/// at once is QUIC's bound: `max_concurrent_uni_streams` in [`media_transport`].
+async fn read_side_by_side<S, A, F>(mut accept: A, out: mpsc::Sender<Vec<Vec<u8>>>)
+where
+    A: FnMut() -> F,
+    F: std::future::Future<Output = Option<S>>,
+    S: AsyncRead + Unpin + Send + 'static,
+{
+    let mut readers = tokio::task::JoinSet::new();
+    while let Some(stream) = accept().await {
+        while readers.try_join_next().is_some() {}
+        readers.spawn(read_frame_stream(stream, out.clone()));
+    }
+}
+
+/// One frame stream's records to `out`, until its end. A reset (the relay gave the frame up)
+/// ends it: the assembler sees the gap. A stream past [`MAX_FRAME_STREAM_BYTES`] or not made of
+/// records is dropped.
+async fn read_frame_stream<S: AsyncRead + Unpin>(mut stream: S, out: mpsc::Sender<Vec<Vec<u8>>>) {
+    let mut reader = RecordReader::default();
+    let mut chunk = vec![0; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
         };
-        loop {
-            if frame.is_none() {
-                match connection.accept_uni().await {
-                    Ok(stream) => *frame = Some((stream, RecordReader::default(), 0)),
-                    Err(e) => {
-                        info!("video stream accept ended: {e}");
-                        return None;
-                    }
-                }
-            }
-            let (stream, reader, total) = frame.as_mut().expect("opened above");
-            // Err = reset by the server: the frame is lost, the assembler sees the gap
-            match stream.read(chunk).await {
-                Ok(Some(n)) => {
-                    *total += n as u64;
-                    if *total > MAX_FRAME_STREAM_BYTES {
-                        *frame = None;
-                        continue;
-                    }
-                    let records = reader.push(&chunk[..n]);
-                    if reader.is_broken() {
-                        *frame = None;
-                    }
-                    return Some(records);
-                }
-                Ok(None) | Err(_) => *frame = None,
-            }
+        total += n as u64;
+        if total > MAX_FRAME_STREAM_BYTES {
+            return;
+        }
+        let records = reader.push(&chunk[..n]);
+        if !records.is_empty() && out.send(records).await.is_err() {
+            return;
+        }
+        if reader.is_broken() {
+            return;
         }
     }
 }
@@ -818,7 +852,9 @@ async fn tunnel_reader<R: AsyncRead + Unpin>(
                             return;
                         }
                     }
-                    Some(0x13 | 0x14) => {
+                    // The share's video and the cameras' (0x16/0x17, 1.17): one frame stream
+                    // each, read by the video receiver, which routes them by type
+                    Some(0x13 | 0x14 | 0x16 | 0x17) => {
                         idle = TUNNEL_IDLE_TIMEOUT;
                         let _ = video.try_send(data);
                     }
@@ -1561,6 +1597,72 @@ mod tests {
     /// The tunnel's two tasks against an in-memory server: routing by tag and
     /// packet type, masking by direction, voice ahead of control ahead of
     /// video, and either side closing showing on the other.
+    /// One `[u16 len]`-framed record.
+    fn record(payload: &[u8]) -> Vec<u8> {
+        let mut out = (payload.len() as u16).to_be_bytes().to_vec();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[tokio::test]
+    async fn a_frame_stream_is_read_beside_one_accepted_before_it() {
+        // cam-b review F4: the camera frame's stream comes first and its last byte late; the
+        // share frame's stream after it is whole, and its record comes out first
+        let (mut camera, camera_in) = tokio::io::duplex(64 * 1024);
+        let (mut share, share_in) = tokio::io::duplex(64 * 1024);
+        let mut streams = vec![share_in, camera_in];
+        let accept = move || {
+            let next = streams.pop();
+            async move {
+                match next {
+                    Some(s) => Some(s),
+                    // No more streams: the link stays up
+                    None => std::future::pending().await,
+                }
+            }
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let reader = tokio::spawn(read_side_by_side(accept, tx));
+        // Records as long as a video packet's header at least
+        let (camera_packet, share_packet) = ([0x17u8; 40], [0x13u8; 40]);
+        let camera_frame = record(&camera_packet);
+        camera
+            .write_all(&camera_frame[..camera_frame.len() - 1])
+            .await
+            .unwrap();
+        share.write_all(&record(&share_packet)).await.unwrap();
+        drop(share);
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the share's record waits for nothing")
+            .unwrap();
+        assert_eq!(first, vec![share_packet.to_vec()]);
+        camera
+            .write_all(&camera_frame[camera_frame.len() - 1..])
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, vec![camera_packet.to_vec()]);
+        reader.abort();
+    }
+
+    #[tokio::test]
+    async fn a_frame_stream_past_its_cap_or_not_made_of_records_is_dropped() {
+        let (mut bad, bad_in) = tokio::io::duplex(1024);
+        let (tx, mut rx) = mpsc::channel(8);
+        let reading = tokio::spawn(read_frame_stream(bad_in, tx));
+        // A record longer than any packet: broken, the stream is let go
+        bad.write_all(&[0xff, 0xff, 1, 2, 3]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), reading)
+            .await
+            .expect("a broken stream ends its reader")
+            .unwrap();
+        assert!(rx.recv().await.is_none(), "nothing handed on");
+    }
+
     #[tokio::test]
     async fn the_tunnel_routes_masks_orders_and_closes() {
         let (ours, mut server) = tokio::io::duplex(1 << 20);
@@ -1581,12 +1683,15 @@ mod tests {
         ws::encode_frame(&mut wire, ws::OP_BINARY, &[&[0x00], b"hello"], None);
         ws::encode_frame(&mut wire, ws::OP_BINARY, &[&[0x05, 1, 2]], None);
         ws::encode_frame(&mut wire, ws::OP_BINARY, &[&[0x13, 3]], None);
+        // A camera's fragment is video too (1.17), never a datagram
+        ws::encode_frame(&mut wire, ws::OP_BINARY, &[&[0x17, 4]], None);
         server.write_all(&wire).await.unwrap();
         let mut hello = [0u8; 5];
         control_recv.read_exact(&mut hello).await.unwrap();
         assert_eq!(&hello, b"hello");
         assert_eq!(&datagrams_in.recv().await.unwrap()[..], [0x05, 1, 2]);
         assert_eq!(video_in.recv().await.unwrap(), [0x13, 3]);
+        assert_eq!(video_in.recv().await.unwrap(), [0x17, 4]);
 
         // Client → server: all three queued before the writer runs, so the
         // order on the wire is its choice. Masked, or this decoder refuses.

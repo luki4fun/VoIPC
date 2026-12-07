@@ -10,6 +10,11 @@ publish = false
 name = "voipc_client_lib"
 crate-type = ["lib", "cdylib", "staticlib"]
 
+[features]
+# A lane's test build: our camera from a named node of the session's own PipeWire, without the
+# portal (`VOIPC_TEST_CAMERA_NODE`, camera_capture/linux.rs). Never in a release build.
+test-camera = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -76,7 +81,7 @@ socket2 = { version = "0.6", features = ["all"] }
 tracing-android = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "camera"] }
 pipewire = "0.10"
 evdev = "0.13"
 libc = "0.2"
@@ -101,6 +106,8 @@ windows = { version = "0.62", features = [
     # The share's sound without VoIPC's own playback: WASAPI process loopback (row 5.1)
     "Win32_Media",
     "Win32_Media_Audio",
+    # Our camera (1.17): Media Foundation's source reader
+    "Win32_Media_MediaFoundation",
     # The share picker's window stills (PrintWindow)
     "Win32_Storage_Xps",
     "Win32_System_Com",

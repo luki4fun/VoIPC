@@ -31,7 +31,15 @@
   import MemberName from "../MemberName.svelte";
   import AvatarPicture from "../AvatarPicture.svelte";
   import type { UserInfo } from "../../types.js";
-  import { cameraFrames, camerasOn, camerasShownNow, ownCamera, ownCameraStream, setCameraCanvas } from "../../stores/camera.js";
+  import {
+    cameraFrames,
+    camerasMarkedNow,
+    camerasShownNow,
+    ownCamera,
+    ownCameraPicture,
+    ownCameraStream,
+    setCameraCanvas,
+  } from "../../stores/camera.js";
   import { cameraTile } from "../../stores/camera-watch.js";
   import { mediaStream } from "../../actions/media-stream.js";
 
@@ -55,6 +63,8 @@
     void $ownCamera.preview;
     return self && camera ? ownCameraStream() : null;
   });
+  // Ours on the desktop app: its pictures as JPEGs (no stream there)
+  const ownPicture = $derived(self && camera && $ownCamera.preview ? $ownCameraPicture : null);
   // Someone else's: this tile's canvas, handed to the backend while it is here
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   /** The camera's pictures-on-a-new-canvas count when this canvas was handed over. */
@@ -68,7 +78,10 @@
     return () => setCameraCanvas(id, null);
   });
   const picture = $derived(
-    camera && (self ? ownStream !== null : canvasEl !== null && ($cameraFrames.get(user.user_id) ?? 0) > framesBefore),
+    camera &&
+      (self
+        ? ownStream !== null || ownPicture !== null
+        : canvasEl !== null && ($cameraFrames.get(user.user_id) ?? 0) > framesBefore),
   );
 
   const doing = $derived(
@@ -78,7 +91,7 @@
       marks.deafened ? "deafened" : null,
       $restrictions.has(user.user_id) ? "held back on this server" : null,
       user.is_screen_sharing ? "sharing their screen" : null,
-      $camerasOn.has(user.user_id) ? "camera on" : null,
+      $camerasMarkedNow.has(user.user_id) ? "camera on" : null,
       culled ? "out of earshot in the game" : null,
     ]
       .filter(Boolean)
@@ -100,7 +113,8 @@
     <div class="picture-layer" aria-hidden="true">
       {#if self}
         <!-- Mirrored, as a mirror shows you; the room sees it the right way round -->
-        {#if ownStream}<video class="own" use:mediaStream={ownStream} autoplay muted playsinline></video>{/if}
+        {#if ownStream}<video class="own" use:mediaStream={ownStream} autoplay muted playsinline></video>
+        {:else if ownPicture}<img class="own" src={ownPicture} alt="" />{/if}
       {:else}
         <canvas bind:this={canvasEl} data-camera-canvas={user.user_id}></canvas>
       {/if}
@@ -122,7 +136,7 @@
       {#if marks.muted}<span class="mark" title="Muted"><Icon name="mic-off" size={small ? 12 : 14} /></span>{/if}
       {#if $restrictions.has(user.user_id)}{@const held = markTitle($restrictions.get(user.user_id)!, Date.now())}<span class="mark restricted-mark" role="img" title={held} aria-label={held}><Icon name="hourglass" size={small ? 12 : 14} /></span>{/if}
       {#if marks.deafened}<span class="mark" title="Deafened"><Icon name="headphones-off" size={small ? 12 : 14} /></span>{/if}
-      {#if $camerasOn.has(user.user_id) && !picture}<span class="mark camera-mark" title="Camera on"><Icon name="camera" size={small ? 12 : 14} /></span>{/if}
+      {#if $camerasMarkedNow.has(user.user_id) && !picture}<span class="mark camera-mark" title="Camera on"><Icon name="camera" size={small ? 12 : 14} /></span>{/if}
     </span>
   </div>
   {#if user.is_screen_sharing && !watched}
@@ -297,6 +311,7 @@
   }
 
   .picture-layer video,
+  .picture-layer img,
   .picture-layer canvas {
     width: 100%;
     height: 100%;
@@ -304,7 +319,8 @@
     display: block;
   }
 
-  .picture-layer video.own {
+  .picture-layer video.own,
+  .picture-layer img.own {
     transform: scaleX(-1);
   }
 

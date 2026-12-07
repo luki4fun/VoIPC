@@ -18,7 +18,7 @@ export const cameraCommands: Record<string, Handler> = {
   camera_devices: () => Camera.devices(),
   // The preview: the device opens, nothing goes out (privacy rule 2)
   open_camera_preview: ({ deviceId: id }) => voice().camera.openPreview(deviceId(id)),
-  close_camera_preview: () => voice().camera.stop(),
+  close_camera_preview: () => voice().camera.closePreview(),
   // "Turn on": the room is told, frames go once someone watches
   start_camera: () => voice().camera.turnOn(),
   stop_camera: () => voice().camera.stop(),

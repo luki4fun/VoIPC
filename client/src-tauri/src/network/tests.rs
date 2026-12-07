@@ -1329,9 +1329,10 @@ async fn only_a_frame_that_decrypts_feeds_the_edge_watchdog() {
         received.clone(),
         Arc::default(),
         bytes.clone(),
-        ControlTx::new(tx, PROTOCOL_VERSION),
+        ControlTx::new(tx.clone(), PROTOCOL_VERSION),
         watching,
         Arc::default(),
+        no_cameras(tx),
     ));
     gen.store(1, Ordering::Release);
 
@@ -1396,9 +1397,10 @@ async fn a_keyframe_after_a_gap_counts_the_loss_and_asks_for_no_other_key() {
         Arc::default(),
         dropped.clone(),
         Arc::default(),
-        ControlTx::new(tx, PROTOCOL_VERSION),
+        ControlTx::new(tx.clone(), PROTOCOL_VERSION),
         watching,
         Arc::default(),
+        no_cameras(tx),
     ));
     gen.store(1, Ordering::Release);
     let is_ask = |frame: Vec<u8>| {
@@ -1453,9 +1455,10 @@ async fn a_viewer_waiting_for_a_keyframe_asks_again_each_second_without_packets(
         Arc::default(),
         Arc::default(),
         Arc::default(),
-        ControlTx::new(tx, PROTOCOL_VERSION),
+        ControlTx::new(tx.clone(), PROTOCOL_VERSION),
         watching,
         Arc::default(),
+        no_cameras(tx),
     ));
     let started = std::time::Instant::now();
     let mut asked = Vec::new();
@@ -1765,9 +1768,10 @@ async fn under_the_group_key_a_share_is_watched_under_its_sharers_own_key() {
         received.clone(),
         Arc::default(),
         bytes.clone(),
-        ControlTx::new(tx, PROTOCOL_VERSION),
+        ControlTx::new(tx.clone(), PROTOCOL_VERSION),
         watching,
         Arc::default(),
+        no_cameras(tx),
     ));
 
     core.send(keyframe(&sharer, 1)).await.unwrap();
@@ -2025,4 +2029,92 @@ fn the_mixer_says_where_a_shares_sound_stands_as_it_leaves_the_mix() {
     // Stale after a second
     let later = t0 + std::time::Duration::from_millis(1_001);
     assert_eq!(clock.offset(7, later), None);
+}
+
+/// A connection's cameras with none watched, for the video receiver's tests.
+fn no_cameras(tx: mpsc::UnboundedSender<Vec<u8>>) -> Arc<super::camera_view::CameraView> {
+    super::camera_view::CameraView::new(
+        1,
+        ControlTx::new(tx, PROTOCOL_VERSION),
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(|_, _| {}),
+        Arc::new(|_, _| {}),
+    )
+}
+
+/// A camera's fragments (0x16/0x17) go to the tile of their sender, opened under the camera's own
+/// type, and never count as the share's; a camera no tile shows is dropped unopened, and the
+/// share's assembler never sees a camera's frame (it would start over on another kind).
+#[tokio::test]
+async fn a_cameras_fragments_go_to_its_tile_and_never_count_as_the_shares() {
+    use voipc_protocol::video::VideoPacketType;
+    const CHANNEL: u32 = 3;
+    const SHARER: u32 = 7;
+    const CAMERA: u32 = 9;
+    const UNWATCHED: u32 = 11;
+    let key = MediaKey::new(CHANNEL, 1, CAMERA, [5; 32]);
+    let camera_key = |sender: u32, frame_id: u32| {
+        let aad = voipc_crypto::build_aad(CHANNEL, 0x17, sender);
+        let sealed =
+            voipc_crypto::media_encrypt(&key, 11, frame_id, 0, &aad, b"a camera key").unwrap();
+        let mut p = VideoPacket::encrypted_fragment(true, sender, frame_id, 0, 1, 0, 1, 11, sealed);
+        p.packet_type = VideoPacketType::EncryptedCameraKeyframeFragment;
+        p.to_bytes()
+    };
+    let mut ring = MediaKeyRing::default();
+    assert!(ring.install(key.clone(), CHANNEL));
+    let watching = Arc::new(AtomicU32::new(SHARER));
+    let edge_view::Pipes { video_in, .. } = edge_view::Pipes::new(watching.clone());
+    let stamp = Arc::new(AtomicU64::new(0));
+    let received = Arc::new(AtomicU32::new(0));
+    let bytes = Arc::new(AtomicU64::new(0));
+    let (core, core_rx) = mpsc::channel(8);
+    let (decode_tx, mut decode_rx) = mpsc::channel(8);
+    let (tx, _control) = mpsc::unbounded_channel();
+    let cameras = super::camera_view::CameraView::new(
+        1,
+        ControlTx::new(tx.clone(), PROTOCOL_VERSION),
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(|_, _| {}),
+        Arc::new(|_, _| {}),
+    );
+    cameras.started(CAMERA, VideoCodec::H264, 640, 360);
+    cameras.started(UNWATCHED, VideoCodec::H264, 640, 360);
+    cameras.watch(vec![CAMERA]);
+    cameras.tick(std::time::Instant::now() + super::camera_view::WATCH_SETTLE);
+    assert!(cameras.watches(CAMERA) && !cameras.watches(UNWATCHED));
+    tokio::spawn(video_stream_receiver_task(
+        VideoIn::Tunnel(core_rx),
+        video_in,
+        stamp.clone(),
+        decode_tx,
+        Arc::new(std::sync::Mutex::new(ring)),
+        Arc::new(AtomicU32::new(CHANNEL)),
+        received.clone(),
+        Arc::default(),
+        bytes.clone(),
+        ControlTx::new(tx, PROTOCOL_VERSION),
+        watching,
+        Arc::default(),
+        cameras.clone(),
+    ));
+
+    let one = camera_key(CAMERA, 1);
+    let wire = one.len() as u64;
+    core.send(one).await.unwrap();
+    core.send(camera_key(UNWATCHED, 1)).await.unwrap();
+    let tile_got = || {
+        cameras
+            .stats()
+            .first()
+            .is_some_and(|t| t.frames_recv == 1 && t.bytes_recv == wire)
+    };
+    until("the camera's frame at its tile", tile_got).await;
+    // The share saw none of it
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(received.load(Ordering::Relaxed), 0);
+    assert_eq!(bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(stamp.load(Ordering::Relaxed), 0);
+    assert!(decode_rx.try_recv().is_err());
+    assert_eq!(cameras.stats().len(), 1, "no tile for a camera not watched");
 }

@@ -1,5 +1,5 @@
-//! Media in: voice and screen-audio datagrams to the mixer, video fragments to frames, and the
-//! decode and render of the share we watch.
+//! Media in: voice and screen-audio datagrams to the mixer, video fragments to frames (a
+//! camera's to its tile, `camera_view.rs`), and the decode and render of the share we watch.
 
 use super::*;
 use voipc_protocol::video::AssembledFrame;
@@ -25,6 +25,7 @@ pub(super) async fn datagram_receiver_task(
     spatial: Arc<std::sync::Mutex<crate::app_state::SpatialState>>,
     server: Arc<str>,
     is_voice: Arc<AtomicBool>,
+    probes: Option<Arc<super::camera::probe::TunnelProbes>>,
 ) {
     use l4f_audio::mix_thread::Inbound;
     // A game hears who talks only in the call it is placing people in
@@ -318,9 +319,15 @@ pub(super) async fn datagram_receiver_task(
                         }
                         screen_audio_recv_count.fetch_add(1, Ordering::Relaxed);
                     }
-                    // The pong to our keepalive ping (latency_task)
+                    // The pong to our keepalive ping (latency_task), or to a probe of the
+                    // camera's on the TCP fallback, which times our queue and is no latency
                     0x04 => {
                         if let Ok(pong) = VoicePacket::from_bytes(buf) {
+                            if probes.as_ref().is_some_and(|p| {
+                                p.answered(pong.sequence, std::time::Instant::now())
+                            }) {
+                                continue;
+                            }
                             let rtt = (screenshare::epoch_ms() as u32).wrapping_sub(pong.sequence);
                             // A wrapped or stale sequence would read as minutes
                             if rtt < 60_000 {
@@ -394,6 +401,9 @@ const KEYFRAME_REASK: std::time::Duration = std::time::Duration::from_secs(1);
 /// keyframe on loss and keeps asking while there is nothing clean to show, and
 /// reports the loss to the sharer every 2 s so it can lower its bitrate/fps.
 ///
+/// A camera's fragments (0x16/0x17) go to its tile in `cameras`, opened the same way, on the
+/// same clock; one no tile watches is dropped unopened.
+///
 /// `edge`: the watched share's records when they come from a media edge, put through
 /// the same assembler. Each whole frame of the watched share stamps
 /// `last_good_frame_ms`, the edge task's watchdog: every fragment of it decrypted, so
@@ -412,6 +422,7 @@ pub(super) async fn video_stream_receiver_task(
     tcp_tx: ControlTx,
     watching_user_id: Arc<AtomicU32>,
     needs_keyframe: Arc<AtomicBool>,
+    cameras: Arc<super::camera_view::CameraView>,
 ) {
     let mut video_assembler = Assembly::default();
     let (mut key_log, mut decrypt_log) = (None, None);
@@ -452,6 +463,9 @@ pub(super) async fn video_stream_receiver_task(
         // keyframe relays, so the one a join or a loss triggered may never have come
         let reorder = video_assembler
             .deadline()
+            .into_iter()
+            .chain(cameras.deadline())
+            .min()
             .map(|at| started + std::time::Duration::from_millis(at));
         let reask = (watching_user_id.load(Ordering::Relaxed) != 0 && waiting(&video_assembler))
             .then(|| tokio::time::Instant::from_std(watch.next_request_at()));
@@ -465,6 +479,7 @@ pub(super) async fn video_stream_receiver_task(
                     for frame in video_assembler.poll(now_ms()) {
                         watch.frame(frame, sender);
                     }
+                    cameras.poll(now_ms());
                     if waiting(&video_assembler) {
                         watch.request_keyframe();
                     }
@@ -479,15 +494,22 @@ pub(super) async fn video_stream_receiver_task(
                 continue;
             }
             let packet_type = packet_bytes[0];
-            if packet_type != 0x13 && packet_type != 0x14 {
+            let camera = matches!(packet_type, 0x16 | 0x17);
+            if !camera && packet_type != 0x13 && packet_type != 0x14 {
                 continue;
             }
             let mut packet = match VideoPacket::from_bytes(&packet_bytes) {
                 Ok(p) => p,
                 Err(_) => continue,
             };
+            // A camera no tile shows costs no decryption
+            if camera && !cameras.watches(packet.session_id) {
+                continue;
+            }
 
-            screen_video_bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+            if !camera {
+                screen_video_bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+            }
 
             // Decrypt (plaintext video is never relayed)
             let opened = open_media(
@@ -516,6 +538,10 @@ pub(super) async fn video_stream_receiver_task(
                 }
             }
 
+            if camera {
+                cameras.packet(&packet, n, now_ms());
+                continue;
+            }
             if watch
                 .first_fragment
                 .is_none_or(|(id, _)| id != packet.frame_id)

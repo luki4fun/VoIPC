@@ -95,6 +95,10 @@ pub(super) async fn claim_voice(app: &tauri::AppHandle, server: &str, is_voice: 
         if other.screen.watching_user_id.swap(0, Ordering::Relaxed) != 0 {
             let _ = send_tcp_message(&other.tcp_tx, &ClientMessage::StopWatchingScreenShare).await;
         }
+        // Only the connection that carries the call watches cameras, or has one on: our camera's
+        // device closes with the call it was on (privacy rule 3)
+        other.cameras.forget();
+        other.camera.stop(true);
         forget_people(other);
         // A game driving the old room is detached now, before this claim
         // lets a `hello` waiting on this server return and subscribe afresh.
@@ -154,6 +158,9 @@ pub(super) async fn leave_voice(
         .filter(|c| Arc::ptr_eq(&c.is_voice, is_voice))
     {
         end_screen_share(c);
+        c.cameras.forget();
+        // Leaving voice closes our camera's device (privacy rule 3)
+        c.camera.stop(true);
         forget_people(c);
     }
     if clear_voice(&state, server) {
@@ -183,6 +190,8 @@ pub(crate) async fn leave_voice_now(state: &AppState, app: &tauri::AppHandle, se
             return; // the call is elsewhere, or there is none
         };
         c.is_voice.store(false, Ordering::Relaxed);
+        c.cameras.forget();
+        c.camera.stop(true);
         let was = c.transmitting.swap(false, Ordering::Relaxed);
         (
             c.capture_task.take(),

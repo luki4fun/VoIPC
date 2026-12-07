@@ -169,10 +169,9 @@ fn sent_by(packet: &[u8], types: &[u8], sharer: u32) -> bool {
 /// stops adding to it.
 ///
 /// Cancel-safe, so a receiver may race it against its own timers, because both reads
-/// are: wtransport documents `accept_uni` as cancel-safe, quinn's stream reads are, a
-/// datagram is taken off wtransport's queue and returned in the same poll, `VideoIn`
-/// keeps the frame stream it is reading in itself, and [`EdgeIn::next`] awaits nothing
-/// once it holds an item.
+/// are: a datagram is taken off wtransport's queue and returned in the same poll,
+/// `VideoIn` reads its frame streams on a task of its own and hands their records over
+/// through a queue, and [`EdgeIn::next`] awaits nothing once it holds an item.
 pub async fn merged<T: FromShare>(
     core: impl Future<Output = Option<T>>,
     edge: &mut EdgeIn<T>,

@@ -221,6 +221,12 @@ export class Camera {
     if (wasOn || hadDevice) this.emitState();
   }
 
+  /** The preview closed without "Turn on": the device closes (a camera on stays on), as the
+   *  desktop app's `close_preview` (cam-b review F6: one rule for the command on both). */
+  closePreview(): void {
+    if (!this.on) this.stop();
+  }
+
   // ── what the relay says of our camera ──
 
   /** `CameraStarted` for us: the room was told. */

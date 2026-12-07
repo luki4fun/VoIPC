@@ -1,0 +1,156 @@
+use super::*;
+
+fn on_1_to_12(id: u32) -> bool {
+    (1..=12).contains(&id)
+}
+
+#[test]
+fn the_watched_set_is_the_on_screen_tiles_of_others_whose_camera_is_on_at_most_nine() {
+    // As camera-rules.test.ts: ours, a camera off and a second tile of one person are left out
+    assert_eq!(cameras_to_watch(&[3, 99, 3, 5, 7], on_1_to_12, 7), [3, 5]);
+    let all: Vec<u32> = (1..=12).collect();
+    assert_eq!(
+        cameras_to_watch(&all, on_1_to_12, 0),
+        [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    );
+    assert!(cameras_to_watch(&[], on_1_to_12, 0).is_empty());
+}
+
+/// The page's `export const NAME = <number>;`, as a number.
+fn page_number(name: &str) -> f64 {
+    let ts = include_str!("../../../../client/src/lib/camera-rules.ts");
+    let prefix = format!("export const {name} = ");
+    let line = ts
+        .lines()
+        .find(|l| l.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("camera-rules.ts names {name}"));
+    line[prefix.len()..]
+        .trim()
+        .trim_end_matches(';')
+        .replace('_', "")
+        .parse()
+        .unwrap_or_else(|_| panic!("{name} is a number"))
+}
+
+#[test]
+fn the_rules_numbers_are_the_pages() {
+    // One rule, two clients: every constant of camera-rules.ts is the same number here
+    assert_eq!(
+        page_number("CAMERAS_WATCHED_MAX"),
+        CAMERAS_WATCHED_MAX as f64
+    );
+    assert_eq!(page_number("CAMERA_KEY_NET_MS"), KEY_NET_MS as f64);
+    assert_eq!(page_number("CAMERA_KEY_SPACING_MS"), KEY_SPACING_MS as f64);
+    assert_eq!(page_number("CAMERA_STEP_HOLD_MS"), STEP_HOLD_MS as f64);
+    assert_eq!(page_number("CAMERA_CLIMB_AFTER_MS"), CLIMB_AFTER_MS as f64);
+    assert_eq!(page_number("CAMERA_IN_FLIGHT_MIN"), IN_FLIGHT_MIN as f64);
+    assert_eq!(page_number("CAMERA_IN_FLIGHT_MAX"), IN_FLIGHT_MAX as f64);
+    assert_eq!(page_number("CAMERA_ACK_MARGIN_MS"), ACK_MARGIN_MS as f64);
+    let sender = include_str!("../../../../client/src/web/backend/camera.ts");
+    assert!(
+        sender.contains(&format!("const YIELDS_FOR_TROUBLE = {YIELDS_FOR_TROUBLE};")),
+        "the browser sender's yields-for-trouble is this one"
+    );
+}
+
+#[test]
+fn the_ladder_is_the_pages() {
+    // CAMERA_LEVELS, rung for rung, in the page's order
+    let ts = include_str!("../../../../client/src/lib/camera-rules.ts");
+    let page: Vec<Rung> = ts
+        .lines()
+        .filter(|l| l.trim_start().starts_with("{ width:"))
+        .map(|l| {
+            let num = |key: &str| -> u32 {
+                let at = l.find(&format!("{key}: ")).expect(key) + key.len() + 2;
+                l[at..]
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .expect("a number")
+            };
+            Rung {
+                width: num("width"),
+                height: num("height"),
+                fps: num("fps"),
+                kbps: num("kbps"),
+            }
+        })
+        .collect();
+    assert_eq!(page, LEVELS);
+}
+
+#[test]
+fn a_camera_keeps_its_shape_within_the_rung_in_even_numbers_and_never_grows() {
+    // As camera-rules.test.ts cameraSize
+    assert_eq!(size((640, 360), 0), (640, 360));
+    assert_eq!(size((1280, 720), 0), (640, 360));
+    assert_eq!(size((640, 480), 0), (480, 360));
+    assert_eq!(size((640, 480), 2), (240, 180));
+    assert_eq!(
+        size((320, 240), 0),
+        (320, 240),
+        "never larger than the source"
+    );
+    assert_eq!(size((641, 361), 0), (640, 360), "even");
+    assert_eq!(size((640, 360), PAUSED), (0, 0));
+    assert_eq!(size((0, 0), 0), (0, 0));
+}
+
+#[test]
+fn trouble_steps_down_one_rung_at_a_time_and_quiet_climbs() {
+    // Fresh trouble, held long enough: one rung down
+    assert_eq!(next_level(0, Some(100), 3_000), 1);
+    // Fresh trouble within the hold: stays
+    assert_eq!(next_level(0, Some(100), 1_000), 0);
+    // Down to the pause, never past it
+    assert_eq!(next_level(3, Some(10), 5_000), PAUSED);
+    assert_eq!(next_level(PAUSED, Some(10), 5_000), PAUSED);
+    // Trouble older than the last change is not fresh: it does not step again
+    assert_eq!(next_level(1, Some(3_000), 2_500), 1);
+    // A quiet 8 s climbs one rung, also back from the pause
+    assert_eq!(next_level(2, Some(9_000), 8_500), 1);
+    assert_eq!(next_level(PAUSED, None, 8_000), 3);
+    assert_eq!(next_level(0, None, 60_000), 0);
+    // Quiet but not long enough since the change
+    assert_eq!(next_level(2, Some(9_000), 7_000), 2);
+}
+
+#[test]
+fn the_frames_in_flight_follow_the_round_trip_within_three_and_eight() {
+    // As camera-rules.test.ts cameraInFlightCap
+    assert_eq!(in_flight_cap(30, None), IN_FLIGHT_MIN);
+    assert_eq!(in_flight_cap(30, Some(0)), IN_FLIGHT_MIN);
+    assert_eq!(in_flight_cap(30, Some(20)), 3, "ceil(30 x 70 ms) = 3");
+    assert_eq!(in_flight_cap(30, Some(100)), 5, "ceil(30 x 150 ms) = 5");
+    assert_eq!(in_flight_cap(30, Some(200)), 8, "ceil(30 x 250 ms) = 8");
+    assert_eq!(in_flight_cap(30, Some(1_000)), IN_FLIGHT_MAX);
+    assert_eq!(in_flight_cap(15, Some(200)), 4);
+    assert_eq!(in_flight_cap(0, Some(200)), IN_FLIGHT_MIN);
+}
+
+#[test]
+fn most_viewers_dropping_behind_or_reporting_is_trouble() {
+    assert!(!link_trouble(0, 1, 1, 1));
+    assert!(
+        !link_trouble(2, 1, 1, 1),
+        "one of two is that viewer's own link"
+    );
+    assert!(link_trouble(3, 2, 0, 0));
+    assert!(link_trouble(3, 0, 2, 0));
+    assert!(link_trouble(3, 0, 0, 2));
+    assert!(link_trouble(1, 1, 0, 0));
+}
+
+#[test]
+fn a_key_on_a_fresh_encoder_on_an_ask_spaced_and_on_the_net() {
+    assert!(
+        wants_key(false, None, None),
+        "a fresh encoder starts on a key"
+    );
+    assert!(!wants_key(false, Some(1_000), None));
+    assert!(wants_key(false, Some(KEY_NET_MS), Some(1)));
+    assert!(wants_key(true, Some(1_000), None), "the first ask");
+    assert!(!wants_key(true, Some(1_000), Some(100)), "asks are spaced");
+    assert!(wants_key(true, Some(1_000), Some(KEY_SPACING_MS)));
+}

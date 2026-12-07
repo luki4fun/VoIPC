@@ -11,6 +11,7 @@ import {
   cameraButton,
   cameraErrorWords,
   cameraSupportOf,
+  camerasMarked,
   camerasShown,
   relayCarriesCameras,
   splitByCamera,
@@ -81,6 +82,14 @@ test("our tile shows our camera while it is on, others' while on unless the data
   assert.deepEqual([...camerasShown({ ...base, ownOn: false, incoming: false })], []);
 });
 
+test("our own camera mark is this device's camera, others' the relay's word", () => {
+  // The relay told the room of our camera and not us: no mark of ours from it
+  assert.deepEqual([...camerasMarked(new Set([1, 2]), 1, false)], [2]);
+  // Ours on, the relay silent about it: ours marked anyway
+  assert.deepEqual([...camerasMarked(new Set([2]), 1, true)].sort(), [1, 2]);
+  assert.deepEqual([...camerasMarked(new Set(), 1, false)], []);
+});
+
 test("beside a share the cameras go to the strip, the rest stay small, in the call's order", () => {
   const members = [{ user_id: 4 }, { user_id: 1 }, { user_id: 7 }, { user_id: 2 }];
   const { cameras, rest } = splitByCamera(members, new Set([2, 4]));
@@ -89,10 +98,12 @@ test("beside a share the cameras go to the strip, the rest stay small, in the ca
   assert.deepEqual(splitByCamera([], new Set([1])), { cameras: [], rest: [] });
 });
 
-test("the tiles on screen are asked for in their order, each once; none with the data saver on", () => {
-  assert.deepEqual(tilesToWatch([5, 3, 5, 9], true, true), [5, 3, 9]);
-  assert.deepEqual(tilesToWatch([5, 3], false, true), []);
-  assert.deepEqual(tilesToWatch([5, 3], true, false), []);
+test("the tiles on screen are asked for in their order, each once; none with the data saver on or the page hidden", () => {
+  assert.deepEqual(tilesToWatch([5, 3, 5, 9], true, true, true), [5, 3, 9]);
+  assert.deepEqual(tilesToWatch([5, 3], false, true, true), []);
+  assert.deepEqual(tilesToWatch([5, 3], true, false, true), []);
+  // The phone app in the background (or a tab not shown): its tiles are on no screen
+  assert.deepEqual(tilesToWatch([5, 3], true, true, false), []);
 });
 
 test("the browser's refusals read as plain words; the relay's words stay as they are", () => {

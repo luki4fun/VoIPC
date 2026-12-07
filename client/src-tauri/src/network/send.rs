@@ -322,6 +322,17 @@ impl VideoInFlight {
         }
     }
 
+    /// How many frames are written and not yet delivered: each holds one of the relay's frame
+    /// streams (the camera's grant check, `camera/lane.rs`).
+    pub(crate) fn count(&self) -> usize {
+        self.lock().frames.len()
+    }
+
+    /// The least round trip the connection showed so far, if any.
+    pub(crate) fn least_rtt(&self) -> Option<std::time::Duration> {
+        self.lock().least_rtt
+    }
+
     /// Whether a frame of ours waits for the link at `now`: the oldest not yet delivered was
     /// written longer ago than the least round trip and `WAITS_PAST_RTT`.
     #[cfg(not(target_os = "android"))]

@@ -144,3 +144,18 @@ test("a device that opened after the camera was closed meanwhile is closed at on
   assert.equal(room.opened[0].track.readyState, "ended");
   assert.ok(!room.camera.state.preview);
 });
+
+test("closing the preview closes a device not turned on, and leaves a camera on as it is", async () => {
+  // The desktop app's `close_preview` rule, the same command on both backends (cam-b review F6)
+  const preview = inRoom();
+  await preview.camera.openPreview(null);
+  preview.camera.closePreview();
+  assert.equal(preview.opened[0].track.readyState, "ended");
+  assert.ok(!preview.camera.state.preview);
+  assert.equal(preview.sent.length, 0, "a preview was never told");
+  const on = await turnedOn();
+  on.camera.closePreview();
+  assert.equal(on.opened[0].track.readyState, "live", "a camera on stays on");
+  assert.ok(on.camera.state.on);
+  assert.equal(on.sent.length, 1, "no StopCamera");
+});

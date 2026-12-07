@@ -19,7 +19,7 @@ const MOST_SAMPLES: usize = 1024;
 pub(crate) struct Tally(Vec<u32>);
 
 impl Tally {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Tally(Vec::new())
     }
 

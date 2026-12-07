@@ -7,6 +7,8 @@ import { addNotification } from "../stores/notifications.js";
 import { fromServer } from "../connect.js";
 import { users } from "../stores/users.js";
 import { shortName } from "../username.js";
+import { startCameraPull } from "../native-camera-view.js";
+import type { ShareCodec } from "../video-sink.js";
 import {
   cameraPreviewError,
   cameraPreviewOpen,
@@ -15,6 +17,7 @@ import {
   cameraStopped,
   noCamerasOf,
   ownCameraOf,
+  ownCameraPictureOf,
   type OwnCamera,
 } from "../stores/camera.js";
 
@@ -30,12 +33,20 @@ export const cameraListeners = {
       paused: data.paused === true,
     });
   },
+  // Our own picture on the desktop app (its preview and our tile), none once the device closed
+  "camera-own-picture": (server: string, data: { url: string | null }) => {
+    ownCameraPictureOf.of(server).set(typeof data.url === "string" ? data.url : null);
+  },
   // Cameras ride on the voice connection: only the call's room has them
   "camera-started": (server: string, data: { user_id: number }) => {
     if (inVoice(server)) cameraStarted(server, data.user_id);
   },
   "camera-stopped": (server: string, data: { user_id: number }) => {
     if (inVoice(server)) cameraStopped(server, data.user_id);
+  },
+  // The Android app's WebView decodes this tile itself: its frames are pulled under `gen`
+  "camera-pull": (server: string, data: { user_id: number; gen: number; codec: ShareCodec }) => {
+    if (inVoice(server)) startCameraPull(data.user_id, data.gen, data.codec);
   },
   // A camera's first picture on a tile's canvas: the tile shows it from now on
   "camera-frame": (server: string, data: { user_id: number }) => {

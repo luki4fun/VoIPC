@@ -3,8 +3,8 @@
 // plain words. The stores and components (stores/camera.ts, CameraButton, SpeakerTile, the shells)
 // read them; the sender's and viewer's own rules are camera-rules.ts.
 
-/** What a host can do with a camera (`camera_support`): the desktop app has neither until its
- *  own capture (C3), the Android app views only. */
+/** What a host can do with a camera (`camera_support`): the browser both, the desktop app views
+ *  until its own capture (C3b), the Android app neither until it views in its WebView (C4). */
 export interface CameraSupport {
   send: boolean;
   view: boolean;
@@ -89,6 +89,18 @@ export function camerasShown(i: ShownInput): Set<number> {
 }
 
 /**
+ * Whose camera mark shows (the member list, the sidebar, a tile without its picture): others' as
+ * the relay says (`CameraStarted`), ours from this device's own camera and never the relay's
+ * word, as our own mute and deafen marks are (roster-rules.ts `shownMarks`; EB E6).
+ */
+export function camerasMarked(on: ReadonlySet<number>, own: number, ownOn: boolean): Set<number> {
+  const out = new Set<number>();
+  for (const id of on) if (id !== own) out.add(id);
+  if (ownOn) out.add(own);
+  return out;
+}
+
+/**
  * The people beside a share: those whose tile shows a camera go to the camera strip, the rest stay
  * in the row of small tiles, each once and in the call's order.
  */
@@ -103,10 +115,12 @@ export function splitByCamera<T extends { user_id: number }>(
 }
 
 /** The people a tile list asks for (`watch_cameras`): the tiles on screen, in their order, each
- *  once; none while incoming cameras are off. The backend keeps those whose camera is on, nine
- *  at most (camera-rules.ts camerasToWatch). */
-export function tilesToWatch(onScreen: readonly number[], incoming: boolean, canView: boolean): number[] {
-  if (!incoming || !canView) return [];
+ *  once; none while incoming cameras are off, and none while the page is hidden (the phone app in
+ *  the background, a tab or window not shown: its tiles are on no screen, and a camera has no
+ *  sound to keep playing). The backend keeps those whose camera is on, nine at most
+ *  (camera-rules.ts camerasToWatch). */
+export function tilesToWatch(onScreen: readonly number[], incoming: boolean, canView: boolean, pageShown: boolean): number[] {
+  if (!incoming || !canView || !pageShown) return [];
   return [...new Set(onScreen)];
 }
 

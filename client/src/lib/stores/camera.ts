@@ -13,9 +13,12 @@ import { voiceRestriction } from "./restrictions.js";
 import { olderRelay } from "./relay.js";
 import { userId } from "./connection.js";
 import { addNotification } from "./notifications.js";
+import { isWeb } from "./platform.js";
+import { setNativeCameraCanvas } from "../native-camera-view.js";
 import {
   NO_CAMERA_SUPPORT,
   cameraButton,
+  camerasMarked,
   cameraErrorWords,
   cameraSupportOf,
   camerasShown,
@@ -43,6 +46,12 @@ export const ownCameraOf = scoped<OwnCamera>(() => OFF);
 /** Our own camera, on the server that carries the call. */
 export const ownCamera: Readable<OwnCamera> = ownCameraOf.at(voiceServer);
 
+/** Our camera's own picture on the desktop app, a JPEG data URL (`camera-own-picture`), for the
+ *  preview and our tile while the device is open; the browser shows its stream instead and
+ *  never sets it. */
+export const ownCameraPictureOf = scoped<string | null>(() => null);
+export const ownCameraPicture: Readable<string | null> = ownCameraPictureOf.at(voiceServer);
+
 /** Whose camera is on in our voice room on that server, ours included (`camera-started`). */
 export const camerasOnOf = scoped<ReadonlySet<number>>(() => new Set());
 /** Whose camera is on in the call. */
@@ -58,8 +67,8 @@ export const cameraFrames: Readable<ReadonlyMap<number, number>> = cameraFramesO
  *  this connection (a reconnect may find the relay updated). */
 export const noCamerasOf = scoped<boolean>(() => false);
 
-/** What this host can do with a camera (`camera_support`). The desktop app answers nothing until
- *  its own capture lands, so it shows no camera button and draws no camera. */
+/** What this host can do with a camera (`camera_support`). The desktop app sends and views
+ *  cameras; the Android app only views them (no camera button there). */
 export const cameraSupport = writable<CameraSupport>(NO_CAMERA_SUPPORT);
 if (typeof window !== "undefined") {
   invoke("camera_support")
@@ -100,6 +109,13 @@ export const camerasShownNow: Readable<Set<number>> = derived(
   [camerasOn, userId.at(voiceServer), ownCamera, incomingCameras, cameraSupport],
   ([$on, $me, $own, $incoming, $support]) =>
     camerasShown({ on: $on, own: $me, ownOn: $own.on, incoming: $incoming, canView: $support.view }),
+);
+
+/** Whose camera mark shows in the call (camera-stage-rules.ts camerasMarked): ours is this
+ *  device's own camera, never the relay's word. */
+export const camerasMarkedNow: Readable<Set<number>> = derived(
+  [camerasOn, userId.at(voiceServer), ownCamera],
+  ([$on, $me, $own]) => camerasMarked($on, $me, $own.on),
 );
 
 /** The camera button in the voice bar (camera-stage-rules.ts cameraButton). */
@@ -211,8 +227,8 @@ export async function turnCameraOff(): Promise<void> {
 
 /**
  * Our camera's own picture, for the preview and our tile: the browser's stream over the bridge
- * the web backend keeps (components never import src/web). Not reactive: read it again when
- * `ownCamera` changes.
+ * the web backend keeps (components never import src/web); the desktop app's is
+ * `ownCameraPicture`. Not reactive: read it again when `ownCamera` changes.
  */
 export function ownCameraStream(): MediaStream | null {
   if (typeof window === "undefined") return null;
@@ -220,9 +236,18 @@ export function ownCameraStream(): MediaStream | null {
   return bridge?.cameraStream?.() ?? null;
 }
 
-/** Hands a tile's canvas to the backend, which draws that person's camera on it (null: gone). */
+/** Hands a tile's canvas to the backend, which draws that person's camera on it (null: gone):
+ *  the browser's over its bridge, the apps' through native-camera-view.ts. */
 export function setCameraCanvas(user: number, canvas: HTMLCanvasElement | null): void {
   if (typeof window === "undefined") return;
+  if (!isWeb) {
+    // Told as the browser's `camera-frame` is, for the call's server
+    const server = get(voiceServer);
+    setNativeCameraCanvas(server, user, canvas, () => {
+      if (server !== null) cameraDrew(server, user);
+    });
+    return;
+  }
   const bridge = (window as unknown as {
     __voipc_web?: { setCameraCanvas?: (u: number, c: HTMLCanvasElement | null) => void };
   }).__voipc_web;

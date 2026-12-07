@@ -249,6 +249,15 @@ jobs:
           [ -n "$VITE_DEFAULT_SERVER" ] || unset VITE_DEFAULT_SERVER
           bash tools/ci-run.sh "linux desktop client" node tools/voipc.mjs build
 
+      # The lane's camera past the portal is a test build's only (cargo feature `test-camera`):
+      # its environment variable is in no shipped binary
+      - name: No test camera in the build
+        run: |
+          if grep -aq VOIPC_TEST_CAMERA_NODE target/release/voipc-client; then
+            echo "::error title=No test camera in the build::the desktop client was built with test-camera"
+            exit 1
+          fi
+
       - name: Collect artifacts
         env:
           v: ${{ needs.meta.outputs.version }}

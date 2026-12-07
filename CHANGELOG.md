@@ -36,7 +36,7 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   (14-49 pictures in 25 s) to leave the share its room, 124-203 at 320x180 on the TCP fallback. A camera's picture is
   not yet held to its sender's voice. Cost: one more encoder in the sending page, one decoder per watched camera.
 - **A camera button, camera tiles and a data saver.** The voice bar has a camera button beside mute and share (in the
-  browser; the desktop app shows it once its own camera capture lands): it opens a preview with the choice of camera,
+  browser and the desktop app): it opens a preview with the choice of camera,
   and only "Turn on" sends. While on it is lit, says how many watch and "Paused" when the link has no room, and a click
   turns the camera off; moving to another room or leaving voice closes an open preview. In the Stage layout a camera
   takes the place of its person's avatar on their tile, and while a share holds the stage the cameras go to a strip
@@ -46,6 +46,39 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   cameras" saves data on this device (their tiles keep the avatar and none of their cameras is sent to it). A refusal
   is said in plain words, and on a 1.16 relay the button goes. Only tiles on screen are asked for, so a camera
   scrolled away costs nothing. Not benched: the picture path is the browser step's. Cost: none while no camera is on.
+- **The desktop app shows cameras.** On Linux and Windows the cameras in your voice room appear on their people's
+  tiles; each camera watched has its own decoder and
+  is asked for only while its tile is on screen, nine at most. On the Linux test rig nine cameras at 30 fps are all
+  drawn (270 pictures a second of 270) for about 80 % of one core in all, most of it the window drawing them; a
+  1080p60 share watched beside four camera tiles is drawn at 54.7-57.0 fps against 56.0-57.3 without them. Not yet
+  measured on Windows or with a real webcam's picture (the rig's test camera is a flat picture). The app now reads
+  the relay's frame streams side by side, so a share's frame no longer waits behind a camera frame that the relay
+  sends after it (with four camera tiles 2 of 8 ten-second windows had share frames waiting ~10 ms there). Cost: one
+  decoder thread per camera watched, and a small picture per camera frame through the app's window.
+- **The desktop app sends its camera.** On Linux (through the desktop's camera portal, which asks you first) and on
+  Windows its camera button opens the preview with the choice of camera, and only "Turn on" sends, as in the browser:
+  640x360 at 30 fps, encoded only while someone watches, the same steps down and pause when its viewers' links or the
+  uplink fall short, each frame sent under the share's so the share and voice go first, on the TCP fallback only once
+  the share's frames are out and, as in the browser, only while a ping through the socket shows no queue there (on
+  Windows nothing else showed it). Its device is closed when it is turned off, on a refusal, when the relay ends it, on
+  leaving or switching the room, on disconnect, when it is unplugged and when the window is closed to the tray (the
+  call keeps running there; the camera is off when you come back); a camera slow to let go never holds up the leave
+  or the move (it is said off after 2 s and closes when it can), and a chosen camera that is gone is said so in the
+  preview instead of another one opening in its place. The picture is taken from the camera's own
+  YUV without a round trip through RGB, a full-range camera's kept true. On the Linux test rig (a stand-in camera, a
+  browser watching) the browser drew every picture at 30 fps, 640x360, over QUIC and over the TCP fallback, and the
+  camera's encode took 4 % of one core. Also: the desktop app shows cameras over the TCP fallback too (their frames
+  were dropped there). Not yet tried with a real webcam or on Windows hardware. Cost: one software encode at 640x360
+  while someone watches, and a small preview picture through the app's window while the camera is open.
+- **The Android app shows cameras.** The cameras in your voice room appear on their people's tiles, decoded in the
+  app's own WebView as its screen share is (a camera the WebView cannot show goes to the app's own decoder), each
+  asked for only while its tile is on screen, nine at most; the app opens no camera of its own and asks for no camera
+  permission. In the Android emulator one camera is drawn at its full 30 fps and four at 120 pictures a second of
+  120. Cameras are also asked for only while the app is in front, on every app and in the browser: a phone in the
+  background kept pulling the four cameras on its screen without drawing them, and their senders kept encoding for
+  it; now they stop within a second and come back when the app does (so a camera's sender sees its count of watchers
+  drop while a viewer's app is in the background, and the relay sees it too: docs/THREAT-MODEL.md). Not yet tried on
+  a real phone. Cost: one WebCodecs decoder per camera watched.
 
 ## [1.16.0] - release candidate
 

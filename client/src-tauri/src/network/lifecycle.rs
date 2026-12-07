@@ -52,6 +52,9 @@ pub async fn teardown(
     connection.capture_session = None;
 
     connection.files.close();
+    connection.cameras.close();
+    // Our camera's device closes with its connection; the relay ends the camera with the session
+    connection.camera.stop(false);
     // Send graceful disconnect, then drop tcp_tx so writer can flush and exit
     let _ = send_tcp_message(&connection.tcp_tx, &ClientMessage::Disconnect).await;
     drop(connection.tcp_tx);

@@ -12,6 +12,7 @@
     cameraPreviewOpen,
     closeCameraPreview,
     ownCamera,
+    ownCameraPicture,
     ownCameraStream,
     rememberedCameraDevice,
     showCameraDevice,
@@ -71,6 +72,9 @@
         {#if stream}
           <!-- Mirrored, as a mirror shows you; the room sees it the right way round -->
           <video use:mediaStream={stream} autoplay muted playsinline></video>
+        {:else if $ownCamera.preview && $ownCameraPicture}
+          <!-- The desktop app's picture (stores/camera.ts ownCameraPicture), mirrored the same -->
+          <img src={$ownCameraPicture} alt="" />
         {:else}
           <span class="waiting">{opening ? "Opening the camera…" : "No picture"}</span>
         {/if}
@@ -155,7 +159,8 @@
     overflow: hidden;
   }
 
-  .picture video {
+  .picture video,
+  .picture img {
     width: 100%;
     height: 100%;
     object-fit: cover;

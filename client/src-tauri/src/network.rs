@@ -4,6 +4,8 @@
 //! `group_key_on`). The connection's other parts are modules below too (`connect` opens it).
 
 // The handlers `handle_server_message` routes to, by domain (the browser has the same parts)
+pub(crate) mod camera;
+pub(crate) mod camera_view;
 pub(crate) mod e2e;
 pub(crate) mod messaging;
 pub(crate) mod moderation;
@@ -522,15 +524,27 @@ async fn handle_server_message(msg: ServerMessage, cx: &ConnCtx) {
             dropped,
             behind,
         } => share::on_share_link_summary(cx, viewers, dropped, behind),
-        // Protocol 28's codec set and cameras: this app sends no camera and picks no codec by
-        // its viewers yet
-        ServerMessage::ShareViewerCodecs { .. }
-        | ServerMessage::CameraStarted { .. }
-        | ServerMessage::CameraStopped { .. }
-        | ServerMessage::CameraViewerCount { .. }
-        | ServerMessage::CameraKeyframeRequested
-        | ServerMessage::CameraLinkSummary { .. }
-        | ServerMessage::CameraRefused { .. } => {}
+        // The cameras we watch (camera_view.rs)
+        ServerMessage::CameraStarted {
+            user_id,
+            codec,
+            width,
+            height,
+            ..
+        } => camera_view::on_camera_started(cx, user_id, codec, width, height),
+        ServerMessage::CameraStopped { user_id } => camera_view::on_camera_stopped(cx, user_id),
+        // What the relay says of our own camera (camera.rs)
+        ServerMessage::CameraViewerCount { count, .. } => camera::on_camera_viewer_count(cx, count),
+        ServerMessage::CameraKeyframeRequested => camera::on_camera_keyframe_requested(cx),
+        ServerMessage::CameraLinkSummary {
+            viewers,
+            reporters,
+            dropped,
+            behind,
+        } => camera::on_camera_link_summary(cx, viewers, reporters, dropped, behind),
+        ServerMessage::CameraRefused { reason } => camera::on_camera_refused(cx, reason),
+        // Protocol 28's codec set: this app picks no codec by its viewers yet
+        ServerMessage::ShareViewerCodecs { .. } => {}
         ServerMessage::VoiceLossSummary {
             uplink_permille,
             listeners,
