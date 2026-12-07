@@ -179,6 +179,9 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   headers.
 
 ### Fixed
+- **The desktop app on Windows no longer crashes as a share starts.** Any share, a window or a whole screen, closed
+  the app in its first second: starting the share's sound freed the process loopback's parameters twice (heap
+  corruption). Since 1.16.0-rc.1.
 - **A browser share no longer sends its sound while nobody watches.** It went out from the share's start, 64 kbps
   and 50 packets a second beside your voice on your upload, for the relay to throw away; now, as from the desktop
   app, only once someone watches.

@@ -137,8 +137,10 @@ fn open(pid: u32) -> Result<(IAudioClient, IAudioCaptureClient), String> {
             },
         },
     });
-    // A VT_BLOB over `params`
-    let prop = Box::new(PROPVARIANT {
+    // A VT_BLOB over `params`, never cleared: PROPVARIANT's drop (PropVariantClear) would hand
+    // `params` to CoTaskMemFree and their box would then free them again, a double free that
+    // crashed the app with heap corruption the moment a share started
+    let prop = Box::new(std::mem::ManuallyDrop::new(PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
             Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
                 vt: VT_BLOB,
@@ -153,7 +155,7 @@ fn open(pid: u32) -> Result<(IAudioClient, IAudioCaptureClient), String> {
                 },
             }),
         },
-    });
+    }));
     let (done_tx, done_rx) = mpsc::channel();
     let handler: IActivateAudioInterfaceCompletionHandler =
         Activated(Mutex::new(Some(done_tx))).into();
@@ -161,7 +163,7 @@ fn open(pid: u32) -> Result<(IAudioClient, IAudioCaptureClient), String> {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&*prop as *const PROPVARIANT),
+            Some(&**prop as *const PROPVARIANT),
             &handler,
         )
     }
