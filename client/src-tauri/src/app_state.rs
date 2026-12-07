@@ -111,6 +111,9 @@ pub struct AppState {
     /// its own, never the sharer's voice volume. The page remembers it on this device and sets
     /// it (`network::mixer::set_share_volume`).
     pub share_volume: Arc<AtomicU32>,
+    /// Where each share's sound stands as this device plays it (row 5.6,
+    /// `network::mixer::share_sound_offset`).
+    pub share_sound_clock: Arc<crate::network::mixer::ShareSoundClock>,
     /// 0 = PTT, 1 = VAD, 2 = Always On (see `VoiceMode`).
     pub voice_mode: Arc<AtomicU8>,
     /// VAD threshold in dB.
@@ -257,6 +260,7 @@ impl AppState {
             is_deafened: Arc::new(AtomicBool::new(false)),
             master_volume: Arc::new(AtomicU32::new(0)),
             share_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            share_sound_clock: Arc::default(),
             voice_mode: Arc::new(AtomicU8::new(0)),
             vad_threshold_db: Arc::new(AtomicI32::new(0)),
             noise_suppression: Arc::new(AtomicBool::new(false)),
@@ -1055,6 +1059,9 @@ pub struct ShareHandles {
     /// not the ladder's majority. The share's sound goes out twice, one frame apart, for a
     /// while after it (row 5.4, `screenshare::SOUND_COPIES_MS`).
     pub sound_loss_ms: Arc<AtomicU64>,
+    /// Channels our share's sound goes out in: 2 towards a relay on protocol 28 or later, 1 to
+    /// an older one (row 5.3, `screenshare::sound_channels`), fixed for the connection.
+    pub sound_channels: usize,
     /// Total video frames successfully encoded and sent (sender side).
     pub video_frames_sent: Arc<AtomicU32>,
     /// Total bytes sent as video fragments (sender side, for bitrate calc).
@@ -1085,8 +1092,8 @@ pub struct ShareHandles {
 }
 
 impl ShareHandles {
-    /// A connection's set before anything was shared or watched: share sound on, the watched
-    /// codec H.264, everything else zero.
+    /// A connection's set before anything was shared or watched: share sound on (mono until
+    /// the connection says its relay's protocol), the watched codec H.264, everything else zero.
     pub fn new() -> Self {
         ShareHandles {
             active: Arc::new(AtomicBool::new(false)),
@@ -1100,6 +1107,7 @@ impl ShareHandles {
             audio_enabled: Arc::new(AtomicBool::new(true)),
             audio_send_count: Arc::new(AtomicU32::new(0)),
             sound_loss_ms: Arc::new(AtomicU64::new(0)),
+            sound_channels: 1,
             video_frames_sent: Arc::new(AtomicU32::new(0)),
             video_bytes_sent: Arc::new(AtomicU64::new(0)),
             video_going_out: Arc::default(),

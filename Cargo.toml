@@ -24,7 +24,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "1.16.0-rc.1"
+version = "1.16.0-rc.3"
 edition = "2021"
 license = "MIT"
 # The toolchain CI tests with (rust-toolchain.toml)
@@ -42,7 +42,7 @@ voipc-relay-gk = { path = "crates/voipc-relay-gk" }
 voipc-relay-rate = { path = "crates/voipc-relay-rate" }
 # Our libraries in their own repositories; a bump is a new tag here (and in fuzz/,
 # crates/voipc-media-wasm), with the CHANGELOG naming it.
-l4f-audio = { git = "https://github.com/luki4fun/l4f-audio.git", tag = "v0.1.0" }
+l4f-audio = { git = "https://github.com/luki4fun/l4f-audio.git", tag = "v0.1.1" }
 l4f-media = { git = "https://github.com/luki4fun/l4f-media.git", tag = "v0.1.0" }
 l4f-video = { git = "https://github.com/luki4fun/l4f-video.git", tag = "v0.1.1" }
 # The relay's accounts. To build against a checkout of l4f-accounts next to this repo, add

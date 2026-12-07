@@ -63,14 +63,15 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   spends spare bitrate refining a picture nobody can see change: a code share at 1080p takes 1.3 Mbit/s instead of
   2.2, slides 0.26 instead of 0.80, the picture the same at 1080p. At 720p text comes out a little softer: luma
   0.2-0.6 dB lower on slides and the colour chart, VMAF within the bench's floor (96.0 -> 95.7).
-- **A share's picture waits for its sound in the browser.** A sharer's sound and picture are now stamped on one
-  clock (both apps say so to their viewers), and a browser viewer draws each frame no earlier than its sound leaves
-  the mix, never holding the sound back. On the share bench the picture-to-sound offset (a run's median) stays
+- **A share's picture waits for its sound.** A sharer's sound and picture are now stamped on one clock (both apps
+  say so to their viewers), and a viewer draws each frame no earlier than its sound leaves the mix, never holding
+  the sound back. On the share bench the picture-to-sound offset (a run's median) stays
   within 15 ms on all six runs over a clean and a capped link (4.4-12.4 ms; before -4.7 to 19.4, one run past 15),
   the worst flash of a run comes 19-23 ms off on the clean link instead of 24-48, and the picture's cadence evens out
   there (step jitter 4.8-7.5 ms instead of 11.7-14.3). The cost is picture latency while a share's sound plays:
   12-28 ms more on a clean link, 9-35 ms on a capped one. A share without sound, or from an older app, plays as
-  before. The desktop app's viewer does not wait for the sound yet.
+  before. The Android app's viewer holds its picture the same way, to where its own mixer plays the share's sound;
+  the desktop app's viewer, which shows frames through its JPEG path, does not wait for the sound yet.
 - **A share's sound has its own volume.** It played at its sharer's voice volume, so turning a loud talker down
   turned their film down too. The share viewer's header now has a volume slider for the share's sound (0-200 %),
   which this device remembers; the sharer's voice keeps the volume set for them.
@@ -79,19 +80,19 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   after), each packet now goes out a second time one frame later, and viewers drop the copies they no longer need.
   On the share bench's lossy row the concealed frames fall from 11.0-13.7 % to 6.0-9.7 % over a 25 s run, and to
   1.7-6.2 % once the copies run (the first seconds wait for a viewer's first report); clicks and dropouts are
-  unchanged. The cost is the sound's 64 kbps once more per viewer while the copies run. Desktop viewers drop late
-  copies with their next l4f-audio update.
-- **A share's sound from the browser is stereo.** A film's, a game's or music's left and right reached viewers
-  folded into one channel. The browser sharer now captures both sides and sends them at 128 kbps, constant (every
-  packet 320 bytes, silence included), and browser viewers play each side on its own side; a placed share's sound
-  pans as a balance and no longer takes the muffling, the room or the effect of its place, as a voice does. On the
-  share bench the left and right of the stereo test arrive 109 dB apart (before 0 dB). On the clean link clicks and
-  dropouts stay as they were (one loud click in two of three runs, none before); on the lossy link the clicks
-  counted stay in their range (6-18 in 25 s, before 15-16) but nearly all are loud (before about two in three), and
-  two of three runs lose more sound to dropouts (1.6-1.7 s, before 0.4-1.3 s); whether that is the stereo sound or
-  the bench scoring both sides as one is not known yet. It goes out in stereo only towards a
-  relay on protocol 28 (every viewer there decodes it; an older browser viewer concealed a lost stereo frame about
-  15 dB too quiet). The cost is 64 kbps more per viewer. On a lossy uplink the stereo sound and its copies (about 100
+  unchanged. The cost is the sound's 64 kbps once more per viewer while the copies run.
+- **A share's sound is stereo.** A film's, a game's or music's left and right reached viewers folded into one
+  channel. Both sharers now send both sides at 128 kbps, constant (every packet 320 bytes, silence included; the
+  desktop app downmixes a 5.1 or 7.1 output to its two sides by the standard weights), and viewers in the browser
+  and the desktop app play each side on its own side; a placed share's sound pans as a balance and no longer takes
+  the muffling, the room or the effect of its place, as a voice does. On the share bench the left and right of the
+  stereo test arrive 109 dB apart (before 0 dB). On the clean link clicks and dropouts stay as they were (one loud
+  click in two of three runs, none before); on the lossy link the clicks counted stay in their range (6-18 in 25 s,
+  before 15-16) but nearly all are loud (before about two in three), and two of three runs lose more sound to
+  dropouts (1.6-1.7 s, before 0.4-1.3 s); whether that is the stereo sound or the bench scoring both sides as one is
+  not known yet. It goes out in stereo only towards a relay on protocol 28 (every viewer there decodes it; an older
+  browser viewer concealed a lost stereo frame about 15 dB too quiet); a desktop sharer on an older relay sends mono,
+  as before. The cost is 64 kbps more per viewer. On a lossy uplink the stereo sound and its copies (about 100
   packets a second) are more than the link carries beside the video, and the browser kept what it could not send yet
   without a limit: the sound fell 1.5-3.7 s behind over a 25 s run, with the sharer's voice in the same queue. The
   browser sharer now leaves a packet of the share's sound out while four packets still wait to leave (the viewer
@@ -101,9 +102,7 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   (before 9-14 %), with 16-20 clicks and 14-20 dropouts in 25 s (before 10-15 and 10-17; 18 and 14 in 1.15). While the
   sharer talks on such a link about half of the share's sound is left out (one run): the voice goes first, 0.27 s late
   at the 95th percentile as without the share's sound (0.21-0.29 s), but 0.17 s at the median instead of 0.12-0.14 and
-  0.53 s at worst instead of 0.28-0.48, with 15 % of it lost in the viewer's mixer instead of 11-14 %. Desktop sharers
-  and viewers follow with their next l4f-audio update; until then a desktop viewer hears a browser's stereo share as
-  mono, as before.
+  0.53 s at worst instead of 0.28-0.48, with 15 % of it lost in the viewer's mixer instead of 11-14 %.
 - **A share's picture moves as evenly as it was captured.** Viewers in the browser and on Android used to draw each
   frame the moment it was decoded, so every bit of delay on the way showed as uneven motion. They now draw frames at
   the spacing the sharer captured them at, holding each a little (at most 120 ms, adapting to the link), and the
@@ -132,10 +131,11 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   desktop sharer sharpens it with a few small frames, and both sharers then send one small frame a second. On the
   share bench's capped link a text share no longer freezes (7 freezes over 200 ms in 25 s before), sends 1 keyframe
   instead of 9 and 45 % fewer bits, and the sharer's voice is late (over 60 ms) 2-3 times instead of 56-63; a still
-  screen from the desktop app keeps VMAF 84-85 where it decayed to 50-76. A keyframe also no longer leaves in one
-  burst: both sharers spread it over two of the link's round trips (at most 0.1 s), the frames behind it after it,
-  voice never behind it (on the capped link voice stays on time: late 0.2 %). The cost: with fewer bits on the
-  quarter-bitrate level and at 720p, colour there is a little less exact (the colour chart's error at NVENC's
+  screen from the desktop app keeps VMAF 84-85 where it decayed to 50-76. A keyframe twice the size of the share's
+  frames or more also no longer leaves in one burst: both sharers spread it over two of the link's round trips (at
+  most 0.1 s), the frames behind it after it, voice never behind it (on the capped link voice stays on time: late
+  0.2 %). The cost: with fewer bits on the quarter-bitrate level and at 720p, colour there is a little less exact
+  (the colour chart's error at NVENC's
   quarter-bitrate 1080p level 0.30 -> 0.54 ΔE00, where a person notices about 1-2; chroma 0.2-0.8 dB lower on that
   level of a moving share and of NVENC's code and dragged-window rows, and 4.3-6.5 dB lower on NVENC's typed document
   there, which still scores 51.7-54.6 dB; one coloured text label 2-8 characters in 100 more often misread), while
@@ -225,6 +225,20 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   headers.
 
 ### Fixed
+- **The desktop app on Windows no longer crashes as a share starts.** Any share, a window or a whole screen, closed
+  the app in its first second: starting the share's sound freed the process loopback's parameters twice (heap
+  corruption). Since 1.16.0-rc.1.
+- **Voice no longer comes late while a browser share starts on a small upload** (rc.1, rc.2). Since rc.1 the browser
+  sharer spread every keyframe over two of its link's round trips, and Chromium's encoder makes keyframes on its
+  own: 4-8 as a share starts, and runs of 8-9 the size of an ordinary frame on a busy picture. Held two round trips
+  each, they piled up to a third of a second of the share and then left together, and the sharer found its upload
+  full seconds late, so its quality stepped down late: on the CI's capped link (6 Mbit/s, 720p30) the viewer lost
+  4-5 of the ~190 voice packets of the share's first 4 s in 3 of 12 runs (1.15: at most 2), and heard the sharer
+  100-150 ms late behind each burst. Now only a keyframe at least twice the size of the share's recent frames is
+  spread, on both sharers (the desktop app's encoder makes no keyframe it is not asked for); the others, and a
+  share's first, leave as they come, as in 1.15. On that link, run locally: voice lost in those 4 s 0 or 1 in each
+  of 10 runs (before: 0-5, over 2 in 2 of 8), and the quality's first step down after 0.7-1.4 s in 9 of them
+  (before: 0.8-4.4 s).
 - **A browser share no longer sends its sound while nobody watches.** It went out from the share's start, 64 kbps
   and 50 packets a second beside your voice on your upload, for the relay to throw away; now, as from the desktop
   app, only once someone watches.
@@ -233,16 +247,14 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   counted as much as the voices, and music on the front pair came out ~9.5 dB quieter than on a stereo output. The
   channels now count as in a standard stereo downmix (centre and surrounds at -3 dB, LFE left out), read from the
   output's own channel order on Linux. Stereo and mono outputs sound as before.
-- **The relay can no longer tell from a browser share's sound what plays.** The share's sound was
-  variable-bitrate: a silent stretch went out as 3-byte packets and every other packet's length followed what
-  played. The browser sharer now sends it at a constant bitrate, as voice is since 1.15 (Chromium, for music, noise,
-  a quiet passage and silence: every packet 320 bytes in stereo over 701 packets, 160 in mono over 601, against 3 to
-  270 bytes before); the cost is none (64 kbps either way). The desktop app's share sound is still variable-bitrate
-  in this version: its packet lengths still follow what plays until its l4f-audio update. The Windows app already
-  keeps the packets going while nothing plays, where Windows hands over no sound at all; with that update a pause
-  will no longer show as packets of their own size, but the relay will still see when the sound stops (the packets
-  pause for 60 ms, until the app notices, then catch up) and can tell how long it stays quiet from their rhythm
-  (silence goes out on the app's 20 ms timer, sound on the sound card's clock).
+- **The relay can no longer tell from a share's sound what plays.** The share's sound was variable-bitrate: a
+  silent stretch went out as 3-byte packets and every other packet's length followed what played. It is now
+  constant-bitrate on both sharers, as voice is since 1.15 (Chromium, for music, noise, a quiet passage and silence:
+  every packet 320 bytes in stereo over 701 packets, 160 in mono over 601, against 3 to 270 bytes before; the
+  desktop app likewise, its silence included), and the Windows app keeps sending silence while nothing plays, where
+  Windows hands over no sound at all; the cost is none (64 kbps either way). What the relay still sees there is
+  when the sound stops (the packets pause for 60 ms, until the app notices, then catch up), and it can tell how long
+  it stays quiet from their rhythm (silence goes out on the app's 20 ms timer, sound on the sound card's clock).
 - **Viewers no longer hear the call come back through a Windows share's sound.** The desktop app on Windows
   recorded everything the computer played, VoIPC's own playback of the call included, so every viewer heard each
   speaker a second time, about 120-150 ms late. On Windows 10 (2004) and later the share's sound now leaves out

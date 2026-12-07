@@ -114,7 +114,8 @@ use self::seat::{voice_ask_fresh, VOICE_ASK_TTL_MS};
 #[cfg(test)]
 use self::send::{
     congested, fragment_due, key_spread, link_counts_step_down, majority_reached,
-    send_position_parts, PathSample, KEY_SPREAD_BURST, KEY_SPREAD_MAX,
+    send_position_parts, HandedFrames, PathSample, HANDED_WINDOW, KEY_BURST_FRAMES,
+    KEY_SPREAD_BURST, KEY_SPREAD_MAX,
 };
 use self::send::{
     congestion_task, datagram_sender_task, latency_task, link_summary_steps_down,
@@ -315,12 +316,11 @@ async fn handle_server_message(msg: ServerMessage, cx: &ConnCtx) {
             )
             .await
         }
-        // The same-clock marker: no hold of the picture to the share's sound reads it yet
         ServerMessage::WatchingScreenShare {
             sharer_user_id,
             codec,
-            same_clock: _,
-        } => share::on_watching_screen_share(cx, sharer_user_id, codec).await,
+            same_clock,
+        } => share::on_watching_screen_share(cx, sharer_user_id, codec, same_clock).await,
         ServerMessage::StoppedWatchingScreenShare { reason } => {
             share::on_stopped_watching_screen_share(cx, reason).await
         }

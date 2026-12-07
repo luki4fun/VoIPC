@@ -1154,7 +1154,7 @@ dependencies = [
 [[package]]
 name = "l4f-audio"
 version = "0.1.0"
-source = "git+https://github.com/luki4fun/l4f-audio.git?tag=v0.1.0#507271cd07fcad233cfb42ffecb1f3f4893e4eb0"
+source = "git+https://github.com/luki4fun/l4f-audio.git?tag=v0.1.1#3559b88d7f7b1526d263b228f9c77e45047ac6a2"
 dependencies = [
  "anyhow",
  "audiopus",
@@ -2741,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-crypto"
-version = "1.15.0-rc.1"
+version = "1.16.0-rc.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-game"
-version = "1.15.0-rc.1"
+version = "1.16.0-rc.3"
 dependencies = [
  "anyhow",
  "l4f-audio",
@@ -2792,7 +2792,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-import"
-version = "1.15.0-rc.1"
+version = "1.16.0-rc.3"
 dependencies = [
  "postcard",
  "serde",
@@ -2810,7 +2810,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-protocol"
-version = "1.15.0-rc.1"
+version = "1.16.0-rc.3"
 dependencies = [
  "bytes",
  "postcard",
@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-web"
-version = "1.15.0-rc.1"
+version = "1.16.0-rc.3"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",

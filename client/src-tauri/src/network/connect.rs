@@ -124,7 +124,13 @@ pub async fn connect_to_server(
     // The screen share's handles, ours and the one we watch: made once here, and every task
     // below takes its handles from this one set (the control reader resets them on a channel
     // change, the encode thread reads the loss and the viewers, the receivers count)
-    let screen = ShareHandles::new();
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
+    let mut screen = ShareHandles::new();
+    // Our share's sound in stereo only towards a relay whose viewers all decode it so (row 5.3)
+    #[cfg(not(target_os = "android"))]
+    {
+        screen.sound_channels = crate::screenshare::sound_channels(proto);
+    }
 
     // Video decode channel — assembled video frames sent to a blocking decode task
     // to avoid stalling the UDP receiver (which also handles voice).
@@ -187,6 +193,8 @@ pub async fn connect_to_server(
             spatial: spatial.clone(),
             master_volume: state.master_volume.clone(),
             share_volume: state.share_volume.clone(),
+            share_sound_clock: state.share_sound_clock.clone(),
+            share_played: Default::default(),
             voice_frames_played: voice_frames_played.clone(),
             voice_frames_lost: voice_frames_lost.clone(),
             voice_quality: voice_quality.clone(),

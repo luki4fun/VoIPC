@@ -64,6 +64,16 @@ export const SYNC_HOLD_MAX_MS = PLAYOUT_MAX_MS;
 export const SYNC_TRUST_MS = 1_000;
 
 /**
+ * Row 5.6, the desktop viewer: the app's mixer says where a share's sound stands on the wall
+ * clock (epoch ms its frames leave the mix, minus their sender ms; network/mixer.rs
+ * `share_sound_offset`); on this page's clock that is the same less the page's time origin.
+ * Null stays null (no sound heard in the last second).
+ */
+export function pageSoundOffset(epochOffset: number | null, timeOrigin: number): number | null {
+  return epochOffset === null || !Number.isFinite(epochOffset) ? null : epochOffset - timeOrigin;
+}
+
+/**
  * Row 5.6: the picture held to the share's sound. `soundOffset` is where the share's sound
  * stands: the page time (ms) a sender time is heard at, minus that sender time; null without
  * sound, from a sharer that does not stamp sound and picture off one clock (no `same_clock`),

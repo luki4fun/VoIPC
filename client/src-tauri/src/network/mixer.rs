@@ -15,7 +15,7 @@ pub(super) struct MixSource {
     /// transmission, surplus shedding, this lane's chain — in l4f-audio, so
     /// the voice bench runs the same code. On the mixer thread's arrival
     /// clock (packets reach it through a hand-over queue).
-    lane: l4f_audio::voice_mix::Lane<l4f_audio::mix_thread::ArrivalClock>,
+    pub(super) lane: l4f_audio::voice_mix::Lane<l4f_audio::mix_thread::ArrivalClock>,
     /// Extra renders of this same voice, in the order the game listed them.
     /// Grown on demand: a chain carries about 22 kB of delay line, so nobody
     /// who is heard once pays for the three they are not.
@@ -26,9 +26,19 @@ pub(super) struct MixSource {
 }
 
 impl MixSource {
-    pub(super) fn new(clock: &l4f_audio::mix_thread::ArrivalClock) -> anyhow::Result<Self> {
+    /// A voice's lane, or (`screen_audio`) a share's sound's, which decodes and plays in
+    /// stereo (row 5.3; an older sharer's mono packets play on both sides).
+    pub(super) fn new(
+        clock: &l4f_audio::mix_thread::ArrivalClock,
+        screen_audio: bool,
+    ) -> anyhow::Result<Self> {
+        let lane = if screen_audio {
+            l4f_audio::voice_mix::Lane::stereo_with_clock(clock.clone())?
+        } else {
+            l4f_audio::voice_mix::Lane::with_clock(clock.clone())?
+        };
         Ok(Self {
-            lane: l4f_audio::voice_mix::Lane::with_clock(clock.clone())?,
+            lane,
             layers: Vec::new(),
             frame: None,
         })
@@ -329,6 +339,97 @@ pub(super) fn mix_layers(
 /// Set on the key of screen-share audio sources (session_ids are small counters).
 pub(super) const SCREEN_AUDIO_FLAG: u32 = 0x8000_0000;
 
+/// How long a share sound's place stays the place to hold a picture to (the browser's
+/// `soundOffset` freshness).
+const SHARE_SOUND_FRESH: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Row 5.6: where each share's sound stands as this device plays it, for the desktop viewer's
+/// hold of the picture (native-view.ts asks `share_sound_offset`): per sharer, the wall-clock
+/// ms its frames leave the mix minus their sender ms (both apps stamp sound and picture on one
+/// share clock), and when that was last seen. App-wide, as the share's volume: only the
+/// call's connection plays a share's sound.
+#[derive(Default)]
+pub struct ShareSoundClock {
+    at: std::sync::Mutex<HashMap<u32, (f64, std::time::Instant)>>,
+}
+
+impl ShareSoundClock {
+    /// `sharer`'s sound sent at `sent_ms` leaves the mix at `leaves_ms` (wall clock).
+    pub(super) fn heard(&self, sharer: u32, sent_ms: u32, leaves_ms: f64, now: std::time::Instant) {
+        let mut at = self
+            .at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        at.insert(sharer, (leaves_ms - f64::from(sent_ms), now));
+    }
+
+    /// Where `sharer`'s sound stands (wall-clock ms minus sender ms), if it played in the last
+    /// second; the page bounds what it does with it (`heldToSound`: the stamps are hints).
+    pub fn offset(&self, sharer: u32, now: std::time::Instant) -> Option<f64> {
+        let at = self
+            .at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        at.get(&sharer)
+            .filter(|(_, seen)| now.saturating_duration_since(*seen) < SHARE_SOUND_FRESH)
+            .map(|(offset, _)| *offset)
+    }
+}
+
+/// The mixer's side of [`ShareSoundClock`]: the share frames this mix played from a packet,
+/// told to the clock once the frame's place in the device queue is known (`played`).
+#[derive(Default)]
+pub(super) struct SharePlayed {
+    /// Each share lane's sender time played last: a concealed frame repeats it and says nothing
+    last: HashMap<u32, u32>,
+    /// (sharer, sender ms) of the frames this mix played
+    frames: Vec<(u32, u32)>,
+}
+
+impl SharePlayed {
+    /// A new mix starts: frames of a mix nobody played out are not reported.
+    pub(super) fn begin(&mut self) {
+        self.frames.clear();
+    }
+
+    /// `sharer`'s lane now plays the frame sent at `playing` (`Lane::playing`).
+    pub(super) fn note(&mut self, sharer: u32, playing: Option<u32>) {
+        if let Some(sent) = playing {
+            if self.last.insert(sharer, sent) != Some(sent) {
+                self.frames.push((sharer, sent));
+            }
+        }
+    }
+
+    /// The mix went to the device with `queued` samples (48 kHz, per channel) ahead of it, at
+    /// `now_ms` on the wall clock: its frames leave the mix that much later.
+    pub(super) fn left(
+        &mut self,
+        queued: usize,
+        now_ms: f64,
+        clock: &ShareSoundClock,
+        now: std::time::Instant,
+    ) {
+        let leaves = now_ms + queued as f64 * 1000.0 / 48_000.0;
+        for (sharer, sent) in self.frames.drain(..) {
+            clock.heard(sharer, sent, leaves, now);
+        }
+    }
+}
+
+/// Row 5.6: where `sharer`'s share sound stands as this device plays it: wall-clock ms its
+/// frames leave the mix minus their sender ms; null when it did not play in the last second.
+/// The desktop viewer holds the share's picture to it (native-view.ts, playout-rules.ts).
+#[tauri::command]
+pub async fn share_sound_offset(
+    state: State<'_, AppState>,
+    sharer: u32,
+) -> Result<Option<f64>, String> {
+    Ok(state
+        .share_sound_clock
+        .offset(sharer, std::time::Instant::now()))
+}
+
 pub(super) type MixSources = HashMap<u32, MixSource>;
 
 /// Most sources the mixer holds at once — talkers and shares heard in the
@@ -402,6 +503,10 @@ pub(super) struct VoiceMixer {
     pub(super) master_volume: Arc<AtomicU32>,
     /// A share's sound's own volume (`AppState::share_volume`)
     pub(super) share_volume: Arc<AtomicU32>,
+    /// Where each share's sound stands as it plays (row 5.6), for the desktop viewer's hold
+    pub(super) share_sound_clock: Arc<ShareSoundClock>,
+    /// This mix's share frames, told to `share_sound_clock` once their place in the queue is known
+    pub(super) share_played: SharePlayed,
     pub(super) voice_frames_played: Arc<AtomicU32>,
     pub(super) voice_frames_lost: Arc<AtomicU32>,
     pub(super) voice_quality: Arc<VoiceQuality>,
@@ -447,9 +552,10 @@ impl VoiceMixer {
                     key,
                     sequence,
                     opus,
+                    sent_ms,
                 } => {
                     if let Some(src) = mix_source(sources, key, clock, source_log) {
-                        src.lane.push_screen(sequence, opus);
+                        src.lane.push_screen_at(sequence, opus, sent_ms);
                     }
                 }
                 // Mark EOT — the lane resets the jitter buffer after draining
@@ -484,13 +590,15 @@ pub(super) fn mix_source<'a>(
     }
     match map.entry(key) {
         std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
-        std::collections::hash_map::Entry::Vacant(v) => match MixSource::new(clock) {
-            Ok(s) => Some(v.insert(s)),
-            Err(e) => {
-                warn!("Failed to create Opus decoder for source {key:#x}: {e}");
-                None
+        std::collections::hash_map::Entry::Vacant(v) => {
+            match MixSource::new(clock, key & SCREEN_AUDIO_FLAG != 0) {
+                Ok(s) => Some(v.insert(s)),
+                Err(e) => {
+                    warn!("Failed to create Opus decoder for source {key:#x}: {e}");
+                    None
+                }
             }
-        },
+        }
     }
 }
 
@@ -544,11 +652,16 @@ impl l4f_audio::mix_thread::MixHost for VoiceMixer {
             };
             // The deepest voice lane's target, for the call's stats panel
             let mut jitter_frames = 0;
+            self.share_played.begin();
             for (&key, src) in self.sources.iter_mut() {
                 played_lost.voice = key & SCREEN_AUDIO_FLAG == 0;
                 src.frame = Some(src.lane.next_frame(&mut played_lost));
                 if played_lost.voice {
                     jitter_frames = jitter_frames.max(src.lane.jitter().target());
+                } else {
+                    // Which sender time of the share's sound this frame plays (row 5.6)
+                    self.share_played
+                        .note(key & !SCREEN_AUDIO_FLAG, src.lane.playing());
                 }
             }
             self.voice_quality
@@ -606,6 +719,9 @@ impl l4f_audio::mix_thread::MixHost for VoiceMixer {
                         let mut nothing: [f32; 0] = [];
                         let out: &mut [f32] = if deafened { &mut nothing } else { stereo };
                         src.lane.chain.stop(out, fx, drained, water, reverb);
+                        if src.lane.channels() == 2 {
+                            continue; // a share's stereo sound has no layers
+                        }
                         // A delayed layer still owes what is in its line: the
                         // radio double outlives the voice that caused it.
                         let vol =
@@ -641,6 +757,14 @@ impl l4f_audio::mix_thread::MixHost for VoiceMixer {
 
                 let vol = lane_volume(is_screen_audio, user_id, &volumes, share_volume) * master;
                 let g = sp.gains_for(user_id, is_screen_audio, now);
+                if src.lane.channels() == 2 {
+                    // A share's stereo sound: each side to its own, the placement a balance;
+                    // no effect, muffle or layer (a share is not a voice)
+                    src.lane
+                        .chain
+                        .render_stereo(stereo, &pcm, (g.l * vol, g.r * vol));
+                    continue;
+                }
                 // The listener's own muffle is the filter only, never a level
                 // cut: the volume slider sits right beside it in the panel.
                 let lp_a = match local {
@@ -724,9 +848,16 @@ impl l4f_audio::mix_thread::MixHost for VoiceMixer {
 
     /// The echo canceller gets exactly what plays — from the mixer that is
     /// feeding a device: every connection runs one.
-    fn played(&mut self, _played: &[f32], _queued: usize) {
+    fn played(&mut self, _played: &[f32], queued: usize) {
         #[cfg(not(target_os = "android"))]
-        self.echo_reference.push_stereo_queued(_played, _queued);
+        self.echo_reference.push_stereo_queued(_played, queued);
+        // This frame leaves the mix once what is queued ahead of it has played (row 5.6)
+        self.share_played.left(
+            queued,
+            crate::screenshare::epoch_ms() as f64,
+            &self.share_sound_clock,
+            std::time::Instant::now(),
+        );
     }
 
     fn opened(&mut self, rate: u32) {

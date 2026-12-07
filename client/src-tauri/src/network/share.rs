@@ -58,6 +58,7 @@ pub(super) async fn on_watching_screen_share(
     cx: &ConnCtx,
     sharer_user_id: UserId,
     codec: VideoCodec,
+    same_clock: bool,
 ) {
     let app_handle = &cx.app;
     let watching_codec = &cx.screen.watching_codec;
@@ -81,6 +82,9 @@ pub(super) async fn on_watching_screen_share(
             "codec": format!("{codec:?}"),
             "view": if gen.is_some() { "webview" } else { "native" },
             "gen": gen.unwrap_or(0),
+            // The sharer stamps sound and picture on one clock (protocol 28): the WebView
+            // viewer holds the picture to the share's sound (row 5.6, native-view.ts)
+            "same_clock": same_clock,
         }),
     );
 }

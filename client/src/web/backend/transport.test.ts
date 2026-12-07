@@ -197,7 +197,7 @@ test("WebTransport: while the link shows no queue a delta goes out at once, whol
   }
 });
 
-test("WebTransport: unpaced, a keyframe leaves over two of the link's round trips, the frame behind it after it; voice meanwhile at once", async () => {
+test("WebTransport: unpaced, a keyframe leaves over two of the link's round trips, the frame behind it after it; voice meanwhile at once; a share's first key at once", async () => {
   let clock = 10_000;
   const now = mock.method(performance, "now", () => clock);
   const streams = holdStreams();
@@ -211,16 +211,29 @@ test("WebTransport: unpaced, a keyframe leaves over two of the link's round trip
   try {
     const { link } = await open({ WebTransport: VoiceTransport, search: "", tcp: false });
     link.uplinkPong(1, 40); // the keepalive: the link's least, 40 ms
-    const key = frameOf(90, 3); // 108 KB
+    // The share's first key: no frames to weigh it against, so at once (rc.3), then small frames
+    const first = frameOf(90, 1);
+    assert.ok(link.sendVideoFrame(first, true));
+    for (let i = 0; i < 3; i++) await settle();
+    assert.deepEqual([streams.writes[0], streams.written[0].length], [1, first.length], "a share's first key: at once, whole");
+    link.uplinkReset(); // the share starts: what was handed before is no rate of this share
+    for (const fill of [4, 5, 6]) {
+      assert.ok(link.sendVideoFrame(frameOf(2, fill), fill === 4));
+      clock += 33;
+      for (let i = 0; i < 3; i++) await settle();
+    }
+    assert.equal(streams.written.length, 4, "the small key and deltas went at once");
+    const key = frameOf(90, 3); // 108 KB among 2.4 KB frames: a burst
     assert.ok(link.sendVideoFrame(key, true));
     assert.ok(link.sendVideoFrame(frameOf(2, 9), false));
     for (let i = 0; i < 3; i++) await settle();
-    assert.equal(streams.written.length, 1, "the delta waits behind the key");
-    assert.ok(streams.written[0].length < key.length / 4, `no burst: ${streams.written[0].length} bytes at once`);
+    assert.equal(streams.written.length, 5, "the delta waits behind the key");
+    assert.ok(streams.written[4].length < key.length / 4, `no burst: ${streams.written[4].length} bytes at once`);
     assert.ok(link.videoQueuedMs() > 0 && link.videoQueuedMs() <= 80, `${link.videoQueuedMs()} ms left of it`);
     let keyDoneAt = -1;
     let sentVoice = 0;
-    for (let k = 0; k < 20 && streams.written.length < 2; k++) {
+    const keyAt = clock;
+    for (let k = 0; k < 20 && streams.written.length < 6; k++) {
       clock += 10;
       link.sendDatagram(new Uint8Array([0x05, k]));
       sentVoice++;
@@ -228,12 +241,12 @@ test("WebTransport: unpaced, a keyframe leaves over two of the link's round trip
       assert.equal(voice.length, sentVoice, "voice went at once, never behind the key");
       link.uplinkTick();
       for (let i = 0; i < 3; i++) await settle();
-      if (keyDoneAt < 0 && streams.written[0].length === key.length) keyDoneAt = clock - 10_000;
+      if (keyDoneAt < 0 && streams.written[4].length === key.length) keyDoneAt = clock - keyAt;
     }
     for (let i = 0; i < 5; i++) await settle();
-    assert.deepEqual(streams.written[0], [...key], "the key whole, in order");
+    assert.deepEqual(streams.written[4], [...key], "the key whole, in order");
     assert.ok(keyDoneAt >= 70 && keyDoneAt <= 80, `over two round trips: done at ${keyDoneAt} ms`);
-    assert.deepEqual(streams.written[1], [...frameOf(2, 9)], "then the delta, whole");
+    assert.deepEqual(streams.written[5], [...frameOf(2, 9)], "then the delta, whole");
     streams.acks.forEach((ack) => ack());
     for (let i = 0; i < 5; i++) await settle();
   } finally {
