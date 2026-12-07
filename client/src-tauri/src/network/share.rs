@@ -209,6 +209,8 @@ pub async fn report_view_timing(
                 .store(report.resolution, Ordering::Relaxed);
         }
     }
+    // Camera tiles give way while the share is drawn behind what reaches the page (rule 6)
+    super::camera_view::share_first::share_drew(report.arrived, report.drawn);
     crate::view_timing::view(report);
     Ok(())
 }

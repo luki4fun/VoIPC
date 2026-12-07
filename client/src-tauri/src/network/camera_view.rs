@@ -2,8 +2,10 @@
 //! we ask the relay for (`WatchCameras`: the tiles on screen, at most nine) and the tile each one
 //! gets (`tile.rs`; a tile the WebView decodes is announced to the page, `camera-pull`). The
 //! browser's `web/backend/camera-view.ts`; our own camera is `camera.rs`, what watching costs
-//! `camera_view/timing.rs`.
+//! `camera_view/timing.rs`, how far the tiles give way to a watched share that falls behind
+//! `camera_view/share_first.rs`.
 
+pub(crate) mod share_first;
 mod tile;
 pub(crate) mod timing;
 

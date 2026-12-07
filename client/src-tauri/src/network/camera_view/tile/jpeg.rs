@@ -14,14 +14,15 @@ use voipc_protocol::types::VideoCodec;
 use voipc_share::viewer::{Decode, MAX_DECODE_BATCH};
 
 use super::{Counts, PictureOut, Whole};
-use crate::network::camera_view::timing;
+use crate::network::camera_view::{share_first, timing};
 
 /// A camera's picture is a face, not text: the share's q90 (H3-04) costs IPC for nothing here.
 const JPEG_QUALITY: i32 = 80;
 
 /// The tile's decoder thread: every frame decoded in order so the decoder keeps its reference
 /// state, the chain judged (`Decode::judge`), and only the latest intact picture of a batch made a
-/// JPEG for the page. Ends when its tile goes (the channel closes), and shows nothing after.
+/// JPEG for the page, fewer while a watched share is drawn behind (`share_first.rs`). Ends when
+/// its tile goes (the channel closes), and shows nothing after.
 pub(super) fn decode_loop(
     from_tile: Receiver<Whole>,
     user: u32,
@@ -46,6 +47,8 @@ pub(super) fn decode_loop(
             return;
         }
     };
+    // Intact pictures decoded, the share's way given by them
+    let mut pictures: u32 = 0;
     while let Ok(first) = from_tile.recv() {
         let mut latest = Vec::new();
         let mut next = Some(first);
@@ -73,6 +76,12 @@ pub(super) fn decode_loop(
             continue;
         }
         if let Some(picture) = latest.last_mut() {
+            pictures = pictures.wrapping_add(1);
+            // A watched share drawn behind gets the page's time first (rule 6)
+            if !share_first::shows(pictures, share_first::picture_every()) {
+                timing::gave_way();
+                continue;
+            }
             let started = Instant::now();
             if let Some(url) = to_jpeg(picture, &mut jpeg) {
                 timing::emitted(started.elapsed(), url.len());

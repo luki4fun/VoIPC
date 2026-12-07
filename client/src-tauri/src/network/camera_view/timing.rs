@@ -1,7 +1,8 @@
 //! What watching cameras costs (1.17): one `camera view:` line every 10 s while camera frames
 //! come in, nothing otherwise: frames that came whole, decoded and made pictures for the page
-//! (or handed whole to a WebView that decodes them) across all tiles, the decode and JPEG times,
-//! and what the page said it drew (`report_camera_view`). One connection watches cameras at a time, so one tally serves; a
+//! (or handed whole to a WebView that decodes them) across all tiles, those that gave way to a
+//! watched share (`share_first.rs`), the decode and JPEG times, and what the page said it drew
+//! (`report_camera_view`). One connection watches cameras at a time, so one tally serves; a
 //! share's own line is `view_timing.rs`.
 
 use std::sync::{Mutex, PoisonError};
@@ -19,6 +20,7 @@ struct Window {
     came: u32,
     decoded: u32,
     emitted: u32,
+    gave_way: u32,
     picture_bytes: u64,
     decode: Tally,
     jpeg: Tally,
@@ -35,6 +37,7 @@ impl Window {
             came: 0,
             decoded: 0,
             emitted: 0,
+            gave_way: 0,
             picture_bytes: 0,
             decode: Tally::new(),
             jpeg: Tally::new(),
@@ -86,6 +89,11 @@ pub(super) fn emitted(d: Duration, bytes: usize) {
     });
 }
 
+/// A tile's picture was not handed to the page: a watched share drawn behind came first.
+pub(super) fn gave_way() {
+    with(true, |w| w.gave_way += 1);
+}
+
 /// A tile handed a whole frame of `bytes` to the WebView, which decodes it (`view_queue.rs`).
 pub(super) fn to_webview(bytes: usize) {
     with(true, |w| {
@@ -125,12 +133,14 @@ fn log(mut w: Window, span: Duration) {
     };
     info!(
         "camera view: {secs:.1} s, {} tiles, came {:.1} fps, decoded {:.1}, to the page {:.1} \
-         ({kb:.0} KB each); page got {:.1} drew {:.1} fps; decode ms p50/p95/max {decode}, jpeg {jpeg}",
+         ({kb:.0} KB each); page got {:.1} drew {:.1} fps; decode ms p50/p95/max {decode}, jpeg {jpeg}; \
+         gave way to the share {:.1} fps",
         w.tiles,
         fps(w.came),
         fps(w.decoded),
         fps(w.emitted),
         w.page_came as f64 / page_secs,
         w.page_drew as f64 / page_secs,
+        fps(w.gave_way),
     );
 }

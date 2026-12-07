@@ -52,8 +52,13 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   tiles; each camera watched has its own decoder and
   is asked for only while its tile is on screen, nine at most. On the Linux test rig nine cameras at 30 fps are all
   drawn (270 pictures a second of 270) for about 80 % of one core in all, most of it the window drawing them; a
-  1080p60 share watched beside four camera tiles is drawn at 54.7-57.0 fps against 56.0-57.3 without them. Not yet
-  measured on Windows or with a real webcam's picture (the rig's test camera is a flat picture). The app now reads
+  1080p60 share watched beside four camera tiles is drawn at 54.7-57.0 fps against 56.0-57.3 without them. While a
+  watched share is drawn behind what reaches the window (under 93 % of its frames), the camera tiles give way: each
+  hands the window only every second to fourth picture it decodes (decoding goes on), and every picture again once the
+  share keeps up (96 %). On the Windows test machine (2 CPUs, no GPU) four tiles beside a 1080p60 share now cost it
+  5.75 fps (43.0 against 48.75 drawn) where they cost 9.1 (37.8 against 46.9), so a share there still draws worse with
+  cameras beside it; on the Linux rig pinned to 2 CPUs, where they cost 1.7, the share drew 56.85 against 56.0. Not
+  yet measured with a real webcam's picture (the test camera is a flat picture). The app now reads
   the relay's frame streams side by side, so a share's frame no longer waits behind a camera frame that the relay
   sends after it (with four camera tiles 2 of 8 ten-second windows had share frames waiting ~10 ms there). A window
   minimized or closed to the tray watches no camera: Windows kept such a window's page "visible", so four cameras
