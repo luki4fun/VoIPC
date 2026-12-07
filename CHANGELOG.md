@@ -25,8 +25,8 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   the worst flash of a run comes 19-23 ms off on the clean link instead of 24-48, and the picture's cadence evens out
   there (step jitter 4.8-7.5 ms instead of 11.7-14.3). The cost is picture latency while a share's sound plays:
   12-28 ms more on a clean link, 9-35 ms on a capped one. A share without sound, or from an older app, plays as
-  before. The desktop app's viewer holds its picture the same way, to where its own mixer plays the share's sound
-  (its WebView decoder; the JPEG fallback plays unheld); no bench lane measures it.
+  before. The Android app's viewer holds its picture the same way, to where its own mixer plays the share's sound;
+  the desktop app's viewer, which shows frames through its JPEG path, does not wait for the sound yet.
 - **A share's sound has its own volume.** It played at its sharer's voice volume, so turning a loud talker down
   turned their film down too. The share viewer's header now has a volume slider for the share's sound (0-200 %),
   which this device remembers; the sharer's voice keeps the volume set for them.
