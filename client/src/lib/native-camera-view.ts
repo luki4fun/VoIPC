@@ -1,11 +1,12 @@
 // The apps' camera tiles (1.17): each camera we watch drawn on the canvas that person's tile handed
 // over (stores/camera.ts `setCameraCanvas`). The app decodes a tile itself and sends a JPEG per
-// picture (client/src-tauri/src/network/camera_view.rs, `camera-picture`: the desktop app, and
-// the Android app for a codec its WebView does not decode); a tile in a codec the WebView offered
-// (`set_view_decoder`, the Android app) it announces instead (`camera-pull`), and its frames are
-// pulled over the app's own URI scheme (view_queue.rs `/camera`) into a VideoSink of the tile's
-// own, as the share's (native-view.ts). The browser draws its own (web/backend/camera-view.ts).
-// Every 10 s the app is told what reached the page and what it drew, for its `camera view:` line.
+// picture (client/src-tauri/src/network/camera_view.rs, `camera-picture`: where the app's WebView
+// does not decode, view_queue.rs `host_decodes`, and for a codec it does not decode); a tile in a
+// codec the WebView offered (`set_view_decoder`) it announces instead (`camera-pull`), and its
+// frames are pulled over the app's own URI scheme (view_queue.rs `/camera`) into a VideoSink of
+// the tile's own, as the share's (native-view.ts). The browser draws its own
+// (web/backend/camera-view.ts). Every 2 s the app is told what reached the page and what it drew,
+// for its `camera view:` line, and what it drew of each tile it decodes, for that tile's stats.
 
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -14,7 +15,7 @@ import { GAP, KEY, records } from "./frame-records.js";
 import { gapHoldsForKey } from "./share-rules.js";
 
 /** How often the page tells the app what it drew. */
-const REPORT_MS = 10_000;
+const REPORT_MS = 2_000;
 /** Pulls of a tile that failed in a row before the app's decoder takes it back. */
 const MOST_FAILED_PULLS = 3;
 
@@ -137,9 +138,12 @@ async function draw(user: number, t: Tile, url: string): Promise<void> {
 class Pull implements SinkHost {
   sink: VideoSink | null = null;
   private stopped = false;
-  private readonly user: number;
-  private readonly gen: number;
+  readonly user: number;
+  readonly gen: number;
   private readonly codec: ShareCodec;
+  /** Pictures drawn since the last report, and `(width << 16) | height` of the last one. */
+  drew = 0;
+  resolution = 0;
 
   constructor(user: number, gen: number, codec: ShareCodec) {
     this.user = user;
@@ -207,10 +211,21 @@ class Pull implements SinkHost {
     this.fallBack(why === "too-large" ? "its picture is larger than VoIPC shows" : "its decoder fails on every keyframe");
   }
 
-  drawn(): void {
+  drawn(_timestamp: number, width: number, height: number): void {
     drawn++;
+    this.drew++;
+    this.resolution = (((width & 0xffff) << 16) | (height & 0xffff)) >>> 0;
     shown(this.user);
   }
+}
+
+/** What the page drew of each tile it decodes since the last report, for the tiles' stats. */
+function pageTiles(): { user_id: number; gen: number; drew: number; resolution: number }[] {
+  const out = [...pulls.values()]
+    .filter((p) => p.drew > 0)
+    .map((p) => ({ user_id: p.user, gen: p.gen, drew: p.drew, resolution: p.resolution }));
+  for (const p of pulls.values()) p.drew = 0;
+  return out;
 }
 
 function report(): void {
@@ -218,7 +233,7 @@ function report(): void {
   const span = Math.round(now - since);
   since = now;
   if (came === 0 && drawn === 0) return;
-  invoke("report_camera_view", { spanMs: span, came, drew: drawn }).catch(() => {});
+  invoke("report_camera_view", { spanMs: span, came, drew: drawn, tiles: pageTiles() }).catch(() => {});
   came = 0;
   drawn = 0;
 }

@@ -18,13 +18,23 @@ import {
   viewerCount,
   currentFrame,
   previewFrame,
+  poppedOut,
 } from "../stores/screenshare.js";
 import { frameArrived } from "../view-timing.js";
 import { viewStats, type ViewFigures } from "../share-view-stats.js";
 import { POPOUT_VIEW_EVENT, popoutDrew } from "../stores/share-stats.js";
-import { startPull, stopPull } from "../native-view.js";
+import { POPOUT_TOO_LARGE_EVENT, startPull, stopPull } from "../native-view.js";
 import type { ShareCodec } from "../video-sink.js";
 import type { SharedFrame } from "../view-tally.js";
+
+/** A watched share whose picture is larger than VoIPC shows ends, in words: this window's pull
+ *  found it, or the pop-out's, which tells this window (`POPOUT_TOO_LARGE_EVENT`). */
+function shareTooLarge(): void {
+  invoke("stop_watching_screen_share").catch(() => {});
+  watchingUserId.set(null);
+  currentFrame.set(null);
+  addNotification("Screen share ended: its picture is larger than VoIPC shows", "info");
+}
 
 /** What each of this area's server events does, by name (`listenTable`). */
 export const shareListeners = {
@@ -65,16 +75,12 @@ export const shareListeners = {
     currentFrame.set(null);
     // What this watch's stats show starts here (share-view-stats.ts)
     viewStats.start();
-    // The app hands this share to the WebView's own decoder (native-view.ts)
-    if (data.view === "webview" && data.gen) {
+    // The app hands this share to the WebView's own decoder (native-view.ts), in the window that
+    // draws it: the pop-out, while one is open, takes it over itself (`takeShareView`)
+    if (data.view === "webview" && data.gen && !get(poppedOut)) {
       startPull(data.gen, data.codec, {
         first: () => currentFrame.set("canvas"),
-        tooLarge: () => {
-          invoke("stop_watching_screen_share").catch(() => {});
-          watchingUserId.set(null);
-          currentFrame.set(null);
-          addNotification("Screen share ended: its picture is larger than VoIPC shows", "info");
-        },
+        tooLarge: shareTooLarge,
       }, { sharer: data.sharer_user_id, sameClock: data.same_clock === true });
     } else {
       stopPull();
@@ -133,6 +139,8 @@ export const shareAppListeners = {
   },
   // What the share's pop-out drew (stores/share-stats.ts `tellMainWindow`), for this window's stats
   [POPOUT_VIEW_EVENT]: (event: Event<ViewFigures>) => popoutDrew(event.payload),
+  // The pop-out's pull ended the share as too large to show (native-view.ts): said here
+  [POPOUT_TOO_LARGE_EVENT]: () => shareTooLarge(),
   // What our own share sends, for the preview (native only)
   "screenshare-preview": (event: Event<string>) => {
     if (get(isSharingScreen)) previewFrame.set(event.payload);

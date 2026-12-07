@@ -1,7 +1,8 @@
 //! A camera tile's native decoder (1.17): a thread of its own that decodes every whole frame the
 //! tile hands it, in order, and gives the page the latest intact picture as a JPEG
-//! (`camera-picture`). The desktop app's way to show a camera, and the Android app's for a codec
-//! its WebView does not decode (`view_queue.rs` takes the others).
+//! (`camera-picture`). The app's way to show a camera where its WebView does not decode
+//! (`view_queue.rs` `host_decodes`: Linux by default) and, where it does, for a codec the WebView
+//! does not decode (`view_queue.rs` takes the others).
 
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;

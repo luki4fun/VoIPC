@@ -9,6 +9,14 @@
   import { viewStats } from "../share-view-stats.js";
   import { shareFigures } from "../stores/screenshare.js";
   import { sampleShareStats, tellMainWindow } from "../stores/share-stats.js";
+  import {
+    canvasView,
+    setNativeCanvas,
+    stopPull,
+    takeShareView,
+    tellMainWindowTooLarge,
+    type PullEvents,
+  } from "../native-view.js";
   import ShareViewPill from "./ShareViewPill.svelte";
 
   let { sharerName = "Unknown" }: { sharerName: string } = $props();
@@ -18,10 +26,36 @@
   let pendingFrame: string | null = null;
   let rafScheduled = false;
   let audioReceiving = $state(false);
+  /** The WebView's decoder has put its first picture on the canvas. */
+  let canvasShown = $state(false);
 
+  // Where the WebView decodes the share, this window draws it to its own canvas (native-view.ts)
+  let canvasEl = $state<HTMLCanvasElement | null>(null);
+  $effect(() => {
+    setNativeCanvas(canvasEl);
+    return () => setNativeCanvas(null);
+  });
+
+  const pullEvents: PullEvents = {
+    first: () => (canvasShown = true),
+    // The main window says why, as when it draws the share itself
+    tooLarge: () => {
+      tellMainWindowTooLarge();
+      stopWatching();
+    },
+  };
+
+  /** This window draws the watched share from now on (the main window stops drawing it). */
+  function takeOver() {
+    canvasShown = false;
+    void takeShareView(pullEvents);
+  }
 
   onMount(() => {
     const unlistenFns: Array<() => void> = [];
+    takeOver();
+    // Another share watched while this window is open: it draws that one
+    listen("watching-screenshare", () => takeOver()).then((fn) => unlistenFns.push(fn));
 
     // Register event listeners and collect unlisten functions
     listen<SharedFrame | string>("screenshare-frame", (event) => {
@@ -63,6 +97,7 @@
 
     return () => {
       clearInterval(statsInterval);
+      stopPull();
       unlistenFns.forEach((fn) => fn());
     };
   });
@@ -111,7 +146,10 @@
     ondblclick={toggleFullscreen}
     role="presentation"
   >
-    {#if displayFrame}
+    {#if $canvasView}
+      <canvas class="frame" class:hidden={!canvasShown} bind:this={canvasEl} aria-label="Screen share"></canvas>
+      {#if !canvasShown}<div class="waiting">Waiting for video stream...</div>{/if}
+    {:else if displayFrame}
       <img src={displayFrame} alt="Screen share" class="frame" onload={() => { framePainted(displaySeq); viewStats.drawn(); }} />
     {:else}
       <div class="waiting">Waiting for video stream...</div>
@@ -238,6 +276,10 @@
     max-width: 100%;
     max-height: 100%;
     object-fit: contain;
+  }
+
+  .frame.hidden {
+    display: none;
   }
 
   .waiting {

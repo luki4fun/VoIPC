@@ -72,7 +72,11 @@ pub(super) async fn on_watching_screen_share(
     // decoder from this and rebuilds it when the value changes.
     watching_codec.store(codec as u8, Ordering::Relaxed);
     // A codec the WebView decodes goes to it from the first frame (view_queue.rs)
-    let gen = crate::view_queue::watch(codec);
+    let gen = crate::view_queue::watch(crate::view_queue::Watch {
+        sharer: sharer_user_id,
+        codec,
+        same_clock,
+    });
     emit_server(
         app_handle,
         server,
@@ -215,11 +219,33 @@ pub async fn report_view_timing(
     Ok(())
 }
 
-/// The share codecs this WebView decodes itself (1.13, Android): a watch of one of them
-/// comes to it over `voipcframe` (view_queue.rs) instead of the native decoder.
+/// Whether this host's WebView decodes watched streams itself (view_queue.rs `host_decodes`):
+/// the page probes its decoders only where it does.
+#[tauri::command]
+pub async fn view_decoder_wanted() -> bool {
+    crate::view_queue::host_decodes()
+}
+
+/// The share codecs this WebView decodes itself (1.13 Android, 1.17 the desktop where its host
+/// rule says so): a watch of one of them comes to it over `voipcframe` (view_queue.rs) instead
+/// of the native decoder.
 #[tauri::command]
 pub async fn set_view_decoder(codecs: Vec<String>) {
-    crate::view_queue::set_codecs(&codecs);
+    crate::view_queue::offer(&codecs);
+}
+
+/// The share's pop-out draws the watched share from now on: what its WebView pulls and holds
+/// the picture to, under a generation of its own that ends the main window's pulls; null while
+/// the native decoder shows the share (its JPEG pictures go to the pop-out then).
+#[tauri::command]
+pub async fn take_share_view() -> Option<serde_json::Value> {
+    let (gen, w) = crate::view_queue::handover()?;
+    Some(serde_json::json!({
+        "sharer_user_id": w.sharer,
+        "codec": format!("{:?}", w.codec),
+        "gen": gen,
+        "same_clock": w.same_clock,
+    }))
 }
 
 /// The WebView cannot show the share it was handed: the native decoder takes it over from

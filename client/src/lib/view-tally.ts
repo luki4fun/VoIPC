@@ -27,7 +27,12 @@ export interface ViewReport {
   paint_ms: number[];
   /** `(width << 16) | height` of a canvas the WebView decodes to; 0 for the <img>. */
   resolution?: number;
+  /** The path that drew them, for the line's word. */
+  drawn_by?: DrawnBy;
 }
+
+/** How a WebView drew a share: its own decoder (WebCodecs), or the native decoder's JPEG. */
+export type DrawnBy = "decoder" | "jpeg";
 
 /** Paint times kept between two reports: 2 s at 60 fps is 120. */
 const MOST_PAINTS = 512;

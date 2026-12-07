@@ -4,11 +4,14 @@
 //! binary on Android (events are JSON in an eval, a raw response a number array), so a scheme
 //! is the one way in for bytes.
 //!
-//! The WebView says once which codecs it decodes (`set_view_decoder`). Each watch of one of
+//! Which hosts take this path is one rule (`host_decodes`, measured per host). There the
+//! WebView says once which codecs it decodes (`set_view_decoder`). Each watch of one of
 //! them takes this path from its first frame, under a generation its pulls name; any other
 //! watch, or one the WebView gave up on (`view_fallback`), goes to the native decoder.
-//! One share is watched at a time, so one queue serves it (`/next`); each camera tile in such a
-//! codec has a stream of its own (`CameraFeed`, `/camera`), gone with its tile.
+//! One share is watched at a time, so one queue serves it (`/next`), pulled by the one window
+//! that draws it (the share's pop-out takes it over under a new generation, `handover`); each
+//! camera tile in such a codec has a stream of its own (`CameraFeed`, `/camera`), gone with its
+//! tile.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,12 +57,24 @@ pub enum Pushed {
     Native(Vec<u8>),
 }
 
+/// A watched share as a window that pulls and draws it needs it: whose, in which codec, and
+/// whether its sharer stamps sound and picture on one clock (the picture held to its sound).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Watch {
+    pub sharer: u32,
+    pub codec: VideoCodec,
+    pub same_clock: bool,
+}
+
 #[derive(Default)]
 struct Queue {
     /// The watch the queue belongs to; 0 while frames go to the native decoder.
     gen: u64,
     last_gen: u64,
     codec: Option<VideoCodec>,
+    /// The share's sharer and its one clock (`Watch`); 0 and false for a camera tile's queue.
+    sharer: u32,
+    same_clock: bool,
     frames: VecDeque<Frame>,
     /// The next frame queued follows one that went missing.
     gap: bool,
@@ -71,18 +86,40 @@ struct Queue {
 }
 
 impl Queue {
-    fn watch(&mut self, codec: VideoCodec) -> Option<u64> {
+    fn watch(&mut self, w: Watch) -> Option<u64> {
         self.frames.clear();
         self.gap = false;
         self.want_key = false;
-        if self.codecs & (1 << codec as u8) == 0 {
+        if self.codecs & (1 << w.codec as u8) == 0 {
             self.gen = 0;
             return None;
         }
         self.last_gen += 1;
         self.gen = self.last_gen;
-        self.codec = Some(codec);
+        self.codec = Some(w.codec);
+        self.sharer = w.sharer;
+        self.same_clock = w.same_clock;
         Some(self.gen)
+    }
+
+    /// The watch on, pulled from now on under a new generation, which ends the last one's pulls;
+    /// None while frames go to the native decoder.
+    fn handover(&mut self) -> Option<(u64, Watch)> {
+        let codec = self.codec.filter(|_| self.gen != 0)?;
+        // What was queued was the last window's: the next window's decoder starts on a keyframe
+        self.frames.clear();
+        self.gap = true;
+        self.want_key = false;
+        self.last_gen += 1;
+        self.gen = self.last_gen;
+        Some((
+            self.gen,
+            Watch {
+                sharer: self.sharer,
+                codec,
+                same_clock: self.same_clock,
+            },
+        ))
     }
 
     fn native(&mut self) {
@@ -175,6 +212,66 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// The host the app runs on, as far as its WebView goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Host {
+    Android,
+    Windows,
+    Linux,
+    Other,
+}
+
+const HOST: Host = if cfg!(target_os = "android") {
+    Host::Android
+} else if cfg!(target_os = "windows") {
+    Host::Windows
+} else if cfg!(target_os = "linux") {
+    Host::Linux
+} else {
+    Host::Other
+};
+
+/// Whether this host's WebView decodes the streams watched (WebCodecs), or the native decoder
+/// and its JPEG pictures show them. The page asks first (`view_decoder_wanted`) and probes no
+/// decoder where this says no. Measured per host (1.17 row 2.6, `share view:` drawn fps of a
+/// 1080p60 share, 10 s windows):
+/// - Android (emulator, WebView 109): 56.5-57.8 drawn where the JPEG path drew 15.5-29.7 (1.13).
+/// - Windows (WebView2 158, the test VM: 2 CPUs, no GPU, H.264/VP8/VP9 in software): median 54.6
+///   (53.7-55.9) where the JPEG path drew 48.3 (47.2-49.0), three runs a side alternated in one
+///   session, for 89-95 % of one core instead of 111-116, a frame on screen 20-21 ms after it was
+///   whole instead of ~31.
+/// - Linux (WebKitGTK 2.54.3, GStreamer 1.28): not while WebKit's DMA-BUF renderer is off, as
+///   `lib.rs` turns it off on every start unless told otherwise (the NVIDIA Wayland workaround):
+///   creating a WebCodecs decoder then aborts WebKit's web process, and the page goes with it, so
+///   the JPEG path draws there (56 of 59 arriving on the test rig). With the renderer on
+///   (`WEBKIT_DISABLE_DMABUF_RENDERER=0`) a probe decodes every codec, but the test rig paints no
+///   window that way: not measured against the JPEG path yet.
+pub fn host_decodes() -> bool {
+    decodes_on(
+        HOST,
+        dmabuf_renderer_off(std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").as_deref()),
+    )
+}
+
+fn decodes_on(host: Host, dmabuf_renderer_off: bool) -> bool {
+    match host {
+        Host::Android | Host::Windows => true,
+        Host::Linux => !dmabuf_renderer_off,
+        Host::Other => false,
+    }
+}
+
+/// WebKit's DMA-BUF renderer is off: `WEBKIT_DISABLE_DMABUF_RENDERER` set to anything but `0`.
+fn dmabuf_renderer_off(var: Option<&std::ffi::OsStr>) -> bool {
+    var.is_some_and(|v| v != "0")
+}
+
+/// The codecs the page says its WebView decodes, taken only where this host's WebView decodes
+/// (`host_decodes`).
+pub fn offer(names: &[String]) {
+    set_codecs(if host_decodes() { names } else { &[] });
+}
+
 /// The codecs the WebView decodes, by `VideoCodec` name; unknown names are left out.
 pub fn set_codecs(names: &[String]) {
     let mut bits = 0u8;
@@ -191,9 +288,19 @@ pub fn set_codecs(names: &[String]) {
     queue().codecs = bits;
 }
 
-/// A watch of `codec` starts: the generation its pulls name when the WebView decodes it.
-pub fn watch(codec: VideoCodec) -> Option<u64> {
-    queue().watch(codec)
+/// A watch starts: the generation its pulls name when the WebView decodes its codec.
+pub fn watch(w: Watch) -> Option<u64> {
+    queue().watch(w)
+}
+
+/// Another window draws the share now (its pop-out): the generation its pulls name and the
+/// watch, after which the last window's pulls are over (410). None while the native decoder
+/// shows the share, whose pictures go to the window that draws it.
+pub fn handover() -> Option<(u64, Watch)> {
+    let taken = queue().handover();
+    // A pull waiting under the old generation ends now
+    ARRIVED.notify_one();
+    taken
 }
 
 /// The watch ended, or the WebView gave up on it: frames go to the native decoder.
@@ -378,12 +485,21 @@ async fn pull(
 mod tests {
     use super::*;
 
+    /// A share of user 7 in `codec`, sound and picture on one clock.
+    fn share(codec: VideoCodec) -> Watch {
+        Watch {
+            sharer: 7,
+            codec,
+            same_clock: true,
+        }
+    }
+
     fn watching(codecs: &[VideoCodec]) -> (Queue, u64) {
         let mut q = Queue::default();
         for c in codecs {
             q.codecs |= 1 << *c as u8;
         }
-        let gen = q.watch(codecs[0]).unwrap();
+        let gen = q.watch(share(codecs[0])).unwrap();
         (q, gen)
     }
 
@@ -434,13 +550,13 @@ mod tests {
             codecs: 1 << VideoCodec::Vp9 as u8,
             ..Default::default()
         };
-        assert_eq!(q.watch(VideoCodec::H264), None);
+        assert_eq!(q.watch(share(VideoCodec::H264)), None);
         assert_eq!(
             q.push(whole(vec![1], false, false), 0),
             Pushed::Native(vec![1])
         );
         assert!(q.take(0).is_err());
-        assert!(q.watch(VideoCodec::Vp9).is_some());
+        assert!(q.watch(share(VideoCodec::Vp9)).is_some());
     }
 
     #[test]
@@ -587,7 +703,7 @@ mod tests {
     fn a_pull_of_an_earlier_watch_is_over() {
         let (mut q, gen) = watching(&[VideoCodec::Vp8]);
         q.push(whole(vec![1], false, false), 0);
-        let next = q.watch(VideoCodec::Vp8).unwrap();
+        let next = q.watch(share(VideoCodec::Vp8)).unwrap();
         assert_ne!(next, gen);
         assert!(q.take(gen).is_err(), "the old watch");
         assert_eq!(q.take(next), Ok(None), "its frames went with it");
@@ -597,5 +713,44 @@ mod tests {
             q.push(whole(vec![1], false, false), 0),
             Pushed::Native(vec![1])
         );
+    }
+
+    #[test]
+    fn the_pop_out_takes_the_share_over_and_the_main_window_pull_is_over() {
+        let (mut q, main) = watching(&[VideoCodec::Vp8]);
+        q.push(whole(vec![1], true, false), 0);
+        q.push(whole(vec![2], false, false), 0);
+        let (popout, watch) = q.handover().unwrap();
+        assert_ne!(popout, main);
+        assert_eq!(
+            watch,
+            share(VideoCodec::Vp8),
+            "whose, which codec, one clock"
+        );
+        assert!(q.take(main).is_err(), "the main window's pull ends (410)");
+        assert_eq!(
+            q.take(popout),
+            Ok(None),
+            "the main window's frames are not the pop-out's"
+        );
+        // The pop-out's decoder starts over: the next frame says its chain broke before it
+        q.push(whole(vec![3], false, false), 0);
+        let got = frames(&q.take(popout).unwrap().unwrap());
+        assert_eq!((got[0].0, &got[0].3), (GAP, &vec![3]));
+        // Shown by the native decoder: nothing to take over, its pictures go to the pop-out
+        q.native();
+        assert_eq!(q.handover(), None);
+    }
+
+    #[test]
+    fn a_host_decodes_in_its_webview_only_where_measured_and_safe() {
+        assert!(decodes_on(Host::Android, false));
+        assert!(decodes_on(Host::Windows, false));
+        assert!(!decodes_on(Host::Other, false));
+        // WebKitGTK with its DMA-BUF renderer off aborts on a WebCodecs decoder: no probe there
+        assert!(!decodes_on(Host::Linux, true));
+        assert!(dmabuf_renderer_off(Some("1".as_ref())));
+        assert!(!dmabuf_renderer_off(Some("0".as_ref())));
+        assert!(!dmabuf_renderer_off(None));
     }
 }

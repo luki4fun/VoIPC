@@ -1,11 +1,15 @@
-// The apps' WebCodecs viewer (1.13; Android, decision D1): pulls the frames the Rust side put
-// together (client/src-tauri/src/view_queue.rs) over the app's own URI scheme, one pull in
-// flight, and hands them to a VideoSink that draws to the stream view's <canvas>. A
+// The apps' WebCodecs viewer (1.13 Android, decision D1; 1.17 the desktop where its host rule
+// says so, view_queue.rs `host_decodes`): pulls the frames the Rust side put together
+// (client/src-tauri/src/view_queue.rs) over the app's own URI scheme, one pull in flight, and
+// hands them to a VideoSink that draws to the <canvas> of the window that shows the share: the
+// stream view's, or the share's pop-out's, which takes the share over (`takeShareView`) and
+// tells the main window when its pull ends the share as too large (`tellMainWindowTooLarge`). A
 // `watching-screenshare` event that says `view: "webview"` starts it. A WebView that cannot
 // decode that share after all hands it back to the native decoder (`view_fallback`), whose
 // JPEG pictures the <img> shows as before.
 
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { emitTo } from "@tauri-apps/api/event";
 import { writable } from "svelte/store";
 import { decodableCodecs, probeCodec, VideoSink, type ShareCodec, type SinkHost } from "./video-sink.js";
 import { frameCame, frameDrawn, setViewResolution } from "./view-timing.js";
@@ -33,8 +37,14 @@ export function setNativeCanvas(c: HTMLCanvasElement | null): void {
   current?.sink?.setCanvas(c);
 }
 
-/** Tells the app which codecs this WebView decodes: its watches of those come here. */
+/**
+ * Tells the app which codecs this WebView decodes: its watches of those come here. Only where
+ * the app says this host's WebView decodes well and safely (view_queue.rs `host_decodes`): a
+ * WebKitGTK that renders without DMA-BUF loses the whole page to a decoder probe.
+ */
 export async function offerWebViewDecoding(): Promise<void> {
+  const wanted = await invoke<boolean>("view_decoder_wanted").catch(() => false);
+  if (!wanted) return;
   const codecs = await decodableCodecs();
   await invoke("set_view_decoder", { codecs }).catch((e) => console.warn("set_view_decoder:", e));
 }
@@ -68,6 +78,42 @@ export function stopPull(): void {
   canvasView.set(false);
 }
 
+/** The watch the app hands a window that takes the share over (`take_share_view`). */
+interface ShareView {
+  sharer_user_id: number;
+  codec: ShareCodec;
+  gen: number;
+  same_clock: boolean;
+}
+
+/**
+ * The share's pop-out draws the watched share from now on: when the WebView decodes it, the
+ * pop-out pulls it under a generation of its own, which ends the main window's pull; else the
+ * native decoder's pictures come to the pop-out (`screenshare-frame`). Whether it pulls.
+ */
+export async function takeShareView(events: PullEvents): Promise<boolean> {
+  const view = await invoke<ShareView | null>("take_share_view").catch(() => null);
+  if (!view) {
+    stopPull();
+    return false;
+  }
+  startPull(view.gen, view.codec, events, { sharer: view.sharer_user_id, sameClock: view.same_clock });
+  return true;
+}
+
+/** What the pop-out tells the main window when its pull ends the share as too large to show
+ *  (`tellMainWindowTooLarge`). */
+export const POPOUT_TOO_LARGE_EVENT = "share-too-large";
+
+/**
+ * The pop-out's pull found the share's picture larger than VoIPC shows: the main window, which
+ * owns the watch and its toasts, says so in the words it says it in itself (events/share.ts);
+ * the watch's end alone reads as one the viewer ended, which says nothing.
+ */
+export function tellMainWindowTooLarge(): void {
+  emitTo("main", POPOUT_TOO_LARGE_EVENT).catch(() => {});
+}
+
 class Pull implements SinkHost {
   sink: VideoSink | null = null;
   private stopped = false;
@@ -75,13 +121,14 @@ class Pull implements SinkHost {
   /** Where the share's sound stands on this page's clock, and when the app said so. */
   private sound: { offset: number; at: number } | null = null;
   private soundAsk: ReturnType<typeof setInterval> | null = null;
+  private readonly gen: number;
+  private readonly codec: ShareCodec;
+  private readonly events: PullEvents;
 
-  constructor(
-    private readonly gen: number,
-    private readonly codec: ShareCodec,
-    private readonly events: PullEvents,
-    sync?: PullSync,
-  ) {
+  constructor(gen: number, codec: ShareCodec, events: PullEvents, sync?: PullSync) {
+    this.gen = gen;
+    this.codec = codec;
+    this.events = events;
     // The app's mixer plays the share's sound: ask it where that stands, a few times a second
     if (sync?.sameClock) this.soundAsk = setInterval(() => this.askSound(sync.sharer), SOUND_ASK_MS);
   }
@@ -148,7 +195,7 @@ class Pull implements SinkHost {
       for (const f of records(body)) {
         if (this.stopped || !this.sink) return;
         if (f.flags & GAP) this.sink.lost();
-        frameCame(f.seq, f.at);
+        frameCame(f.seq, f.at, "decoder");
         viewStats.came(f.at, (f.flags & GAP) !== 0);
         // The queue's number for the frame comes back in `drawn` (frameDrawn); the sharer's
         // timestamp is the playout clock's (a hint)

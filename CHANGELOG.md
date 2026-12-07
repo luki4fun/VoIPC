@@ -92,6 +92,23 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   drop while a viewer's app is in the background, and the relay sees it too: docs/THREAT-MODEL.md). Not yet tried on
   a real phone. Cost: one WebCodecs decoder per camera watched.
 
+### Changed
+- **The Windows app decodes a watched share and the camera tiles in its window.** The app hands each whole frame,
+  still opened only on this device, to its WebView's own decoder (WebCodecs), as the Android app does, instead of
+  decoding it, converting it, making a JPEG of it and sending that through as text. A share or camera the window
+  cannot decode, or one its decoder fails on, goes back to the app's decoder and its JPEG pictures. On the Windows
+  test machine (2 CPUs, no GPU) a 1080p60 share is drawn at 54.6 frames a second where the JPEG path drew 48.3 (three
+  runs a side, alternated), for 89-95 % of one core instead of 111-116, and a frame is on screen 20-21 ms after it
+  came whole instead of about 31. The share's pop-out draws the same way (it takes the share over from the main
+  window), and the picture now waits for the share's sound there too (a share with sound: picture 111-113 ms after
+  it came whole, as on Android). Four camera tiles beside the share still cost it 9.85 fps there (44.2 against
+  54.05). Linux keeps the JPEG path: WebKitGTK (2.54) aborts the whole page the moment a WebCodecs decoder is made
+  while its DMA-BUF renderer is off, which the app turns off by default on Linux (the NVIDIA Wayland workaround); with
+  the renderer on (`WEBKIT_DISABLE_DMABUF_RENDERER=0`) the window decodes, not yet measured against the JPEG path.
+  The app's `share view:` log line says which path drew ("webview decoder" or "webview jpeg"), and a camera tile the
+  window decodes now counts the pictures it drew and their size in the camera stats (they read 0 and 0x0).
+  Cost: none new; the window's decoder does the work the app's did.
+
 ### Fixed
 - **A setting changed just before quitting the desktop app is kept.** Settings (and the read marks the app hands over
   as it quits) are written 400 ms after a change, and the desktop app's quit did not wait for that: a toggle followed
@@ -121,8 +138,9 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   the worst flash of a run comes 19-23 ms off on the clean link instead of 24-48, and the picture's cadence evens out
   there (step jitter 4.8-7.5 ms instead of 11.7-14.3). The cost is picture latency while a share's sound plays:
   12-28 ms more on a clean link, 9-35 ms on a capped one. A share without sound, or from an older app, plays as
-  before. The Android app's viewer holds its picture the same way, to where its own mixer plays the share's sound;
-  the desktop app's viewer, which shows frames through its JPEG path, does not wait for the sound yet.
+  before. The Android app's viewer holds its picture the same way, to where its own mixer plays the share's sound,
+  and so does the desktop app's where it decodes the share in its window (Windows, from 1.17); where it shows frames
+  through its JPEG path (Linux), it does not wait for the sound yet.
 - **A share's sound has its own volume.** It played at its sharer's voice volume, so turning a loud talker down
   turned their film down too. The share viewer's header now has a volume slider for the share's sound (0-200 %),
   which this device remembers; the sharer's voice keeps the volume set for them.

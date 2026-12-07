@@ -2,14 +2,17 @@
 // a share counts its own frames and reports every 2 s while they come.
 
 import { invoke } from "@tauri-apps/api/core";
-import { ViewTally, type SharedFrame } from "./view-tally.js";
+import { ViewTally, type DrawnBy, type SharedFrame } from "./view-tally.js";
 
 const REPORT_MS = 2000;
 
 let tally: ViewTally | null = null;
 let timer: ReturnType<typeof setInterval> | null = null;
-/** What a WebView that decodes the share itself drew last, `(width << 16) | height`. */
+/** What a WebView that decodes the share itself drew last, `(width << 16) | height`; 0 since
+ *  the last change of path. Only a report of what the decoder drew carries it (view-tally.ts). */
 let resolution = 0;
+/** The path the last frame took: this WebView's own decoder, or the native decoder's JPEG. */
+let drawnBy: DrawnBy | null = null;
 
 function report(): void {
   const r = tally?.take(performance.now());
@@ -19,20 +22,34 @@ function report(): void {
     timer = null;
     tally = null;
     resolution = 0;
+    drawnBy = null;
     return;
   }
-  invoke("report_view_timing", { report: { ...r, resolution } }).catch(() => {});
+  const size = drawnBy === "decoder" ? resolution : 0;
+  invoke("report_view_timing", { report: { ...r, resolution: size, drawn_by: drawnBy ?? undefined } }).catch(() => {});
 }
 
 /** A `screenshare-frame` event: the picture to show, its arrival noted. */
 export function frameArrived(payload: SharedFrame | string): string {
   if (typeof payload === "string") return payload;
-  frameCame(payload.seq, payload.at_ms);
+  frameCame(payload.seq, payload.at_ms, "jpeg");
   return payload.url;
 }
 
-/** A frame reached this WebView: its number, and the wall-clock ms it left the app at. */
-export function frameCame(seq: number, atMs: number): void {
+/** A frame reached this WebView: its number, the wall-clock ms it left the app at, and the
+ *  path it is drawn by. */
+export function frameCame(seq: number, atMs: number, by: DrawnBy): void {
+  // A watch handed to another path (the WebView's decoder gave the share back to the JPEG
+  // path) numbers its frames from another counter: what the last path drew is reported under
+  // its name, and the count starts over, else the new path's paints match none of its numbers.
+  // The size the decoder drew went with it: the share's stats take a report's size as the
+  // share's (report_view_timing), and the JPEG path's pictures say their own
+  if (tally && drawnBy !== null && drawnBy !== by) {
+    report();
+    if (tally) tally = new ViewTally(performance.now());
+    resolution = 0;
+  }
+  drawnBy = by;
   if (!tally) {
     tally = new ViewTally(performance.now());
     timer = setInterval(report, REPORT_MS);

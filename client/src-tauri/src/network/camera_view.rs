@@ -72,6 +72,17 @@ struct Inner {
     shown: ShownFloors,
 }
 
+/// What the page drew of one tile its WebView decodes, since its last report (`report_camera_view`).
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct PageTile {
+    pub user_id: UserId,
+    /// The generation it pulls the tile under (`camera-pull`).
+    pub gen: u64,
+    pub drew: u32,
+    /// `(width << 16) | height` of the last picture it drew.
+    pub resolution: u32,
+}
+
 /// What a tile got and drew (`get_camera_stats`, the page's `CameraView.getStats`).
 #[derive(Debug, serde::Serialize, PartialEq)]
 pub(crate) struct TileStats {
@@ -230,6 +241,27 @@ impl CameraView {
             .collect();
         out.sort_by_key(|s| s.user_id);
         out
+    }
+
+    /// The page drew `drew` pictures of each WebView tile it reports since its last report: such a
+    /// tile's stats are what the page drew (`frames_drawn`, its size). A report of a tile made
+    /// since (another generation) is not this tile's; a native tile counts its own.
+    pub(crate) fn page_drew(&self, tiles: &[PageTile]) {
+        let inner = self.inner();
+        for t in tiles {
+            let Some(tile) = inner.tiles.get(&t.user_id) else {
+                continue;
+            };
+            if tile.webview() != Some(t.gen) {
+                continue;
+            }
+            tile.counts.drawn.fetch_add(t.drew, Ordering::Relaxed);
+            if t.resolution != 0 {
+                tile.counts
+                    .resolution
+                    .store(t.resolution, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Something changed what we watch: told once it settles (`tick`).
@@ -437,8 +469,25 @@ pub async fn camera_view_fallback(
 }
 
 /// The page's side of the `camera view:` line: over `span_ms`, the pictures that reached it and
-/// those it drew, every tile together.
+/// those it drew, every tile together; and what it drew of each tile its WebView decodes, for
+/// that tile's stats.
 #[tauri::command]
-pub async fn report_camera_view(span_ms: u32, came: u32, drew: u32) {
+pub async fn report_camera_view(
+    state: State<'_, AppState>,
+    span_ms: u32,
+    came: u32,
+    drew: u32,
+    tiles: Option<Vec<PageTile>>,
+) -> Result<(), String> {
     timing::page(span_ms, came, drew);
+    if let Some(tiles) = tiles.filter(|t| !t.is_empty()) {
+        if tiles.len() > 256 {
+            return Err("invalid tiles".into());
+        }
+        let conns = state.connections.read().await;
+        if let Ok(c) = voice(&state, &conns) {
+            c.cameras.page_drew(&tiles);
+        }
+    }
+    Ok(())
 }

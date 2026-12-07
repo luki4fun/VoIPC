@@ -128,7 +128,7 @@
   import { MAX_CONVERSATIONS } from "./lib/chat-rules.js";
   import { LAYOUT_PICKER_VERSION } from "./lib/ui-prefs.js";
   import { voiceMode, vadThreshold } from "./lib/stores/voice.js";
-  import { isAndroidApp, isMobile, isWeb } from "./lib/stores/platform.js";
+  import { isMobile, isWeb } from "./lib/stores/platform.js";
   import { centreView, clearRoom, currentProximity, positions, syncing } from "./lib/stores/room.js";
   import { cleanLane, micLane, silenceUser, silencedIds } from "./lib/stores/mixer.js";
   import {
@@ -503,9 +503,10 @@
         )
         .catch(() => {});
     }
-    // The phone decodes a watched share in this WebView (1.13, D1); the desktop keeps its
-    // native decoder (D3)
-    if (isAndroidApp) void offerWebViewDecoding();
+    // The apps decode a watched share and the camera tiles in this WebView where the app says
+    // its host's WebView does that well and safely (1.13 Android, D1; 1.17 the desktop, row 2.6);
+    // elsewhere the native decoder's JPEG pictures show them
+    if (!isWeb) void offerWebViewDecoding();
     // ...and the file cache follows what the chat still refers to
     const stopFileRetain = startFileRetain();
     // A reload, or a window closed under us: the debounced chat save goes now

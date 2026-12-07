@@ -108,7 +108,11 @@ itself; on Android both end in the same system decoders. A peer's stream reaches
 decoder only decrypted, whole and in order, and a keyframe whose picture claims more than
 2048×2048 pixels or 8192 on a side is dropped first (`l4f-video` `frame_size`,
 `a_keyframe_past_the_caps_never_reaches_the_webview`); a decoded picture past the same cap
-ends the watch (`frameTooLarge`). The desktop apps keep their FFmpeg decoder with its own cap.
+ends the watch (`frameTooLarge`). Since 1.17 the Android app decodes its camera tiles the same
+way, and the **Windows app**, and the Linux app started with `WEBKIT_DISABLE_DMABUF_RENDERER=0`,
+decode a watched share and the camera tiles in their WebView too, behind the same keyframe and
+picture caps (`view_queue.rs` `host_decodes`). The Linux app by default keeps its FFmpeg decoder
+with its own cap, and every app keeps its own decoder for a codec its WebView does not decode.
 
 What changed for 1.14: the group epoch key, the rows marked (1.14) above. A post costs its writer
 the same however many read it, a newcomer costs the channel one welcome, and a leaver an opening

@@ -443,6 +443,39 @@ fn a_webview_tile_scrolled_away_ends_its_pull() {
     assert_ne!(again[1].1, gen);
 }
 
+#[test]
+fn a_webview_tiles_stats_are_what_the_page_drew_of_it() {
+    crate::view_queue::set_codecs(&["Vp8".to_string()]);
+    let s = scene();
+    s.view.started(3, VideoCodec::Vp8, 640, 360);
+    s.view.watch(vec![3]);
+    s.settle();
+    let (_, gen, _) = pulls(&s)[0].clone();
+    s.view.packet(&camera_frame(3, 1, true), 100, 0);
+    let drawn = |s: &Scene| {
+        let st = &s.view.stats()[0];
+        (st.frames_recv, st.frames_drawn, st.width, st.height)
+    };
+    assert_eq!(drawn(&s), (1, 0, 0, 0), "nothing drawn yet");
+    let size = (640 << 16) | 360;
+    for drew in [28, 30] {
+        s.view.page_drew(&[PageTile {
+            user_id: 3,
+            gen,
+            drew,
+            resolution: size,
+        }]);
+    }
+    // A report of an earlier pull of 3 is not this tile's
+    s.view.page_drew(&[PageTile {
+        user_id: 3,
+        gen: gen + 1_000,
+        drew: 99,
+        resolution: 1,
+    }]);
+    assert_eq!(drawn(&s), (1, 58, 640, 360));
+}
+
 const KEYFRAME_REASK_FOR_TESTS: Duration = tile::KEYFRAME_REASK;
 const LOSS_WINDOW_FOR_TESTS: Duration = tile::LOSS_WINDOW;
 

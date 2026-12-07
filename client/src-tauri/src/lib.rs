@@ -526,6 +526,8 @@ pub fn run() {
             network::mixer::get_call_stats,
             network::share::report_view_timing,
             network::share::set_view_decoder,
+            network::share::view_decoder_wanted,
+            network::share::take_share_view,
             screenshare::control::share_again_known,
             screenshare::control::source_preview,
             screenshare::control::forget_share_again,
