@@ -302,13 +302,31 @@ impl VideoAdmission {
 /// Each camera's admission for one viewer (1.17), by its sender: made at the camera's first
 /// fragment (`VideoAdmission::camera`, so it starts on a keyframe), the one quiet longest
 /// forgotten past `MAX_CAMERAS`.
+///
+/// Up to `cameras_watched` cameras' frames are interleaved in the one cameras' queue, so each
+/// camera's admission decides against the room the others' frames let in and not yet whole
+/// still need (`room_for`): two keyframes admitted against the same room could otherwise
+/// together not fit, and the second would lose its tail in the queue, uncounted (cam-a review
+/// F7).
 #[derive(Default)]
 pub(crate) struct CameraAdmissions {
-    by_sender: HashMap<SessionId, (VideoAdmission, Instant)>,
+    by_sender: HashMap<SessionId, Camera>,
+}
+
+/// One camera's admission, when it was last used, and the fragments of its frame let in that
+/// are still to come.
+struct Camera {
+    admission: VideoAdmission,
+    used: Instant,
+    owed: usize,
 }
 
 /// Camera admissions kept at most: a viewer watches `[media] cameras_watched` (9 by default).
 const MAX_CAMERAS: usize = 32;
+
+/// How long the rest of a camera's frame let in is owed room after its last fragment came: a
+/// frame's fragments come within milliseconds of each other.
+const OWED_FOR: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl CameraAdmissions {
     /// `sender`'s camera's admission, used `now`.
@@ -317,18 +335,45 @@ impl CameraAdmissions {
             let quiet = self
                 .by_sender
                 .iter()
-                .min_by_key(|(_, (_, used))| *used)
+                .min_by_key(|(_, camera)| camera.used)
                 .map(|(&id, _)| id);
             if let Some(quiet) = quiet {
                 self.by_sender.remove(&quiet);
             }
         }
-        let entry = self
+        let camera = self.by_sender.entry(sender).or_insert_with(|| Camera {
+            admission: VideoAdmission::camera(),
+            used: now,
+            owed: 0,
+        });
+        camera.used = now;
+        &mut camera.admission
+    }
+
+    /// The room in a queue with `free` fragments free that `sender`'s camera may decide its
+    /// frame against `now`: what the other cameras' frames let in and not yet whole leave of
+    /// it. A frame whose rest has not come for `OWED_FOR` (its camera stopped mid-frame) is
+    /// owed nothing.
+    pub(crate) fn room_for(&self, sender: SessionId, free: usize, now: Instant) -> usize {
+        let owed: usize = self
             .by_sender
-            .entry(sender)
-            .or_insert_with(|| (VideoAdmission::camera(), now));
-        entry.1 = now;
-        &mut entry.0
+            .iter()
+            .filter(|(&id, camera)| id != sender && now.duration_since(camera.used) < OWED_FOR)
+            .map(|(_, camera)| camera.owed)
+            .sum();
+        free.saturating_sub(owed)
+    }
+
+    /// `packet`, a fragment of `sender`'s camera that passed, is in the queue (`starts`: the
+    /// first of its frame): the rest of its frame is owed room.
+    pub(crate) fn queued(&mut self, sender: SessionId, packet: &[u8], starts: bool) {
+        if let Some(camera) = self.by_sender.get_mut(&sender) {
+            camera.owed = if starts {
+                usize::from(packet[10]).saturating_sub(1)
+            } else {
+                camera.owed.saturating_sub(1)
+            };
+        }
     }
 }
 

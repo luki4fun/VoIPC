@@ -216,6 +216,9 @@ fn describe(entry: &ChannelEntry) -> String {
     if !entry.text && !entry.screen_share {
         parts.push("no screen share".into());
     }
+    if !entry.text && !entry.cameras {
+        parts.push("no cameras".into());
+    }
     if entry.nsfw {
         parts.push("18+".into());
     }

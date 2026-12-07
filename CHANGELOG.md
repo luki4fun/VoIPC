@@ -13,8 +13,9 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
 
 ### Added
 - **A 1.17 relay carries cameras.** Anyone who may speak in a voice room may turn a camera on while the room's
-  `cameras` option is on (on by default; switching it off ends the cameras on there, and a camera ends too when its
-  sender may only listen or is restricted), up to `[media] cameras_per_channel` (16) in a room; a viewer watches up to
+  `cameras` option is on (on by default, set in the channel's settings or as `cameras` in channels.json, and kept
+  across a restart; switching it off ends the cameras on there, and a camera ends too when its sender may only listen
+  or is restricted), up to `[media] cameras_per_channel` (16) in a room; a viewer watches up to
   `cameras_watched` (9), each counted 0.7 Mbit/s against `video_egress_mbit` after the shares. A camera has its own
   budget at the relay (150 fragments a second) and its own queue and writer to each viewer, and a viewer short of room
   loses camera frames before share frames, whose frame streams also leave first: the share's own path is unchanged
@@ -24,18 +25,23 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
 - **The browser sends and shows cameras** (its buttons and tiles come with the UI step). A camera opens to a local
   preview first and goes out only after "Turn on"; it is encoded only while someone watches (640x360 at up to 30 fps,
   600 kbps at most) and steps down by itself (480x270, 320x180, 15 fps, then a pause) when its viewers' links or its
-  own uplink fall short, before the share would have to. Its device is closed when it is turned off, on a refusal, on
-  leaving or switching the room and on disconnect. Each camera watched has its own decoder, asked for only while its
-  tile is on screen, nine at most. Bench, a share and voice with a camera on against the same rows without: no share
-  or voice figure moved beyond the bench's floor on a clean link or on a 6 Mbit/s one; on the capped link the camera
-  paused for most of the run (14-35 pictures in 25 s) to leave the share its room. A camera's picture is not yet held
-  to its sender's voice. Cost: one more encoder in the sending page, one decoder per watched camera.
+  own uplink fall short, before the share would have to; a long round trip with room is no shortage (on a 200 ms one
+  it keeps 640x360 at the fake camera's full rate, 426 pictures in 25 s, where it had stepped down and paused to 100
+  at 320x180), and on the TCP fallback it waits while the link shows a queue and goes into the socket a little at a
+  time behind the share, never more than 8 KiB of it ahead of voice. Its device is closed when it is turned off, on a
+  refusal, on leaving or switching the room and on disconnect. Each camera watched has its own decoder, asked for only
+  while its tile is on screen, nine at most. Bench, a share and voice with a camera on against the same rows without:
+  no share or voice figure moved beyond the bench's floor on a clean link, on a 6 Mbit/s one or on the TCP fallback
+  over a 6 Mbit/s one (three runs a side, interleaved); on the capped link the camera paused for most of the run
+  (14-49 pictures in 25 s) to leave the share its room, 124-203 at 320x180 on the TCP fallback. A camera's picture is
+  not yet held to its sender's voice. Cost: one more encoder in the sending page, one decoder per watched camera.
 - **A camera button, camera tiles and a data saver.** The voice bar has a camera button beside mute and share (in the
   browser; the desktop app shows it once its own camera capture lands): it opens a preview with the choice of camera,
   and only "Turn on" sends. While on it is lit, says how many watch and "Paused" when the link has no room, and a click
-  turns the camera off. In the Stage layout a camera takes the place of its person's avatar on their tile, and while a
-  share holds the stage the cameras go to a strip beside it; the Modern layout has a Cameras view (its header button,
-  and it opens when you turn yours on, so you see what goes out). A camera mark shows beside whoever has one on.
+  turns the camera off; moving to another room or leaving voice closes an open preview. In the Stage layout a camera
+  takes the place of its person's avatar on their tile, and while a share holds the stage the cameras go to a strip
+  beside it; the Modern layout has a Cameras view (its header button, and it opens when you turn yours on, so you see
+  what goes out). A camera mark shows beside whoever has one on.
   Admins can switch cameras off for a channel in its settings, and Settings, Voice & video, "Don't show other people's
   cameras" saves data on this device (their tiles keep the avatar and none of their cameras is sent to it). A refusal
   is said in plain words, and on a 1.16 relay the button goes. Only tiles on screen are asked for, so a camera

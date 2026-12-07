@@ -18,8 +18,12 @@ type Body = Record<string, any>;
 const KEYFRAME_REQUEST_INTERVAL_MS = 1_000;
 /** Each tile's loss window, reported to its sender through the relay as counts. */
 const LOSS_REPORT_INTERVAL_MS = 2_000;
-/** A new set of tiles waits this long for the next before it is told (`WatchCameras` has a budget). */
-const WATCH_SETTLE_MS = 200;
+/**
+ * A new set of tiles waits this long for the next before it is told: at most four a second, the
+ * relay's `WatchCameras` budget (`camera_watch_rate`, 4/s), past which it drops one without a word
+ * and the page would never know (cam-a review F6).
+ */
+const WATCH_SETTLE_MS = 250;
 
 /**
  * The canvas each camera's tile draws on, by its user id: the page hands them over through the
@@ -53,8 +57,9 @@ class Tile implements SinkHost {
     this.sink = new VideoSink(this, decoderCodec);
     this.sink.setCanvas(canvases.get(userId) ?? null);
     this.feed = new VideoFeed(wasm().newCameraAssembler(), (f) => this.onFrame(f));
-    // A key at once, and again each second while none came; the loss window every 2 s
-    this.requestKeyframe();
+    // No key asked at once: a first viewer's camera starts on one, and a camera already running
+    // sends deltas, the first of which asks (`push`); each second while none came. Asked here
+    // too, a first viewer cost its camera a second key (cam-a review F8). The loss window every 2 s
     this.timers.push(
       setInterval(() => {
         if (this.sink.waitingForKey) this.requestKeyframe();
@@ -164,15 +169,25 @@ export class CameraView {
   }
 
   handleCameraStarted(b: Body): void {
+    const was = this.on.get(b.user_id);
     this.on.set(b.user_id, b.codec);
     this.s.emit("camera-started", { user_id: b.user_id, width: b.width, height: b.height });
-    if (b.user_id === this.s.userId) this.s.camera.onStarted();
-    else this.rewatch();
+    if (b.user_id === this.s.userId) return this.s.camera.onStarted();
+    // Started again in another codec (a new format while on): its tile's decoder is the old
+    // one's, so the tile is made again (cam-a review F9)
+    if (was !== undefined && was !== b.codec) {
+      this.tiles.get(b.user_id)?.close();
+      this.tiles.delete(b.user_id);
+      this.undecodable.delete(b.user_id);
+    }
+    this.rewatch();
   }
 
   handleCameraStopped(b: Body): void {
     this.on.delete(b.user_id);
     this.undecodable.delete(b.user_id);
+    // The relay dropped it from our watched set: told again if it comes back (cam-a review F6)
+    this.told = this.told.filter((id) => id !== b.user_id);
     this.s.emit("camera-stopped", { user_id: b.user_id });
     if (b.user_id === this.s.userId) this.s.camera.onStoppedByRelay();
     else this.rewatch();

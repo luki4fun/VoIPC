@@ -12,6 +12,7 @@ import { voiceSession } from "./call";
 import type { Session } from "./session";
 import {
   CAMERA_PAUSED,
+  cameraInFlightCap,
   cameraLinkTrouble,
   cameraNextLevel,
   cameraRung,
@@ -37,7 +38,9 @@ const CONTENT_HINT = { contentHint: "motion" } as const;
 /** Encoder errors in a row, with no chunk in between, before the camera is turned off. */
 const MAX_ENCODER_FAILURES = 3;
 /** Frames that had to yield (no room, `cameraRoom`) within a second that count as trouble: a
- *  share's keyframe spread over two round trips holds a frame or two, which is no trouble. */
+ *  share's keyframe spread over two round trips holds a frame or two, which is no trouble. Its
+ *  own frames on their way are capped by the link's round trip (cameraInFlightCap), so a yield
+ *  for them is a queue too, not the round trip's length (cam-a review F1). */
 const YIELDS_FOR_TROUBLE = 5;
 
 /** What the camera is now, for the page (`camera-own`) and the stats. */
@@ -346,8 +349,10 @@ export class Camera {
     if (!encoder || encoder.state !== "configured") return;
     if (encoder.encodeQueueSize > 2) return;
     // The camera yields (rule 6): to the share's frames waiting for the pacer or a stream, and to
-    // its own frames still on their way. Before the encode, so no delta is lost after it
-    if (!s.cameraRoom()) {
+    // its own frames still on their way past what the link's round trip holds. Before the encode,
+    // so no delta is lost after it
+    const rung = cameraRung(this.level);
+    if (!s.cameraRoom(cameraInFlightCap(rung?.fps ?? 0, s.uplinkLeast()))) {
       this.yielded();
       return;
     }

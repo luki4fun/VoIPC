@@ -68,6 +68,11 @@ pub struct ChannelEntry {
     #[serde(default = "default_true")]
     pub screen_share: bool,
 
+    /// Whether cameras may be turned on here (default: yes; 1.17). A text
+    /// channel has none whatever this says.
+    #[serde(default = "default_true")]
+    pub cameras: bool,
+
     /// Hide the member list from non-admins; they still see whoever speaks.
     #[serde(default)]
     pub hide_members: bool,
@@ -160,6 +165,7 @@ impl Default for ChannelEntry {
             hidden: false,
             anonymous: false,
             screen_share: true,
+            cameras: true,
             hide_members: false,
             routed: false,
             text: false,

@@ -286,6 +286,28 @@ async fn an_option_changed_in_the_ordinary_way_survives_a_restart() {
     assert_eq!(again.channels.read().await[&id2].info.slow_mode_secs, 30);
 }
 
+/// An admin who switched a kept room's cameras off finds them off after a restart, as its
+/// screen share option is (cam-a review F2: it came back on).
+#[tokio::test]
+async fn a_rooms_cameras_switched_off_stay_off_after_a_restart() {
+    let (state, db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    let mut m = manager(&state, "mona").await;
+    let id = made(&mut m, save(None, "stage", false, None)).await;
+    assert!(state.channels.read().await[&id].info.cameras);
+    crate::session::channel_updated(&state, {
+        let mut channels = state.channels.write().await;
+        let c = channels.get_mut(&id).unwrap();
+        c.info.cameras = false;
+        c.info.clone()
+    })
+    .await;
+    let again = restart(&db, Vec::new()).await;
+    let (id2, ..) = named(&again, "stage").await.unwrap();
+    let info = again.channels.read().await[&id2].info.clone();
+    assert!(!info.cameras, "the cameras option came back on");
+    assert!(info.screen_share, "only the cameras were switched off");
+}
+
 #[tokio::test]
 async fn only_who_manages_channels_may_change_them() {
     let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;

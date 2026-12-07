@@ -1,4 +1,4 @@
-// A camera's rules (camera-rules.ts): the face ladder, its keys, the watched set.
+// A camera's rules (camera-rules.ts): the face ladder, its frames on their way, its keys, the watched set.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -9,7 +9,10 @@ import {
   CAMERA_LEVELS,
   CAMERA_PAUSED,
   CAMERA_STEP_HOLD_MS,
+  CAMERA_IN_FLIGHT_MAX,
+  CAMERA_IN_FLIGHT_MIN,
   CAMERAS_WATCHED_MAX,
+  cameraInFlightCap,
   cameraLinkTrouble,
   cameraNextLevel,
   cameraRung,
@@ -93,4 +96,17 @@ test("a camera sends its source's shape within the rung, never scaled up, in eve
   // Odd results are rounded to even
   assert.deepEqual(cameraSize(1000, 563, 2), [320, 180]);
   assert.deepEqual(cameraSize(640, 360, CAMERA_PAUSED), [0, 0]);
+});
+
+test("a camera's frames on their way follow the link's round trip, so a long one with room keeps 30 fps (cam-a F1)", () => {
+  // A short round trip: three, as before
+  assert.equal(cameraInFlightCap(30, 20), CAMERA_IN_FLIGHT_MIN);
+  assert.equal(cameraInFlightCap(30, Infinity), CAMERA_IN_FLIGHT_MIN, "before the link showed one");
+  // delay100 (a 200 ms round trip): 30 fps needs about six on their way, and the margin's two more
+  assert.equal(cameraInFlightCap(30, 200), 8);
+  assert.ok(cameraInFlightCap(30, 200) >= Math.ceil((30 * 200) / 1000) + 1);
+  // Half the frames, half the streams
+  assert.equal(cameraInFlightCap(15, 200), 4);
+  // Never more than its share of the relay's grant
+  assert.equal(cameraInFlightCap(30, 1000), CAMERA_IN_FLIGHT_MAX);
 });

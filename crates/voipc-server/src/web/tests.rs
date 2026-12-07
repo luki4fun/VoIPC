@@ -1786,6 +1786,39 @@ async fn cameras_go_to_their_own_queue_each_from_its_own_keyframe() {
     assert!(!minute.contains_key(&crate::video_stream::Stream::share(7)));
 }
 
+/// Several cameras' frames go into the one cameras' queue interleaved: each camera decides
+/// against the room the others' frames let in still need, so a keyframe that would not fit
+/// beside them is refused whole and counted, and no frame let in loses its tail in a full queue
+/// (cam-a review F7).
+#[tokio::test]
+async fn interleaved_camera_keyframes_never_overfill_the_cameras_queue() {
+    let state = Arc::new(crate::state::test_support::make_state());
+    let link = Arc::new(ViewerLink::default());
+    // Three cameras' keyframes of 200 fragments each, round robin: 600 > the queue's 512
+    let count = 200u8;
+    assert!(3 * usize::from(count) > crate::web::CAMERA_QUEUE);
+    let mut packets = Vec::new();
+    for index in 0..count {
+        for sender in [8, 9, 10] {
+            packets.push(camera_fragment(true, sender, 1, index, count));
+        }
+    }
+    let (_, cameras) = pumped_with_cameras(&state, packets, link).await;
+    for sender in [8, 9] {
+        let got = cameras.iter().filter(|c| c.0 == sender).count();
+        assert_eq!(got, usize::from(count), "camera {sender}'s keyframe whole");
+    }
+    assert!(
+        !cameras.iter().any(|c| c.0 == 10),
+        "the third keyframe is refused whole"
+    );
+    let minute = state.video_drops.take_minute(|_| true);
+    assert_eq!(
+        minute[&crate::video_stream::Stream::camera(10)].line(),
+        "admission 1"
+    );
+}
+
 /// 1.17: a camera yields first. While the viewer's path is held to its window (it showed a
 /// queue), a camera's frame is refused rather than kept waiting, and so are its deltas after
 /// it until a keyframe; the share's frames go on by the window as before. The camera's drops

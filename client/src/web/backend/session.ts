@@ -219,9 +219,10 @@ export class Session implements SessionContext, AccountHost {
     return this.transport?.datagramsPending() ?? 0;
   }
 
-  /** Whether our camera's next frame would go now (transport.ts `cameraRoom`: it yields). */
-  cameraRoom(): boolean {
-    return this.transport?.cameraRoom() ?? false;
+  /** Whether our camera's next frame would go now, `inFlight` of its frames on their way at most
+   *  (transport.ts `cameraRoom`: it yields). */
+  cameraRoom(inFlight: number): boolean {
+    return this.transport?.cameraRoom(inFlight) ?? false;
   }
 
   sendCameraFrame(body: Uint8Array): boolean {
@@ -238,6 +239,11 @@ export class Session implements SessionContext, AccountHost {
 
   uplinkQueuedAt(): number {
     return this.transport?.uplinkQueuedAt() ?? 0;
+  }
+
+  /** The least round trip our link showed lately (ms; Infinity before any). */
+  uplinkLeast(): number {
+    return this.transport?.uplinkLeast() ?? Infinity;
   }
 
   onTunnel(): boolean {

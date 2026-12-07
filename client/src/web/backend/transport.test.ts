@@ -242,7 +242,7 @@ test("WebTransport: unpaced, a keyframe leaves over two of the link's round trip
   }
 });
 
-test("WebTransport: a camera frame goes whole on a stream of its own under the share's, only while nothing of the share waits, three at most on their way (1.17)", async () => {
+test("WebTransport: a camera frame goes whole on a stream of its own under the share's, only while nothing of the share waits, as many on their way as its cap (1.17)", async () => {
   let clock = 10_000;
   const now = mock.method(performance, "now", () => clock);
   const orders: (number | undefined)[] = [];
@@ -261,29 +261,30 @@ test("WebTransport: a camera frame goes whole on a stream of its own under the s
     const { link } = await open({ WebTransport: FakeWebTransport, search: "", tcp: false });
     link.uplinkPong(1, 40);
     const cam = frameOf(2, 5);
-    assert.ok(link.cameraRoom(), "an idle link has room");
+    assert.ok(link.cameraRoom(3), "an idle link has room");
     assert.ok(link.sendCameraFrame(cam));
     for (let i = 0; i < 5; i++) await settle();
     assert.deepEqual(orders, [-1], "under the share's send order (0)");
     assert.deepEqual(written[0], [...cam], "whole");
     assert.ok(link.sendCameraFrame(cam) && link.sendCameraFrame(cam));
     for (let i = 0; i < 5; i++) await settle();
-    assert.ok(!link.cameraRoom(), "three on their way: the next yields");
+    assert.ok(!link.cameraRoom(3), "three on their way, its cap: the next yields");
+    assert.ok(link.cameraRoom(8), "a cap for a longer round trip has room for more (cam-a F1)");
     acks.forEach((ack) => ack());
     for (let i = 0; i < 5; i++) await settle();
-    assert.ok(link.cameraRoom(), "acked: room again");
+    assert.ok(link.cameraRoom(3), "acked: room again");
     // A share's keyframe is spread over two round trips: while it waits for the pacer the camera yields
     assert.ok(link.sendVideoFrame(frameOf(90, 3), true));
     for (let i = 0; i < 3; i++) await settle();
     assert.ok(link.videoQueuedMs() > 0);
-    assert.ok(!link.cameraRoom(), "the share's key waits: no camera frame");
+    assert.ok(!link.cameraRoom(3), "the share's key waits: no camera frame");
     for (let k = 0; k < 20 && link.videoQueuedMs() > 0; k++) {
       clock += 10;
       link.uplinkTick();
       for (let i = 0; i < 3; i++) await settle();
     }
     assert.equal(orders[3], undefined, "the share's stream at its default order");
-    assert.ok(link.cameraRoom(), "the key is out: room again");
+    assert.ok(link.cameraRoom(3), "the key is out: room again");
     acks.forEach((ack) => ack());
     for (let i = 0; i < 5; i++) await settle();
   } finally {
@@ -296,15 +297,100 @@ test("the TCP fallback: a camera frame goes a record a message while the socket 
   const video: number[] = [];
   const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true }, (b) => void video.push(b[0]));
   const ws = FakeSocket.last;
-  assert.ok(link.cameraRoom());
+  assert.ok(link.cameraRoom(3));
   const before = ws.sent.length;
   assert.ok(link.sendCameraFrame(frameOf(2, 5)));
   assert.deepEqual(ws.sent.slice(before).map((m) => m.length), [1200, 1200], "one message per record");
   ws.bufferedAmount = 8 * 1024 + 1;
-  assert.ok(!link.cameraRoom(), "behind more than 8 KiB the camera yields to voice and the share");
+  assert.ok(!link.cameraRoom(3), "behind more than 8 KiB the camera yields to voice and the share");
   ws.bufferedAmount = 0;
   for (const type of [0x16, 0x17, 0x13]) ws.onmessage?.({ data: new Uint8Array([type, 0, 0, 0, 1]).buffer });
   assert.deepEqual(video, [0x16, 0x17, 0x13]);
+});
+
+test("WebTransport: a camera stream leaves the share KEY_RESERVE of the relay's 21 frame streams, at its encode and at its send (cam-a F5)", async () => {
+  const acks: (() => void)[] = [];
+  const orders: (number | undefined)[] = [];
+  (FakeWebTransport.prototype as any).createUnidirectionalStream = async function (o?: { sendOrder?: number }) {
+    const i = orders.length;
+    orders.push(o?.sendOrder);
+    return new WritableStream<Uint8Array>({ close: () => new Promise<void>((r) => void (acks[i] = r)) });
+  };
+  try {
+    const { link } = await open({ WebTransport: FakeWebTransport, search: "", tcp: false });
+    link.uplinkPong(1, 40);
+    // Twelve of the share's frames on their way, unacked
+    for (let i = 0; i < 12; i++) assert.ok(link.sendVideoFrame(frameOf(1, i), false));
+    for (let i = 0; i < 5; i++) await settle();
+    // The camera's cap would let eight go; the grant lets it take five: 12 + 5 + 4 = 21
+    let sent = 0;
+    while (link.cameraRoom(8) && sent < 10) {
+      assert.ok(link.sendCameraFrame(frameOf(1, 9)));
+      sent++;
+    }
+    assert.equal(sent, 5, "twelve of the share's, five of the camera's, four left for the share's keyframe");
+    assert.ok(!link.sendCameraFrame(frameOf(1, 9)), "a frame out of the encoder past it is not sent either");
+    for (let i = 0; i < 5; i++) await settle();
+    assert.equal(orders.filter((o) => o === -1).length, 5);
+    acks.forEach((ack) => ack());
+    for (let i = 0; i < 5; i++) await settle();
+    assert.ok(link.cameraRoom(8), "acked: room again");
+  } finally {
+    delete (FakeWebTransport.prototype as any).createUnidirectionalStream;
+  }
+});
+
+test("the TCP fallback: a camera keyframe goes into the socket a little at a time behind the share's frames, voice between (cam-a F3)", async () => {
+  const now = mock.method(performance, "now", () => 10_000);
+  const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true });
+  const ws = FakeSocket.last;
+  // A socket that holds what it was given until the link takes it
+  const realSend = ws.send.bind(ws);
+  ws.send = (data: Uint8Array) => {
+    realSend(data);
+    ws.bufferedAmount += data.length;
+  };
+  const kinds = () => ws.sent.map((m) => (m[0] === 0x05 ? "voice" : m[0] === 0x00 ? "control" : `cam${m.length}`));
+  const records = () => ws.sent.filter((m) => m.length === 1200).length;
+  const key = frameOf(20, 0x17); // 24 KB
+  assert.ok(link.cameraRoom(3));
+  assert.ok(link.sendCameraFrame(key));
+  const first = records();
+  assert.ok(ws.bufferedAmount <= 8 * 1024 + 1200, `${ws.bufferedAmount} bytes in the socket, not the whole key`);
+  assert.ok(first >= 6 && first < 20, `${first} of its 20 records at once`);
+  assert.ok(!link.cameraRoom(3), "one camera frame at a time");
+  assert.ok(!link.sendCameraFrame(frameOf(1, 0x16)), "nor a second behind it");
+  // Voice goes now, behind what the socket holds of the key and not the rest of it
+  link.sendDatagram(new Uint8Array([0x05, 1]));
+  assert.equal(kinds().at(-1), "voice");
+  // The link takes what the socket held: the next records go on the next look
+  for (let n = 0; n < 10 && records() < 20; n++) {
+    ws.bufferedAmount = 0;
+    link.uplinkTick();
+  }
+  assert.equal(records(), 20, "the key whole");
+  assert.ok(link.cameraRoom(3), "out: room for the next");
+  now.mock.restore();
+});
+
+test("the TCP fallback: a camera frame waits while a ping still out shows the link queued past its least (rule 6)", async () => {
+  let clock = 10_000;
+  const now = mock.method(performance, "now", () => clock);
+  try {
+    const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true });
+    link.uplinkPong(1, 40); // the keepalive, nothing shared: the link's least, 40 ms
+    link.uplinkReset(); // a share starts
+    assert.ok(link.cameraRoom(3));
+    link.sendProbe(new Uint8Array([0x03, 7]), 7);
+    clock += 40 + 50;
+    assert.ok(link.cameraRoom(3), "50 ms past the least: no queue yet");
+    clock += 20;
+    assert.ok(!link.cameraRoom(3), "the ping waits behind a queue: the camera yields");
+    link.uplinkPong(7, 110);
+    assert.ok(link.cameraRoom(3), "answered: room again");
+  } finally {
+    now.mock.restore();
+  }
 });
 
 test("WebTransport: frames acked late one after another pace what follows; a big frame then goes in slices, in order, whole", async () => {

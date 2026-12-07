@@ -1,10 +1,12 @@
 // The camera lane of the web self-test (test-web.sh CAMERA=1, selftest.ts): the sender turns her
 // camera on (preview, then "Turn on") with Chromium's fake camera, the viewer watches it on a
 // canvas of his own. Logged for the driver's checks: no frame went out before a viewer, frames
-// went and were drawn, and the device was closed after a stop and after leaving voice.
+// went and were drawn, and the device was closed after a stop, after a move to another room and
+// after leaving voice.
 //
 //   camera=1         this side sends: on at 2 s into its schedule, off camera_secs (default 12) s
-//                    later; at the end, on again and then out of voice
+//                    later; at the end, on again and then into a room of its own (a channel
+//                    switch), on again there and then out of voice
 //   watch_camera=1   this side watches the first camera of another that comes on, 3 s after
 
 import { invoke } from "@tauri-apps/api/core";
@@ -23,6 +25,7 @@ interface CameraStats {
 const bridge = () => (window as unknown as { __voipc_web?: Record<string, (...a: unknown[]) => unknown> }).__voipc_web;
 /** Whether every track of the camera's stream has ended: the device is closed. */
 const ended = (stream: MediaStream | null) => !!stream && stream.getTracks().every((t) => t.readyState === "ended");
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export function installCamera(params: URLSearchParams, log: Log) {
   const sends = params.get("camera") === "1";
@@ -101,14 +104,25 @@ export function installCamera(params: URLSearchParams, log: Log) {
       }
     },
 
-    /** The end, before the disconnect: on again, then out of voice; the device must close. */
+    /** The end, before the disconnect: on again, then into another room, on again, then out of
+     *  voice; the device must close on the move and on leaving (rules 1 and 3, cam-a review F4). */
     async finish(): Promise<void> {
       if (windows !== null) clearInterval(windows);
       if (!sends) return;
+      const server = window.location.host;
       try {
-        const stream = await turnOn();
-        await new Promise((r) => setTimeout(r, 1000));
-        await invoke("join_channel", { server: window.location.host, channelId: 0, password: null });
+        // Still on from the start (the share bench's rows): what it sent, its yields and its level
+        if (onAt > 0 && stoppedAt === 0) log("camera-sent", (await stats()).own);
+        let stream = await turnOn();
+        await sleep(1000);
+        // A voice channel made is a move into it: the relay seats its maker there
+        await invoke("create_channel", { server, name: "camera-moved", password: null, proximity: "off" });
+        for (let i = 0; i < 50 && !ended(stream); i++) await sleep(100);
+        const st = await stats();
+        log("camera-moved-device", { ended: ended(stream), on: st.own.on });
+        stream = await turnOn();
+        await sleep(1000);
+        await invoke("join_channel", { server, channelId: 0, password: null });
         log("camera-left-device", { ended: ended(stream) });
       } catch (e) {
         log("error", { message: `camera at the end: ${String(e)}` });

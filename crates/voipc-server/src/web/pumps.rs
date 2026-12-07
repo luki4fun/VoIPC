@@ -363,7 +363,9 @@ struct CameraCx<'a> {
 /// behind, as the share's. A drop asks the camera's sender for the keyframe that ends it, as the
 /// viewer's ask within its gap for that camera, once a keyframe could go; its drops count for
 /// that camera alone (`ViewerLink::camera_dropped`). Its frames count in the link's flight
-/// (`admitted`, `complete`), since they are on the viewer's path. False once the writer is gone.
+/// (`admitted`, `complete`), since they are on the viewer's path. A frame is decided against the
+/// queue's room less what the other cameras' frames let in still need (`room_for`), so frames
+/// interleaved in the one queue always fit whole. False once the writer is gone.
 fn admit_camera(
     packet: Bytes,
     cameras: &mut CameraAdmissions,
@@ -376,6 +378,8 @@ fn admit_camera(
     let sender = frame.stream.sender;
     let key = packet[0] == 0x17;
     let room_beside_share = !cx.share_waits && cx.link.is_none_or(|l| l.window(now).is_none());
+    // The other cameras' frames let in and not yet whole keep their room (F7)
+    let room = cameras.room_for(sender, cx.camera_tx.capacity(), now);
     let admission = cameras.of(sender, now);
     let dropping = admission.await_key;
     let starts = admission.starts_frame(&packet);
@@ -383,9 +387,7 @@ fn admit_camera(
         link.saw_rtt(rtt, now);
     }
     let behind = || cx.link.is_some_and(|l| l.behind(now));
-    let verdict = admission.decide(&packet, cx.camera_tx.capacity(), now, behind, |_| {
-        room_beside_share
-    });
+    let verdict = admission.decide(&packet, room, now, behind, |_| room_beside_share);
     cx.hook.count_drops(admission);
     if verdict != Admit::Pass {
         // A camera's admission never keeps a frame to wait: what does not pass is dropped
@@ -403,6 +405,7 @@ fn admit_camera(
         link.admitted(frame, frame_bytes(&packet), key, now);
     }
     let last = is_last(&packet);
+    cameras.queued(sender, &packet, starts);
     if let Err(mpsc::error::TrySendError::Closed(_)) = cx.camera_tx.try_send(packet) {
         return false;
     }

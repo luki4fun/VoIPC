@@ -1,5 +1,5 @@
-// A camera's rules (1.17), pure: its face ladder and when it steps, when it sends a keyframe, and
-// which cameras a viewer watches. The browser's sender and viewer (web/backend/camera.ts,
+// A camera's rules (1.17), pure: its face ladder and when it steps, how many of its frames may be
+// on their way, when it sends a keyframe, and which cameras a viewer watches. The browser's sender and viewer (web/backend/camera.ts,
 // camera-view.ts) run them; the desktop's (C3) are to follow them.
 
 /**
@@ -25,6 +25,12 @@ export const CAMERA_STEP_HOLD_MS = 2_000;
 export const CAMERA_CLIMB_AFTER_MS = 8_000;
 /** The most cameras a viewer watches at once: the relay's default cap (`cameras_watched`). */
 export const CAMERAS_WATCHED_MAX = 9;
+/** Our camera's frames on their way at once, at least (a link with a short round trip)... */
+export const CAMERA_IN_FLIGHT_MIN = 3;
+/** ...and at most: each holds one of the relay's 21 frame streams, which the share needs too. */
+export const CAMERA_IN_FLIGHT_MAX = 8;
+/** How much later than the link's least round trip a frame's ack may come before it is a queue. */
+export const CAMERA_ACK_MARGIN_MS = 50;
 
 /** The rung a level encodes at; null while paused. */
 export function cameraRung(level: number): (typeof CAMERA_LEVELS)[number] | null {
@@ -57,6 +63,20 @@ export function cameraNextLevel(level: number, sinceTroubleMs: number, sinceChan
     return level - 1;
   }
   return level;
+}
+
+/**
+ * How many of our camera's frames may be on their way at once at `fps`, on a link whose least
+ * round trip is `leastMs`: a frame counts from its stream's open to its ack, a round trip at
+ * least, so a fixed cap would be a cap on fps x round trip, and a long round trip with room paused
+ * the camera (cam-a review F1: 3 frames, 200 ms, 15 fps at best). The frames a round trip and
+ * CAMERA_ACK_MARGIN_MS hold, within CAMERA_IN_FLIGHT_MIN..MAX: a frame past it yields, since its
+ * acks show a queue.
+ */
+export function cameraInFlightCap(fps: number, leastMs: number): number {
+  if (!Number.isFinite(leastMs) || leastMs <= 0 || !(fps > 0)) return CAMERA_IN_FLIGHT_MIN;
+  const frames = Math.ceil((fps * (leastMs + CAMERA_ACK_MARGIN_MS)) / 1000);
+  return Math.min(CAMERA_IN_FLIGHT_MAX, Math.max(CAMERA_IN_FLIGHT_MIN, frames));
 }
 
 /**

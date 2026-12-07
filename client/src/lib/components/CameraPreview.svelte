@@ -1,8 +1,8 @@
 <script lang="ts">
   // Our camera before it goes live (privacy rule 2): the camera button opens this, the device
   // opens for a local preview with the choice of device, and only "Turn on" tells the room.
-  // Closing it without that closes the device. Mounted once, in App.svelte; what it does is
-  // stores/camera.ts.
+  // Closing it without that closes the device; leaving voice or moving to another room closes it
+  // too (stores/camera.ts). Mounted once, in App.svelte; what it does is stores/camera.ts.
 
   import { untrack } from "svelte";
   import { backdrop, dialog } from "../actions/dialog.js";
@@ -19,7 +19,6 @@
     type CameraDevice,
   } from "../stores/camera.js";
   import { mediaStream } from "../actions/media-stream.js";
-  import { voice } from "../stores/channels.js";
 
   let devices = $state<CameraDevice[]>([]);
   let chosen = $state<string>("");
@@ -47,11 +46,6 @@
       chosen = rememberedCameraDevice() ?? "";
       void open(chosen);
     });
-  });
-
-  // Out of voice (left, moved off the server, cut): the backend closed the device, the preview goes
-  $effect(() => {
-    if ($cameraPreviewOpen && $voice === null) untrack(closeCameraPreview);
   });
 
   async function turnOn() {

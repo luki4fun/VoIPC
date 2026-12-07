@@ -38,8 +38,8 @@
 # CAMERA=1 is the camera lane (1.17, selftest-camera.ts): alice turns her camera on with
 # Chromium's fake device (its preview first, then "Turn on") beside her share, bob watches it
 # 3 s later on a canvas of his own. Her camera must send nothing before he watches, then frames
-# he draws; its device must be closed after she turns it off, and after she turns it on again
-# and leaves voice at the end.
+# he draws; its device must be closed after she turns it off, after she turns it on again and
+# moves to a room of her own at the end, and after she turns it on there and leaves voice.
 #
 # The relays run with the group key on (group_key's default): text channels and voice
 # rooms take their keys from it, and the run checks a text post and a voice join under it.
@@ -612,6 +612,7 @@ if [ "${CAMERA:-}" = 1 ]; then
   check "bob watched alice's camera"                  "$WORK/bob.txt"   'SELFTEST camera-watch-requested'
   check "bob drew alice's camera"                     "$WORK/bob.txt"   'SELFTEST camera-view .*"frames_drawn":[1-9]'
   check "alice's camera closed when she turned it off" "$WORK/alice.txt" 'SELFTEST camera-stopped-device {"ended":true}'
+  check "alice's camera closed when she moved to another room" "$WORK/alice.txt" 'SELFTEST camera-moved-device {"ended":true,"on":false}'
   check "alice's camera closed when she left voice"   "$WORK/alice.txt" 'SELFTEST camera-left-device {"ended":true}'
   if grep -q 'event camera-refused\|event camera-error' "$WORK/alice.txt" "$WORK/bob.txt"; then
     echo "FAIL a camera was refused or failed:" | tee -a "$WORK/fails.txt"

@@ -19,6 +19,8 @@
 #   jitter   delay 40ms 25ms
 #   burst    clean, plus a 300 ms 100 % loss hole HOLE_AT s after bob's watch (default 12)
 #   tcp      clean, the relay's UDP port dropped (iptables), so both fall back to TCP
+#   tcpcap   capped's netem with tcp's dropped UDP: the TCP fallback on a capped link, where voice
+#            and video share one socket (1.17, the camera's keyframes beside voice)
 #   late     clean, bob watches 10 s after the share started
 #   two      clean, and a second viewer bob2 whose own link is lossy5: he talks to the relay
 #            at 127.0.0.3, and a filter on that address gives him his own netem class
@@ -71,7 +73,7 @@ APORT=$((PORT + 1))
 qdisc_of() {
   case "$1" in
     clean | tcp | late | two | twolossy) echo "" ;;
-    capped) echo "rate 6mbit delay 20ms limit 100" ;;
+    capped | tcpcap) echo "rate 6mbit delay 20ms limit 100" ;;
     lossy5) echo "delay 40ms 20ms loss 5%" ;;
     jitter) echo "delay 40ms 25ms" ;;
     burst) echo "delay 0ms" ;;
@@ -138,7 +140,7 @@ if [ "${1:-}" = --inner ]; then
   fi
   tc filter add dev lo parent 1: protocol ip prio 2 u32 match ip dport "$PORT" 0xffff flowid 1:1
   tc filter add dev lo parent 1: protocol ip prio 2 u32 match ip sport "$PORT" 0xffff flowid 1:1
-  if [ "$PROFILE" = tcp ]; then
+  if [ "$PROFILE" = tcp ] || [ "$PROFILE" = tcpcap ]; then
     iptables -I INPUT -i lo -p udp --dport "$PORT" -j DROP
   fi
   t_start=$(date +%s.%N)
@@ -249,7 +251,7 @@ if [ "${1:-}" = --inner ]; then
   # The measurement is over: the pulls go over an unshaped loopback
   tc -s qdisc show dev lo > "$LANE/qdisc-stats.txt" 2>&1 || true
   tc qdisc del dev lo root 2>/dev/null || true
-  [ "$PROFILE" = tcp ] && iptables -D INPUT -i lo -p udp --dport "$PORT" -j DROP
+  if [ "$PROFILE" = tcp ] || [ "$PROFILE" = tcpcap ]; then iptables -D INPUT -i lo -p udp --dport "$PORT" -j DROP; fi
   node "$SCRIPT_DIR/pull.mjs" "${cdp[alice]}" "$RUN/alice" || ok=0
   for v in "${viewers[@]}"; do node "$SCRIPT_DIR/pull.mjs" "${cdp[$v]}" "$RUN/$v" || ok=0; done
   # The pages' own wrap-up (stats, ladder, trace) comes after sharebench-ready

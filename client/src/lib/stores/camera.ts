@@ -252,7 +252,8 @@ export function cameraStopped(server: string, user: number): void {
 }
 
 // Another room or no call: every camera we knew was the old room's (the relay tells the new room's
-// again, after the move)
+// again, after the move), and a preview open for the old room goes, its device closed by the
+// backend on the move (cam-a review F10: it stayed open without a picture)
 let seat: string | null = null;
 voice.subscribe((v) => {
   const now = v ? `${v.server}\u0000${v.channelId}` : null;
@@ -260,6 +261,7 @@ voice.subscribe((v) => {
   const was = seat;
   seat = now;
   if (was === null) return;
+  if (get(cameraPreviewOpen)) closeCameraPreview();
   // Peeked first: a server already forgotten (closed, cut) gets no entry back
   const server = was.split("\u0000")[0];
   if (get(camerasOnOf.peek(server)).size > 0) camerasOnOf.of(server).set(new Set());

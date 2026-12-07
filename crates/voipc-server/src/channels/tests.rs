@@ -202,16 +202,16 @@ fn proximity_parses_and_defaults_to_off() {
 fn channel_options_load_and_default() {
     let entries: Vec<ChannelEntry> = serde_json::from_str(
         r#"[{"name":"Ingame","proximity":"3d","hidden":true,"anonymous":true,
-                 "screen_share":false,"hide_members":true},
+                 "screen_share":false,"cameras":false,"hide_members":true},
                 {"name":"Music"}]"#,
     )
     .unwrap();
     assert!(entries[0].hidden && entries[0].anonymous && entries[0].hide_members);
-    assert!(!entries[0].screen_share);
+    assert!(!entries[0].screen_share && !entries[0].cameras);
     // A file written before these options existed must give a plain room
-    // that still allows sharing
+    // that still allows sharing and cameras
     assert!(!entries[1].hidden && !entries[1].anonymous && !entries[1].hide_members);
-    assert!(entries[1].screen_share);
+    assert!(entries[1].screen_share && entries[1].cameras);
 }
 
 #[test]
@@ -228,6 +228,7 @@ fn options_survive_the_password_rewrite() {
         hidden: true,
         anonymous: true,
         screen_share: false,
+        cameras: false,
         hide_members: true,
         routed: true,
         text: false,
@@ -246,6 +247,7 @@ fn options_survive_the_password_rewrite() {
     assert_eq!(back[0].proximity, ProximityMode::TwoD);
     assert!(back[0].hidden && back[0].anonymous && back[0].hide_members && back[0].routed);
     assert!(!back[0].screen_share, "sharing must stay switched off");
+    assert!(!back[0].cameras, "cameras must stay switched off");
     assert!(back[0].nsfw && back[0].slow_mode_secs == 45);
     assert_eq!(
         back[0].extra["later_option"]["x"], 7,

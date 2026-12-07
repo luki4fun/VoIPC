@@ -272,3 +272,49 @@ fn a_cameras_frame_never_waits_it_yields_until_a_keyframe() {
         ]
     );
 }
+
+/// The room a camera decides its frame against is what the other cameras' frames let in and not
+/// yet whole leave of the queue; a frame whose rest stopped coming (its camera stopped mid-frame)
+/// is owed nothing after `OWED_FOR` (cam-a review F7).
+#[test]
+fn a_cameras_room_is_what_the_others_frames_let_in_still_need() {
+    let fragment = |sender: u32, index: u8, count: u8| {
+        let mut bytes = VideoPacket::encrypted_fragment(
+            true,
+            sender,
+            1,
+            index,
+            count,
+            0,
+            1,
+            0x5EED,
+            vec![0; 16],
+        )
+        .to_bytes();
+        bytes[0] = 0x17;
+        bytes
+    };
+    let now = tokio::time::Instant::now();
+    let mut cameras = CameraAdmissions::default();
+    cameras.of(8, now);
+    cameras.queued(8, &fragment(8, 0, 30), true);
+    assert_eq!(
+        cameras.room_for(9, 100, now),
+        71,
+        "29 fragments still to come"
+    );
+    assert_eq!(
+        cameras.room_for(8, 100, now),
+        100,
+        "its own rest is its frame's"
+    );
+    cameras.of(8, now);
+    cameras.queued(8, &fragment(8, 1, 30), false);
+    assert_eq!(cameras.room_for(9, 100, now), 72);
+    let later = now + OWED_FOR;
+    assert_eq!(
+        cameras.room_for(9, 100, later),
+        100,
+        "its camera stopped mid-frame"
+    );
+}
