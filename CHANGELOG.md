@@ -119,6 +119,11 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   as it quits) are written 400 ms after a change, and the desktop app's quit did not wait for that: a toggle followed
   by the tray's Quit 26 ms later left the old value in the file on the Windows test machine. The quit now writes them
   first. In a browser, the page going hidden as its tab closes already did. Since 0.8.0.
+- **A share the window's decoder gives back to the app's no longer shows a broken picture.** When the window's own
+  decoder gave up on a watched share, the app's decoder took over from the next frame without asking for a keyframe,
+  and one still holding an earlier watch of the same share decoded it against that watch's pictures: a broken picture
+  until the sharer's next periodic keyframe (up to 30 s). The app now holds the picture and asks for a keyframe at
+  once. Since 1.13 on Android; reachable on Windows now that it decodes in its window.
 
 ## [1.16.0] - release candidate
 

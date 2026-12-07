@@ -4,6 +4,9 @@
 use super::*;
 use voipc_protocol::video::AssembledFrame;
 
+#[cfg(test)]
+mod tests;
+
 /// Server → client datagrams: voice (0x05), end-of-transmission (0x02) and
 /// screen-share audio (0x15), decrypted and fed to the mixer's per-source
 /// jitter buffers; also drives the speaking indicator, and turns the pong to
@@ -435,6 +438,7 @@ pub(super) async fn video_stream_receiver_task(
         watching_user_id: &watching_user_id,
         last_keyframe_request: std::time::Instant::now() - std::time::Duration::from_secs(10),
         gap: false,
+        to_webview: false,
         window_started: std::time::Instant::now(),
         window_dropped: 0,
         window_received: 0,
@@ -572,6 +576,8 @@ struct Watched<'a> {
     last_keyframe_request: std::time::Instant,
     /// A frame went missing since the last one handed to the decode task
     gap: bool,
+    /// The last frame went to the WebView (`view_queue`): the decode task never saw it
+    to_webview: bool,
     window_started: std::time::Instant,
     window_dropped: u32,
     window_received: u32,
@@ -639,17 +645,27 @@ impl Watched<'_> {
             self.request_keyframe();
             return;
         }
-        let (is_keyframe, gap) = (frame.is_keyframe, self.gap);
+        let is_keyframe = frame.is_keyframe;
         // To the WebView when it decodes this share, else to the decode task
-        match crate::view_queue::push(crate::view_queue::Whole {
+        let pushed = crate::view_queue::push(crate::view_queue::Whole {
             data: frame.data,
             key: is_keyframe,
-            gap,
+            gap: self.gap,
             captured_ms: frame.timestamp,
             // The share's own frames are all drawn
             hide: false,
-        }) {
-            crate::view_queue::Pushed::Queued => self.gap = false,
+        });
+        self.handed(pushed, is_keyframe);
+    }
+
+    /// Where `view_queue::push` put a whole frame: the WebView took it, dropped it as too large,
+    /// or handed it back for the decode task.
+    fn handed(&mut self, pushed: crate::view_queue::Pushed, is_keyframe: bool) {
+        match pushed {
+            crate::view_queue::Pushed::Queued => {
+                self.gap = false;
+                self.to_webview = true;
+            }
             crate::view_queue::Pushed::TooLarge => {
                 self.gap = true;
                 self.frames_dropped.fetch_add(1, Ordering::Relaxed);
@@ -660,9 +676,18 @@ impl Watched<'_> {
             // Send to decode task — drop if full to avoid stalling voice.
             // Lost here is lost like on the wire.
             crate::view_queue::Pushed::Native(frame_data) => {
+                // Back from the WebView (it gave the share up, `view_fallback`, or the watch is
+                // in a codec it does not decode): the decoder never saw the frames before this
+                // one, and may still hold an earlier watch of this sharer's, so a delta here
+                // breaks its chain as after a loss (none counted) until a keyframe, as a camera
+                // tile's `back_to_native`; a keyframe starts the chain itself
+                if std::mem::take(&mut self.to_webview) && !is_keyframe {
+                    self.gap = true;
+                    self.request_keyframe();
+                }
                 match self
                     .video_decode_tx
-                    .try_send((frame_data, is_keyframe, gap))
+                    .try_send((frame_data, is_keyframe, self.gap))
                 {
                     Ok(()) => self.gap = false,
                     Err(_) => {
