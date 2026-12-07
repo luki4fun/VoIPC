@@ -53,8 +53,11 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   1080p60 share watched beside four camera tiles is drawn at 54.7-57.0 fps against 56.0-57.3 without them. Not yet
   measured on Windows or with a real webcam's picture (the rig's test camera is a flat picture). The app now reads
   the relay's frame streams side by side, so a share's frame no longer waits behind a camera frame that the relay
-  sends after it (with four camera tiles 2 of 8 ten-second windows had share frames waiting ~10 ms there). Cost: one
-  decoder thread per camera watched, and a small picture per camera frame through the app's window.
+  sends after it (with four camera tiles 2 of 8 ten-second windows had share frames waiting ~10 ms there). A window
+  minimized or closed to the tray watches no camera: Windows kept such a window's page "visible", so four cameras
+  went on being encoded and drawn for it; now their senders count no viewer within 0.3 s and the tiles come back
+  within 0.3 s of the window (Windows test machine and Linux test rig). Cost: one decoder thread per camera watched,
+  and a small picture per camera frame through the app's window.
 - **The desktop app sends its camera.** On Linux (through the desktop's camera portal, which asks you first) and on
   Windows its camera button opens the preview with the choice of camera, and only "Turn on" sends, as in the browser:
   640x360 at 30 fps, encoded only while someone watches, the same steps down and pause when its viewers' links or the

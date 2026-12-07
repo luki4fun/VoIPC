@@ -31,6 +31,8 @@ mod gk_local;
 mod gk_net;
 mod global_keys;
 mod import;
+#[cfg(not(target_os = "android"))]
+mod main_window;
 mod media;
 mod mumblelink;
 mod native_confirm;
@@ -308,6 +310,8 @@ pub fn run() {
                             let _ = window.show();
                             let _ = window.set_focus();
                         }
+                        // Its page watches cameras only while it is on screen
+                        main_window::changed(app);
                     }
                 }
 
@@ -387,11 +391,24 @@ pub fn run() {
                     let _ = window.hide();
                     // Closed to the tray: our camera goes off, the call keeps running
                     network::camera::main_window_hidden(window.app_handle());
+                    main_window::changed(window.app_handle());
                 } else if window.label() == "main" {
                     // Closing the window is quitting: let the chat save first
                     api.prevent_close();
                     request_quit(window.app_handle());
                 }
+            }
+            // Minimized or restored (Windows: a resize to 0x0 and back; Linux: tao reports an
+            // iconify as a move and a resize): the page hears whether its window is on screen
+            #[cfg(not(target_os = "android"))]
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::Moved(_)
+                    | tauri::WindowEvent::Focused(_)
+            ) && window.label() == "main"
+            {
+                main_window::changed(window.app_handle());
             }
             // A push-to-talk key held in the window loses its key-up to the
             // window that takes focus (dive 6 F2, global_keys.rs)

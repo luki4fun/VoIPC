@@ -115,10 +115,10 @@ export function splitByCamera<T extends { user_id: number }>(
 }
 
 /** The people a tile list asks for (`watch_cameras`): the tiles on screen, in their order, each
- *  once; none while incoming cameras are off, and none while the page is hidden (the phone app in
- *  the background, a tab or window not shown: its tiles are on no screen, and a camera has no
- *  sound to keep playing). The backend keeps those whose camera is on, nine at most
- *  (camera-rules.ts camerasToWatch). */
+ *  once; none while incoming cameras are off, and none while the page is on no screen (the phone
+ *  app in the background, a tab not shown, the desktop window minimized or in the tray:
+ *  stores/page-shown.ts; its tiles are on no screen, and a camera has no sound to keep playing).
+ *  The backend keeps those whose camera is on, nine at most (camera-rules.ts camerasToWatch). */
 export function tilesToWatch(onScreen: readonly number[], incoming: boolean, canView: boolean, pageShown: boolean): number[] {
   if (!incoming || !canView || !pageShown) return [];
   return [...new Set(onScreen)];

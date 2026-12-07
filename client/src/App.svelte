@@ -165,6 +165,7 @@
   import { sdkAppListeners } from "./lib/events/sdk.js";
   import { voiceAppListeners } from "./lib/events/voice.js";
   import { lifecycleAppListeners } from "./lib/events/lifecycle.js";
+  import { pageShownAppListeners } from "./lib/stores/page-shown.js";
 
   let showSettings = $state(false);
   $effect(() => {
@@ -652,6 +653,7 @@
       ...listenAppTable(sdkAppListeners),
       ...listenAppTable(voiceAppListeners),
       ...listenAppTable(lifecycleAppListeners),
+      ...listenAppTable(pageShownAppListeners),
     ];
     void initUpdates();
 
