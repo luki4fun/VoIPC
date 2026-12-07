@@ -286,17 +286,24 @@ test("WebTransport: a camera frame goes whole on a stream of its own under the s
     acks.forEach((ack) => ack());
     for (let i = 0; i < 5; i++) await settle();
     assert.ok(link.cameraRoom(3), "acked: room again");
-    // A share's keyframe is spread over two round trips: while it waits for the pacer the camera yields
+    // A share's large keyframe is spread over two round trips (since rc.3 only one at least twice the share's recent
+    // frames; its first key and small ones go at once): while it waits for the pacer the camera yields
+    for (const [fill, key] of [[1, true], [4, false], [6, false]] as const) {
+      assert.ok(link.sendVideoFrame(frameOf(2, fill), key));
+      clock += 33;
+      for (let i = 0; i < 3; i++) await settle();
+    }
+    assert.equal(written.length, 6, "the share's first key and its small frames went at once");
     assert.ok(link.sendVideoFrame(frameOf(90, 3), true));
     for (let i = 0; i < 3; i++) await settle();
-    assert.ok(link.videoQueuedMs() > 0);
+    assert.ok(link.videoQueuedMs() > 0, "a key 45 times the share's frames waits for the pacer");
     assert.ok(!link.cameraRoom(3), "the share's key waits: no camera frame");
     for (let k = 0; k < 20 && link.videoQueuedMs() > 0; k++) {
       clock += 10;
       link.uplinkTick();
       for (let i = 0; i < 3; i++) await settle();
     }
-    assert.equal(orders[3], undefined, "the share's stream at its default order");
+    assert.deepEqual(orders.slice(3), [undefined, undefined, undefined, undefined], "the share's streams at its default order");
     assert.ok(link.cameraRoom(3), "the key is out: room again");
     acks.forEach((ack) => ack());
     for (let i = 0; i < 5; i++) await settle();
