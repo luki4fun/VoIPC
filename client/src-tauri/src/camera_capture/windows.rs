@@ -4,12 +4,12 @@
 //! every path, and from the capture's drop too, so a read waiting on a stalled camera returns.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use tracing::{info, warn};
 use voipc_share::camera_send::{CameraFrame, CameraPixels};
-use windows::core::{Interface, PWSTR};
+use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSample,
     IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
@@ -24,10 +24,34 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 use super::{
-    choose, pack_rows, pick_mode, remember_devices, CameraDevice, Capture, Mode, PictureSlot,
+    choose, libraries_ready, pack_rows, pick_mode, remember_devices, CameraDevice, Capture, Mode,
+    PictureSlot, MEDIA_FOUNDATION, NO_MEDIA_FOUNDATION,
 };
+
+/// Whether Media Foundation is on this machine, asked once before any call into it: the exe
+/// delay-loads it (`build.rs`), and a delay-loaded call into a library that is not there would
+/// end the process, so the capture's `open` asks this before anything here calls into it.
+pub(super) fn ready() -> Result<(), &'static str> {
+    static READY: OnceLock<Result<(), &'static str>> = OnceLock::new();
+    *READY.get_or_init(|| {
+        let ready = libraries_ready(&MEDIA_FOUNDATION, loads_from_system32, NO_MEDIA_FOUNDATION);
+        if ready.is_err() {
+            warn!("no Media Foundation on this Windows: the camera cannot open here");
+        }
+        ready
+    })
+}
+
+/// Loads `dll` from System32 only, and keeps it loaded: the delay-load's own load by name then
+/// finds this copy, never one beside the exe.
+fn loads_from_system32(dll: &str) -> bool {
+    let name: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: a NUL-terminated name that outlives the call; the module is never freed
+    unsafe { LoadLibraryExW(PCWSTR(name.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_ok()
+}
 
 pub(super) async fn open(
     device: Option<String>,

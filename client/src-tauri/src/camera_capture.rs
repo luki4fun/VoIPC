@@ -198,12 +198,14 @@ pub(crate) fn close_apart(
 }
 
 /// Opens the camera `device` (None: the system's choice) for `slot`: on Linux the portal asks
-/// the person first. Err with the words the preview shows.
+/// the person first. Err with the words the preview shows, also on a machine that lacks what
+/// the camera needs ([`ready`]).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) async fn open(
     device: Option<String>,
     slot: Arc<PictureSlot>,
 ) -> Result<Capture, String> {
+    ready()?;
     #[cfg(target_os = "linux")]
     {
         linux::open(device, slot).await
@@ -224,8 +226,50 @@ pub(crate) async fn open(
     Err("This device cannot send a camera.".into())
 }
 
-/// Whether this OS can send a camera (`camera_support`).
-pub(crate) const CAN_CAPTURE: bool = cfg!(any(target_os = "linux", target_os = "windows"));
+/// Whether this machine can open a camera: Ok, or the words the preview shows. Linux: always;
+/// Windows: when Media Foundation is there ([`MEDIA_FOUNDATION`], asked of the OS once and
+/// kept); any other OS: never. `camera_support` sends no camera button where it is not.
+pub(crate) fn ready() -> Result<(), &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::ready()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Err("This device cannot send a camera.")
+    }
+}
+
+/// The Media Foundation libraries the Windows camera calls into. Windows N editions ship
+/// without them unless the Media Feature Pack is installed, so the exe delay-loads them
+/// (`build.rs`, the same three) and the camera asks for them first ([`libraries_ready`]): the
+/// app starts there and only its camera button is missing.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const MEDIA_FOUNDATION: [&str; 3] = ["mfplat.dll", "mfreadwrite.dll", "mf.dll"];
+
+/// The words for a Windows without Media Foundation.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const NO_MEDIA_FOUNDATION: &str =
+    "This Windows has no Media Foundation, which the camera needs (on a Windows N edition, install its Media Feature Pack).";
+
+/// Whether every library in `needs` loads, by `loads` (the OS's load of one by name), in order
+/// and stopping at the first missing one: Ok, or `missing`, the words for it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn libraries_ready(
+    needs: &[&str],
+    mut loads: impl FnMut(&str) -> bool,
+    missing: &'static str,
+) -> Result<(), &'static str> {
+    if needs.iter().all(|dll| loads(dll)) {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
 
 /// Which of the cameras found (their ids, in the OS's order) to open: the one `wanted`, or the
 /// first for the system's choice. A chosen camera that is gone is an error, never another one

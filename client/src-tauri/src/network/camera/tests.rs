@@ -151,6 +151,25 @@ fn the_desktop_sends_and_views_cameras_android_only_views() {
 }
 
 #[test]
+fn a_machine_whose_camera_cannot_open_views_cameras_but_has_no_button() {
+    // A Windows N without Media Foundation: `camera_capture::ready` says no
+    assert_eq!(
+        support_where(false),
+        Support {
+            send: false,
+            view: true
+        }
+    );
+    assert_eq!(
+        support_where(true),
+        Support {
+            send: true,
+            view: true
+        }
+    );
+}
+
+#[test]
 fn the_refusal_words_of_a_relay_without_cameras_are_the_pages() {
     let ts = include_str!("../../../../src/lib/camera-rules.ts");
     assert!(ts.contains(&format!(

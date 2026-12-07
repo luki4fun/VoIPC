@@ -20,5 +20,18 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-link-arg-bins=-Wl,--disable-new-dtags,-rpath,$ORIGIN/../lib/voipc");
     }
+    // Windows: the camera's Media Foundation is loaded on its first call, not when the exe
+    // starts. Windows N editions lack it without the Media Feature Pack, and an ordinary import
+    // would stop the whole app from starting there; the camera asks for these three first
+    // (camera_capture.rs MEDIA_FOUNDATION, the same list) and offers no camera without them.
+    // delayimp.lib is MSVC's loader for delay imports (lld-link and link.exe both take these).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        for dll in ["mfplat.dll", "mfreadwrite.dll", "mf.dll"] {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
+        }
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    }
     tauri_build::build();
 }

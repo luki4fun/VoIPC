@@ -152,6 +152,50 @@ fn a_chosen_camera_that_is_gone_is_refused_never_swapped_for_another() {
 }
 
 #[test]
+fn a_windows_without_media_foundation_is_not_ready_in_words() {
+    let mut asked = Vec::new();
+    let all = libraries_ready(
+        &MEDIA_FOUNDATION,
+        |dll| {
+            asked.push(dll.to_string());
+            true
+        },
+        NO_MEDIA_FOUNDATION,
+    );
+    assert_eq!(all, Ok(()));
+    assert_eq!(asked, MEDIA_FOUNDATION, "each of the three is asked for");
+    for gone in MEDIA_FOUNDATION {
+        assert_eq!(
+            libraries_ready(&MEDIA_FOUNDATION, |dll| dll != gone, NO_MEDIA_FOUNDATION),
+            Err(NO_MEDIA_FOUNDATION),
+            "{gone} missing"
+        );
+    }
+}
+
+#[test]
+fn the_exe_delay_loads_what_the_camera_asks_for_and_the_audit_takes_it_as_windows() {
+    // A library the camera probes but the exe imports plainly would stop the app on a Windows
+    // N edition; one delay-loaded but not probed would end it on the camera's first call
+    let build = include_str!("../../build.rs");
+    let delayed = build
+        .lines()
+        .find(|l| l.contains("for dll in [") && l.contains(".dll"))
+        .expect("build.rs lists the delay-loaded libraries");
+    let listed: Vec<&str> = delayed.split('"').skip(1).step_by(2).collect();
+    assert_eq!(listed, MEDIA_FOUNDATION);
+    assert!(build.contains("rustc-link-arg-bins=/DELAYLOAD:{dll}"));
+    assert!(build.contains("rustc-link-arg-bins=delayimp.lib"));
+    // The release build's import audit counts them as part of Windows
+    let audit = include_str!("../../../../tools/tasks/windows-cross.mjs");
+    let system = audit
+        .lines()
+        .find(|l| l.starts_with("const SYSTEM_DLLS"))
+        .expect("windows-cross.mjs has SYSTEM_DLLS");
+    assert!(system.contains("(?:mf|mfplat|mfreadwrite)\\.dll$"));
+}
+
+#[test]
 fn rows_are_packed_tight_past_their_stride_and_a_short_buffer_is_refused() {
     let src: Vec<u8> = (0..20).collect();
     let mut out = Vec::new();

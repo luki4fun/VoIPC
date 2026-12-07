@@ -68,7 +68,9 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   YUV without a round trip through RGB, a full-range camera's kept true. On the Linux test rig (a stand-in camera, a
   browser watching) the browser drew every picture at 30 fps, 640x360, over QUIC and over the TCP fallback, and the
   camera's encode took 4 % of one core. Also: the desktop app shows cameras over the TCP fallback too (their frames
-  were dropped there). Not yet tried with a real webcam or on Windows hardware. Cost: one software encode at 640x360
+  were dropped there). Not yet tried with a real webcam or on Windows hardware. On Windows the camera's Media
+  Foundation is loaded only when a camera opens, so the app still starts on a Windows N edition without its Media
+  Feature Pack, there without the camera button (not tried on an N edition). Cost: one software encode at 640x360
   while someone watches, and a small preview picture through the app's window while the camera is open.
 - **The Android app shows cameras.** The cameras in your voice room appear on their people's tiles, decoded in the
   app's own WebView as its screen share is (a camera the WebView cannot show goes to the app's own decoder), each

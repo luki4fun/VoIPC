@@ -194,7 +194,12 @@ function stageDlls() {
 
 // DLLs that are part of Windows itself and are never bundled. avrt: the
 // multimedia scheduler (MMCSS, "Pro Audio") the voice mixer thread joins.
-const SYSTEM_DLLS = /^(api-ms-win-|kernel32|ntdll|user32|gdi32|ole32|oleaut32|shell32|shlwapi|psapi|ws2_32|bcrypt|bcryptprimitives|comctl32|d3d11|dwmapi|advapi32|dbghelp|version|crypt32|secur32|dxgi|winmm|userenv|ucrtbase|msvcrt|combase|propsys|imm32|mmdevapi|avrt)/i;
+// mf, mfplat, mfreadwrite: Media Foundation, the camera's capture (1.17). A
+// Windows N edition lacks them without its Media Feature Pack, so the exe
+// delay-loads them (client/src-tauri/build.rs) and they show here as delay
+// imports; the app starts there with no camera button. Whole names, so a
+// prefix such as mfc140.dll (Visual C++'s MFC, never part of Windows) is not.
+const SYSTEM_DLLS = /^(api-ms-win-|kernel32|ntdll|user32|gdi32|ole32|oleaut32|shell32|shlwapi|psapi|ws2_32|bcrypt|bcryptprimitives|comctl32|d3d11|dwmapi|advapi32|dbghelp|version|crypt32|secur32|dxgi|winmm|userenv|ucrtbase|msvcrt|combase|propsys|imm32|mmdevapi|avrt|(?:mf|mfplat|mfreadwrite)\.dll$)/i;
 
 function auditImports(exe, staging) {
   if (!which('llvm-readobj')) return;

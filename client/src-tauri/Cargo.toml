@@ -112,6 +112,8 @@ windows = { version = "0.62", features = [
     "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    # Whether Media Foundation is there before the camera's first call into it (Windows N)
+    "Win32_System_LibraryLoader",
     # MumbleLink: the block is a named file mapping on Windows
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",

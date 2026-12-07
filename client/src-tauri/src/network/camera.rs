@@ -55,16 +55,22 @@ pub(crate) struct Support {
 /// the Android app views them in its WebView (`camera_view.rs`, `view_queue.rs`) and opens no
 /// camera of its own (no camera permission).
 pub(crate) fn support() -> Support {
+    support_where(can_capture())
+}
+
+/// What a host shows: the camera button only where a camera can open there (not on a Windows
+/// without Media Foundation, `camera_capture::ready`), others' cameras everywhere.
+fn support_where(can_capture: bool) -> Support {
     Support {
-        send: can_capture(),
+        send: can_capture,
         view: true,
     }
 }
 
-/// Whether this OS opens a camera (Linux, Windows).
+/// Whether this machine opens a camera (Linux; Windows with Media Foundation).
 #[cfg(not(target_os = "android"))]
 fn can_capture() -> bool {
-    crate::camera_capture::CAN_CAPTURE
+    crate::camera_capture::ready().is_ok()
 }
 #[cfg(target_os = "android")]
 fn can_capture() -> bool {
