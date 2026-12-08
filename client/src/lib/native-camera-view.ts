@@ -2,21 +2,23 @@
 // over (stores/camera.ts `setCameraCanvas`). The app decodes a tile itself and sends a JPEG per
 // picture (client/src-tauri/src/network/camera_view.rs, `camera-picture`: where the app's WebView
 // does not decode, view_queue.rs `host_decodes`, and for a codec it does not decode); a tile in a
-// codec the WebView offered (`set_view_decoder`) it announces instead (`camera-pull`), and its
-// frames are pulled over the app's own URI scheme (view_queue.rs `/camera`) into a VideoSink of
-// the tile's own, as the share's (native-view.ts). The browser draws its own
-// (web/backend/camera-view.ts). Every 2 s the app is told what reached the page and what it drew,
-// for its `camera view:` line, and what it drew of each tile it decodes, for that tile's stats.
+// codec the WebView offered (`set_view_decoder`) it announces instead (`camera-pull`), and the
+// frames of every such tile come over the app's own URI scheme in one pull (view_queue.rs
+// `/cameras`), each tile's into a VideoSink of its own, as the share's (native-view.ts). The
+// browser draws its own (web/backend/camera-view.ts). Every 2 s the app is told what reached the
+// page and what it drew, for its `camera view:` line, and what it drew of each tile it decodes,
+// for that tile's stats.
 
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { probeCodec, VideoSink, type ShareCodec, type SinkHost } from "./video-sink.js";
-import { GAP, HIDE, KEY, records } from "./frame-records.js";
+import { GAP, HIDE, KEY, records, tileSections } from "./frame-records.js";
 import { gapHoldsForKey } from "./share-rules.js";
 
 /** How often the page tells the app what it drew. */
 const REPORT_MS = 2_000;
-/** Pulls of a tile that failed in a row before the app's decoder takes it back. */
+/** Pulls that failed in a row before the app's decoder takes every tile back: one scheme carries
+ *  them all, so one that fails fails them all. */
 const MOST_FAILED_PULLS = 3;
 
 interface Tile {
@@ -34,6 +36,10 @@ interface Tile {
 const tiles = new Map<number, Tile>();
 /** The tiles this WebView decodes, by person. */
 const pulls = new Map<number, Pull>();
+/** The tiles the one pull names, by the generation the app gave each: those whose decoder opened. */
+const pulled = new Map<number, Pull>();
+/** The one pull runs: a tile that joins is in its next request. */
+let pulling = false;
 let listening = false;
 let came = 0;
 let drawn = 0;
@@ -67,7 +73,7 @@ export function startCameraPull(user: number, gen: number, codec: ShareCodec): v
   const pull = new Pull(user, gen, codec);
   pulls.set(user, pull);
   listenOnce();
-  void pull.run();
+  void pull.open();
 }
 
 function listenOnce(): void {
@@ -131,9 +137,54 @@ async function draw(user: number, t: Tile, url: string): Promise<void> {
 }
 
 /**
- * One tile this WebView decodes: its frames pulled from the app, one pull in flight, into its own
- * VideoSink on the tile's canvas. The app ends it (410) when the tile closes: off screen, the
- * camera off, another room, the connection gone.
+ * The one pull of every tile this WebView decodes: one request in flight, which names each tile
+ * and whether its sink waits for a keyframe; the answer holds a section per tile, its frames or
+ * that the app ended it. A tile that joins or leaves meanwhile is in or out of the next request;
+ * with no tile left it stops, and the next tile starts it again.
+ */
+async function pullCameras(): Promise<void> {
+  pulling = true;
+  const base = convertFileSrc("cameras", "voipcframe");
+  let failed = 0;
+  try {
+    while (pulled.size > 0) {
+      const asked = [...pulled.values()];
+      let body: Uint8Array<ArrayBuffer> | null = null;
+      try {
+        const r = await fetch(`${base}?t=${asked.map((p) => p.ask()).join(",")}`, { cache: "no-store" });
+        // A tile the app ended comes as its section; anything else (410: the app could read no tile
+        // the pull named) is a failed pull, which hands the tiles back to the app if it lasts
+        if (r.status !== 200 && r.status !== 204) throw new Error(`status ${r.status}`);
+        if (r.status === 200) body = new Uint8Array(await r.arrayBuffer());
+      } catch (e) {
+        // Frames the app handed over and this page never got: each tile's chain is broken
+        for (const p of asked) p.lost();
+        if (++failed >= MOST_FAILED_PULLS) {
+          for (const p of [...pulled.values()]) p.fallBack(`its frames do not come through: ${e}`);
+          return;
+        }
+        await new Promise((ok) => setTimeout(ok, 100));
+        continue;
+      }
+      failed = 0;
+      if (!body) continue; // 204: the app waited for a frame already
+      for (const s of tileSections(body)) {
+        // A tile that left while the request was out takes nothing of it
+        const p = pulled.get(s.gen);
+        if (!p) continue;
+        if (s.gone) p.end();
+        else p.take(s.records);
+      }
+    }
+  } finally {
+    pulling = false;
+  }
+}
+
+/**
+ * One tile this WebView decodes: its codec probed, then a VideoSink of its own on the tile's
+ * canvas, fed by the one pull (`pullCameras`). The app ends it (`gone`) when the tile closes: off
+ * screen, the camera off, another room, the connection gone.
  */
 class Pull implements SinkHost {
   sink: VideoSink | null = null;
@@ -151,61 +202,63 @@ class Pull implements SinkHost {
     this.codec = codec;
   }
 
+  /** Out of the one pull's next request, its sink closed. */
   stop(): void {
     this.stopped = true;
+    if (pulled.get(this.gen) === this) pulled.delete(this.gen);
     this.sink?.close();
     this.sink = null;
   }
 
-  private end(): void {
+  end(): void {
     this.stop();
     if (pulls.get(this.user) === this) pulls.delete(this.user);
   }
 
-  async run(): Promise<void> {
+  /** Its decoder opened, it joins the one pull (started again if no tile had it running). */
+  async open(): Promise<void> {
     const name = await probeCodec(this.codec);
     if (this.stopped) return;
     if (!name) return this.fallBack("no WebCodecs decoder for it here");
     this.sink = new VideoSink(this, name);
     this.sink.setCanvas(tiles.get(this.user)?.canvas ?? null);
-    const base = convertFileSrc("camera", "voipcframe");
-    let failed = 0;
-    while (!this.stopped && this.sink) {
-      let r: Response;
-      try {
-        r = await fetch(`${base}?gen=${this.gen}&key=${this.sink.waitingForKey ? 1 : 0}`, { cache: "no-store" });
-      } catch (e) {
-        if (++failed >= MOST_FAILED_PULLS) return this.fallBack(`its frames do not come through: ${e}`);
-        await new Promise((ok) => setTimeout(ok, 100));
-        continue;
-      }
-      failed = 0;
-      // The tile closed
-      if (r.status === 410) return this.end();
-      if (r.status !== 200) continue; // 204: the app waited for a frame already
-      const body = new Uint8Array(await r.arrayBuffer());
-      for (const f of records(body)) {
-        if (this.stopped || !this.sink) return;
-        const key = (f.flags & KEY) !== 0;
-        // A keyframe needs nothing before it (as the browser's tiles)
-        if (f.flags & GAP && gapHoldsForKey(key)) this.sink.lost();
-        came++;
-        // The sender's stamp (not authenticated) is only the playout clock's hint; a frame the app
-        // marks HIDE is decoded and not drawn: the tile gives way to a share drawn behind
-        this.sink.push(f.data, key, f.seq, f.captured, (f.flags & HIDE) === 0);
-      }
+    pulled.set(this.gen, this);
+    if (!pulling) void pullCameras();
+  }
+
+  /** This tile in the pull's request: its generation, and whether its sink waits for a key. */
+  ask(): string {
+    return `${this.gen}.${this.sink?.waitingForKey ? 1 : 0}`;
+  }
+
+  /** Its frames from one answer, in order. */
+  take(body: Uint8Array<ArrayBuffer>): void {
+    for (const f of records(body)) {
+      if (this.stopped || !this.sink) return;
+      const key = (f.flags & KEY) !== 0;
+      // A keyframe needs nothing before it (as the browser's tiles)
+      if (f.flags & GAP && gapHoldsForKey(key)) this.sink.lost();
+      came++;
+      // The sender's stamp (not authenticated) is only the playout clock's hint; a frame the app
+      // marks HIDE is decoded and not drawn: the tile gives way to a share drawn behind
+      this.sink.push(f.data, key, f.seq, f.captured, (f.flags & HIDE) === 0);
     }
   }
 
+  /** Frames went missing before the next one: the picture holds until a keyframe. */
+  lost(): void {
+    if (!this.stopped) this.sink?.lost();
+  }
+
   /** The app's own decoder takes this tile over from its next keyframe. */
-  private fallBack(why: string): void {
+  fallBack(why: string): void {
     console.warn(`camera ${this.user}: back to the app's decoder, ${why}`);
     this.end();
     invoke("camera_view_fallback", { userId: this.user, gen: this.gen }).catch(() => {});
   }
 
   requestKeyframe(): void {
-    // The next pull says so (`key=1` while the sink waits for one); the app asks the sender
+    // The next pull says so (`.1` while the sink waits for one); the app asks the sender
   }
 
   failed(why: "unsupported" | "too-large"): void {

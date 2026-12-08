@@ -329,12 +329,22 @@ fn a_camera_no_decoder_here_opens_for_is_said_once_and_not_asked_for_again() {
     assert_eq!(s.tiles(), [5]);
 }
 
-/// A pull of a WebView tile's stream (`view_queue::serve`): its status and its frames' flags
-/// and bytes.
-fn pull(gen: u64, key: bool) -> (u16, Vec<(u8, Vec<u8>)>) {
+/// What the one camera pull (`view_queue::serve`, `/cameras`) answered of the WebView tile it
+/// named alone.
+#[derive(Debug, PartialEq)]
+enum Pulled {
+    /// Its frames' flags and bytes.
+    Frames(Vec<(u8, Vec<u8>)>),
+    /// Nothing came within the wait (204).
+    Nothing,
+    /// The tile is over: the WebView ends it.
+    Over,
+}
+
+fn pull(gen: u64, key: bool) -> Pulled {
     let request = tauri::http::Request::builder()
         .uri(format!(
-            "http://voipcframe.localhost/camera?gen={gen}&key={}",
+            "http://voipcframe.localhost/cameras?t={gen}.{}",
             key as u8
         ))
         .body(Vec::new())
@@ -344,7 +354,18 @@ fn pull(gen: u64, key: bool) -> (u16, Vec<(u8, Vec<u8>)>) {
         .build()
         .unwrap()
         .block_on(crate::view_queue::serve(request));
-    let body = r.body();
+    if r.status().as_u16() == 204 {
+        return Pulled::Nothing;
+    }
+    assert_eq!(r.status().as_u16(), 200);
+    let sections = crate::view_queue::sections(r.body());
+    let [(of, state, body)] = &sections[..] else {
+        panic!("one section, the tile's: {sections:?}");
+    };
+    assert_eq!(*of, gen);
+    if *state == crate::view_queue::TILE_GONE {
+        return Pulled::Over;
+    }
     let mut frames = Vec::new();
     let mut p = 0;
     while p + crate::view_queue::HEADER <= body.len() {
@@ -353,7 +374,15 @@ fn pull(gen: u64, key: bool) -> (u16, Vec<(u8, Vec<u8>)>) {
         frames.push((body[p + 4], body[at..at + len].to_vec()));
         p = at + len;
     }
-    (r.status().as_u16(), frames)
+    Pulled::Frames(frames)
+}
+
+/// The frames of a pull that has them.
+fn pulled_frames(gen: u64) -> Vec<(u8, Vec<u8>)> {
+    match pull(gen, false) {
+        Pulled::Frames(frames) => frames,
+        other => panic!("frames, not {other:?}"),
+    }
 }
 
 /// The WebView's pulls the view announced: (user, gen, codec).
@@ -397,15 +426,14 @@ fn a_camera_the_webview_decodes_is_pulled_there_and_goes_back_to_the_native_deco
     // 3's frames reach its stream whole, the keyframe marked
     s.view.packet(&camera_frame(3, 1, true), 100, 0);
     s.view.packet(&camera_frame(3, 2, false), 100, 33);
-    let (status, frames) = pull(gen, false);
-    assert_eq!(status, 200);
+    let frames = pulled_frames(gen);
     let flags: Vec<u8> = frames.iter().map(|f| f.0).collect();
     assert_eq!(flags, [crate::view_queue::KEY, 0]);
     assert_eq!(frames[0].1.len(), 64);
     assert_eq!(s.view.stats()[0].frames_recv, 2);
     s.sent();
     // Its sink waits for a key (its pull says so): the tick asks the sender for one
-    assert_eq!(pull(gen, true).0, 204);
+    assert_eq!(pull(gen, true), Pulled::Nothing);
     s.view
         .tick(Instant::now() + WATCH_SETTLE + KEYFRAME_REASK_FOR_TESTS);
     assert!(s
@@ -418,7 +446,7 @@ fn a_camera_the_webview_decodes_is_pulled_there_and_goes_back_to_the_native_deco
     // The WebView gave up on it: the native decoder takes it, the pull is over
     s.view.fallback(3, gen);
     assert_eq!(s.view.inner().tiles[&3].webview(), None);
-    assert_eq!(pull(gen, false).0, 410);
+    assert_eq!(pull(gen, false), Pulled::Over);
     assert_eq!(pulls(&s).len(), 1, "not announced again");
 }
 
@@ -434,7 +462,11 @@ fn a_webview_tile_scrolled_away_ends_its_pull() {
     s.settle();
     assert_eq!(s.told(), [vec![3], vec![]]);
     assert!(s.tiles().is_empty());
-    assert_eq!(pull(gen, false).0, 410, "the WebView stops pulling it");
+    assert_eq!(
+        pull(gen, false),
+        Pulled::Over,
+        "the WebView stops pulling it"
+    );
     // On screen again: a new tile, a new pull
     s.view.watch(vec![3]);
     s.settle();
@@ -608,8 +640,7 @@ fn a_webview_tile_gives_way_to_a_share_drawn_behind_every_frame_decoded_every_nt
         s.view
             .packet(&camera_frame(3, id, id == 1), 100, u64::from(id) * 33);
     }
-    let (status, frames) = pull(gen, false);
-    assert_eq!(status, 200);
+    let frames = pulled_frames(gen);
     assert_eq!(
         frames.len(),
         8,
@@ -626,7 +657,7 @@ fn a_webview_tile_gives_way_to_a_share_drawn_behind_every_frame_decoded_every_nt
         s.view
             .packet(&camera_frame(3, id, false), 100, u64::from(id) * 33);
     }
-    let (_, frames) = pull(gen, false);
+    let frames = pulled_frames(gen);
     assert_eq!(hidden(&frames), [false, false, false]);
     share_first::every_for_tests(None);
 }

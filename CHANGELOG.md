@@ -112,6 +112,11 @@ mix (a 1.16 relay refuses a camera start in words, and the app hides its camera 
   window decodes, not yet measured against the JPEG path.
   The app's `share view:` log line says which path drew ("webview decoder" or "webview jpeg"), and a camera tile the
   window decodes now counts the pictures it drew and their size in the camera stats (they read 0 and 0x0).
+  The window pulls the frames of all the camera tiles it decodes in one request instead of one per tile (with four
+  tiles 58 requests a second instead of 120): on the Windows test machine that is about 12 % of one core less (101
+  against 113 with four tiles beside a 1080p60 share). The share beside them draws the same as before (48.7 against
+  54.0 without the tiles, in one session with the old build's 49.0 against 53.8): what the tiles cost it there is
+  their decoding, not the requests.
   Cost: none new; the window's decoder does the work the app's did.
 
 ### Fixed

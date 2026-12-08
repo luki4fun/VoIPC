@@ -10,8 +10,9 @@
 //! watch, or one the WebView gave up on (`view_fallback`), goes to the native decoder.
 //! One share is watched at a time, so one queue serves it (`/next`), pulled by the one window
 //! that draws it (the share's pop-out takes it over under a new generation, `handover`); each
-//! camera tile in such a codec has a stream of its own (`CameraFeed`, `/camera`), gone with its
-//! tile.
+//! camera tile in such a codec has a queue of its own (`CameraFeed`), gone with its tile, and one
+//! pull takes every tile's frames at once (`/cameras`, `Cameras::pull`): a request per tile and
+//! frame went through the WebView's browser process beside the share's.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,12 +24,21 @@ use tokio::sync::Notify;
 use voipc_protocol::types::VideoCodec;
 
 /// The scheme: `voipcframe://localhost/next` on Linux and macOS, `http://voipcframe.localhost/next`
-/// on Android and Windows (`convertFileSrc` picks); a camera tile's `/camera`.
+/// on Android and Windows (`convertFileSrc` picks); the camera tiles' `/cameras`.
 pub const SCHEME: &str = "voipcframe";
 /// Frames held for a WebView that has not pulled: past it the oldest goes.
 const MOST_QUEUED: usize = 8;
 /// How long a pull with nothing to take waits for a frame before 204.
 const PULL_WAIT: Duration = Duration::from_millis(250);
+/// The most camera tiles one pull names: far past the nine cameras a view watches.
+const MOST_ASKED: usize = 32;
+/// Once a camera pull has a tile's frames (or a tile's end) to answer, how long it waits for the
+/// other tiles it names, so that their frames ride the same answer: four cameras at 30 fps,
+/// unsynchronised, queue a frame about every 8 ms, so an answer at once carries about one frame
+/// and the requests barely drop below one per frame. A frame waits at most this much longer, which
+/// the tile's playout clock takes up; a pull whose every live tile has frames answers at once.
+/// Not measured yet: compare 0, 4, 8 and 16 ms with four WebView tiles beside a watched share.
+const GATHER: Duration = Duration::from_millis(8);
 
 /// A keyframe.
 pub const KEY: u8 = 1;
@@ -41,6 +51,15 @@ pub const HIDE: u8 = 4;
 /// bytes. `captured_ms` is the sharer's timestamp (ms since its share started; a hint, not
 /// authenticated), which the WebView's playout clock draws frames by (playout-rules.ts).
 pub const HEADER: usize = 21;
+/// A camera pull's answer is a section per tile it named that has frames or is over, in the order
+/// it named them: `[u64 gen][u8 state][u32 len]`, little-endian, then `len` bytes, the tile's
+/// records as `HEADER` says (none for a tile that is over). frame-records.ts `tileSections`.
+pub(crate) const SECTION: usize = 13;
+/// A section's state: the tile's frames follow.
+pub(crate) const TILE_FRAMES: u8 = 0;
+/// A section's state: the tile is over (closed, or back to the native decoder), or was never
+/// given: the WebView ends it.
+pub(crate) const TILE_GONE: u8 = 1;
 
 struct Frame {
     flags: u8,
@@ -181,8 +200,18 @@ impl Queue {
         if self.frames.is_empty() {
             return Ok(None);
         }
-        let len = self.frames.iter().map(|f| HEADER + f.data.len()).sum();
-        let mut body = Vec::with_capacity(len);
+        let mut body = Vec::with_capacity(self.queued_len());
+        self.drain_into(&mut body);
+        Ok(Some(body))
+    }
+
+    /// The bytes `drain_into` writes.
+    fn queued_len(&self) -> usize {
+        self.frames.iter().map(|f| HEADER + f.data.len()).sum()
+    }
+
+    /// Every frame queued, oldest first, onto `body` as records (`HEADER`).
+    fn drain_into(&mut self, body: &mut Vec<u8>) {
         for f in self.frames.drain(..) {
             body.extend_from_slice(&(f.data.len() as u32).to_le_bytes());
             body.push(f.flags);
@@ -191,24 +220,19 @@ impl Queue {
             body.extend_from_slice(&f.captured_ms.to_le_bytes());
             body.extend_from_slice(&f.data);
         }
-        Ok(Some(body))
     }
 }
 
 static QUEUE: LazyLock<Mutex<Queue>> = LazyLock::new(Default::default);
 static ARRIVED: LazyLock<Notify> = LazyLock::new(Notify::new);
 
-/// The camera tiles watched through the WebView, by the generation their pulls name.
-static CAMERAS: LazyLock<Mutex<HashMap<u64, Arc<CameraStream>>>> = LazyLock::new(Default::default);
+/// The camera tiles watched through the WebView.
+static CAMERAS: LazyLock<Cameras> = LazyLock::new(Default::default);
 /// The last generation a camera tile was given (never reused, so an old tile's pull is over).
 static CAMERA_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn queue() -> MutexGuard<'static, Queue> {
     QUEUE.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn cameras() -> MutexGuard<'static, HashMap<u64, Arc<CameraStream>>> {
-    CAMERAS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Wall-clock ms: when a frame was whole.
@@ -345,10 +369,10 @@ pub fn push(frame: Whole) -> Pushed {
     pushed
 }
 
-/// One camera tile's queue and the pull waiting on it (one pull in flight per tile).
+/// One camera tile's queue, and when frames last came for it (`Cameras::pushes`).
 struct CameraStream {
     queue: Mutex<Queue>,
-    arrived: Notify,
+    pushed: AtomicU64,
 }
 
 impl CameraStream {
@@ -357,41 +381,205 @@ impl CameraStream {
     }
 }
 
+/// The camera tiles watched through the WebView, by the generation the WebView names each by,
+/// and what a pull of them waits on: frames for any tile, a tile gone. Each tile keeps a queue,
+/// a gap and a keyframe ask of its own; the WebView pulls them all with one request (`pull`).
+#[derive(Default)]
+struct Cameras {
+    streams: Mutex<HashMap<u64, Arc<CameraStream>>>,
+    news: Notify,
+    /// Frames queued for any tile, counted: a pull tells what came after it began.
+    pushes: AtomicU64,
+}
+
+/// One tile a camera pull names: its generation, and whether its sink waits for a keyframe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Ask {
+    gen: u64,
+    key: bool,
+}
+
+/// A tile a camera pull names, as the pull found it when it began (None: not watched).
+struct Named {
+    gen: u64,
+    stream: Option<Arc<CameraStream>>,
+}
+
+impl Named {
+    /// The tile's queue; None once the tile is over.
+    fn queue(&self) -> Option<MutexGuard<'_, Queue>> {
+        let q = self.stream.as_ref()?.queue();
+        (q.gen == self.gen).then_some(q)
+    }
+}
+
+/// The tiles a camera pull names, `t=<gen>.<0|1>,<gen>.<0|1>,...` (1: the tile's sink waits for
+/// a keyframe), at most `MOST_ASKED`; an entry that does not parse is left out.
+fn asked(query: &str) -> Vec<Ask> {
+    let Some(tiles) = query.split('&').find_map(|p| p.strip_prefix("t=")) else {
+        return Vec::new();
+    };
+    tiles
+        .split(',')
+        .filter_map(|t| {
+            let (gen, key) = t.split_once('.')?;
+            Some(Ask {
+                gen: gen.parse().ok()?,
+                key: key == "1",
+            })
+        })
+        .take(MOST_ASKED)
+        .collect()
+}
+
+/// One tile's section onto `body` (`SECTION`): what `records` writes, its length put in after.
+fn section(body: &mut Vec<u8>, gen: u64, state: u8, records: impl FnOnce(&mut Vec<u8>)) {
+    body.extend_from_slice(&gen.to_le_bytes());
+    body.push(state);
+    let len_at = body.len();
+    body.extend_from_slice(&0u32.to_le_bytes());
+    records(body);
+    let len = (body.len() - len_at - 4) as u32;
+    body[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
+}
+
+impl Cameras {
+    fn streams(&self) -> MutexGuard<'_, HashMap<u64, Arc<CameraStream>>> {
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A tile in `codec` through the WebView, when it decodes that codec (`codecs`); None for
+    /// the native decoder.
+    fn feed(&'static self, codecs: u8, codec: VideoCodec) -> Option<CameraFeed> {
+        if codecs & (1 << codec as u8) == 0 {
+            return None;
+        }
+        let gen = CAMERA_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+        let stream = Arc::new(CameraStream {
+            queue: Mutex::new(Queue {
+                gen,
+                last_gen: gen,
+                codec: Some(codec),
+                codecs,
+                ..Default::default()
+            }),
+            pushed: AtomicU64::new(0),
+        });
+        self.streams().insert(gen, stream.clone());
+        Some(CameraFeed {
+            gen,
+            stream,
+            cameras: self,
+        })
+    }
+
+    /// Frames were queued for `stream`: a pull waiting wakes.
+    fn came(&self, stream: &CameraStream) {
+        let n = self.pushes.fetch_add(1, Ordering::SeqCst) + 1;
+        stream.pushed.fetch_max(n, Ordering::SeqCst);
+        self.news.notify_waiters();
+    }
+
+    /// `GET /cameras?t=<gen>.<0|1>,...`, every camera tile the WebView decodes in one request:
+    /// each tile's want of a keyframe taken, then a section per named tile that has frames or is
+    /// over (`SECTION`), at once, or as soon as one has within `PULL_WAIT`, gathering the other
+    /// tiles' frames for up to `GATHER`; else 204. 204 at once too when frames came for a tile it
+    /// does not name: the page names a new tile only after its `camera-pull` and its codec probe,
+    /// so its next pull takes it (a tile the page never pulls costs an empty answer per frame at
+    /// most). 410 for a pull that names no tile.
+    async fn pull(&self, asked: &[Ask]) -> Response<Vec<u8>> {
+        if asked.is_empty() {
+            return reply(StatusCode::GONE, Vec::new());
+        }
+        let named: Vec<Named> = {
+            let streams = self.streams();
+            asked
+                .iter()
+                .map(|a| Named {
+                    gen: a.gen,
+                    stream: streams.get(&a.gen).cloned(),
+                })
+                .collect()
+        };
+        for (a, n) in asked.iter().zip(&named) {
+            if let Some(mut q) = n.queue() {
+                q.want_key = a.key;
+            }
+        }
+        let since = self.pushes.load(Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + PULL_WAIT;
+        let mut answer_at = None;
+        loop {
+            // Made before looking: news from here on wakes it
+            let woken = self.news.notified();
+            let now = tokio::time::Instant::now();
+            let (mut ready, mut waiting) = (0, 0);
+            for n in &named {
+                match n.queue().map(|q| q.frames.is_empty()) {
+                    Some(true) => waiting += 1,
+                    _ => ready += 1,
+                }
+            }
+            let until = if ready > 0 {
+                let at = *answer_at.get_or_insert(now + GATHER);
+                if waiting == 0 || at <= now {
+                    return Self::answer(&named);
+                }
+                at
+            } else {
+                if now >= deadline || self.came_unnamed(&named, since) {
+                    return reply(StatusCode::NO_CONTENT, Vec::new());
+                }
+                deadline
+            };
+            let _ = tokio::time::timeout(until.saturating_duration_since(now), woken).await;
+        }
+    }
+
+    /// Frames came, after `since`, for a tile the pull does not name.
+    fn came_unnamed(&self, named: &[Named], since: u64) -> bool {
+        self.streams().iter().any(|(gen, s)| {
+            s.pushed.load(Ordering::SeqCst) > since && !named.iter().any(|n| n.gen == *gen)
+        })
+    }
+
+    /// A section per named tile with frames or over; 204 when none has (another pull took them).
+    fn answer(named: &[Named]) -> Response<Vec<u8>> {
+        let mut body = Vec::new();
+        for n in named {
+            match n.queue() {
+                None => section(&mut body, n.gen, TILE_GONE, |_| {}),
+                Some(mut q) if !q.frames.is_empty() => {
+                    body.reserve(SECTION + q.queued_len());
+                    section(&mut body, n.gen, TILE_FRAMES, |b| q.drain_into(b));
+                }
+                Some(_) => {}
+            }
+        }
+        if body.is_empty() {
+            return reply(StatusCode::NO_CONTENT, body);
+        }
+        reply(StatusCode::OK, body)
+    }
+}
+
 /// One camera tile's frames for the WebView (1.17): pulled under its generation until it is
-/// dropped, after which a pull of it is over (410).
+/// dropped, after which a pull names it over (`TILE_GONE`).
 pub struct CameraFeed {
     gen: u64,
     stream: Arc<CameraStream>,
+    cameras: &'static Cameras,
 }
 
 /// A camera tile in `codec` through the WebView, when the WebView decodes that codec; None
 /// for the native decoder.
 pub fn camera(codec: VideoCodec) -> Option<CameraFeed> {
     let codecs = queue().codecs;
-    camera_of(codecs, codec)
-}
-
-fn camera_of(codecs: u8, codec: VideoCodec) -> Option<CameraFeed> {
-    if codecs & (1 << codec as u8) == 0 {
-        return None;
-    }
-    let gen = CAMERA_GEN.fetch_add(1, Ordering::Relaxed) + 1;
-    let stream = Arc::new(CameraStream {
-        queue: Mutex::new(Queue {
-            gen,
-            last_gen: gen,
-            codec: Some(codec),
-            codecs,
-            ..Default::default()
-        }),
-        arrived: Notify::new(),
-    });
-    cameras().insert(gen, stream.clone());
-    Some(CameraFeed { gen, stream })
+    CAMERAS.feed(codecs, codec)
 }
 
 impl CameraFeed {
-    /// The generation the WebView's pulls of this tile name.
+    /// The generation the WebView's pulls name this tile by.
     pub fn gen(&self) -> u64 {
         self.gen
     }
@@ -400,7 +588,7 @@ impl CameraFeed {
     pub fn push(&self, frame: Whole) -> Pushed {
         let pushed = self.stream.queue().push(frame, now_ms());
         if pushed == Pushed::Queued {
-            self.stream.arrived.notify_one();
+            self.cameras.came(&self.stream);
         }
         pushed
     }
@@ -412,11 +600,11 @@ impl CameraFeed {
 }
 
 impl Drop for CameraFeed {
-    /// The tile closed, or went back to the native decoder: its pull is over.
+    /// The tile closed, or went back to the native decoder: a pull naming it says it is over.
     fn drop(&mut self) {
-        cameras().remove(&self.gen);
+        self.cameras.streams().remove(&self.gen);
         self.stream.queue().native();
-        self.stream.arrived.notify_one();
+        self.cameras.news.notify_waiters();
     }
 }
 
@@ -431,42 +619,35 @@ fn reply(status: StatusCode, body: Vec<u8>) -> Response<Vec<u8>> {
         .unwrap_or_default()
 }
 
-/// `GET /next?gen=<watch>&key=0|1` (the share) or `GET /camera?gen=<tile>&key=0|1` (a camera
-/// tile): every frame queued for it in one body, or, after a short wait for one, 204. 410 for
-/// a watch or a tile that is over: the WebView stops pulling.
+/// `GET /next?gen=<watch>&key=0|1` (the share, `next`) or `GET /cameras?t=<gen>.<0|1>,...`
+/// (every camera tile the WebView decodes, `Cameras::pull`).
 pub async fn serve(request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+    let query = request.uri().query().unwrap_or("");
+    match request.uri().path() {
+        "/next" => next(query).await,
+        "/cameras" => CAMERAS.pull(&asked(query)).await,
+        _ => reply(StatusCode::NOT_FOUND, Vec::new()),
+    }
+}
+
+/// The share's pull: every frame queued for the watch in one body, or, after a short wait for
+/// one, 204. 410 for a watch that is over: the WebView stops pulling.
+async fn next(query: &str) -> Response<Vec<u8>> {
     let (mut gen, mut key) = (0u64, false);
-    for pair in request.uri().query().unwrap_or("").split('&') {
+    for pair in query.split('&') {
         match pair.split_once('=') {
             Some(("gen", v)) => gen = v.parse().unwrap_or(0),
             Some(("key", v)) => key = v == "1",
             _ => {}
         }
     }
-    match request.uri().path() {
-        "/next" => {
-            {
-                let mut q = queue();
-                if q.gen == gen && gen != 0 {
-                    q.want_key = key;
-                }
-            }
-            pull(|| queue().take(gen), &ARRIVED).await
+    {
+        let mut q = queue();
+        if q.gen == gen && gen != 0 {
+            q.want_key = key;
         }
-        "/camera" => {
-            let Some(stream) = cameras().get(&gen).cloned() else {
-                return reply(StatusCode::GONE, Vec::new());
-            };
-            {
-                let mut q = stream.queue();
-                if q.gen == gen {
-                    q.want_key = key;
-                }
-            }
-            pull(|| stream.queue().take(gen), &stream.arrived).await
-        }
-        _ => reply(StatusCode::NOT_FOUND, Vec::new()),
     }
+    pull(|| queue().take(gen), &ARRIVED).await
 }
 
 /// What `take` finds, or what it finds once `arrived` wakes it within the pull's wait.
@@ -487,6 +668,29 @@ async fn pull(
         }
         let _ = tokio::time::timeout(left, arrived.notified()).await;
     }
+}
+
+/// A camera pull's answer as (gen, state, the tile's records) per section (`SECTION`).
+#[cfg(test)]
+pub(crate) type Sections = Vec<(u64, u8, Vec<u8>)>;
+
+/// The sections of a camera pull's answer.
+#[cfg(test)]
+pub(crate) fn sections(body: &[u8]) -> Sections {
+    let mut out = Vec::new();
+    let mut p = 0;
+    while p + SECTION <= body.len() {
+        let gen = u64::from_le_bytes(body[p..p + 8].try_into().unwrap());
+        let len = u32::from_le_bytes(body[p + 9..p + 13].try_into().unwrap()) as usize;
+        out.push((
+            gen,
+            body[p + 8],
+            body[p + SECTION..p + SECTION + len].to_vec(),
+        ));
+        p += SECTION + len;
+    }
+    assert_eq!(p, body.len(), "the sections fill the body");
+    out
 }
 
 #[cfg(test)]
@@ -627,85 +831,270 @@ mod tests {
 
     const H264: u8 = 1 << VideoCodec::H264 as u8;
 
+    /// Camera tiles of the test's own: no other test's frames or tiles wake its pulls.
+    fn tiles() -> &'static Cameras {
+        Box::leak(Box::default())
+    }
+
+    /// A tile of `set` in H.264.
+    fn tile(set: &'static Cameras) -> CameraFeed {
+        set.feed(H264, VideoCodec::H264).unwrap()
+    }
+
+    /// `set`'s pull of the tiles `asked` names (gen, its sink waits for a key): its status and
+    /// its sections.
+    async fn pull_of(set: &'static Cameras, asked: Vec<(u64, bool)>) -> (StatusCode, Sections) {
+        let asked: Vec<Ask> = asked
+            .into_iter()
+            .map(|(gen, key)| Ask { gen, key })
+            .collect();
+        let r = set.pull(&asked).await;
+        (r.status(), sections(r.body()))
+    }
+
+    /// Each section's tile, state and its frames' bytes.
+    fn tile_frames(got: &[(u64, u8, Vec<u8>)]) -> Vec<(u64, u8, Vec<Vec<u8>>)> {
+        got.iter()
+            .map(|(gen, state, records)| {
+                let data = frames(records).into_iter().map(|f| f.3).collect();
+                (*gen, *state, data)
+            })
+            .collect()
+    }
+
     #[test]
     fn a_camera_tile_goes_to_the_webview_only_in_a_codec_it_decodes() {
-        assert!(camera_of(1 << VideoCodec::Vp9 as u8, VideoCodec::H264).is_none());
-        let a = camera_of(H264, VideoCodec::H264).unwrap();
-        let b = camera_of(H264, VideoCodec::H264).unwrap();
-        assert_ne!(a.gen(), b.gen(), "each tile a stream of its own");
+        let set = tiles();
+        assert!(set
+            .feed(1 << VideoCodec::Vp9 as u8, VideoCodec::H264)
+            .is_none());
+        let a = tile(set);
+        let b = tile(set);
+        assert_ne!(a.gen(), b.gen(), "each tile a queue of its own");
         assert!(a.gen() > 0 && b.gen() > 0);
     }
 
-    #[tokio::test]
-    async fn a_camera_tiles_pull_takes_only_its_own_frames_and_ends_with_its_tile() {
-        let a = camera_of(H264, VideoCodec::H264).unwrap();
-        let b = camera_of(H264, VideoCodec::H264).unwrap();
+    #[test]
+    fn a_camera_pull_names_each_tile_and_whether_its_sink_waits_for_a_key() {
+        assert_eq!(
+            asked("t=12.1,13.0,x.1,14,15.2&v=1"),
+            [
+                Ask { gen: 12, key: true },
+                Ask {
+                    gen: 13,
+                    key: false
+                },
+                Ask {
+                    gen: 15,
+                    key: false
+                }
+            ],
+            "what does not parse is left out"
+        );
+        assert!(asked("gen=12&key=1").is_empty());
+        let many: Vec<String> = (1..=40).map(|g| format!("{g}.0")).collect();
+        assert_eq!(asked(&format!("t={}", many.join(","))).len(), MOST_ASKED);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_pull_answers_each_tile_it_names_in_a_section_of_its_own() {
+        let set = tiles();
+        let (a, b, c) = (tile(set), tile(set), tile(set));
         let mut first = whole(vec![1, 1], true, false);
         first.captured_ms = 33;
         assert_eq!(a.push(first), Pushed::Queued);
         assert_eq!(b.push(whole(vec![2], false, true)), Pushed::Queued);
-        // The sink waits for a key: its pull says so, and the tile asks the sender
-        assert!(!a.wants_key());
-        let (status, body) = get(format!("/camera?gen={}&key=1", a.gen())).await;
+        assert_eq!(c.push(whole(vec![3], false, false)), Pushed::Queued);
+        // a's sink waits for a key and b's does not: the pull says so for each alone
+        let (status, got) = pull_of(set, vec![(a.gen(), true), (b.gen(), false)]).await;
         assert_eq!(status, StatusCode::OK);
-        let got = stamped(&body);
-        assert_eq!(got.len(), 1, "b's frame is not a's");
         assert_eq!(
-            ((got[0].0).0, (got[0].0).1, &(got[0].0).3, got[0].1),
-            (KEY, 1, &vec![1, 1], 33)
+            tile_frames(&got),
+            [
+                (a.gen(), TILE_FRAMES, vec![vec![1, 1]]),
+                (b.gen(), TILE_FRAMES, vec![vec![2]])
+            ],
+            "c's frame is in no section: the pull does not name c"
         );
-        assert!(a.wants_key());
-        let (_, body) = get(format!("/camera?gen={}&key=0", b.gen())).await;
+        let a_got = stamped(&got[0].2);
         assert_eq!(
-            frames(&body)
-                .iter()
-                .map(|f| (f.0, f.3.clone()))
-                .collect::<Vec<_>>(),
-            [(GAP, vec![2])]
+            ((a_got[0].0).0, (a_got[0].0).1, a_got[0].1),
+            (KEY, 1, 33),
+            "a's record as the share's"
         );
-        // Nothing queued: a short wait, then 204
-        let (status, _) = get(format!("/camera?gen={}&key=0", a.gen())).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-        assert!(!a.wants_key(), "the last pull said its sink has its key");
-        // The tile closes: its pull is over, the other's goes on
+        assert_eq!(frames(&got[1].2)[0].0, GAP);
+        assert!(a.wants_key() && !b.wants_key());
+        // c's frame waits for a pull that names c
+        let (_, got) = pull_of(set, vec![(c.gen(), false)]).await;
+        assert_eq!(tile_frames(&got), [(c.gen(), TILE_FRAMES, vec![vec![3]])]);
+        // Nothing queued: the wait runs out, and the pull said what each sink waits for now
+        let (status, got) = pull_of(set, vec![(a.gen(), false), (b.gen(), true)]).await;
+        assert_eq!((status, got.len()), (StatusCode::NO_CONTENT, 0));
+        assert!(!a.wants_key() && b.wants_key());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tile_that_is_over_is_said_and_the_others_it_names_still_served() {
+        let set = tiles();
+        let (a, b) = (tile(set), tile(set));
+        a.push(whole(vec![1], true, false));
+        b.push(whole(vec![2], true, false));
         let gone = a.gen();
         drop(a);
+        let (status, got) = pull_of(
+            set,
+            vec![(gone, false), (u64::MAX, false), (b.gen(), false)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            get(format!("/camera?gen={gone}&key=0")).await.0,
-            StatusCode::GONE
-        );
-        b.push(whole(vec![3], false, false));
-        assert_eq!(
-            get(format!("/camera?gen={}&key=0", b.gen())).await.0,
-            StatusCode::OK
-        );
-        // A generation never given, and the share's path for a camera's generation
-        assert_eq!(get("/camera?gen=0&key=0".into()).await.0, StatusCode::GONE);
-        assert_eq!(
-            get(format!("/next?gen={}&key=0", b.gen())).await.0,
-            StatusCode::GONE
+            tile_frames(&got),
+            [
+                (gone, TILE_GONE, vec![]),
+                (u64::MAX, TILE_GONE, vec![]),
+                (b.gen(), TILE_FRAMES, vec![vec![2]])
+            ],
+            "a closed and a never given tile are over, their frames gone with them; b's come"
         );
     }
 
     #[tokio::test]
-    async fn a_frame_wakes_the_pull_waiting_on_its_tile_and_a_closed_tile_ends_it() {
-        let a = Arc::new(camera_of(H264, VideoCodec::H264).unwrap());
-        let gen = a.gen();
-        let started = Instant::now();
-        let waiting = tokio::spawn(get(format!("/camera?gen={gen}&key=0")));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        a.push(whole(vec![9], false, false));
-        let (status, body) = waiting.await.unwrap();
+    async fn the_scheme_serves_the_one_camera_pull_and_nothing_per_tile() {
+        // The app's own tiles (no wait here: the frame is queued before the pull)
+        let a = CAMERAS.feed(H264, VideoCodec::H264).unwrap();
+        a.push(whole(vec![4], true, false));
+        let (status, body) = get(format!("/cameras?t={}.1", a.gen())).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(frames(&body)[0].3, vec![9]);
-        assert!(started.elapsed() < PULL_WAIT, "woken, not timed out");
-        // A pull waiting when its tile closes ends at once with 410
-        let waiting = tokio::spawn(get(format!("/camera?gen={gen}&key=0")));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let closed = Instant::now();
-        drop(Arc::into_inner(a).unwrap());
-        assert_eq!(waiting.await.unwrap().0, StatusCode::GONE);
-        assert!(closed.elapsed() < PULL_WAIT);
+        assert_eq!(
+            tile_frames(&sections(&body)),
+            [(a.gen(), TILE_FRAMES, vec![vec![4]])]
+        );
+        assert!(a.wants_key());
+        // A pull that names no tile, the per-tile path of before, and the share's path for a
+        // camera's generation
+        assert_eq!(get("/cameras".into()).await.0, StatusCode::GONE);
+        assert_eq!(get("/cameras?t=x".into()).await.0, StatusCode::GONE);
+        assert_eq!(
+            get(format!("/camera?gen={}&key=0", a.gen())).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get(format!("/next?gen={}&key=0", a.gen())).await.0,
+            StatusCode::GONE
+        );
+    }
+
+    /// `pull_of` on a task of its own: its answer, and how long it took on the test's clock.
+    fn spawn_pull(
+        set: &'static Cameras,
+        asked: Vec<(u64, bool)>,
+    ) -> tokio::task::JoinHandle<(StatusCode, Sections, Duration)> {
+        let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            let (status, got) = pull_of(set, asked).await;
+            (status, got, started.elapsed())
+        })
+    }
+
+    const MS_20: Duration = Duration::from_millis(20);
+
+    #[tokio::test(start_paused = true)]
+    async fn one_wait_is_woken_by_a_frame_of_any_tile_it_names() {
+        let set = tiles();
+        let (a, b) = (tile(set), tile(set));
+        let waiting = spawn_pull(set, vec![(a.gen(), false), (b.gen(), false)]);
+        tokio::time::sleep(MS_20).await;
+        b.push(whole(vec![2], false, false));
+        let (status, got, took) = waiting.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(tile_frames(&got), [(b.gen(), TILE_FRAMES, vec![vec![2]])]);
+        assert!(
+            took >= MS_20 && took < PULL_WAIT,
+            "woken by b's frame, not timed out ({took:?})"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_other_named_tiles_frames_ride_the_same_answer() {
+        let set = tiles();
+        let (a, b, c) = (tile(set), tile(set), tile(set));
+        let waiting = spawn_pull(
+            set,
+            vec![(a.gen(), false), (b.gen(), false), (c.gen(), false)],
+        );
+        tokio::time::sleep(MS_20).await;
+        a.push(whole(vec![1], false, false));
+        tokio::time::sleep(GATHER / 2).await;
+        b.push(whole(vec![2], false, false));
+        let (_, got, took) = waiting.await.unwrap();
+        assert_eq!(
+            tile_frames(&got),
+            [
+                (a.gen(), TILE_FRAMES, vec![vec![1]]),
+                (b.gen(), TILE_FRAMES, vec![vec![2]])
+            ],
+            "b's frame came within the gather: one answer"
+        );
+        assert!(
+            took >= MS_20 + GATHER && took < PULL_WAIT,
+            "c's was gathered for until the gather ran out ({took:?})"
+        );
+        // A pull whose every tile has frames has nothing to gather for
+        let waiting = spawn_pull(set, vec![(c.gen(), false)]);
+        tokio::time::sleep(MS_20).await;
+        c.push(whole(vec![3], false, false));
+        let (_, got, took) = waiting.await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(
+            took >= MS_20 && took < MS_20 + GATHER,
+            "answered at once ({took:?})"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tile_closing_ends_the_wait_with_its_end() {
+        let set = tiles();
+        let a = tile(set);
+        let gone = a.gen();
+        let waiting = spawn_pull(set, vec![(gone, false)]);
+        tokio::time::sleep(MS_20).await;
+        drop(a);
+        let (status, got, took) = waiting.await.unwrap();
+        assert_eq!(
+            (status, got),
+            (StatusCode::OK, vec![(gone, TILE_GONE, vec![])])
+        );
+        assert!(
+            took >= MS_20 && took < PULL_WAIT,
+            "woken by the close, not timed out ({took:?})"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_tiles_frame_ends_a_wait_that_does_not_name_it_yet() {
+        let set = tiles();
+        let (a, old) = (tile(set), tile(set));
+        // Frames that came before the pull began, for a tile it does not name: not news to it
+        old.push(whole(vec![9], false, false));
+        let waiting = spawn_pull(set, vec![(a.gen(), false)]);
+        tokio::time::sleep(MS_20).await;
+        // A tile made while the pull waits, which the page names only after its event and probe
+        let new = tile(set);
+        tokio::time::sleep(MS_20).await;
+        new.push(whole(vec![5], true, false));
+        let (status, got, took) = waiting.await.unwrap();
+        assert_eq!(
+            (status, got.len()),
+            (StatusCode::NO_CONTENT, 0),
+            "nothing of a's"
+        );
+        assert!(
+            took >= MS_20 * 2 && took < PULL_WAIT,
+            "ended by the new tile's frame, not by old's or by the new tile alone ({took:?})"
+        );
+        // The page's next pull names it, and takes its frame
+        let (_, got) = pull_of(set, vec![(a.gen(), false), (new.gen(), true)]).await;
+        assert_eq!(tile_frames(&got), [(new.gen(), TILE_FRAMES, vec![vec![5]])]);
     }
 
     #[test]
