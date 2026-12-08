@@ -404,7 +404,7 @@
     rows = rows.map((r) => (editable(r) ? { ...r, include: on } : r));
   }
 
-  /** voipc-media: the most a picture (`max_input`) and a pack (`MAX_PACK_BYTES`) may be. */
+  /** l4f-media: the most a picture (`max_input`) and a pack (`MAX_PACK_BYTES`) may be. */
   const MAX_PICTURE = 16 << 20;
   const MAX_PACK = 200 << 20;
 

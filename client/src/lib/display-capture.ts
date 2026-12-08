@@ -22,6 +22,49 @@ export function canShareDisplayAudio(
   return !/firefox|fxios/i.test(ua);
 }
 
+/**
+ * The share's sound as it plays, without VoIPC's own playback in it (row 5.1, op F1): with
+ * system audio, or with the VoIPC tab itself shared, the call's voices were in the share's
+ * sound and every viewer heard each speaker twice. `restrictOwnAudio` removes the audio of
+ * the document that asks; the processing a microphone gets (echo cancelling, noise
+ * suppression, gain control) is off, since this is music, a film or a game, and both
+ * channels are asked for. A browser that does not list `restrictOwnAudio` gets the plain
+ * request it always got: its other constraints would be the processing flags alone, which
+ * Chromium already leaves off for display audio.
+ *
+ * bernd: what `restrictOwnAudio` removes from Windows system audio is Chromium's to say
+ * (the capturing tab, or every tab of the browser). A tab share is unaffected either way:
+ * it carries that tab only.
+ */
+export function displayAudio(
+  supported: Partial<Record<string, boolean>>,
+): boolean | MediaTrackConstraints {
+  if (!supported.restrictOwnAudio) return true;
+  return {
+    restrictOwnAudio: true,
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+    channelCount: 2,
+  } as MediaTrackConstraints;
+}
+
+/** getDisplayMedia's options: the TS DOM types lack `systemAudio`. */
+export interface DisplayOptions extends MediaStreamConstraints {
+  /** Offer the system's sound beside a screen (Chromium on Windows and ChromeOS). */
+  systemAudio?: "include" | "exclude";
+}
+
+function supportedConstraints(): Partial<Record<string, boolean>> {
+  try {
+    return (globalThis.navigator?.mediaDevices?.getSupportedConstraints?.() ?? {}) as Partial<
+      Record<string, boolean>
+    >;
+  } catch {
+    return {};
+  }
+}
+
 export interface DisplayCaptureQuality {
   width: number;
   height: number;
@@ -32,13 +75,13 @@ export interface DisplayCaptureQuality {
 export function displayConstraints(
   quality: DisplayCaptureQuality,
   ua?: string,
-): MediaStreamConstraints {
-  return {
-    video: {
-      width: { ideal: quality.width },
-      height: { ideal: quality.height },
-      frameRate: { ideal: quality.fps },
-    },
-    audio: canShareDisplayAudio(ua),
+  supported: Partial<Record<string, boolean>> = supportedConstraints(),
+): DisplayOptions {
+  const video = {
+    width: { ideal: quality.width },
+    height: { ideal: quality.height },
+    frameRate: { ideal: quality.fps },
   };
+  if (!canShareDisplayAudio(ua)) return { video, audio: false };
+  return { video, audio: displayAudio(supported), systemAudio: "include" };
 }

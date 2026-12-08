@@ -17,6 +17,7 @@ use voipc_protocol::pool::{
 use wtransport::{Connection, SendStream, VarInt};
 
 use super::{Admitted, Edge, End, VIEWER_QUEUE};
+use crate::video_link::ViewerLink;
 use crate::web::{pump_media_out, pump_video_streams, read_frame, DatagramSink};
 use crate::PreSlot;
 
@@ -77,15 +78,20 @@ pub(super) async fn run(connection: Connection, edge: Arc<Edge>, peer: SocketAdd
     {
         // The share's frames, from its next keyframe on (`Edge::admit` asked for one)
         let (video_tx, video_rx) = mpsc::channel(VIEWER_QUEUE);
+        // Its own link: behind by time, its drops' keyframe asks within its gap (`video_link`)
+        let link = Arc::new(ViewerLink::default());
         let mut pumps = JoinSet::new();
         pumps.spawn(pump_media_out(
             DatagramSink::Quic(connection.clone()),
             media,
             video_tx,
+            // No edge carries a camera
+            None,
             edge.keyframe_hook(),
             true,
+            Some(link.clone()),
         ));
-        pumps.spawn(pump_video_streams(connection.clone(), video_rx));
+        pumps.spawn(pump_video_streams(connection.clone(), video_rx, Some(link)));
         // The edge ends a viewer by taking its queue out of the share's fan and telling it
         // why at once, so its pumps run dry only after the word is in
         let told = tokio::select! {

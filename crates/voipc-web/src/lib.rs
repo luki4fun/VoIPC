@@ -1339,6 +1339,28 @@ pub fn build_video_frame_stream(
     .map_err(js_err)
 }
 
+/// A camera's frame (protocol 28) as the body of its own stream, as `buildVideoFrameStream`
+/// for a share's, on the camera's packet types (0x16/0x17).
+#[wasm_bindgen(js_name = buildCameraFrameStream)]
+pub fn build_camera_frame_stream(
+    keys: &MediaKeys,
+    session_id: u32,
+    frame_id: u32,
+    timestamp: u32,
+    is_keyframe: bool,
+    frame: &[u8],
+) -> Result<Vec<u8>, JsError> {
+    media::build_camera_frame_stream(
+        &keys.inner,
+        session_id,
+        frame_id,
+        timestamp,
+        is_keyframe,
+        frame,
+    )
+    .map_err(js_err)
+}
+
 /// `{ session_id, sequence, timestamp, opus }` from an encrypted screen-share
 /// audio packet (0x15).
 #[wasm_bindgen(js_name = parseScreenAudioPacket)]
@@ -1357,11 +1379,26 @@ pub fn parse_screen_audio_packet(
     ]))
 }
 
-/// Reassembles encrypted video fragments (0x13/0x14) into whole frames.
+/// Reassembles encrypted video fragments into whole frames, in frame id order: a share's
+/// (0x13/0x14), or with `camera()` one sender's camera (0x16/0x17).
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct VideoAssembler {
     core: media::VideoAssemblerCore,
+}
+
+/// `[{ frame: Uint8Array, is_keyframe, timestamp, gap_before }]`, in frame id order.
+fn assembled_frames(frames: &[voipc_protocol::video::AssembledFrame]) -> JsValue {
+    let out = js_sys::Array::new();
+    for f in frames {
+        out.push(&js_object(&[
+            ("frame", uint8array(&f.data)),
+            ("is_keyframe", JsValue::from_bool(f.is_keyframe)),
+            ("timestamp", JsValue::from(f.timestamp)),
+            ("gap_before", JsValue::from_bool(f.gap_before)),
+        ]));
+    }
+    out.into()
 }
 
 #[wasm_bindgen]
@@ -1371,26 +1408,40 @@ impl VideoAssembler {
         Self::default()
     }
 
-    /// `{ frame?: Uint8Array, is_keyframe, timestamp, frame_dropped }`.
+    /// One sender's camera's (protocol 28): it takes only 0x16/0x17.
+    pub fn camera() -> VideoAssembler {
+        VideoAssembler {
+            core: media::VideoAssemblerCore::camera(),
+        }
+    }
+
+    /// One fragment at `now_ms` (`performance.now()`):
+    /// `{ is_keyframe, frames: [{ frame, is_keyframe, timestamp, gap_before }] }`.
     pub fn push(
         &mut self,
         keys: &mut MediaKeys,
         channel_id: u32,
         data: &[u8],
+        now_ms: f64,
     ) -> Result<JsValue, JsError> {
         let result = self
             .core
-            .push(&mut keys.inner, channel_id, data)
+            .push(&mut keys.inner, channel_id, data, now_ms.max(0.0) as u64)
             .map_err(js_err)?;
-        let mut fields = vec![
+        Ok(js_object(&[
             ("is_keyframe", JsValue::from_bool(result.is_keyframe)),
-            ("timestamp", JsValue::from(result.timestamp)),
-            ("frame_dropped", JsValue::from_bool(result.frame_dropped)),
-        ];
-        if let Some(frame) = &result.frame {
-            fields.push(("frame", uint8array(frame)));
-        }
-        Ok(js_object(&fields))
+            ("frames", assembled_frames(&result.frames)),
+        ]))
+    }
+
+    /// The frames that waited past the reorder wait by `now_ms`.
+    pub fn poll(&mut self, now_ms: f64) -> JsValue {
+        assembled_frames(&self.core.poll(now_ms.max(0.0) as u64))
+    }
+
+    /// When `poll` has frames to give up waiting for (ms on the `push` clock), or undefined.
+    pub fn deadline(&self) -> Option<f64> {
+        self.core.deadline().map(|at| at as f64)
     }
 
     pub fn reset(&mut self) {

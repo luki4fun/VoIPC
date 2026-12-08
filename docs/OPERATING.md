@@ -422,7 +422,8 @@ migrated, by design. Release candidates (`-rc.N`) are for testing on a relay you
 - **The account system's own lines** (target `accounts`): its warnings and errors are on by
   default, among them why a Discord sign-in failed (`outcome="oauth_failed"`) and database
   errors, with a hashed address and account ids. A `RUST_LOG` of your own replaces the default,
-  so add `accounts=warn` to it. `accounts=info` adds each sign-in's outcome, and names the first
+  so add `voipc_relay=info,accounts=warn` to it (`voipc_relay`: the relay's own parts, such as
+  its accounts database and group key). `accounts=info` adds each sign-in's outcome, and names the first
   admin account when it is made.
 - **The journal:** it keeps what the service prints. Set its retention to match the backup
   policy, e.g. `MaxRetentionSec=30day` in `journald.conf`.
@@ -443,7 +444,7 @@ The simplest way is a host directory that user 65532 owns:
     install -d -o 65532 -g 65532 -m 0700 /srv/voipc
     install -o 65532 -g 65532 -m 0600 server.toml cert.pem key.pem /srv/voipc/
     docker run -d --name voipc -v /srv/voipc:/data \
-      -p 9987:9987/tcp -p 9987:9987/udp ghcr.io/luki4fun/voipc-server:1.14.0
+      -p 9987:9987/tcp -p 9987:9987/udp ghcr.io/luki4fun/voipc-server:1.17.0-rc.1
     docker exec voipc /voipc-server --config /data/server.toml admin grant <name> admin
 
 With a named volume instead, copy the files in with a throwaway container first, then run the
@@ -771,6 +772,11 @@ HD viewers on 10 Gbit/s (§10a). Two things keep that in hand.
   8000 on a 10 Gbit port.
 - A viewer past either is told the share is full, or that the server is sending all the video it can, with a Retry.
   Nothing else changes, and the sharer's own share goes on.
+- **Cameras** (1.17): `cameras_per_channel` (16) cameras on at once in a voice room, and `cameras_watched` (9) cameras
+  one viewer watches at once. Each camera a viewer watches counts 0.7 Mbit/s against `video_egress_mbit`; cameras take
+  what the shares leave (a share's viewer is never refused for cameras), and a camera past it is simply not sent to that
+  viewer. Anyone who may speak in a room may turn a camera on while the room's cameras option is on. No edge carries a
+  camera: a viewer gets its cameras from the relay, wherever it watches a share from.
 
 **Media edges** (`[pool]`, 1.14) carry more. An edge is the same `voipc-server` binary, run as `voipc-server -c edge.toml
 edge`, best on a machine and a port of its own. It links to the relay over the relay's own UDP port, proves itself with a
@@ -900,6 +906,17 @@ viewer and a smaller one 2, so an `egress_mbit` of 8000 has room for 2,000 or 4,
 - **Logs.** The relay: `edge fra1 offline (why); N viewers moved, M refused` when one goes. The edge: its link going up
   and down with the reason, and in a minute when anything happened one `last minute:` line: viewers, shares, Mbit/s,
   frames dropped, tickets refused and why, and datagrams its socket dropped.
+- **Video the relay drops itself** (1.16), whole frames counted by share and by why, never by what they hold: `budget`
+  (over its sharer's budget at the relay: no viewer gets it), and for a viewer `admission` (its queue had no room for
+  the whole frame), `window wait` (it waited too long for room in the viewer's link), `overflow` (the viewer's queue
+  was full), `behind` (a delta while the viewer's link was queued and its frames late) and `give-up` (the deltas after a
+  drop, until the keyframe that ends it). Each minute with any, the Load tab's last-minute list says
+  `video dropped, <sharer>'s share: behind 3, give-up 40` and the relay's `last minute:` line `video dropped: share of
+  session <id>: …`; when a share ends, the relay logs its whole: `share ended; video the relay dropped of it: …`. Many
+  `behind`, `window wait` or `give-up` for one share are a viewer whose link cannot carry it (the relay keeps that cost
+  with that viewer); `budget` is a share sending past ~12 Mbit/s. What the relay drops on its way to an edge (the
+  edge's feed) counts here too, as a viewer's drops do: every viewer on that edge loses those frames. An edge counts the
+  frames it drops for its own viewers in its `frames dropped` (frames, not keyframe asks).
 - **Upgrading: the relay first, then its edges.** A relay and an edge talk when they speak the same pool version, whatever
   their releases (1.14 speaks 1; both log it when they link); the client protocol has nothing to do with it. A relay
   refuses an edge of another pool version, and says in its log and the Load tab which one to update. That edge logs an
@@ -1129,6 +1146,8 @@ The [setup page](https://voipc.l4f.cc/config.html) shows the same list.
 | `[media] share_viewers` (1.14) | `100` |  | Viewers of one screen share this relay serves itself; one more is told it is full. With media edges, this is the relay's own part of a share, not the whole. [more](#10b-big-screen-shares) |
 | `[media] video_egress_mbit` (1.14) | `1000` |  | Video this relay sends, all shares together, counted at each share's resolution. 7.5 Mbit/s a viewer at 1080p, 4 at 720p, 2 below, one copy per edge fed. Give it what the port carries with room for voice: about 8000 on a 10 Gbit port. [more](#10b-big-screen-shares) |
 | `[media] voice_room` (1.14) | `250` |  | People in a voice room that names no limit of its own; 0 for none. Each joiner trades keys with every member and every voice packet goes to each: 250 is a 15 s join. Routed rooms keep no such cap. [more](#13-configuration-files) |
+| `[media] cameras_per_channel` (1.17) | `16` |  | Cameras on at once in one voice room; one more is refused. Anyone who may speak in a room may turn a camera on while the room's cameras option is on. [more](#10b-big-screen-shares) |
+| `[media] cameras_watched` (1.17) | `9` |  | Cameras one viewer watches at once, the tiles a screen shows. Each camera watched costs up to 0.7 Mbit/s of video_egress_mbit; a viewer's cameras take what the shares leave, and no edge carries them. [more](#10b-big-screen-shares) |
 | `[accounts] mode` | `"off"` | off, optional, required | off: no database at all. optional: accounts beside guests. required: everybody signs in. With accounts the relay keeps a database: names, sign-ins, who wrote where and when, and ciphertext it cannot open. `--accounts` overrides it. [more](ACCOUNTS.md#turning-accounts-on) |
 | `[accounts] database` | `"sqlite://voipc.db"` |  | sqlite://<file> for a small server, postgres://user:password@host/db for a big one. Give a SQLite file a full path, or start the relay in its directory: from another working directory a relative one opens a new, empty database. Use sslmode=verify-full when Postgres is on another host. `--database` overrides it. [more](ACCOUNTS.md#turning-accounts-on) |
 | `[accounts] registration` | `"invite"` | open, invite, closed; with accounts on | Who may make an account: anyone, with an admin's invite code, or only with a code made for that one name. `voipc-server admin invite` prints a code, `--for <name>` one for a closed server. [more](ACCOUNTS.md#the-first-admin) |
@@ -1190,6 +1209,7 @@ The [setup page](https://voipc.l4f.cc/config.html) shows the same list.
 | `hidden` | `false` | Not listed in the sidebar for non-admins. It can still be joined — by an invite link, by the game SDK, or by anyone who knows it is there — so it is out of the way, not locked. Give a channel a `password` if you need it shut, and both if it is the one your game drives |
 | `anonymous` | `false` | Members see each other as `Guest-48213907`, a fresh name per visit. The server substitutes it everywhere, so no client ever learns the real one; admins see the real names, and no chat history is handed over in such a channel. Voice channels only, and it hides a name rather than a person: user ids are the same everywhere, so somebody who is also in a channel where you can see them can be matched up by id — which is why a text channel, one you are in *besides* the voice channel you stand in, may not be anonymous at all |
 | `screen_share` | `true` | `false` refuses screen sharing there |
+| `cameras` | `true` | `false` refuses cameras there (1.17) |
 | `hide_members` | `false` | Non-admins see no member list, only whoever is speaking (and can still adjust their volume). Nobody outside is told who joins or leaves either — only that the count changed — which is the same rule a password channel follows |
 | `routed` | `false` | The server forwards each voice only to whoever should hear it, instead of to every member. For a channel a game drives, where "every member" can be a whole map. **The one option that tells this server anything about who hears whom** — members in such a channel say which of the others they want to hear, and a game server with `game_token` may narrow that further. Positions, names and audio stay as unreadable to it as ever. Everyone joining is told, and the channel is marked **R** |
 | `text` | `false` | Makes it a **text channel**: no voice, no screen share, no proximity. Joining one is a subscription rather than a move, so any number can be open at once and none of them costs the voice channel you stand in |

@@ -35,9 +35,9 @@ use voipc_protocol::messages::{ClientMessage, ServerMessage};
 use voipc_protocol::types::{ChannelId, UserId};
 use zeroize::Zeroizing;
 
-use crate::control::{ControlRx, ControlTx};
 use crate::gk::group::cause;
 use crate::gk::Groups;
+use voipc_relay_control::{ControlRx, ControlTx};
 
 pub(super) const CHANNEL: ChannelId = 7;
 
@@ -168,7 +168,7 @@ impl Relay {
         if let Some(a) = account {
             self.accounts.insert(sid, a);
         }
-        let (tx, rx) = crate::control::control_queue(Arc::default());
+        let (tx, rx) = voipc_relay_control::control_queue(Arc::default());
         self.groups.on_connect(sid, tx.clone());
         self.rxs.insert(sid, rx);
         self.txs.insert(sid, tx);
@@ -221,7 +221,7 @@ impl Relay {
 
     fn queue(&self, sid: UserId, msg: &ServerMessage) {
         if let Some(tx) = self.txs.get(&sid) {
-            let _ = crate::session::send_msg(tx, msg);
+            let _ = voipc_relay_control::send_msg(tx, msg);
         }
     }
 
@@ -1347,10 +1347,10 @@ impl Account {
             &public,
         )
         .unwrap();
-        crate::accounts::gk::put_seat_keys(
+        crate::gk::tables::put_seat_keys(
             db,
             &id.0,
-            &crate::accounts::gk::SeatKeys {
+            &crate::gk::tables::SeatKeys {
                 n: keys.n,
                 kem: public.kem_bytes().into(),
                 dh: public.dh_bytes().into(),
@@ -1392,7 +1392,7 @@ impl World {
 #[tokio::test]
 async fn e2e_a_stored_group_across_a_restart_lets_a_member_with_only_its_floor_post_again() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -1460,7 +1460,7 @@ async fn e2e_a_stored_group_across_a_restart_lets_a_member_with_only_its_floor_p
     drop(w);
 
     // The relay starts again over the same database
-    let inc2 = crate::accounts::gk::gk_start(&db, true)
+    let inc2 = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -1502,7 +1502,7 @@ async fn e2e_a_stored_group_across_a_restart_lets_a_member_with_only_its_floor_p
 #[tokio::test]
 async fn e2e_a_gated_group_turned_open_tells_its_writer_gated_opened_at_the_next_opening() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -1595,7 +1595,7 @@ async fn e2e_a_gated_group_turned_open_tells_its_writer_gated_opened_at_the_next
 async fn e2e_a_member_whose_names_floor_predates_the_gate_folds_from_the_gate_on_opening_after_a_restart(
 ) {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -1784,7 +1784,7 @@ fn open_past(
 #[tokio::test]
 async fn e2e_a_stored_groups_past_epoch_is_answered_with_what_opens_its_key() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -2013,7 +2013,7 @@ async fn e2e_a_text_seed_roll_finishes_with_its_members_still_reading() {
 #[tokio::test]
 async fn e2e_a_memory_seat_that_lost_its_welcome_joins_again_and_reads() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -2061,7 +2061,7 @@ async fn e2e_a_memory_seat_that_lost_its_welcome_joins_again_and_reads() {
 #[tokio::test]
 async fn e2e_reloaded_keyholder_pairs_let_a_removal_land_after_a_restart() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -2159,7 +2159,7 @@ async fn e2e_reloaded_keyholder_pairs_let_a_removal_land_after_a_restart() {
 #[tokio::test]
 async fn e2e_a_rotation_exits_the_old_seat_of_an_account_in_a_memory_group() {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -2186,10 +2186,10 @@ async fn e2e_a_rotation_exits_the_old_seat_of_an_account_in_a_memory_group() {
         &public,
     )
     .unwrap();
-    crate::accounts::gk::put_seat_keys(
+    crate::gk::tables::put_seat_keys(
         &db,
         &ann.a,
-        &crate::accounts::gk::SeatKeys {
+        &crate::gk::tables::SeatKeys {
             n: 2,
             kem: public.kem_bytes().into(),
             dh: public.dh_bytes().into(),

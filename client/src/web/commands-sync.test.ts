@@ -12,11 +12,19 @@ const src = join(import.meta.dirname, "..");
 const read = (...p: string[]) => readFileSync(join(src, ...p), "utf8");
 
 const native = new Set(
-  [...read("..", "src-tauri", "src", "lib.rs").matchAll(/^\s+\w+::(\w+),$/gm)].map((m) => m[1]),
+  [...read("..", "src-tauri", "src", "lib.rs").matchAll(/^\s+(?:\w+::)+(\w+),$/gm)].map((m) => m[1]),
 );
-const table = read("web", "backend", "commands.ts");
-const body = table.slice(table.indexOf("const handlers: Record<string, Handler> = {"));
-const web = new Set([...body.slice(0, body.indexOf("\n};")).matchAll(/^ {2}(\w+):/gm)].map((m) => m[1]));
+// The browser backend's table is split by area (web/backend/commands/*.ts), one map each
+const webNames = readdirSync(join(src, "web", "backend", "commands"))
+  .filter((f) => f.endsWith(".ts"))
+  .flatMap((f) => {
+    const text = read("web", "backend", "commands", f);
+    const at = text.indexOf(": Record<string, Handler> = {");
+    if (at < 0) return [];
+    const body = text.slice(at);
+    return [...body.slice(0, body.indexOf("\n};")).matchAll(/^ {2}(\w+):/gm)].map((m) => m[1]);
+  });
+const web = new Set(webNames);
 
 const files = (dir: string): string[] =>
   readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
@@ -31,6 +39,11 @@ const WEB_ONLY = new Set(["can_pick_output", "get_voice_decoder"]);
 
 test("every invoked command exists in a backend", () => {
   assert.deepEqual([...invoked].filter((c) => !native.has(c) && !web.has(c)), []);
+});
+
+test("no command is answered by two of the browser's maps", () => {
+  // One object literal made TypeScript refuse a second key; spread maps would let the last win
+  assert.deepEqual(webNames.filter((c, i) => webNames.indexOf(c) !== i), []);
 });
 
 test("the browser backend answers nothing the native app lacks", () => {

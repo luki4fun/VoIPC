@@ -1,7 +1,7 @@
 // Dive 6, F5: after a drop on a big relay the first reconnect is meant to wait its turn, up to
 // a millisecond for each person who was online (rejoin-rules.ts `reconnectDelay`, 1.14). The
 // loop read "how many were online" from the channel list, which the handler that starts the
-// loop had dropped a line earlier (App.svelte `connection-lost`: `resetServer`, then
+// loop had dropped a line earlier (events/connection.ts `connection-lost`: `resetServer`, then
 // `startReconnect`). The handler now reads the count first and hands it over.
 
 import { mock, test } from "node:test";
@@ -28,7 +28,7 @@ test("the first reconnect after a drop waits its turn on a relay of 60,000", asy
   channels.of(server).set([lobby(60_000)] as any);
 
   // The order the app's own handler runs them in
-  const app = readFileSync(new URL("../App.svelte", import.meta.url), "utf8");
+  const app = readFileSync(new URL("./events/connection.ts", import.meta.url), "utf8");
   assert.match(app, /const online = get\(channels\.peek\(server\)\)[^\n]*\n\s*resetServer\(server\);\n\s*void startReconnect\(server, \{ voice: prevVoice[^}]*online \}/);
 
   mock.timers.enable({ apis: ["setTimeout", "Date"] });

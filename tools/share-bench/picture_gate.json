@@ -1,0 +1,214 @@
+{
+ "about": "picture_gate.py's baseline: per row and metric the worst of the runs, their spread (max - min) and the limit (worst minus max(3 x spread, the metric's floor) for the picture; for kbps the worst plus that; keyframes no more than the most any run sent)",
+ "runs": 5,
+ "ffmpeg": "n9.1-7-gb19b76de55-20261130",
+ "vmaf": true,
+ "cpus": 4,
+ "secs": 6,
+ "scenes": {
+  "code-scroll-1280x720-30": "SHA256=4b7594c4678ff5706a851a144cc620b3c77599a95fb4e98012898245144cd5ad",
+  "colour-chart-1280x800-30": "SHA256=791718cf5ad040ba529a0422242696e0c9d375e5eb06cec9e17578204862cd52",
+  "slides-1280x720-30": "SHA256=943277603780a1592135993619674a3dc80fc2ee04500afd7e36115778544f21",
+  "motion-1280x720-30": "SHA256=660136b3330049c80a1745a78113f58af1d27429d2bee20f5a308c65c57ae8c9"
+ },
+ "rows": {
+  "code-scroll-1280x720.p720.L0": {
+   "decoded.psnr_y": {
+    "worst": 51.1375,
+    "spread": 0.025,
+    "limit": 50.6375
+   },
+   "decoded.ssim_y": {
+    "worst": 0.9991,
+    "spread": 0.0,
+    "limit": 0.9941
+   },
+   "decoded.vmaf": {
+    "worst": 96.0648,
+    "spread": 0.0203,
+    "limit": 94.5648
+   },
+   "decoded.vmaf_p5": {
+    "worst": 92.7886,
+    "spread": 0.0251,
+    "limit": 89.7886
+   },
+   "kbps": {
+    "worst": 544.8,
+    "spread": 3.2,
+    "limit": 626.52
+   },
+   "keys": {
+    "worst": 1,
+    "spread": 0,
+    "limit": 1
+   },
+   "native.psnr_y": {
+    "worst": 44.1916,
+    "spread": 0.0052,
+    "limit": 43.6916
+   },
+   "native.ssim_y": {
+    "worst": 0.9953,
+    "spread": 0.0001,
+    "limit": 0.9903
+   },
+   "native.vmaf": {
+    "worst": 95.6049,
+    "spread": 0.0388,
+    "limit": 94.1049
+   },
+   "native.vmaf_p5": {
+    "worst": 92.6654,
+    "spread": 0.0828,
+    "limit": 89.6654
+   }
+  },
+  "colour-chart-1280x800.p720.L0": {
+   "decoded.psnr_y": {
+    "worst": 50.1952,
+    "spread": 0.0417,
+    "limit": 49.6952
+   },
+   "decoded.vmaf": {
+    "worst": 92.8003,
+    "spread": 0.016,
+    "limit": 91.3003
+   },
+   "decoded.vmaf_p5": {
+    "worst": 16.0881,
+    "spread": 0.0,
+    "limit": 13.0881
+   },
+   "kbps": {
+    "worst": 225.7,
+    "spread": 11.4,
+    "limit": 259.9
+   },
+   "keys": {
+    "worst": 2,
+    "spread": 0,
+    "limit": 2
+   },
+   "native.psnr_y": {
+    "worst": 48.9497,
+    "spread": 0.0339,
+    "limit": 48.4497
+   },
+   "native.vmaf": {
+    "worst": 92.3035,
+    "spread": 0.0314,
+    "limit": 90.8035
+   },
+   "native.vmaf_p5": {
+    "worst": 15.9571,
+    "spread": 0.0,
+    "limit": 12.9571
+   }
+  },
+  "slides-1280x720.p720.L3": {
+   "decoded.psnr_y": {
+    "worst": 41.4712,
+    "spread": 0.0732,
+    "limit": 40.9712
+   },
+   "decoded.ssim_y": {
+    "worst": 0.9982,
+    "spread": 0.0,
+    "limit": 0.9932
+   },
+   "decoded.vmaf": {
+    "worst": 95.3265,
+    "spread": 0.3185,
+    "limit": 93.8265
+   },
+   "decoded.vmaf_p5": {
+    "worst": 94.4078,
+    "spread": 0.3889,
+    "limit": 91.4078
+   },
+   "kbps": {
+    "worst": 135.5,
+    "spread": 4.2,
+    "limit": 155.825
+   },
+   "keys": {
+    "worst": 1,
+    "spread": 0,
+    "limit": 1
+   },
+   "native.psnr_y": {
+    "worst": 40.3075,
+    "spread": 0.0432,
+    "limit": 39.8075
+   },
+   "native.ssim_y": {
+    "worst": 0.9973,
+    "spread": 0.0,
+    "limit": 0.9923
+   },
+   "native.vmaf": {
+    "worst": 94.3338,
+    "spread": 0.3243,
+    "limit": 92.8338
+   },
+   "native.vmaf_p5": {
+    "worst": 93.4448,
+    "spread": 0.5038,
+    "limit": 90.4448
+   }
+  },
+  "motion-1280x720.p720.L0": {
+   "decoded.psnr_y": {
+    "worst": 45.4663,
+    "spread": 0.0073,
+    "limit": 44.9663
+   },
+   "decoded.ssim_y": {
+    "worst": 0.9891,
+    "spread": 0.0,
+    "limit": 0.9841
+   },
+   "decoded.vmaf": {
+    "worst": 94.0155,
+    "spread": 0.0446,
+    "limit": 92.5155
+   },
+   "decoded.vmaf_p5": {
+    "worst": 88.8905,
+    "spread": 0.0785,
+    "limit": 85.8905
+   },
+   "kbps": {
+    "worst": 2574.1,
+    "spread": 6.5,
+    "limit": 2960.215
+   },
+   "keys": {
+    "worst": 1,
+    "spread": 0,
+    "limit": 1
+   },
+   "native.psnr_y": {
+    "worst": 44.5786,
+    "spread": 0.0058,
+    "limit": 44.0786
+   },
+   "native.ssim_y": {
+    "worst": 0.988,
+    "spread": 0.0,
+    "limit": 0.983
+   },
+   "native.vmaf": {
+    "worst": 92.5714,
+    "spread": 0.0518,
+    "limit": 91.0714
+   },
+   "native.vmaf_p5": {
+    "worst": 87.4573,
+    "spread": 0.0795,
+    "limit": 84.4573
+   }
+  }
+ }
+}

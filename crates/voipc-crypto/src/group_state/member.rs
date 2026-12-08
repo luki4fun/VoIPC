@@ -118,6 +118,9 @@ pub(super) struct Member {
     /// The relay's refusal of this group, its reason.
     pub(super) refused: Option<String>,
     floor_ahead_at: Option<u64>,
+    /// Rule 7 refused a header as dated ahead of this device's clock since
+    /// `GroupKeying::clock_note` last asked (`take_refused_ahead`).
+    refused_ahead: bool,
     /// A header was taken since `take_moved` last asked.
     moved: bool,
     voice_parts: Parts<(), VoiceSeatsPiece>,
@@ -222,6 +225,7 @@ impl Member {
             wait: None,
             refused: None,
             floor_ahead_at: None,
+            refused_ahead: false,
             moved: false,
             voice_parts: Parts::new(Seq::VoiceSeats),
             voice_seats: BTreeMap::new(),
@@ -417,6 +421,11 @@ impl Member {
     }
 
     /// Whether a header was taken since this was last asked.
+    /// Whether rule 7 refused a header as ahead of this device's clock since the last ask.
+    pub(super) fn take_refused_ahead(&mut self) -> bool {
+        std::mem::take(&mut self.refused_ahead)
+    }
+
     pub(super) fn take_moved(&mut self) -> bool {
         std::mem::take(&mut self.moved)
     }
@@ -926,6 +935,9 @@ impl Member {
 
     fn header_refused(&mut self, r: Refusal, out: &mut GkOut) {
         tracing::warn!(group = %self.t.group, ?r, "a header was refused");
+        if r == Refusal::Ahead {
+            self.refused_ahead = true;
+        }
         if let Refusal::OldCounter { own: true, n, .. } = r {
             out.events.push(GkEvent::Warning {
                 channel_id: self.t.channel_id,

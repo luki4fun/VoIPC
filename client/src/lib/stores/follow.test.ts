@@ -7,7 +7,17 @@ import { get } from "svelte/store";
 const { invoked } = await import("./node-stores.mjs");
 const { autoJoinTextChannels, forgetAutoJoinAsk, hasNsfwConsent, giveNsfwConsent, isLeft, markKicked } = await import("./channel-ui.ts");
 const { channels } = await import("./channels.ts");
-const { activeTextChannelId, authorsHere, peerName, joinedTextChannelIds, addChannelMessage, channelMessages, chatKey, dmMessages, noteChannelUnseen, noteNeverOpened, clearChannelUnread, unseenChannels } = await import("./chat.ts");
+const { authorsHere, addChannelMessage } = await import("./chat.ts");
+const {
+  activeTextChannelId,
+  peerName,
+  joinedTextChannelIds,
+  channelMessages,
+  chatKey,
+  dmMessages,
+  unseenChannels,
+} = await import("./chat-state.ts");
+const { noteChannelUnseen, noteNeverOpened, clearChannelUnread } = await import("./chat-unread.ts");
 const { channelRosters, exchangedKey, goneFrom, noteJoin, noteLeft, onlineById, patchRosters, requestAllRosters, setCounts, setRoster, textSeats } = await import("./rosters.ts");
 const { clearSweeps, joinedMade, noteMade, noteMemberGone, onSweepPage, refreshList, setSweepQuiet, startSweeps, sweepForAsker } = await import("./sweep.ts");
 const { askSharers, channelOpened, forgetHandOff, handOffAnswered, handOffs, reopenAfterDrop, sharersOf } = await import("./handoff.ts");

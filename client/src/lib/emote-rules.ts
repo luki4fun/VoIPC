@@ -284,7 +284,7 @@ function boxed(w: unknown, h: unknown, side: number): { w: number; h: number } {
   return { w: Math.max(1, Math.round(x * k)), h: Math.max(1, Math.round(y * k)) };
 }
 
-/** voipc-media's emote and sticker boxes. */
+/** l4f-media's emote and sticker boxes. */
 const BOX = [128, 320] as const;
 
 /** `n` as a whole number from 0 to `max`; 0 where it is none. */

@@ -101,13 +101,18 @@ const click = (selector) =>
 
 /** The relay lets one session make a channel every 5 s (`create_channel_rate`, burst 1, 0.2 a
  *  second): a page's next one waits out the rest, or the relay refuses it and the page stays
- *  where it was. A rule of the relay's, so a wait on the clock, not a sleep for an event. */
+ *  where it was. A rule of the relay's, so a wait on the clock, not a sleep for an event.
+ *  The 5 s count from when the relay took the create, which the barrier after the click is past
+ *  (the click sends it before it returns: channel-ui createChannel → commands create_channel).
+ *  Counted from the click it was short: soak 46665432499 (udp-blocked 4) sent the first create
+ *  0.43 s after its click and the next one at once, 4.77 s apart at the relay, which refused it. */
 const lastCreate = new WeakMap();
 const createChannel = async (tab) => {
   const since = Date.now() - (lastCreate.get(tab) ?? 0);
   if (since < 5_200) await sleep(5_200 - since);
-  lastCreate.set(tab, Date.now());
   await tab.evaluate(click(".create-form .create-btn"));
+  await barrier(SERVER, tab);
+  lastCreate.set(tab, Date.now());
 };
 
 /** Centre of an element in viewport coordinates, after scrolling it into view. */
@@ -1338,6 +1343,38 @@ check(
     `document.querySelectorAll("[data-stage-grid] [data-stage-tile]").length >= 1`,
   ));
   check("the voice bar is the dock under it", await seen(alice, `!!document.querySelector(".dock .voice-controls")`));
+  // Cameras (1.17, camera brief C5): the button opens a preview and nothing is on before "Turn
+  // on"; then the button is lit and our own tile shows our camera; the button turns it off and the
+  // device is closed (privacy rules 2 and 3). Chromium's fake device stands in for a camera.
+  const cameraLive = `(() => { const s = window.__voipc_web?.cameraStream?.(); return !!s && s.getVideoTracks().some((t) => t.readyState === "live"); })()`;
+  const cameraPressed = (v) => `document.querySelector(".dock [data-camera-button]")?.getAttribute("aria-pressed") === "${v}"`;
+  check("the voice bar has a camera button", await seen(alice, `!!document.querySelector(".dock [data-camera-button]")`));
+  await realClick(alice, ".dock [data-camera-button]");
+  check("the camera button opens its preview, with the camera's picture", await seen(alice,
+    `!!document.querySelector("[data-camera-preview] video") && ${cameraLive}`,
+  ));
+  check("nothing is on before Turn on", await alice.evaluate(
+    `${cameraPressed("false")} && !document.querySelector("[data-stage-tile].picture")`,
+  ));
+  await realClick(alice, "[data-camera-turn-on]");
+  check("Turn on closes the preview and lights the button", await seen(alice,
+    `!document.querySelector("[data-camera-preview]") && ${cameraPressed("true")}`,
+  ));
+  check("our own tile shows our camera while it is on", await seen(alice,
+    `!!document.querySelector("[data-stage-grid] [data-stage-tile].picture video.own")`,
+  ));
+  await alice.evaluate(`window.__cameraTrack = window.__voipc_web.cameraStream().getVideoTracks()[0]`);
+  await realClick(alice, ".dock [data-camera-button]");
+  check("the button turns it off: the device is closed and the tile shows the avatar again", await seen(alice,
+    `window.__cameraTrack?.readyState === "ended" && !window.__voipc_web.cameraStream() && ${cameraPressed("false")} && !document.querySelector("[data-stage-tile].picture")`,
+  ));
+  await realClick(alice, ".dock [data-camera-button]");
+  await waitFor(alice, cameraLive).catch(() => {});
+  await alice.evaluate(`window.__cameraTrack = window.__voipc_web.cameraStream()?.getVideoTracks()[0]`);
+  await realClick(alice, ".camera-preview .btn-secondary");
+  check("a preview closed without Turn on closes the device", await seen(alice,
+    `!document.querySelector("[data-camera-preview]") && window.__cameraTrack?.readyState === "ended" && !window.__voipc_web.cameraStream() && ${cameraPressed("false")}`,
+  ));
   // StageShell: the chat is open only from the stored panels or a new request, both read at mount
   check("the chat starts closed", await alice.evaluate(`!document.querySelector("[data-stage-chat]")`));
   await realClick(alice, "[data-stage-chat-toggle]");
@@ -2907,7 +2944,7 @@ async function editsLane() {
 }
 
 // 22. Emotes (1.4, protocol 14). The rules — the token, names, the sanitizer,
-//     the relay's checks — are unit-tested (emote-rules, voipc-media,
+//     the relay's checks — are unit-tested (emote-rules, l4f-media,
 //     emotes.rs). What only a browser shows: an admin adds one through the
 //     importer, which shows only the sanitizer's PNG and turns away what is no
 //     picture; `:name:` goes out as its token; and the other member's page

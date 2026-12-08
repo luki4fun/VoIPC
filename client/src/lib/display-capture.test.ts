@@ -2,7 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { canShareDisplayAudio, displayConstraints } from "./display-capture.ts";
+import { canShareDisplayAudio, displayAudio, displayConstraints } from "./display-capture.ts";
 
 const CHROME =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
@@ -30,7 +30,7 @@ test("an unknown browser is asked for audio", () => {
 test("quality survives, audio follows the browser", () => {
   const quality = { width: 1280, height: 720, fps: 30 };
 
-  const chrome = displayConstraints(quality, CHROME);
+  const chrome = displayConstraints(quality, CHROME, {});
   assert.equal(chrome.audio, true);
   assert.deepEqual(chrome.video, {
     width: { ideal: 1280 },
@@ -38,9 +38,29 @@ test("quality survives, audio follows the browser", () => {
     frameRate: { ideal: 30 },
   });
 
-  const firefox = displayConstraints(quality, FIREFOX);
+  const firefox = displayConstraints(quality, FIREFOX, { restrictOwnAudio: true });
   assert.equal(firefox.audio, false);
+  assert.equal(firefox.systemAudio, undefined);
   // Firefox loses only the audio: the picker must still be asked for the same
   // resolution and frame rate, or a screen share there would look different
   assert.deepEqual(firefox.video, chrome.video);
+});
+
+test("row 5.1: VoIPC's own playback is kept out of the share's sound where the browser can", () => {
+  const quality = { width: 1920, height: 1080, fps: 30 };
+  // Chromium lists restrictOwnAudio: the share's sound leaves out this page's own audio (the
+  // call's voices, its sounds), with no voice processing on music, in stereo, and the system's
+  // sound offered beside a screen
+  const asked = displayConstraints(quality, CHROME, { restrictOwnAudio: true, echoCancellation: true });
+  assert.deepEqual(asked.audio, {
+    restrictOwnAudio: true,
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+    channelCount: 2,
+  });
+  assert.equal(asked.systemAudio, "include");
+  // A browser without it keeps the plain request (and Firefox none at all, above)
+  assert.equal(displayAudio({ echoCancellation: true }), true);
+  assert.equal(displayConstraints(quality, SAFARI, {}).audio, true);
 });

@@ -100,13 +100,6 @@ Useful flags: `--bundles deb`, `--bundles nsis,msi` to pick installer formats;
 
 ```bash
 sudo apt-get install -y \
-  libavcodec-dev \
-  libavformat-dev \
-  libavfilter-dev \
-  libavdevice-dev \
-  libavutil-dev \
-  libswscale-dev \
-  libx265-dev \
   libclang-dev \
   libturbojpeg0-dev \
   nasm \
@@ -123,16 +116,9 @@ sudo apt-get install -y \
 
 | Package | Required by |
 |---------|-------------|
-| `libavcodec-dev` | FFmpeg codec library (H.265/HEVC encoding/decoding) |
-| `libavformat-dev` | FFmpeg container format support |
-| `libavfilter-dev` | FFmpeg filter library |
-| `libavdevice-dev` | FFmpeg device library |
-| `libavutil-dev` | FFmpeg utility functions |
-| `libswscale-dev` | FFmpeg pixel format conversion |
-| `libx265-dev` | x265 HEVC encoder library (H.264 comes with libavcodec's libx264) |
 | `libclang-dev` | libclang for bindgen (generates FFmpeg Rust bindings) |
 | `libturbojpeg0-dev` | Fast JPEG encoding (screen share frame delivery) |
-| `nasm` | SIMD assembly for libjpeg-turbo and x265 |
+| `nasm` | SIMD assembly for libjpeg-turbo |
 | `libpipewire-0.3-dev` | Screen capture via PipeWire ScreenCast |
 | `libgbm-dev` | Screen capture (GBM buffer management) |
 | `libasound2-dev` | Audio capture/playback (ALSA via cpal) |
@@ -143,11 +129,13 @@ sudo apt-get install -y \
 | `libsoup-3.0-dev` | Tauri HTTP client |
 | `libayatana-appindicator3-dev` | System tray icon (optional at runtime: without the library there is no tray and closing the window quits) |
 
+FFmpeg is not in the list: the first build downloads the pinned one (see [FFmpeg](#ffmpeg)).
+
 ### System Dependencies (Arch / Manjaro / CachyOS)
 
 ```bash
 sudo pacman -S --needed \
-  ffmpeg x265 clang libjpeg-turbo nasm libpipewire mesa alsa-lib \
+  clang libjpeg-turbo nasm libpipewire mesa alsa-lib \
   openssl gtk3 webkit2gtk-4.1 libsoup3 libayatana-appindicator \
   curl base-devel
 ```
@@ -155,15 +143,13 @@ sudo pacman -S --needed \
 ### Runtime Dependencies (for running the .deb on another machine)
 
 The `.deb` package produced by `npm run build` declares its dependencies, so `apt` will
-install them automatically. If you distribute the raw binary instead, the target system
-needs these **runtime** libraries (not the `-dev` packages):
+install them automatically, and carries FFmpeg itself in `/usr/lib/voipc`. If you
+distribute the raw binary instead, put the pinned FFmpeg's libraries in `../lib/voipc`
+beside it (where its rpath looks), and the target system needs these **runtime**
+libraries (not the `-dev` packages):
 
 ```bash
 sudo apt-get install -y \
-  libavcodec60 \
-  libavformat60 \
-  libavutil58 \
-  libswscale7 \
   libturbojpeg \
   libpipewire-0.3-0t64 \
   libgbm1 \
@@ -175,9 +161,9 @@ sudo apt-get install -y \
   libayatana-appindicator3-1
 ```
 
-> **Note:** Package names with version suffixes (e.g. `libavcodec60`) vary between Ubuntu/Debian
-> releases. The versions above match **Ubuntu 24.04 (Noble)**. On older or newer releases the
-> soversion numbers may differ (e.g. `libavcodec58` on Ubuntu 22.04).
+> **Note:** Package names with version suffixes (e.g. `libasound2t64`) vary between Ubuntu/Debian
+> releases. The names above match **Ubuntu 24.04 (Noble)**; older releases drop the `t64`
+> (e.g. `libasound2` on Ubuntu 22.04).
 
 ### Build Scripts
 
@@ -210,31 +196,53 @@ export BINDGEN_EXTRA_CLANG_ARGS="-I$(gcc -print-file-name=include)"
 1. **Rust** via [rustup](https://rustup.rs/) (select the MSVC toolchain)
 2. **Visual Studio Build Tools** (or full Visual Studio) with the "Desktop development with C++" workload — provides MSVC compiler and Windows SDK
 3. **Node.js** (for the Svelte frontend)
-4. **CMake** — builds the vendored Opus (`audiopus_sys`) and libjpeg-turbo (`turbojpeg-sys`) ([cmake.org](https://cmake.org/download/))
+4. **CMake** — builds the pinned libopus (`l4f-audiopus-sys`) and libjpeg-turbo (`turbojpeg-sys`) ([cmake.org](https://cmake.org/download/))
 5. **NASM** — required for SIMD optimizations in libjpeg-turbo and x265 ([nasm.us](https://www.nasm.us/))
 6. **LLVM** — required by bindgen to generate FFmpeg Rust bindings (`winget install LLVM.LLVM`)
 7. **protoc** — required by the `libsignal-protocol` build (`winget install Google.Protobuf`)
-8. **FFmpeg** — nothing to install: the first build downloads the same pinned, SHA-256-checked FFmpeg 8.x build the releases ship (from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases), into `%USERPROFILE%\.local\share\voipc\ffmpeg-win64`). It has the software encoders and the hardware ones (NVIDIA NVENC, AMD AMF, Intel QuickSync) for H.264 and H.265; NVENC and AMF load from the GPU driver at runtime.
+8. **FFmpeg** — nothing to install: the first build downloads the same pinned, SHA-256-checked FFmpeg 9.1 build the releases ship (from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases), into `%USERPROFILE%\.local\share\voipc\ffmpeg-win64`). It has the software encoders and the hardware ones (NVIDIA NVENC, AMD AMF, Intel QuickSync) for H.264 and H.265; NVENC and AMF load from the GPU driver at runtime.
 
 Make sure `cmake`, `nasm`, `protoc`, and LLVM are on your `PATH`. Or just run `.\setup.ps1` which handles all of the above.
 
 The CMake generator is detected through vswhere rather than hardcoded, so a
 machine on a newer Visual Studio than 2022 still builds.
 
-**Mind the FFmpeg version.** A Linux build compiles against the FFmpeg the system
-has installed: `ffmpeg-sys-next` generates its bindings from those headers, and
-`ffmpeg-next`'s exhaustive matches must know every enum variant they contain.
-`ffmpeg-next` 9.1 builds against FFmpeg 6.1 (the Ubuntu runner) up to 9.1
-(libavcodec 63), and this project's Windows prebuilt on 8.1. FFmpeg 4.x does not
-build: it lacks the VAAPI pixel format the encoder uses. A *newer* FFmpeg can break
-the build until the two crates catch up, and not only a new major: FFmpeg 9.1 (a
-minor) added CUDA types and enum variants that `ffmpeg-sys-next` 9.0.1 and
-`ffmpeg-next` 9.0.0 did not know. The fix is to update both crates. Every build
-path checks the major before compiling anything and stops with a message instead
-of a screenful of C errors ten minutes in; a minor release passes that check. To build against another tree, point `FFMPEG_DIR` at an
-`n8.x`- or `n9.x-win64-gpl-shared` build: it wins over the pinned download for
-headers, import libraries and the DLLs bundled with the app. An FFmpeg from vcpkg,
-which older versions of `setup.ps1` installed, is no longer used.
+### FFmpeg
+
+Every desktop build compiles against and ships one FFmpeg: BtbN's `gpl-shared`
+FFmpeg 9.1, the same build on Linux and Windows, here and in CI, pinned by release
+and SHA-256 in [tools/tasks/ffmpeg.mjs](tools/tasks/ffmpeg.mjs). The first
+`npm run build`, `npm run dev` or `npm run build:windows` downloads it into
+`~/.local/share/voipc/ffmpeg-linux64` (or `ffmpeg-win64`); `npm run ffmpeg` does only
+that and prints where. A new pin replaces the old tree on the next build. Nothing in
+the build depends on the FFmpeg a distribution has installed: until 1.14.1 a Linux
+build compiled against the system's, and Arch's FFmpeg 9.1 broke `npm run build` the
+day it arrived while CI, on Ubuntu's 6.1, stayed green.
+
+On Linux the binary finds the libraries through a relative rpath,
+`$ORIGIN/../lib/voipc`: `/usr/lib/voipc` in the .deb, and `target/lib/voipc` (a link
+the build task makes) when `target/release/voipc-client` runs straight from the tree.
+The AppImage carries them in its own `usr/lib`. BtbN's build needs nothing but glibc
+2.28 and opens the host's libva at runtime, so VAAPI finds the distribution's
+drivers. A plain `cargo build` or `cargo test`, outside the build tasks, still uses
+the system FFmpeg through pkg-config unless `FFMPEG_DIR` is set; this gives it the
+pinned one, as CI does:
+
+```bash
+export FFMPEG_DIR=$(npm run -s ffmpeg | tail -1) LD_LIBRARY_PATH=$FFMPEG_DIR/lib
+```
+
+To build against another tree, point `FFMPEG_DIR` at it — an `n8.x` or `n9.x`
+`-shared` build, or `/usr` for a distribution's own: it wins over the pinned download
+for headers, libraries and what the packages carry. `ffmpeg-next` 9.1 builds
+against FFmpeg 6.1 up to 9.1 (libavcodec 63); only the pin is tested. FFmpeg 4.x
+does not build: it lacks the VAAPI pixel format the encoder uses. An FFmpeg newer
+than the crates know breaks the build until both are updated, and not only a new
+major: 9.1 (a minor) added CUDA types and enum variants that `ffmpeg-sys-next` 9.0.1
+and `ffmpeg-next` 9.0.0 did not know. Every build path checks the major before
+compiling anything and stops with a message instead of a screenful of C errors ten
+minutes in; a minor release passes that check. An FFmpeg from vcpkg, which older
+versions of `setup.ps1` installed, is no longer used.
 
 ### Screen sharing
 
@@ -296,8 +304,8 @@ that cache is **not redistributable**, so never commit or ship it.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VOIPC_FFMPEG_WIN64` | `~/.local/share/voipc/ffmpeg-win64` | Where the Windows FFmpeg lives |
-| `VOIPC_FFMPEG_ASSET` | `ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip` | Which [BtbN build](https://github.com/BtbN/FFmpeg-Builds/releases) to fetch |
+| `VOIPC_FFMPEG_WIN64` | `~/.local/share/voipc/ffmpeg-win64` | Where the Windows FFmpeg lives (`VOIPC_FFMPEG_LINUX64` for Linux's) |
+| `VOIPC_FFMPEG_ASSET` | the pin in `tools/tasks/ffmpeg.mjs` | Which [BtbN build](https://github.com/BtbN/FFmpeg-Builds/releases) to fetch, as `release/asset`; needs `VOIPC_FFMPEG_SHA256` |
 | `VOIPC_NO_BUNDLE` | unset | Set to `1` to build just the `.exe` (skips needing NSIS) |
 | `VOIPC_TURBOJPEG_WIN64` | unset | Point at a prebuilt libjpeg-turbo if the vendored CMake build fails |
 | `XWIN_CACHE_DIR` | `~/.cache/cargo-xwin` | Where the MSVC CRT/SDK is cached |
@@ -311,12 +319,11 @@ The FFmpeg build must be a **`-shared`** one (those ship `include/` and the MSVC
 
 - **NSIS installers only.** MSI needs WiX, which only runs on Windows. Releases
   ship the NSIS installer; no MSI is built anywhere.
-- **Opus loses its SSE4.1/AVX paths.** Opus only applies the per-file `-msse4.1`
-  those sources need `if(NOT MSVC)`, and clang-cl sets `MSVC` while still
-  requiring the flag. `xwin-msvc-toolchain.cmake` disables those dispatch paths
-  rather than enabling SSE4.1 globally, which would silently raise the app's CPU
-  requirement. Opus falls back to its C/SSE2 paths; the cost is a fraction of a
-  percent of one core for 48 kHz voice.
+- **Opus keeps its SIMD paths (since 1.15).** libopus 1.6.1
+  (`l4f-audiopus-sys`) knows clang-cl and gives its SSE4.1 and AVX2
+  sources the flags they need per file, choosing the path at runtime from the
+  CPU, as on Linux. Before, the old vendored copy needed
+  `xwin-msvc-toolchain.cmake` to switch those paths off.
 - **The installer is unsigned**, same as the native build.
 - **Untestable on Linux:** WASAPI audio, Windows.Graphics.Capture, and the
   NVENC/AMF/QSV encoders. WebView2 also does not work under Wine, so `wine
@@ -332,7 +339,7 @@ llvm-readobj --coff-imports target/x86_64-pc-windows-msvc/release/voipc-client.e
 # Run the Windows unit tests under Wine
 WINEDEBUG=-all WINEPATH="$HOME/.local/share/voipc/ffmpeg-win64/bin" \
     cargo xwin test --release --target x86_64-pc-windows-msvc \
-    -p voipc-protocol -p voipc-crypto -p voipc-audio
+    -p voipc-protocol -p voipc-crypto -p l4f-audio
 ```
 
 ## Releases (GitHub Actions)
@@ -366,7 +373,7 @@ container image and updates the release-candidate updater feed.
 4. The `## [x.y.z]` section of `CHANGELOG.md`. One section serves every release candidate of
    that version, because their notes fall back to it.
 5. The migrations the release ships, with their SHA-256, in `SHIPPED` in
-   `crates/voipc-server/tests/migrations.rs`, from the first release candidate on: a relay that
+   `crates/voipc-relay-accounts/tests/migrations.rs`, from the first release candidate on: a relay that
    ran a release candidate has applied them.
 6. One green PR run, with no advisory annotation in its cargo-deny job: advisories block only a
    tag.
@@ -374,7 +381,7 @@ container image and updates the release-candidate updater feed.
 
 **Pins and checks.** Every action is pinned by commit, and Dependabot moves the pins.
 Every job first checks the lockfiles against the manifests (`cargo fetch --locked`).
-The Windows FFmpeg is a pinned month-end build, checked against its SHA-256. The Gradle
+FFmpeg, on Linux and Windows, is a pinned month-end build, checked against its SHA-256. The Gradle
 distribution is checked against its checksum, and the wrapper jar is validated.
 
 **Reproducible builds.** The static server, the web tarball and the wasm build to the

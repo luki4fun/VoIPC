@@ -96,7 +96,9 @@ export default defineConfig(({ mode }) => {
     worker: { format: "es" },
     build: {
       target: "esnext",
-      minify: !process.env.TAURI_ENV_DEBUG ? "esbuild" : false,
+      // Vite's own minifier (Oxc since Vite 8; "esbuild" now needs esbuild
+      // installed on its own). It drops the `__SELFTEST__` code as esbuild did.
+      minify: !process.env.TAURI_ENV_DEBUG,
       sourcemap: !!process.env.TAURI_ENV_DEBUG,
       // assetsInlineLimit 0: an inlined `data:` URL cannot be passed to
       // audioWorklet.addModule (browsers and our CSP reject it), and the

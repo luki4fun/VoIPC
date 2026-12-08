@@ -157,7 +157,7 @@ fn video_fragments_reassemble() {
     let frame: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
     let (session_id, frame_id, timestamp) = (9, 0, 1234);
 
-    // Encrypted exactly like the native sharer (client/src-tauri/src/screenshare/mod.rs).
+    // Encrypted exactly like the native sharer (crates/voipc-share/src/sender.rs).
     let packets: Vec<Vec<u8>> = fragment_frame(
         &frame,
         true,
@@ -198,20 +198,20 @@ fn video_fragments_reassemble() {
     let mut assembler = VideoAssemblerCore::new();
     let (last, rest) = packets.split_last().unwrap();
     for packet in rest {
-        let r = assembler.push(&mut keys, 7, packet).unwrap();
-        assert!(r.frame.is_none());
+        let r = assembler.push(&mut keys, 7, packet, 0).unwrap();
+        assert!(r.frames.is_empty());
         assert!(r.is_keyframe);
-        assert!(!r.frame_dropped);
     }
-    let r = assembler.push(&mut keys, 7, last).unwrap();
-    assert_eq!(r.frame.as_deref(), Some(&frame[..]));
-    assert!(r.is_keyframe);
-    assert_eq!(r.timestamp, timestamp);
-    assert!(!r.frame_dropped);
+    let r = assembler.push(&mut keys, 7, last, 0).unwrap();
+    assert_eq!(r.frames.len(), 1);
+    assert_eq!(r.frames[0].data, frame);
+    assert!(r.frames[0].is_keyframe);
+    assert_eq!(r.frames[0].timestamp, timestamp);
+    assert!(!r.frames[0].gap_before);
 
     // A wrong key fails authentication instead of feeding garbage to the decoder.
     let mut other = ring(7, 0);
-    assert!(assembler.push(&mut other, 7, &packets[0]).is_err());
+    assert!(assembler.push(&mut other, 7, &packets[0], 0).is_err());
 }
 
 /// A browser sharer's frame stream must come apart exactly like the native
@@ -235,15 +235,16 @@ fn video_frame_stream_round_trip() {
     let (last, rest) = records.split_last().unwrap();
     for record in rest {
         assert!(assembler
-            .push(&mut keys, 7, record)
+            .push(&mut keys, 7, record, 0)
             .unwrap()
-            .frame
-            .is_none());
+            .frames
+            .is_empty());
     }
-    let r = assembler.push(&mut keys, 7, last).unwrap();
-    assert_eq!(r.frame.as_deref(), Some(&frame[..]));
-    assert!(r.is_keyframe);
-    assert_eq!(r.timestamp, timestamp);
+    let r = assembler.push(&mut keys, 7, last, 0).unwrap();
+    assert_eq!(r.frames.len(), 1);
+    assert_eq!(r.frames[0].data, frame);
+    assert!(r.frames[0].is_keyframe);
+    assert_eq!(r.frames[0].timestamp, timestamp);
 
     // A delta frame is tagged 0x13 and reassembles on the same assembler
     let delta = vec![0xABu8; 900];
@@ -259,9 +260,10 @@ fn video_frame_stream_round_trip() {
     let records = stream_records(&stream);
     assert_eq!(records.len(), 1);
     assert_eq!(records[0][0], 0x13);
-    let r = assembler.push(&mut keys, 7, records[0]).unwrap();
-    assert_eq!(r.frame.as_deref(), Some(&delta[..]));
-    assert!(!r.is_keyframe);
+    let r = assembler.push(&mut keys, 7, records[0], 0).unwrap();
+    assert_eq!(r.frames.len(), 1);
+    assert_eq!(r.frames[0].data, delta);
+    assert!(!r.frames[0].is_keyframe);
 
     // Too big for the 255-fragment wire format: refused, never truncated
     let huge = vec![0u8; MAX_ENCRYPTED_VIDEO_PAYLOAD_SIZE * 256];

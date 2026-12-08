@@ -60,8 +60,9 @@ for (const [name, rttMs, dropAt] of [
       simulate({
         tcp: true,
         link: { bps: (t) => (t >= dropAt ? 1_000_000 : 20_000_000), rttMs: () => rttMs },
-        // 720p30 of a moving picture; at the ladder's bottom (15 fps) still 1.56 Mbit/s and its keyframes
-        share: { frameBytes: (_t, key) => (key ? 120_000 : 13_000), talkFrom: START },
+        // 1080p30 of a moving picture; at the ladder's bottom (5 fps since row 4.3, 15 fps before) still
+        // 1.2 Mbit/s and its keyframes: over the link (13 KB deltas fit it at 5 fps)
+        share: { frameBytes: (_t, key) => (key ? 120_000 : 30_000), talkFrom: START },
         startAt: START,
         ms,
       }),

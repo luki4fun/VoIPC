@@ -12,8 +12,8 @@
 use anyhow::{bail, Context};
 use voipc_crypto::{build_aad, media_decrypt, media_encrypt, MediaKey, MediaKeyRing};
 use voipc_protocol::video::{
-    fragment_frame, FrameAssembler, ScreenShareAudioPacket, VideoPacket, VideoPacketType,
-    MAX_ENCRYPTED_VIDEO_PAYLOAD_SIZE, MAX_FRAGMENTS_PER_FRAME,
+    fragment_frame, AssembledFrame, FrameAssembler, ScreenShareAudioPacket, StreamKind,
+    VideoPacket, VideoPacketType, MAX_ENCRYPTED_VIDEO_PAYLOAD_SIZE, MAX_FRAGMENTS_PER_FRAME,
 };
 use voipc_protocol::voice::{PositionPayload, VoicePacket, VoicePacketType};
 
@@ -193,11 +193,63 @@ pub fn build_screen_audio_packet(
 /// One encoded video frame as the body of a per-frame stream: fragmented,
 /// each fragment encrypted, each prefixed with its `u16` big-endian length —
 /// what the server's `RecordReader` expects and what the native sharer writes
-/// (client/src-tauri/src/screenshare/mod.rs `send_encoded_frames`).
+/// (crates/voipc-share/src/sender.rs `send_encoded_frames`).
 ///
 /// Fails for a frame that needs more than 255 fragments (~316 KB) instead of
 /// truncating it: a truncated frame would leave every viewer's decoder stuck.
 pub fn build_video_frame_stream(
+    keys: &MediaKeyRing,
+    session_id: u32,
+    frame_id: u32,
+    timestamp: u32,
+    is_keyframe: bool,
+    frame: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    build_frame_stream(
+        StreamKind::Screen,
+        keys,
+        session_id,
+        frame_id,
+        timestamp,
+        is_keyframe,
+        frame,
+    )
+}
+
+/// A camera's frame (protocol 28) as its stream's body, as `build_video_frame_stream` for a
+/// share's, under the camera's own packet types (0x16/0x17): its own nonce domain, so its frame
+/// counter may run beside the share's (invariant 4).
+pub fn build_camera_frame_stream(
+    keys: &MediaKeyRing,
+    session_id: u32,
+    frame_id: u32,
+    timestamp: u32,
+    is_keyframe: bool,
+    frame: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    build_frame_stream(
+        StreamKind::Camera,
+        keys,
+        session_id,
+        frame_id,
+        timestamp,
+        is_keyframe,
+        frame,
+    )
+}
+
+/// The encrypted fragment type of a frame of `kind`.
+fn fragment_type(kind: StreamKind, is_keyframe: bool) -> VideoPacketType {
+    match (kind, is_keyframe) {
+        (StreamKind::Screen, false) => VideoPacketType::EncryptedVideoFragment,
+        (StreamKind::Screen, true) => VideoPacketType::EncryptedVideoKeyframeFragment,
+        (StreamKind::Camera, false) => VideoPacketType::EncryptedCameraFragment,
+        (StreamKind::Camera, true) => VideoPacketType::EncryptedCameraKeyframeFragment,
+    }
+}
+
+fn build_frame_stream(
+    kind: StreamKind,
     keys: &MediaKeyRing,
     session_id: u32,
     frame_id: u32,
@@ -215,8 +267,8 @@ pub fn build_video_frame_stream(
 
     let key = keys.current().context("no media key for this channel")?;
     let stream = keys.stream_id();
-    let packet_type = if is_keyframe { 0x14u8 } else { 0x13u8 };
-    let aad = build_aad(key.channel_id, packet_type, session_id);
+    let packet_type = fragment_type(kind, is_keyframe);
+    let aad = build_aad(key.channel_id, packet_type as u8, session_id);
     let mut out = Vec::with_capacity(frame.len() + needed * 64);
     for pkt in fragment_frame(
         frame,
@@ -234,7 +286,7 @@ pub fn build_video_frame_stream(
             &aad,
             &pkt.payload,
         )?;
-        let bytes = VideoPacket::encrypted_fragment(
+        let mut packet = VideoPacket::encrypted_fragment(
             is_keyframe,
             session_id,
             frame_id,
@@ -244,8 +296,9 @@ pub fn build_video_frame_stream(
             key.key_id,
             stream,
             encrypted,
-        )
-        .to_bytes();
+        );
+        packet.packet_type = packet_type;
+        let bytes = packet.to_bytes();
         out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
         out.extend_from_slice(&bytes);
     }
@@ -295,45 +348,58 @@ pub fn parse_screen_audio_packet(
 }
 
 pub struct VideoPush {
-    /// The reassembled frame when this fragment completed one.
-    pub frame: Option<Vec<u8>>,
-    /// The completed frame's flag, or the fragment's while still assembling.
+    /// The fragment's own flag (asking again for a keyframe on every delta while one is needed).
     pub is_keyframe: bool,
-    /// The fragment's timestamp: milliseconds since the share started.
-    pub timestamp: u32,
-    /// An earlier frame was lost (incomplete or missing entirely); the caller
-    /// should request a keyframe.
-    pub frame_dropped: bool,
+    /// The frames this fragment made whole, in frame id order.
+    pub frames: Vec<AssembledFrame>,
 }
 
-/// Reassembles encrypted video fragments (0x13/0x14) into whole frames.
-#[derive(Default)]
+/// Reassembles encrypted video fragments of one kind into whole frames, given back in frame id
+/// order (`FrameAssembler`): a share's (0x13/0x14), or one sender's camera (0x16/0x17).
 pub struct VideoAssemblerCore {
     assembler: FrameAssembler,
-    /// Sharer session the fragments belong to; a change resets the assembler.
-    current_session: Option<u32>,
+    /// The only kind of fragment this one takes.
+    kind: StreamKind,
+}
+
+impl Default for VideoAssemblerCore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VideoAssemblerCore {
+    /// A share's.
     pub fn new() -> Self {
-        Self::default()
+        Self::of(StreamKind::Screen)
     }
 
+    /// A camera's (protocol 28).
+    pub fn camera() -> Self {
+        Self::of(StreamKind::Camera)
+    }
+
+    fn of(kind: StreamKind) -> Self {
+        Self {
+            assembler: FrameAssembler::default(),
+            kind,
+        }
+    }
+
+    /// One fragment at `now_ms` (the page's monotonic clock).
     pub fn push(
         &mut self,
         keys: &mut MediaKeyRing,
         channel_id: u32,
         bytes: &[u8],
+        now_ms: u64,
     ) -> anyhow::Result<VideoPush> {
         let mut packet = VideoPacket::from_bytes(bytes)?;
         let packet_type = packet.packet_type;
-        if !matches!(
-            packet_type,
-            VideoPacketType::EncryptedVideoFragment
-                | VideoPacketType::EncryptedVideoKeyframeFragment
-        ) {
+        if !packet_type.is_encrypted() || packet_type.stream_kind() != Some(self.kind) {
             bail!(
-                "not an encrypted video fragment: 0x{:02x}",
+                "not an encrypted {:?} fragment: 0x{:02x}",
+                self.kind,
                 packet_type as u8
             );
         }
@@ -358,27 +424,25 @@ impl VideoAssemblerCore {
             &packet.payload,
         )?;
 
-        if self.current_session != Some(packet.session_id) {
-            self.assembler.reset();
-            self.current_session = Some(packet.session_id);
-        }
-
-        let result = self.assembler.add_fragment(&packet);
-        let (frame, is_keyframe) = match result.frame {
-            Some((data, is_keyframe)) => (Some(data), is_keyframe),
-            None => (None, packet_type.is_keyframe()),
-        };
+        // Opened: the frame id is the sender's, so the window keys on it
         Ok(VideoPush {
-            frame,
-            is_keyframe,
-            timestamp: packet.timestamp,
-            frame_dropped: result.frame_dropped,
+            is_keyframe: packet_type.is_keyframe(),
+            frames: self.assembler.add_fragment(&packet, now_ms),
         })
+    }
+
+    /// The frames that waited past the reorder wait by `now_ms`; due at `deadline()`.
+    pub fn poll(&mut self, now_ms: u64) -> Vec<AssembledFrame> {
+        self.assembler.poll(now_ms)
+    }
+
+    /// When `poll` has frames to give up waiting for.
+    pub fn deadline(&self) -> Option<u64> {
+        self.assembler.deadline()
     }
 
     pub fn reset(&mut self) {
         self.assembler.reset();
-        self.current_session = None;
     }
 }
 
@@ -426,9 +490,15 @@ mod tests {
         let mut assembler = VideoAssemblerCore::new();
         let frame = stream_records(video)
             .into_iter()
-            .map(|r| assembler.push(ring, ROOM, r).ok().and_then(|p| p.frame))
+            .map(|r| {
+                assembler
+                    .push(ring, ROOM, r, 0)
+                    .ok()
+                    .and_then(|mut p| p.frames.pop())
+            })
             .last()
-            .flatten();
+            .flatten()
+            .map(|f| f.data);
         parse_voice_packet(Some(ring), ROOM, voice)
             .is_ok_and(|v| v.opus.as_deref() == Some(b"voice"))
             && parse_position_packet(ring, ROOM, position).is_ok_and(|p| (p.x, p.z) == (1.0, 3.0))
@@ -474,5 +544,84 @@ mod tests {
         assert!(!opens_all(&mut old(4), &packets), "another generation");
         assert!(!opens_all(&mut seated(2), &packets));
         assert!(!opens_all(&mut old(1), &sent_by(&seated(1))));
+    }
+
+    /// A camera's fragments (0x16/0x17, protocol 28) are their own nonce domain: under one key,
+    /// stream, frame id and fragment index a camera's keystream is not the share's, a share's
+    /// fragment relabelled as a camera's opens as neither, and the share's assembler takes
+    /// no camera fragment.
+    #[test]
+    fn a_camera_fragment_is_its_own_nonce_domain_and_never_a_share_frame() {
+        let key = MediaKey::new(ROOM, 3, 1, [5; 32]);
+        let seal = |t: u8| media_encrypt(&key, 9, 13, 0, &build_aad(ROOM, t, 1), b"frame").unwrap();
+        let open = |t: u8, c: &[u8]| media_decrypt(&key, 9, 13, 0, &build_aad(ROOM, t, 1), c);
+        for (share, camera) in [(0x13, 0x16), (0x14, 0x17)] {
+            let (s, c) = (seal(share), seal(camera));
+            let body = |x: &[u8]| x[..x.len() - 16].to_vec();
+            assert_ne!(
+                body(&s),
+                body(&c),
+                "0x{camera:02x} shares 0x{share:02x}'s keystream"
+            );
+            assert!(open(camera, &s).is_err() && open(share, &c).is_err());
+            assert_eq!(open(camera, &c).unwrap(), b"frame");
+        }
+
+        // A camera keyframe sealed as its sender would: the share's viewer takes none of it
+        let mut ring = MediaKeyRing::default();
+        assert!(ring.install(MediaKey::new(ROOM, 3, 1, [5; 32]), ROOM));
+        let stream = ring.stream_id();
+        let sealed = media_encrypt(
+            ring.current().unwrap(),
+            stream,
+            13,
+            0,
+            &build_aad(ROOM, 0x17, 1),
+            b"frame",
+        )
+        .unwrap();
+        let mut camera = VideoPacket::encrypted_fragment(true, 1, 13, 0, 1, 50, 3, stream, sealed);
+        camera.packet_type = VideoPacketType::EncryptedCameraKeyframeFragment;
+        let mut assembler = VideoAssemblerCore::new();
+        assert!(assembler
+            .push(&mut ring, ROOM, &camera.to_bytes(), 0)
+            .is_err());
+    }
+
+    /// The page's camera (1.17): its frames go out as 0x16/0x17 under the camera's nonce domain,
+    /// a camera assembler puts them back together and takes no share frame, and a share's
+    /// assembler takes none of the camera's, under the same frame ids.
+    #[test]
+    fn a_camera_frame_goes_out_on_the_camera_types_and_only_a_camera_assembler_takes_it() {
+        let alice = seated(1);
+        let frame: Vec<u8> = (0..4000u32).map(|i| i as u8).collect();
+        for key in [true, false] {
+            let camera = build_camera_frame_stream(&alice, 1, 13, 50, key, &frame).unwrap();
+            let share = build_video_frame_stream(&alice, 1, 13, 50, key, &frame).unwrap();
+            let records = stream_records(&camera);
+            assert_eq!(records.len(), 4, "4000 bytes are four fragments");
+            let want = if key { 0x17 } else { 0x16 };
+            assert!(records.iter().all(|r| r[0] == want));
+            assert!(stream_records(&share).iter().all(|r| r[0] == want - 3));
+            // Never the same ciphertext as the share's frame of the same id
+            assert_ne!(records[0][21..], stream_records(&share)[0][21..]);
+
+            let mut bob = seated(2);
+            let mut cameras = VideoAssemblerCore::camera();
+            let mut shares = VideoAssemblerCore::new();
+            for r in stream_records(&share) {
+                assert!(cameras.push(&mut bob, ROOM, r, 0).is_err());
+            }
+            let mut whole = Vec::new();
+            for r in &records {
+                assert!(shares.push(&mut bob, ROOM, r, 0).is_err());
+                whole.extend(cameras.push(&mut bob, ROOM, r, 0).unwrap().frames);
+            }
+            if key {
+                assert_eq!(whole.len(), 1);
+                assert_eq!(whole[0].data, frame);
+                assert!(whole[0].is_keyframe);
+            }
+        }
     }
 }

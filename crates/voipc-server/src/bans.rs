@@ -21,60 +21,12 @@ use voipc_protocol::types::BanInfo;
 
 use crate::state::ServerState;
 
-/// What a ban matches.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Key {
-    /// A keyed hash of the address as `limit_key` sees it.
-    Addr([u8; 32]),
-    Account([u8; 16]),
-}
+pub use crate::accounts::db::bans::{Ban, Key};
 
 /// What gets banned.
 pub enum Target {
     Addr(IpAddr),
     Account([u8; 16]),
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Ban {
-    pub id: u64,
-    /// The account's name, or the name the user went by when banned.
-    pub label: String,
-    pub reason: String,
-    /// An account's name, "admin token" or "server shell".
-    pub by: String,
-    /// Unix seconds.
-    pub created_at: i64,
-    /// Unix seconds; None = permanent.
-    pub expires_at: Option<i64>,
-    /// A relay without accounts: the address itself, for `bans.json`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub addr: Option<IpAddr>,
-    /// The pseudonym they went by when an admin banned them, whose label is the
-    /// real name: what the moderation log, read by others, goes on calling them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub alias: Option<String>,
-}
-
-impl Ban {
-    fn active(&self, now: i64) -> bool {
-        self.expires_at.is_none_or(|t| t > now)
-    }
-
-    /// What a row in the moderation log calls whoever this ban covers.
-    pub fn log_name(&self) -> &str {
-        self.alias.as_deref().unwrap_or(&self.label)
-    }
-
-    /// The name a reader knows this ban by. Someone who is no admin has what the log
-    /// says: the real name beside a row's time would say who it was.
-    pub fn name_for(&self, admin: bool) -> &str {
-        if admin {
-            &self.label
-        } else {
-            self.log_name()
-        }
-    }
 }
 
 pub fn now_secs() -> i64 {
@@ -93,7 +45,7 @@ pub fn addr_key(state: &ServerState, ip: IpAddr) -> [u8; 32] {
         .as_ref()
         .map_or(&state.ban_salt[..], |r| r.ban_key());
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-    ring::hmac::sign(&key, crate::limit_key(ip).to_string().as_bytes())
+    ring::hmac::sign(&key, voipc_relay_rate::limit_key(ip).to_string().as_bytes())
         .as_ref()
         .try_into()
         .expect("32 bytes")
@@ -218,7 +170,7 @@ pub async fn add_as(
         let Target::Addr(ip) = target else {
             anyhow::bail!("this server has no accounts")
         };
-        ban.addr = Some(crate::limit_key(ip));
+        ban.addr = Some(voipc_relay_rate::limit_key(ip));
         let _held = state.bans_writer.lock().unwrap_or_else(|p| p.into_inner());
         let mut list = read_file(state)?;
         list.retain(|b| b.addr != ban.addr);

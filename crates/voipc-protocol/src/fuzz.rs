@@ -32,10 +32,19 @@ pub fn fuzz_codec(data: &[u8]) {
 }
 
 /// An older relay's messages, as the app reads them through `compat` for each protocol it
-/// still talks to (W3-35: `fuzz_codec` reached today's decoders only).
+/// still talks to (W3-35: `fuzz_codec` reached today's decoders only), and today's client
+/// messages as the app writes them for such a relay (the older shapes, the refusals).
 pub fn fuzz_compat(data: &[u8]) {
+    let ours = codec::decode_client_msg(data).ok();
     for proto in crate::compat::OLDEST_RELAY_PROTOCOL..codec::PROTOCOL_VERSION {
         let _ = crate::compat::decode_server_msg_from(data, proto);
+        if let Some(msg) = &ours {
+            if let Ok(frames) = crate::compat::encode_client_msg_for(msg, proto) {
+                for f in frames {
+                    assert!(f.len() <= 4 + codec::MAX_MSG_SIZE as usize);
+                }
+            }
+        }
     }
 }
 
@@ -70,14 +79,18 @@ pub fn fuzz_video_assembly(data: &[u8]) {
             if let Ok(packet) = video::VideoPacket::from_bytes(&record) {
                 // Records, not packets, bound a fragment here: a peer's may
                 // be up to 1500 bytes, past the 1280 a sharer sends (S-049)
-                if let Some((frame, _)) = assembler.add_fragment(&packet).frame {
+                for frame in assembler.add_fragment(&packet, 0) {
                     assert!(
-                        frame.len()
+                        frame.data.len()
                             <= video::MAX_FRAGMENTS_PER_FRAME * video::MAX_STREAM_RECORD_SIZE
                     );
                 }
             }
         }
+    }
+    // What waited is given up in the end, within the same bound
+    for frame in assembler.poll(u64::MAX / 2) {
+        assert!(frame.data.len() <= video::MAX_FRAGMENTS_PER_FRAME * video::MAX_STREAM_RECORD_SIZE);
     }
 }
 
@@ -169,5 +182,115 @@ mod tests {
             b"GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
             fuzz_ws,
         );
+    }
+
+    /// Protocol 28's messages and the camera's packets, whole and cut short, through the
+    /// targets that read them: the codec, compat both ways, the media parsers and assembly.
+    #[test]
+    fn protocol_28_reaches_the_fuzz_targets() {
+        use crate::messages::{ClientMessage, ServerMessage};
+        use crate::types::{ChannelInfo, ChannelOptions, VideoCodec};
+        let client = [
+            ClientMessage::StartCamera {
+                codec: VideoCodec::Av1,
+                width: 640,
+                height: 360,
+                same_clock: true,
+            },
+            ClientMessage::StopCamera,
+            ClientMessage::WatchCameras {
+                user_ids: vec![1, 2, 3],
+                decodes: 0x1f,
+            },
+            ClientMessage::RequestCameraKeyframe { user_id: 2 },
+            ClientMessage::CameraLossReport {
+                user_id: 2,
+                frames_dropped: 1,
+                frames_received: 30,
+            },
+            ClientMessage::StartScreenShare {
+                source: "s".into(),
+                resolution: 1080,
+                codec: VideoCodec::Av1,
+                same_clock: true,
+            },
+            ClientMessage::WatchScreenShare {
+                sharer_user_id: 2,
+                decodes: 0x11,
+            },
+            ClientMessage::SetChannelOptions {
+                channel_id: 4,
+                options: ChannelOptions {
+                    cameras: Some(true),
+                    nsfw: Some(true),
+                    ..Default::default()
+                },
+            },
+        ];
+        let server = [
+            ServerMessage::ShareLinkSummary {
+                viewers: 3,
+                dropped: 1,
+                behind: 2,
+            },
+            ServerMessage::ShareViewerCodecs { codecs: 0x11 },
+            ServerMessage::CameraStarted {
+                user_id: 2,
+                codec: VideoCodec::H264,
+                width: 640,
+                height: 360,
+                same_clock: true,
+            },
+            ServerMessage::CameraStopped { user_id: 2 },
+            ServerMessage::CameraViewerCount {
+                count: 4,
+                decodes: 1,
+            },
+            ServerMessage::CameraKeyframeRequested,
+            ServerMessage::CameraLinkSummary {
+                viewers: 4,
+                reporters: 1,
+                dropped: 0,
+                behind: 1,
+            },
+            ServerMessage::CameraRefused { reason: "r".into() },
+            ServerMessage::WatchingScreenShare {
+                sharer_user_id: 2,
+                codec: VideoCodec::Av1,
+                same_clock: true,
+            },
+            ServerMessage::ChannelList {
+                channels: vec![ChannelInfo::default()],
+            },
+        ];
+        let encoded = client
+            .iter()
+            .map(|m| codec::encode_client_msg(m).unwrap())
+            .chain(server.iter().map(|m| codec::encode_server_msg(m).unwrap()));
+        for framed in encoded {
+            for input in [&framed[..], &framed[4..], &framed[4..framed.len() - 1]] {
+                fuzz_codec(input);
+                fuzz_compat(input);
+            }
+        }
+        for key in [false, true] {
+            let mut packets =
+                video::fragment_frame(&[7; 3000], key, 1, 2, 3, video::MAX_VIDEO_PAYLOAD_SIZE);
+            for p in &mut packets {
+                p.packet_type = match key {
+                    true => video::VideoPacketType::EncryptedCameraKeyframeFragment,
+                    false => video::VideoPacketType::EncryptedCameraFragment,
+                };
+            }
+            let records: Vec<u8> = packets
+                .iter()
+                .flat_map(|p| {
+                    let b = p.to_bytes();
+                    fuzz_media_packets(&b);
+                    [(b.len() as u16).to_be_bytes().to_vec(), b].concat()
+                })
+                .collect();
+            fuzz_video_assembly(&records);
+        }
     }
 }

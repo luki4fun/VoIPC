@@ -19,7 +19,7 @@ const MOST_SAMPLES: usize = 1024;
 pub(crate) struct Tally(Vec<u32>);
 
 impl Tally {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Tally(Vec::new())
     }
 
@@ -54,6 +54,29 @@ pub struct ViewReport {
     /// `(width << 16) | height` of what a WebView that decodes the share itself drew; 0 else.
     #[serde(default)]
     pub resolution: u32,
+    /// How the WebView drew them: its own decoder or the native decoder's JPEG pictures.
+    #[serde(default)]
+    pub drawn_by: Option<DrawnBy>,
+}
+
+/// The path a WebView's share picture took: the line says which drew, and at what rate.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DrawnBy {
+    /// Its own decoder (WebCodecs) from the frames it pulled (view_queue.rs); its emit to paint
+    /// runs from the frame queued whole.
+    Decoder,
+    /// The native decoder's JPEG pictures (`screenshare-frame`).
+    Jpeg,
+}
+
+impl DrawnBy {
+    const fn bit(self) -> u8 {
+        match self {
+            DrawnBy::Decoder => 1,
+            DrawnBy::Jpeg => 2,
+        }
+    }
 }
 
 struct Window {
@@ -72,6 +95,8 @@ struct Window {
     drawn: u32,
     missing: u32,
     paint: Tally,
+    /// The paths the WebView's reports named (`DrawnBy::bit`).
+    drawn_by: u8,
 }
 
 impl Window {
@@ -92,6 +117,24 @@ impl Window {
             drawn: 0,
             missing: 0,
             paint: Tally::new(),
+            drawn_by: 0,
+        }
+    }
+
+    /// A WebView's report joins the window.
+    fn view(&mut self, r: ViewReport) {
+        self.view_span += Duration::from_millis(r.span_ms.into());
+        self.arrived += r.arrived;
+        self.drawn += r.drawn;
+        self.missing += r.missing;
+        self.drawn_by |= r.drawn_by.map_or(0, DrawnBy::bit);
+        for ms in r
+            .paint_ms
+            .into_iter()
+            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        {
+            self.paint
+                .add(Duration::from_secs_f64(ms.min(60_000.0) / 1000.0));
         }
     }
 
@@ -116,8 +159,14 @@ impl Window {
         s += " ms (p50/p95/max)";
         if !self.view_span.is_zero() {
             let per_sec = |n: u32| n as f64 / self.view_span.as_secs_f64();
+            let by = match self.drawn_by {
+                1 => " decoder",
+                2 => " jpeg",
+                3 => " decoder and jpeg",
+                _ => "",
+            };
             s += &format!(
-                "; webview arrived {:.1} drawn {:.1} fps, missing {}",
+                "; webview{by} arrived {:.1} drawn {:.1} fps, missing {}",
                 per_sec(self.arrived),
                 per_sec(self.drawn),
                 self.missing
@@ -181,20 +230,7 @@ pub(crate) fn rendered(convert: Duration, jpeg: Duration, emit: Duration) {
 }
 
 pub(crate) fn view(r: ViewReport) {
-    record(false, |w| {
-        w.view_span += Duration::from_millis(r.span_ms.into());
-        w.arrived += r.arrived;
-        w.drawn += r.drawn;
-        w.missing += r.missing;
-        for ms in r
-            .paint_ms
-            .into_iter()
-            .filter(|ms| ms.is_finite() && *ms >= 0.0)
-        {
-            w.paint
-                .add(Duration::from_secs_f64(ms.min(60_000.0) / 1000.0));
-        }
-    });
+    record(false, |w| w.view(r));
 }
 
 /// The number and wall-clock time (ms) a shown frame's event carries, for the WebView's
@@ -264,5 +300,47 @@ mod tests {
             line.contains("arrived 15.0 drawn 14.0 fps, missing 0, emit to paint 30/30/30 ms"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn the_line_says_which_path_drew() {
+        let report = |by: Option<DrawnBy>| ViewReport {
+            span_ms: 2000,
+            arrived: 120,
+            drawn: 110,
+            missing: 0,
+            paint_ms: vec![12.0],
+            resolution: 0,
+            drawn_by: by,
+        };
+        let line = |reports: &[Option<DrawnBy>]| {
+            let mut w = Window::new();
+            for &by in reports {
+                w.view(report(by));
+            }
+            w.line(10.0)
+        };
+        let decoder = line(&[Some(DrawnBy::Decoder)]);
+        assert!(
+            decoder.contains("; webview decoder arrived 60.0 drawn 55.0 fps"),
+            "{decoder}"
+        );
+        let jpeg = line(&[Some(DrawnBy::Jpeg)]);
+        assert!(
+            jpeg.contains("; webview jpeg arrived 60.0 drawn 55.0 fps"),
+            "{jpeg}"
+        );
+        // A window that went back to the native decoder mid-way says both
+        let both = line(&[Some(DrawnBy::Decoder), Some(DrawnBy::Jpeg)]);
+        assert!(
+            both.contains("; webview decoder and jpeg arrived"),
+            "{both}"
+        );
+        // From the page's JSON
+        let r: ViewReport = serde_json::from_str(
+            r#"{"span_ms":2000,"arrived":1,"drawn":1,"missing":0,"paint_ms":[],"drawn_by":"decoder"}"#,
+        )
+        .unwrap();
+        assert_eq!(r.drawn_by, Some(DrawnBy::Decoder));
     }
 }

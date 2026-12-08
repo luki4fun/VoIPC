@@ -1,7 +1,7 @@
 {
   "name": "voipc-client",
   "private": true,
-  "version": "1.14.0",
+  "version": "1.17.0-rc.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -22,11 +22,11 @@
     "marked": "^18.1.2"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^5",
+    "@sveltejs/vite-plugin-svelte": "^7",
     "@tauri-apps/cli": "^2",
     "svelte": "^5",
-    "svelte-check": "4.7.7",
-    "typescript": "^5",
-    "vite": "^6"
+    "svelte-check": "4.7.8",
+    "typescript": "^6",
+    "vite": "^8"
   }
 }

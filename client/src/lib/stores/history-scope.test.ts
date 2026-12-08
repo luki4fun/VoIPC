@@ -8,17 +8,16 @@ import { get } from "svelte/store";
 
 await import("./node-stores.mjs");
 const {
-  adoptGuestHistory,
   channelMessages,
   chatKey,
   chatUnlocked,
   clearedBefore,
-  clearServerUnread,
-  decideLegacyHistory,
   dmKey,
   dmMessages,
   unreadPerChannel,
-} = await import("./chat.ts");
+} = await import("./chat-state.ts");
+const { adoptGuestHistory, decideLegacyHistory } = await import("./chat-legacy.ts");
+const { clearServerUnread } = await import("./chat-unread.ts");
 const { forgetHistoryScopes, historyKey, historyScope, inScope, onServer, setHistoryScope } = await import(
   "./history-scope.ts"
 );

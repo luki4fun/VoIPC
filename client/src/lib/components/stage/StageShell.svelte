@@ -12,6 +12,10 @@
   // Arrangement only, like the other two shells: every behaviour comes from the
   // shared stores, dialogs and controls — ChatPanel, StreamStage, the room and
   // the mixer, VoiceControls for the dock, the member menu on every tile.
+  // Cameras (1.17): a tile shows its person's camera in place of the avatar;
+  // while a share holds the stage, the people whose camera shows go to a
+  // strip beside it and the rest stay in the row under it.
+  //
   // Panel prefs are this layout's own (`ui_prefs.panels.stage`); its second
   // panel is the chat drawer, so `members`/`members_open` hold the chat's width
   // and whether it is open.
@@ -28,6 +32,8 @@
   import { latency } from "../../stores/connection.js";
   import { quality } from "../../stores/connection-quality.js";
   import { callMembers } from "../../stores/roster.js";
+  import { camerasShownNow } from "../../stores/camera.js";
+  import { splitByCamera } from "../../camera-stage-rules.js";
   import { voiceMode } from "../../stores/voice.js";
   import { pushLayer } from "../../stores/back-stack.js";
   import { serverEntries, showConnectDialog } from "../../connect.js";
@@ -147,6 +153,9 @@
   const chatSheet = $derived(narrow && sheet === "chat");
   const talkOverSheet = $derived(chatSheet && showPtt && $voiceMode === "ptt");
   let dockHeight = $state(0);
+
+  /** Beside a share: the camera strip and the row of small tiles. */
+  const beside = $derived(splitByCamera($callMembers, $camerasShownNow));
 
   /** Columns for the grid: as square as the count allows. */
   const columns = $derived(Math.min(4, Math.max(1, Math.ceil(Math.sqrt($callMembers.length)))));
@@ -273,10 +282,19 @@
         <MixerView />
       {:else if $streamStage !== null}
         <div class="with-share">
-          <div class="share"><StreamStage dockChat={!narrow} /></div>
-          {#if $callMembers.length > 0}
+          <div class="share-row">
+            <div class="share"><StreamStage dockChat={!narrow} /></div>
+            {#if beside.cameras.length > 0}
+              <div class="camera-strip" aria-label="Cameras" data-stage-cameras>
+                {#each beside.cameras as user (user.user_id)}
+                  <SpeakerTile {user} />
+                {/each}
+              </div>
+            {/if}
+          </div>
+          {#if beside.rest.length > 0}
             <div class="filmstrip" aria-label="In the call">
-              {#each $callMembers as user (user.user_id)}
+              {#each beside.rest as user (user.user_id)}
                 <SpeakerTile {user} small />
               {/each}
             </div>
@@ -536,10 +554,35 @@
     min-height: 0;
   }
 
-  .share {
+  .share-row {
     flex: 1;
     min-height: 0;
     display: flex;
+  }
+
+  .share {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+  }
+
+  /* The cameras beside a share: a column of tiles that scrolls on its own */
+  .camera-strip {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    width: clamp(160px, 22%, 280px);
+    flex-shrink: 0;
+    padding: var(--sp-2);
+    overflow-y: auto;
+    border-left: 1px solid var(--border);
+  }
+
+  .camera-strip > :global(.tile) {
+    flex-shrink: 0;
+    min-height: 0;
+    aspect-ratio: 16 / 9;
   }
 
   .share > :global(*) {
@@ -662,6 +705,24 @@
     padding-bottom: 0;
   }
 
+  /* A phone: the cameras are a row under the share, not a column beside it */
+  .stage-shell.narrow .share-row {
+    flex-direction: column;
+  }
+
+  .stage-shell.narrow .camera-strip {
+    flex-direction: row;
+    width: auto;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
+
+  .stage-shell.narrow .camera-strip > :global(.tile) {
+    width: 160px;
+  }
+
   .stage-shell.narrow .grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     margin-block: 0 auto;
@@ -673,7 +734,8 @@
      The strip of people goes (the share's own header still says who is
      there), and the dock lays the talk button beside the controls. */
   @media (max-height: 520px) and (pointer: coarse) {
-    .with-share .filmstrip {
+    .with-share .filmstrip,
+    .with-share .camera-strip {
       display: none;
     }
 

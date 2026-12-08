@@ -30,7 +30,7 @@ const {
   openImported,
   probeImported,
 } = await import("./imported.ts");
-const { channelMessages, dmMessages } = await import("./chat.ts");
+const { channelMessages, dmMessages } = await import("./chat-state.ts");
 const { dropServer } = await import("./scoped.ts");
 const { lastOp } = await import("./admin-ops.ts");
 const { notifications } = await import("./notifications.ts");

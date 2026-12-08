@@ -186,6 +186,7 @@ fn channel(i: usize, description: usize) -> ChannelInfo {
         slow_mode_secs: 0,
         nsfw: false,
         log: format!("c:{i:016x}"),
+        cameras: false,
     }
 }
 

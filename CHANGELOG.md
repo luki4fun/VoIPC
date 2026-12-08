@@ -2,6 +2,576 @@
 
 All notable changes to VoIPC are documented here.
 
+## [1.17.0] - release candidate
+
+Protocol 28, as 1.16: a 1.17 relay admits only 1.16 and 1.17 apps, so update the apps first. A 1.17 app still talks
+to older relays, down to 1.0. The camera's messages and packet types were on the wire already in 1.16, so 1.16 and
+1.17 apps and relays mix (a 1.16 relay refuses a camera start in words, and the app hides its camera button there).
+
+Camera: people in a voice room can turn a camera on and see each other's, in the browser and the desktop app
+(Android shows them), inside the end-to-end encryption: the relay forwards sealed frames and learns whose camera is on
+and who watches whose, never the picture. A camera yields first, so voice and the screen share do not get worse.
+
+### Security
+- **Two advisories fixed in the lockfiles:** `serde_json` 1.0.157 (RUSTSEC-2026-0649, a `RawValue` read from a map
+  that skips the JSON check; RUSTSEC-2026-0650, a nesting that gets past the depth limit and can overflow the stack).
+  The relay has the affected `raw_value` feature through sqlx, the desktop app through Tauri.
+
+### Added
+- **A 1.17 relay carries cameras.** Anyone who may speak in a voice room may turn a camera on while the room's
+  `cameras` option is on (on by default, set in the channel's settings or as `cameras` in channels.json, and kept
+  across a restart; switching it off ends the cameras on there, and a camera ends too when its sender may only listen
+  or is restricted), up to `[media] cameras_per_channel` (16) in a room; a viewer watches up to
+  `cameras_watched` (9), each counted 0.7 Mbit/s against `video_egress_mbit` after the shares. A camera has its own
+  budget at the relay (150 fragments a second) and its own queue and writer to each viewer, and a viewer short of room
+  loses camera frames before share frames, whose frame streams also leave first: the share's own path is unchanged
+  (1643 relay tests pass, every share test among them as before, and the browser lane's share and voice over QUIC and
+  over the TCP fallback). Nothing measured live yet: no app sends a camera before the browser's step. Cost: per
+  viewer, one more frame writer and one small admission per watched camera at the relay.
+- **The browser sends and shows cameras** (its buttons and tiles come with the UI step). A camera opens to a local
+  preview first and goes out only after "Turn on"; it is encoded only while someone watches (640x360 at up to 30 fps,
+  600 kbps at most) and steps down by itself (480x270, 320x180, 15 fps, then a pause) when its viewers' links or its
+  own uplink fall short, before the share would have to; a long round trip with room is no shortage (on a 200 ms one
+  it keeps 640x360 at the fake camera's full rate, 426 pictures in 25 s, where it had stepped down and paused to 100
+  at 320x180), and on the TCP fallback it waits while the link shows a queue and goes into the socket a little at a
+  time behind the share, never more than 8 KiB of it ahead of voice. Its device is closed when it is turned off, on a
+  refusal, on leaving or switching the room and on disconnect. Each camera watched has its own decoder, asked for only
+  while its tile is on screen, nine at most, and a tile made again (scrolled back, the page shown again) takes no frame
+  its viewer showed already, so a relay cannot play a camera's earlier pictures to it as live a second time (the
+  desktop app does the same; narrowed, not closed: docs/THREAT-MODEL.md). Bench, a share and voice with a camera on against the same rows without:
+  no share or voice figure moved beyond the bench's floor on a clean link, on a 6 Mbit/s one or on the TCP fallback
+  over a 6 Mbit/s one (three runs a side, interleaved); on the capped link the camera paused for most of the run
+  (14-49 pictures in 25 s) to leave the share its room, 124-203 at 320x180 on the TCP fallback. A camera's picture is
+  not yet held to its sender's voice. Cost: one more encoder in the sending page, one decoder per watched camera.
+- **A camera button, camera tiles and a data saver.** The voice bar has a camera button beside mute and share (in the
+  browser and the desktop app): it opens a preview with the choice of camera,
+  and only "Turn on" sends. While on it is lit, says how many watch and "Paused" when the link has no room, and a click
+  turns the camera off; moving to another room or leaving voice closes an open preview. In the Stage layout a camera
+  takes the place of its person's avatar on their tile, and while a share holds the stage the cameras go to a strip
+  beside it; the Modern layout has a Cameras view (its header button, and it opens when you turn yours on, so you see
+  what goes out). A camera mark shows beside whoever has one on.
+  Admins can switch cameras off for a channel in its settings, and Settings, Voice & video, "Don't show other people's
+  cameras" saves data on this device (their tiles keep the avatar and none of their cameras is sent to it). A refusal
+  is said in plain words, and on a 1.16 relay the button goes. Only tiles on screen are asked for, so a camera
+  scrolled away costs nothing. Not benched: the picture path is the browser step's. Cost: none while no camera is on.
+- **The desktop app shows cameras.** On Linux and Windows the cameras in your voice room appear on their people's
+  tiles; each camera watched has its own decoder and
+  is asked for only while its tile is on screen, nine at most. On the Linux test rig nine cameras at 30 fps are all
+  drawn (270 pictures a second of 270) for about 80 % of one core in all, most of it the window drawing them; a
+  1080p60 share watched beside four camera tiles is drawn at 54.7-57.0 fps against 56.0-57.3 without them. While a
+  watched share is drawn behind what reaches the window (under 93 % of its frames), the camera tiles give way: each
+  hands the window only every second to fourth picture it decodes (decoding goes on), and every picture again once the
+  share keeps up (96 %) or stands still (a slide left up: within 5 to 7 s). On the Windows test machine (2 CPUs, no
+  GPU) four tiles beside a 1080p60 share now cost it 5.75 fps (43.0 against 48.75 drawn) where they cost 9.1 (37.8
+  against 46.9), so a share there still draws worse with
+  cameras beside it; on the Linux rig pinned to 2 CPUs, where they cost 1.7, the share drew 56.85 against 56.0. Not
+  yet measured with a real webcam's picture (the test camera is a flat picture). The app now reads
+  the relay's frame streams side by side, so a share's frame no longer waits behind a camera frame that the relay
+  sends after it (with four camera tiles 2 of 8 ten-second windows had share frames waiting ~10 ms there). A window
+  minimized or closed to the tray watches no camera: Windows kept such a window's page "visible", so four cameras
+  went on being encoded and drawn for it; now their senders count no viewer within 0.3 s and the tiles come back
+  within 0.3 s of the window (Windows test machine and Linux test rig). Cost: one decoder thread per camera watched,
+  and a small picture per camera frame through the app's window.
+- **The desktop app sends its camera.** On Linux (through the desktop's camera portal, which asks you first) and on
+  Windows its camera button opens the preview with the choice of camera, and only "Turn on" sends, as in the browser:
+  640x360 at 30 fps, encoded only while someone watches, the same steps down and pause when its viewers' links or the
+  uplink fall short, each frame sent under the share's so the share and voice go first, on the TCP fallback only once
+  the share's frames are out and, as in the browser, only while a ping through the socket shows no queue there (on
+  Windows nothing else showed it). Its device is closed when it is turned off, on a refusal, when the relay ends it, on
+  leaving or switching the room, on disconnect, when it is unplugged and when the window is closed to the tray (the
+  call keeps running there; the camera is off when you come back); a camera slow to let go never holds up the leave
+  or the move (it is said off after 2 s and closes when it can), and a chosen camera that is gone is said so in the
+  preview instead of another one opening in its place. The picture is taken from the camera's own
+  YUV without a round trip through RGB, a full-range camera's kept true. On the Linux test rig (a stand-in camera, a
+  browser watching) the browser drew every picture at 30 fps, 640x360, over QUIC and over the TCP fallback, and the
+  camera's encode took 4 % of one core. Also: the desktop app shows cameras over the TCP fallback too (their frames
+  were dropped there). Not yet tried with a real webcam or on Windows hardware. On Windows the camera's Media
+  Foundation is loaded only when a camera opens, so the app still starts on a Windows N edition without its Media
+  Feature Pack, there without the camera button (not tried on an N edition). Cost: one software encode at 640x360
+  while someone watches, and a small preview picture through the app's window while the camera is open.
+- **The Android app shows cameras.** The cameras in your voice room appear on their people's tiles, decoded in the
+  app's own WebView as its screen share is (a camera the WebView cannot show goes to the app's own decoder), each
+  asked for only while its tile is on screen, nine at most; the app opens no camera of its own and asks for no camera
+  permission. In the Android emulator one camera is drawn at its full 30 fps and four at 120 pictures a second of
+  120. Cameras are also asked for only while the app is in front, on every app and in the browser: a phone in the
+  background kept pulling the four cameras on its screen without drawing them, and their senders kept encoding for
+  it; now they stop within a second and come back when the app does (so a camera's sender sees its count of watchers
+  drop while a viewer's app is in the background, and the relay sees it too: docs/THREAT-MODEL.md). Not yet tried on
+  a real phone. Cost: one WebCodecs decoder per camera watched.
+
+### Changed
+- **The Windows app decodes a watched share and the camera tiles in its window.** The app hands each whole frame,
+  still opened only on this device, to its WebView's own decoder (WebCodecs), as the Android app does, instead of
+  decoding it, converting it, making a JPEG of it and sending that through as text. A share or camera the window
+  cannot decode, or one its decoder fails on, goes back to the app's decoder and its JPEG pictures. On the Windows
+  test machine (2 CPUs, no GPU) a 1080p60 share is drawn at 54.6 frames a second where the JPEG path drew 48.3 (three
+  runs a side, alternated), for 89-95 % of one core instead of 111-116, and a frame is on screen 20-21 ms after it
+  came whole instead of about 31. The share's pop-out draws the same way (it takes the share over from the main
+  window), and the picture now waits for the share's sound there too (a share with sound: picture 111-113 ms after
+  it came whole, as on Android). Camera tiles the window decodes give way to a share drawn behind as the app's own
+  do (each draws only every second to fourth picture while the share falls behind; every picture is still decoded):
+  four tiles beside the share cost it 6.3 fps there (47.8 against 54.1; 9.85 before they gave way), against 5.75 on
+  the JPEG path (43.0 against 48.75), so on that machine a share beside cameras still draws worse than without them.
+  The Android app's camera tiles give way the same way now. Linux keeps the JPEG path: WebKitGTK (2.54) aborts the
+  whole page the moment a WebCodecs decoder is made while its DMA-BUF renderer is off, which the app turns off by
+  default on Linux (the NVIDIA Wayland workaround); with the renderer on (`WEBKIT_DISABLE_DMABUF_RENDERER=0`) the
+  window decodes, not yet measured against the JPEG path.
+  The app's `share view:` log line says which path drew ("webview decoder" or "webview jpeg"), and a camera tile the
+  window decodes now counts the pictures it drew and their size in the camera stats (they read 0 and 0x0).
+  The window pulls the frames of all the camera tiles it decodes in one request instead of one per tile (with four
+  tiles 58 requests a second instead of 120): on the Windows test machine that is about 12 % of one core less (101
+  against 113 with four tiles beside a 1080p60 share). The share beside them draws the same as before (48.7 against
+  54.0 without the tiles, in one session with the old build's 49.0 against 53.8): what the tiles cost it there is
+  their decoding, not the requests.
+  Cost: none new; the window's decoder does the work the app's did.
+
+### Fixed
+- **A setting changed just before quitting the desktop app is kept.** Settings (and the read marks the app hands over
+  as it quits) are written 400 ms after a change, and the desktop app's quit did not wait for that: a toggle followed
+  by the tray's Quit 26 ms later left the old value in the file on the Windows test machine. The quit now writes them
+  first. In a browser, the page going hidden as its tab closes already did. Since 0.8.0.
+- **A share the window's decoder gives back to the app's no longer shows a broken picture.** When the window's own
+  decoder gave up on a watched share, the app's decoder took over from the next frame without asking for a keyframe,
+  and one still holding an earlier watch of the same share decoded it against that watch's pictures: a broken picture
+  until the sharer's next periodic keyframe (up to 30 s). The app now holds the picture and asks for a keyframe at
+  once. Since 1.13 on Android; reachable on Windows now that it decodes in its window.
+- **A share's picture waits for its sound by the clock of now.** The app's window placed where the share's sound plays
+  on its own clock through the moment the window opened, so every clock adjustment since (time sync, a resume, a
+  change by hand) moved that place: in a window open for days, as the Windows main window in the tray is, the
+  picture could be held up to 120 ms behind its sound, or not held at all. Each answer of the app's mixer is now
+  placed by the two clocks as they stand when it comes. Since 1.16 on Android; reachable on Windows now that it
+  decodes in its window.
+- **A new watch's stats show its own picture size.** Switching from one share to another the window also decodes, the
+  share's stats showed the last share's picture size until the new one drew its first picture (up to 2 s). Since
+  1.13 on Android; reachable on Windows now that it decodes in its window.
+- **A guest's first connect on a busy computer has more time.** The desktop app's first Connect as a guest to a new
+  self-signed server could end "Server closed connection during authentication": it made its keys and wrote the
+  server's pin inside the 5 s the relay gives the first message, 3 s of them on a busy Windows PC. Now the keys are
+  made before dialing and the pin file is written aside. Since 0.2.
+
+## [1.16.0] - release candidate
+
+Protocol 28: a 1.16 relay admits only 1.16 apps, so update the apps first. A 1.16 app still talks to older relays, down
+to 1.0.
+
+Screen share quality: a share should look good, sound good and never stutter or lag, all inside the end-to-end
+encryption (picture and sound are still plaintext only on the sharing and the watching device).
+
+### Changed
+- **Text at the screen's own size is sharp again.** A share sent at its source's size went through a converter
+  that still resampled it by up to 0.6 px, softening one-pixel strokes at the right of the picture; it now goes to
+  the encoder 1:1 (bench: code-scroll 1080p VMAF 91.4 -> 96.5, colour chart 82.8 -> 96.1, same bitrate).
+- **A desktop share without a hardware encoder sends text with 40-70 % fewer bits.** The software encoder no longer
+  spends spare bitrate refining a picture nobody can see change: a code share at 1080p takes 1.3 Mbit/s instead of
+  2.2, slides 0.26 instead of 0.80, the picture the same at 1080p. At 720p text comes out a little softer: luma
+  0.2-0.6 dB lower on slides and the colour chart, VMAF within the bench's floor (96.0 -> 95.7).
+- **A share's picture waits for its sound.** A sharer's sound and picture are now stamped on one clock (both apps
+  say so to their viewers), and a viewer draws each frame no earlier than its sound leaves the mix, never holding
+  the sound back. On the share bench the picture-to-sound offset (a run's median) stays
+  within 15 ms on all six runs over a clean and a capped link (4.4-12.4 ms; before -4.7 to 19.4, one run past 15),
+  the worst flash of a run comes 19-23 ms off on the clean link instead of 24-48, and the picture's cadence evens out
+  there (step jitter 4.8-7.5 ms instead of 11.7-14.3). The cost is picture latency while a share's sound plays:
+  12-28 ms more on a clean link, 9-35 ms on a capped one. A share without sound, or from an older app, plays as
+  before. The Android app's viewer holds its picture the same way, to where its own mixer plays the share's sound,
+  and so does the desktop app's where it decodes the share in its window (Windows, from 1.17); where it shows frames
+  through its JPEG path (Linux), it does not wait for the sound yet.
+- **A share's sound has its own volume.** It played at its sharer's voice volume, so turning a loud talker down
+  turned their film down too. The share viewer's header now has a volume slider for the share's sound (0-200 %),
+  which this device remembers; the sharer's voice keeps the volume set for them.
+- **A share's sound holds up better on a lossy link.** Music and film sound runs in a mode of Opus that has no
+  loss protection of its own, so every lost packet was a concealed gap. While a viewer reports loss (and for 30 s
+  after), each packet now goes out a second time one frame later, and viewers drop the copies they no longer need.
+  On the share bench's lossy row the concealed frames fall from 11.0-13.7 % to 6.0-9.7 % over a 25 s run, and to
+  1.7-6.2 % once the copies run (the first seconds wait for a viewer's first report); clicks and dropouts are
+  unchanged. The cost is the sound's 64 kbps once more per viewer while the copies run.
+- **A share's sound is stereo.** A film's, a game's or music's left and right reached viewers folded into one
+  channel. Both sharers now send both sides at 128 kbps, constant (every packet 320 bytes, silence included; the
+  desktop app downmixes a 5.1 or 7.1 output to its two sides by the standard weights), and viewers in the browser
+  and the desktop app play each side on its own side; a placed share's sound pans as a balance and no longer takes
+  the muffling, the room or the effect of its place, as a voice does. On the share bench the left and right of the
+  stereo test arrive 109 dB apart (before 0 dB). On the clean link clicks and dropouts stay as they were (one loud
+  click in two of three runs, none before); on the lossy link the clicks counted stay in their range (6-18 in 25 s,
+  before 15-16) but nearly all are loud (before about two in three), and two of three runs lose more sound to
+  dropouts (1.6-1.7 s, before 0.4-1.3 s); whether that is the stereo sound or the bench scoring both sides as one is
+  not known yet. It goes out in stereo only towards a relay on protocol 28 (every viewer there decodes it; an older
+  browser viewer concealed a lost stereo frame about 15 dB too quiet); a desktop sharer on an older relay sends mono,
+  as before. The cost is 64 kbps more per viewer. On a lossy uplink the stereo sound and its copies (about 100
+  packets a second) are more than the link carries beside the video, and the browser kept what it could not send yet
+  without a limit: the sound fell 1.5-3.7 s behind over a 25 s run, with the sharer's voice in the same queue. The
+  browser sharer now leaves a packet of the share's sound out while four packets still wait to leave (the viewer
+  conceals the gap), never the voice. On the share bench's lossy row (3 runs) the sound reaches the viewer 0.26-0.28 s
+  after its capture at the median and 0.26-0.36 s at the run's end, by the pages' own stamps (by the envelope match
+  the bench used for 1.15, 0.43-0.45 s against 1.15's 0.31 s in its one run); 9-12 % of its frames are concealed
+  (before 9-14 %), with 16-20 clicks and 14-20 dropouts in 25 s (before 10-15 and 10-17; 18 and 14 in 1.15). While the
+  sharer talks on such a link about half of the share's sound is left out (one run): the voice goes first, 0.27 s late
+  at the 95th percentile as without the share's sound (0.21-0.29 s), but 0.17 s at the median instead of 0.12-0.14 and
+  0.53 s at worst instead of 0.28-0.48, with 15 % of it lost in the viewer's mixer instead of 11-14 %.
+- **A share's picture moves as evenly as it was captured.** Viewers in the browser and on Android used to draw each
+  frame the moment it was decoded, so every bit of delay on the way showed as uneven motion. They now draw frames at
+  the spacing the sharer captured them at, holding each a little (at most 120 ms, adapting to the link), and the
+  desktop sharer stamps frames when they are captured. On the share bench's clean link the uneven steps between
+  frames fall from 15-16 ms to 10-13 ms at 30 fps and from 9 ms to 5 ms at 60 fps; the picture is 5-16 ms later. On a
+  busy capped link the hold leaves the link's own queue out (it covers how much later a frame comes than the frames
+  around it, not how full the queue is), so a moving share there is no longer held up to 120 ms: latency p95
+  306-335 ms, against 287-385 ms with the full hold and 309-329 ms without (278-287 ms in 1.15). It keeps part of
+  its smoothing there (uneven steps 18-19 ms, 14-16 with the full hold, 21-25 without). The frames a short break in
+  the link held back, which then come at once, are drawn as they come and no longer raise the hold: after the
+  bench's 300 ms break a 30 fps share is on time again 18-52 ms after it, as in 1.15 (0.04 s in its one bench run). At
+  60 fps the break held more frames than the relay lets a sharer have on their way at once (21), and a browser sharer
+  lost the ones past that: the viewer waited for them, then for a keyframe. After a break in the link it now keeps them
+  until the relay takes more (on a busy link, where acks still come, a frame past that is still dropped, as the link
+  needs): none is lost, and the picture is on time 0.04-0.06 s after the break's frames arrive (0.10-0.29 s before).
+  When they arrive is the sharer's QUIC sending them again, 0.13 s after the break in the three runs (0.02-0.13 s
+  before), so on time 0.18-0.20 s after it (0.12-0.35 s before, 0.07-0.11 s in 1.15's two runs). Such a break on a
+  moving share also makes some of the sharer's voice later than in 1.15: on that row 0.6-1.0 % of it reaches the viewer
+  more than 60 ms late (0.3-0.6 % in 1.15) and at worst 0.20-0.30 s late (0.12-0.19 s), while less of it is lost on the
+  way (0.4-0.5 %, 0.8 %): voice the break used to lose now comes late.
+- **A share sends a keyframe only when a viewer needs one.** Both sharers forced one every 4 s, the largest thing a
+  share sends: on a small link the picture stopped for a quarter second each time, and the sharer's voice arrived late
+  behind it. The periodic one is now a 30 s safety net; viewers ask when they start watching, when they lose a frame
+  and again each second while they wait, and the relay asks when it drops video. A watch starts with one keyframe
+  instead of two or three. A still screen is no longer sent keyframe after keyframe, each coarser than the last: the
+  desktop sharer sharpens it with a few small frames, and both sharers then send one small frame a second. On the
+  share bench's capped link a text share no longer freezes (7 freezes over 200 ms in 25 s before), sends 1 keyframe
+  instead of 9 and 45 % fewer bits, and the sharer's voice is late (over 60 ms) 2-3 times instead of 56-63; a still
+  screen from the desktop app keeps VMAF 84-85 where it decayed to 50-76. A keyframe twice the size of the share's
+  frames or more also no longer leaves in one burst: both sharers spread it over two of the link's round trips (at
+  most 0.1 s), the frames behind it after it, voice never behind it (on the capped link voice stays on time: late
+  0.2 %). The cost: with fewer bits on the quarter-bitrate level and at 720p, colour there is a little less exact
+  (the colour chart's error at NVENC's
+  quarter-bitrate 1080p level 0.30 -> 0.54 ΔE00, where a person notices about 1-2; chroma 0.2-0.8 dB lower on that
+  level of a moving share and of NVENC's code and dragged-window rows, and 4.3-6.5 dB lower on NVENC's typed document
+  there, which still scores 51.7-54.6 dB; one coloured text label 2-8 characters in 100 more often misread), while
+  VMAF is the same or higher on every row the bench scores.
+- **A desktop share keeps the shape of what you share, and starts at 1080p.** The desktop app bent every screen
+  and window into the 16:9 box of its quality setting (a 16:10 screen came out 11 % too wide, an ultrawide 25 % too
+  narrow) and scaled small windows up. It now sends the source in its own shape: as it is when it fits the setting's
+  pixels (a 1080p or 1920x1200 screen, any smaller window), scaled down evenly when it is larger. The setting now
+  starts at 1080p instead of 720p in the desktop app and the browser, so most screens go out at their own size; 720p
+  and 480p stay as choices.
+- **One viewer on a bad link no longer costs everybody else, nor the voice it hears.** Each frame a viewer lost asked
+  the sharer for a keyframe, which every viewer was sent, up to one a second; and the relay kept up to half a
+  megabyte of video queued for a viewer whose link could not carry the share, which filled that viewer's link and made
+  the sharer's voice reach them seconds late. Now what a viewer's losses (its own asks, its join, the relay's drops
+  for it) cost the share follows its link: while the link carries the share (a lossy one with room), one keyframe in
+  2 s, and a drop the relay made for it is asked for again until its keyframe comes; while the link cannot carry the
+  share (it shows a queue), one keyframe in 4 s, and while they keep coming one in 8, then 16. And while a viewer's
+  path shows a queue, the relay hands its connection no more video than that path carries in two of its shortest
+  round trips plus 20 ms (measured from the viewer's own acks), and keeps to that through a drop until the keyframe
+  that ends it has arrived; the rest waits at the relay, where the viewer's voice does not queue behind it, and what
+  cannot get through in time is dropped until the next keyframe. On the share bench (9 runs), a share watched by a
+  clean viewer and one on a lossy link sends 3-10 keyframes in 25 s (18 in 22 s before), the clean viewer keeps 30
+  frames a second at full size, and the lossy one is frozen at most 0.9-3.5 s at a time and draws 14-20 frames a
+  second (with one gap for every link, 4 s doubling to 16 s: frozen up to 6.2-6.7 s, 9-18 frames a second); a viewer
+  on a link far smaller than the share (1.5 Mbit/s, a 5.5 Mbit/s share; 10 runs) hears the sharer late (over 60 ms)
+  3-6 % of the time instead of 24 %, loses none of the voice on the way instead of 5 % and at most 1.2 % in its mixer
+  instead of 6-13 %, and the voice reaches it at worst 0.35-0.75 s late instead of 2.1 s; the other viewer is
+  unchanged. The cost stays with the bad link: one whose link cannot carry the share sees a keyframe and what fits
+  behind it, then waits for the next keyframe the sharer sends anyway (on the bench 17.6-19.1 s frozen in a 25 s run
+  instead of 16.6-17.1 s; at most 30 s, the sharer's safety net); the lossy viewer of two hears the sharer late about
+  as often as with the one gap (8.1-11.4 % of the time against 9.0-9.9 %) and loses no more of it. A share whose
+  only viewer is on a lossy link sends it the keyframes it asks for (6 runs), 6-11 in 25 s instead of 2-3 (311-509
+  kbps instead of 197-278 for a code share), and that viewer is no better off for them: frozen at most 3.2-5.7 s at a
+  time (1.6-7.3 s with the one gap), its picture 0.25-2.4 s behind (0.23-2.8 s). Each viewer on a lossy link with
+  room may cost the share one keyframe in 2 s, so two of them may cost it one a second, the share's own limit: with
+  two viewers on lossy links and one clean (3 runs) the share sent 10-13 keyframes in 25 s (428-508 kbps for a code
+  share), each lossy viewer was frozen at most 1.7-3.3 s at a time, and the clean one kept 30 frames a second (in
+  one run the share stepped down a level for everybody 18 s in, where text keeps 30 frames a second).
+- **A share on a link far too small for it still moves, and you choose what it gives up.** The quality ladder ended
+  at a quarter of the share's bitrate; under that the share turned into a few keyframes a second. It now has two
+  more steps, and the share dialog asks what you share: "Text & slides" (the default) keeps the picture sharp and
+  shows fewer frames (down to 5 a second at 30), "Video & games" keeps the motion and shows a smaller picture (720p,
+  then 540p, 360p at the bottom). On the lowest step both apps send a frame only when nothing of their own waits
+  for the link, so the call's voice comes first: the browser when its pacer holds no frame, the desktop app when
+  every frame it handed to the connection was acknowledged within its shortest round trip and 50 ms (the desktop
+  app's half has unit tests only: no bench lane runs the desktop sharer). On the share bench, a link that drops from
+  20 to 3 Mbit/s reaches the new steps in the run's last seconds, where it sends 10 small frames a second instead of
+  2-5 keyframes; the choice is made on your device and is not sent anywhere.
+- **A share over the TCP fallback holds the call's voice back less at its start.** Where UDP is blocked, voice and
+  video share one TCP connection, and a share started one level below its quality and climbed while its frames were
+  being held back for a full link. It now starts one level lower there, and no share climbs within 2 s of a frame
+  held back. On the share bench's capped TCP link (6 runs) the sharer's voice is at most 261-362 ms late in the
+  share's first 5 s instead of 413-446 ms (3 runs before this change), and at most 261-431 ms over the run instead of
+  434-847; its 95th percentile (148-344 ms, before 254-667) and the picture's latency p95 (366-470 ms, before
+  450-766) overlap what they were. That lower start climbs as soon as the link has carried it for 2 s with no frame
+  lost or held back, and the next climb comes 5 s later, as a share's first climb from its start does; a loss right
+  after that first climb steps it back at once, as after any climb. The cost: over TCP on a fast link a share spends
+  its first 2 s one level lower (a text share at 15 frames a second) and reaches full quality 7.5 s after it starts
+  instead of 5.5 s; on the share bench a code share draws 28.9 frames a second over the run instead of 30, a moving
+  one 53-55 of 55-57.
+- **One viewer's losses no longer lower the share's quality for everybody.** The browser sharer stepped its picture
+  down on any one viewer's report of a lost frame, the desktop sharer when one of two viewers reported one, and both
+  climbed back one level per 30 s. Now more than half of the viewers must report losses; a share's only viewer
+  counts only while the relay sees that viewer's link full (it counts the viewers it dropped frames for or that are
+  behind, protocol 28), and more than half of the viewers that full steps the share down by itself. A climb back is
+  tried after 15 s, then 30 and 60 s while climbs keep failing. On the share bench, with one of two viewers on a
+  lossy link, the share stays at full quality for the other (30 fps in each run, where it stepped down in each run
+  before); the lossy viewer pays for its own link: 2-13 frames a second instead of 11-21, and longer freezes.
+- **The desktop sharer's own preview no longer holds up its frames.** The preview of your share (scaled, compressed
+  and handed to the window, about 4 ms at 1080p, on up to 10 frames a second) was made before each frame was
+  encoded; it is now made after the frame went out.
+- **A share's stats say what happened on your device.** A viewer's frame rate counted the frames that arrived, not
+  the pictures drawn: on a lossy link it read 13-21 fps while 2-8 were drawn; it now counts the pictures drawn (on
+  the share bench's lossy link the stats showed 1.8-7.5 fps where 1.9-7.6 were drawn). Beside it: the freezes of the
+  last minute (a picture that stood over 0.2 s while newer frames came, or went missing on the way or at the relay)
+  and the longest one (the bench's viewer whose link cannot carry the share: 2 freezes, the longest 18.0 and 18.6 s,
+  as the bench measured them), and in the call's stats the share's sound lost and concealed; with the share popped
+  out, the desktop app's stats show what the pop-out drew. The sharer sees the size, level and frame rate actually
+  going out and its Text or Video choice, no longer the dialog's setting, and the desktop app no longer counts a
+  frame skipped for lack of room as sent. "Copy diagnostics" in the call's stats copies the figures as text for
+  support: no names, no addresses. All counted on the device; nothing new is sent.
+- **A relay says what share video it drops, and why.** It counts the frames it drops itself, by share and by reason
+  (over the sharer's budget; for a viewer or an edge's feed: no room, waited too long for its link, a full queue,
+  behind, or the deltas after a drop until its keyframe): each minute in the Load tab's last-minute list and its `last
+  minute` log line, and a share's whole when it ends (OPERATING.md 10b). An edge's `frames dropped` now counts the
+  frames it dropped for its viewers, no longer the keyframes it asked for. Counts only, from the frames' cleartext
+  headers.
+
+### Fixed
+- **The desktop app on Windows no longer crashes as a share starts.** Any share, a window or a whole screen, closed
+  the app in its first second: starting the share's sound freed the process loopback's parameters twice (heap
+  corruption). Since 1.16.0-rc.1.
+- **Voice no longer comes late while a browser share starts on a small upload** (rc.1, rc.2). Since rc.1 the browser
+  sharer spread every keyframe over two of its link's round trips, and Chromium's encoder makes keyframes on its
+  own: 4-8 as a share starts, and runs of 8-9 the size of an ordinary frame on a busy picture. Held two round trips
+  each, they piled up to a third of a second of the share and then left together, and the sharer found its upload
+  full seconds late, so its quality stepped down late: on the CI's capped link (6 Mbit/s, 720p30) the viewer lost
+  4-5 of the ~190 voice packets of the share's first 4 s in 3 of 12 runs (1.15: at most 2), and heard the sharer
+  100-150 ms late behind each burst. Now only a keyframe at least twice the size of the share's recent frames is
+  spread, on both sharers (the desktop app's encoder makes no keyframe it is not asked for); the others, and a
+  share's first, leave as they come, as in 1.15. On that link, run locally: voice lost in those 4 s 0 or 1 in each
+  of 10 runs (before: 0-5, over 2 in 2 of 8), and the quality's first step down after 0.7-1.4 s in 9 of them
+  (before: 0.8-4.4 s).
+- **A browser share no longer sends its sound while nobody watches.** It went out from the share's start, 64 kbps
+  and 50 packets a second beside your voice on your upload, for the relay to throw away; now, as from the desktop
+  app, only once someone watches.
+- **A film shared from the desktop app on a 5.1 or 7.1 output keeps its dialogue.** The share's sound averaged
+  every channel alike, so the dialogue (the centre channel) arrived 12.5 dB down on 5.1 (15 dB on 7.1), the LFE
+  counted as much as the voices, and music on the front pair came out ~9.5 dB quieter than on a stereo output. The
+  channels now count as in a standard stereo downmix (centre and surrounds at -3 dB, LFE left out), read from the
+  output's own channel order on Linux. Stereo and mono outputs sound as before.
+- **The relay can no longer tell from a share's sound what plays.** The share's sound was variable-bitrate: a
+  silent stretch went out as 3-byte packets and every other packet's length followed what played. It is now
+  constant-bitrate on both sharers, as voice is since 1.15 (Chromium, for music, noise, a quiet passage and silence:
+  every packet 320 bytes in stereo over 701 packets, 160 in mono over 601, against 3 to 270 bytes before; the
+  desktop app likewise, its silence included), and the Windows app keeps sending silence while nothing plays, where
+  Windows hands over no sound at all; the cost is none (64 kbps either way). What the relay still sees there is
+  when the sound stops (the packets pause for 60 ms, until the app notices, then catch up), and it can tell how long
+  it stays quiet from their rhythm (silence goes out on the app's 20 ms timer, sound on the sound card's clock).
+- **Viewers no longer hear the call come back through a Windows share's sound.** The desktop app on Windows
+  recorded everything the computer played, VoIPC's own playback of the call included, so every viewer heard each
+  speaker a second time, about 120-150 ms late. On Windows 10 (2004) and later the share's sound now leaves out
+  VoIPC and everything it started; older Windows records as before. The browser asks Chromium to leave the page's
+  own sound out of a shared screen's sound as well (Chromium on Windows and ChromeOS; on Linux it shares no system
+  sound). The desktop app on Linux still records the default output, the call too: its share dialog now says so,
+  and that giving VoIPC its own output device keeps the call out.
+- **A share's sound no longer goes quiet when its video reaches the relay's limit, and a frame cut by that limit is
+  dropped whole.** The relay let a sharer's video and the share's sound through one budget (about 12 Mbit/s): past
+  it, the sound was cut with the video, and the budget refilling mid-frame let the rest of a broken frame out to
+  every viewer. The sound now has a budget of its own, a frame over the limit is dropped from its first refused
+  piece on (the relay asks for one keyframe), and a piece no frame has is dropped. No share on the bench comes near
+  the limit, so nothing changes there; it guards a browser encoder that overshoots its rate.
+- **A share no longer stutters when its frames arrive out of order.** Frames that overtook each other on the way
+  (QUIC hands each frame's stream over in its own time) used to count as lost: the viewer froze until a keyframe and
+  told the sharer to lower its quality. Viewers now put frames back in order and wait a moment for a late one. A
+  viewer's decoder also takes a burst of frames whole instead of dropping it. On the share bench, a 30 fps text share
+  now draws 30 fps on the capped link instead of 15.7 (with the keyframe change above, which took away the rest of
+  its freezes), and 30 fps instead of 16 with jitter alone or with 100 ms of delay.
+- **Sharing from the desktop app on an NVIDIA GPU no longer crashes the app when the share changes quality.** The old
+  encoder is now closed before the new one opens. If the new one will not open, the share moves to the next encoder,
+  at worst the CPU's for the rest of that share, instead of ending.
+- **A browser share whose video encoder keeps failing tries the next one before it gives up.** After three failures
+  in a row the share ended; it now falls to the next encoder the browser offers for the same codec (H.264 High to
+  H.264 Main), and ends only when none is left. Viewers keep watching: the codec they were told stays the same.
+- **A browser share no longer drops a frame of about 317 KB silently.** The size limit counted a 17-byte packet header
+  where the wire has 21, so such a frame failed to encrypt and viewers kept a broken picture until the next keyframe.
+  The limit now matches the wire, and a frame that cannot be encrypted asks for a keyframe like any other lost frame.
+- **A relay can no longer have a browser viewer draw a broken picture after a lost frame.** After a loss the viewer
+  shows nothing its decoder made before the next keyframe; which pictures came before it was read from the sharer's
+  timestamp in the frame's header, which is not encrypted, so a relay that lowered a keyframe's timestamp had a
+  picture decoded on the broken chain drawn (garbled pieces of the share). The viewer now goes by the order it
+  decoded the frames in, as the app's viewer already did. Since 1.13.
+- **A browser's page load or file download no longer breaks off at its connection's 30 s mark.** The relay ends each
+  of a browser's page connections after 30 s and lets what is in flight finish, but then dropped the connection with
+  the browser's last frames unread, and the system answered that with a reset that threw away the response's tail
+  still on its way. A load that crossed the 30 s mark lost its 2.4 MB wasm (the CI's UI lane, twice in a row: the page
+  never connected), and a file download over the browser's connection could break off the same way. The relay now
+  closes the connection and reads until the browser closes too (5 s at most). Since 0.11.0.
+
+### Testing
+- CI runs a picture gate on every change: four small rows of the share's offline picture bench (code scrolling, a
+  16:10 chart that keeps its shape, slides at the lowest rung, motion) through the desktop sharer's frame path on
+  libx264, scored with VMAF, PSNR and SSIM against a baseline in the repository
+  ([tools/share-bench/picture_gate.json](tools/share-bench/picture_gate.json)). It fails 1.5 VMAF (3 at the 5th
+  percentile), 0.5 dB PSNR or 0.005 SSIM below the worst of 5 measured runs, on 15 % more bits, or on one keyframe
+  more (the runs' spread was at most 0.5 VMAF; 2 or 8 CPUs instead of the runner's 4 stay inside the margins).
+  1.15's periodic keyframe, a stretched 16:10 screen and a 40 % rate cut each turned it red. About 2 minutes.
+- CI's capped-link lane (6 Mbit/s) now also fails when the viewer's picture freezes or lags far past what 1.16 does
+  there: it may stand still at most 2.5 s at a time and freeze at most 20 times, and be at most 0.75 s behind the
+  sharer's capture at the median and 1.5 s at the 95th percentile. In 5 runs as CI runs it, 1.16 froze 1-2 times for
+  at most 0.31 s and was 123-129 ms behind at the median, 284-468 ms at the 95th percentile. It guards against gross
+  breakage (seconds of freeze or lag), not against losing what 1.16 gained there: 1.15 would pass it too.
+- A test replays four seconds of a share whose frames come late (a round trip behind the frames after them) or
+  interleaved, as QUIC hands frame streams over, through the viewers' reorder window driven as both viewers drive
+  it: every frame must be shown, in order, with no false gap. It fails on a window that never waits, on one that
+  waits 50 ms, and on one that never gives a lost frame up.
+
+## [1.15.0] - release candidate
+
+Protocol 27: a 1.15 relay admits only 1.15 apps, so update the apps first. A 1.15 app still talks to older relays, down
+to 1.0.
+
+Voice quality: calls should sound good, never crack, filter noise well and keep voices clear, all inside the end-to-end
+encryption (audio is still plaintext only on the talking and the listening device).
+
+### Added
+- **Voice rides out bursts of packet loss.** When the server reports that your voice, or a listener's connection, is
+  losing packets, the desktop and Android apps add deep redundancy (DRED) to your voice, and a listener on the desktop
+  or Android app rebuilds up to a fifth of a second of lost speech from the next packet instead of guessing it. On the
+  voice bench's bursty network that is +0.21 PESQ and a third fewer dropouts. It costs 32 kbps more while it is on and
+  switches off 10 s after the last report of loss; voice packets keep one of two fixed sizes. Browser listeners keep
+  their single-loss repair on such voice. Servers before 1.15 send no such reports, and voice there stays as before.
+- **The voice panel shows how much of your own voice is lost on the way to the server** (↑ x %), as the server counts
+  it. Servers before 1.15 do not count it, and nothing is shown there.
+- **The server tells each talker once a second how much of its voice it lost**, how many other members its channel has
+  and how many of them lose voice (counts only, never who; in a channel a game routes, never who is within range).
+- **Android calls go to your headset**: wired, USB, Bluetooth earbuds (classic or LE Audio) or a hearing aid take the
+  call when connected, and plugging in or unplugging moves it live. Without a headset the call stays on the loudspeaker,
+  and your speaker/earpiece choice is now remembered. Other apps' music gets quieter during a call instead of playing at
+  full volume; an answered phone call mutes VoIPC, which stays muted until you unmute. Long screen-off calls keep their
+  wake lock past 30 minutes. Android 12 and newer ask once for the "Nearby devices" permission when Bluetooth earbuds are
+  connected.
+
+- **Call statistics**: click the ping in the voice panel to see this call's jitter-buffer depth, how much lost voice
+  was rebuilt (FEC, DRED) or concealed, playback gaps and, from a 1.15 server, your own voice's uplink loss and how many
+  listeners have a lossy line. Everything is counted on your device; nothing new is sent.
+### Changed
+- **Every desktop and Android build carries the same Opus library: libopus 1.6.1, pinned and built in.** Before, the
+  releases compiled a 2019-2020 copy bundled with the Rust bindings, and a Linux developer build used whatever the
+  system had. The source is xiph's release tarball, checked against its SHA-256 before anything in it is built
+  ([third_party/audiopus_sys](third_party/audiopus_sys)), the same on Linux, Windows, Android and in CI, with no
+  download at build time. It is built with deep PLC and DRED, which later voice work uses; both are off for now.
+  On the voice bench, the shipped apps gain 0.04-0.12 PESQ-WB on clean and lossy links, and the codec alone goes
+  from 4.27 to 4.47. Windows builds now get libopus' SSE4.1 and AVX2 paths too. The apps grow by about 2 MB.
+- **Voice goes out at a constant 48 kbps, with no silence suppression**, from the desktop and Android apps and the
+  browser. Every voice packet has the same size, so the relay, or anyone who sees the traffic, can no longer tell
+  speech from pause or recognise a replayed sentence by packet sizes, and quiet word endings are no longer replaced
+  by comfort noise. Error correction is tuned for 5 % loss, which the voice bench picked over 15 %. Push-to-talk and
+  open-microphone speech gains 0.06-0.13 PESQ-WB on the bench. An open microphone that stays silent now uses about
+  83 instead of 36 kbps per listener.
+- **Echo cancellation holds for the whole call when the microphone and the speakers are separate devices** (a USB or
+  webcam microphone with onboard speakers or a monitor). Their clocks run slightly apart; the canceller now measures
+  that and follows it. Before, it let the echo through within the first minute and lost it for good after a quarter
+  of an hour. A laptop's own microphone and speakers keep working exactly as before. The canceller also starts afresh
+  when the microphone recovers from a device error or the output device changes. Once it has settled it models twice
+  as much of the room, so your voice is cut less while both sides talk at once. It keeps the full band up to 20 kHz
+  and needs a fifth less CPU.
+- **Clearer speech on lossy links**: while packets are being lost, listeners keep one more frame (20 ms) of
+  look-ahead so error correction arrives in time, and only then. After a stall the stream resumes on live speech
+  instead of up to 160 ms behind it. In the browser, the jitter cushion deepens by one frame when frames arrive too
+  late on a running stream, and any extra latency a stall left behind shrinks again once the link has been calm for
+  ten seconds.
+- **The connection bars show what you hear**: they turn yellow or red when voice had to be patched over, not when a
+  lost packet was rebuilt from the next one, so 3 % of scattered loss no longer reads red. The loss figure beside them
+  is the network's, and screen-share audio no longer counts.
+- **Push-to-talk keeps the microphone ready while you are in a voice channel** (desktop; in the browser from your
+  first press): the first syllable of every press goes out, noise suppression and echo cancellation are already settled
+  when you press, and a quick release no longer cuts the end of your last word. Only what was captured while the key was
+  down is sent, decided by when the microphone captured it. Muting turns the microphone off completely (the system's
+  microphone indicator goes off), and so does deafening between presses. Changing the microphone during a call switches
+  to it at once, and on Android a microphone that drops right after it starts comes back at once instead of after a
+  second.
+- **Voice playback no longer waits on the rest of the app**: the mixer that feeds your speakers runs on its own
+  high-priority thread, keeps the call going while a new output device opens, and never makes incoming voice wait behind
+  it. Output devices with very large buffers no longer crack for the first second after you join or switch devices. A
+  microphone on the second input of an audio interface, or an array microphone whose first element is dead, is now heard
+  at its full level; a louder instrument, line or loopback on a later input never takes the call from your microphone.
+
+- **Voice activation no longer clips the start of words**: the two frames from just before the gate opens are sent
+  with it, and the gate opens on softer speech (on the desktop the default threshold is -50 dB with noise suppression
+  on and 1.14's -40 dB with it off; a threshold you set is kept). On the voice bench, voice-activated speech gains
+  0.27 PESQ-WB and its dropouts go from 4 to 0; it reaches listeners 20 ms later. With the radio effect the squelch
+  still plays once per transmission.
+- **A quiet microphone is raised to a normal level automatically** (desktop): on the bench, a quiet microphone in
+  voice-activated mode goes from 14 dropouts to 1 and gains about 0.5 PESQ-WB; in a noisy room it also lifts a little
+  of the noise left between words. The input-gain slider now acts after echo cancellation with a limiter behind it, so a
+  high setting no longer clips (+0.54 PESQ-WB at four times the gain), and moving it while talking no longer clicks; the
+  browser's input gain and volume move without clicks too. Pauses between phrases are turned down gently after noise
+  suppression. The microphone test shows the level the voice gate judges and whether you would be sending.
+### Fixed
+- **Voices no longer click where they stop or start** (desktop and Android, as the browser already did): a voice cut
+  mid-word fades out over 2 ms and fades back in; the speaker output fades into and out of a playback hole, fades its
+  first sound in when it opens, and fades out on an output-device switch. A hole on a 10 ms device is now reported in
+  the "playback underruns" log line.
+- **The end of a phrase survives loss**: it now says where the next phrase starts and is sent three times; listeners
+  ignore late or repeated copies, play a phrase's last frames even when the end overtook them, and never replay an old
+  phrase's tail in front of the next one. 1.14 apps and relays read it as before.
+- **No more old speech after a stalled connection** (a Wi-Fi roam, a mobile handover): the desktop and Android apps
+  keep at most a few hundred milliseconds of unsent voice, and the TCP fallback drops voice that waited more than
+  200 ms, so listeners no longer hear a second of old speech followed by a jump.
+- **Noise suppression no longer slows down tenfold on a muted or silent microphone.**
+- **Browser calls get their sound back** when the browser stops it (another app takes the audio, a Bluetooth headset
+  reconnects, a phone browser goes to the background, or a reload rejoins the call before any click). If the browser
+  waits for a click, a bar at the top says so and one click turns the sound back on. A chosen speaker that is unplugged
+  gives way to the default with a note and is used again when plugged back in; a microphone that was missing when you
+  started talking is used as soon as it is back.
+- **Android**: a microphone that opens at another sample rate (a Bluetooth headset) is converted instead of playing at
+  the wrong pitch, and muting for a phone call can no longer be undone by a tap at the same moment.
+
+### Testing
+- CI runs the voice bench's synthetic rows (virtual time, no downloads) and fails on any new underrun, concealment,
+  jitter-depth or packet-size regression the bench counts. It does not count clicks or clipped word starts yet.
+
+### From 1.14.1, never released on its own
+
+Written for 1.14.1 (protocol 26), which never had a final release: these changes come with 1.15.0.
+
+#### Changed
+- **One FFmpeg for every desktop build: BtbN's `gpl-shared` FFmpeg 9.1**, from the 2026-11-30 month-end autobuild,
+  checked against its SHA-256 ([tools/tasks/ffmpeg.mjs](tools/tasks/ffmpeg.mjs)), the same here, in CI and in the
+  releases. The Windows installer moves from FFmpeg 8.1 to 9.1. The AppImage carried Ubuntu 24.04's FFmpeg 6.1 and
+  now carries this build; the `.deb` carries it in `/usr/lib/voipc` instead of depending on `libavcodec60` and its
+  siblings. A Linux build no longer compiles against the system's FFmpeg, so a distribution update cannot break
+  `npm run build` while CI stays green, as Arch's FFmpeg 9.1 did on 2026-11-30. `npm run ffmpeg` fetches the pin;
+  `FFMPEG_DIR` still builds against another tree. Only the FFmpeg libraries the app loads ship: libavcodec, libavutil,
+  libswscale and libswresample, and on Windows libavformat, whose import the linker keeps. No filters or device inputs
+  are linked; on Linux no demuxer is loaded either.
+- **Dependencies on their newest versions that are at least a week old**: every crate and npm package within the
+  range it is declared with, among them Tauri 2.12.7 (from 2.12.3). A release younger than a week waits for the next
+  update (`registry.global-min-publish-age`, `npm --before`); one that came with 1.14.0 stays. New majors: rand 0.10
+  in the app and the relay (the same thread generator, ChaCha12 seeded from the system), base64 0.23 (without its new
+  `unsafe` SIMD engines), ashpd 0.14 (the Wayland screen-share portal), evdev 0.13 (Linux push-to-talk), rfd 0.18
+  (file dialogs), dirs 7, qrcode 0.15, serde-reflection 0.7, webpki-roots 1 in the app and windows 0.62. rand 0.8,
+  zbus 4 and windows 0.58 left the build. The browser's Opus decoder, rusty-opus, is 1.2.1 (from 1.0.2), fuzzed as
+  it ships (`opus_decode`: 5.9 million inputs in 30 minutes, no crash).
+- **The desktop audio libraries on new majors**: cpal 0.18 (from 0.15), ringbuf 0.6, rodio 0.23 (notification sounds)
+  and the echo canceller sonora 0.3, which brings WebRTC's current fixes (among them AEC3's render buffer on an
+  underrun) and no longer allocates while it runs. A device keeps the name it had, so a saved microphone or speaker is
+  still found: the ALSA PCM name on Linux, the endpoint's name on Windows. A device whose default is a 24- or 32-bit
+  integer format now opens in 16-bit or float where it offers one; cpal 0.18 ranks the widest integer first, which
+  VoIPC does not read. On Linux the device lists also show ALSA's raw devices (`hw:`, `plughw:`), since cpal no
+  longer opens every device to list it; ALSA's `null`, `oss` and `usbstream` entries stay out. Android's audio
+  (Oboe) is unchanged.
+- **The front end builds with Vite 8** (Rolldown, from Vite 6), vite-plugin-svelte 7, TypeScript 6 and svelte-check
+  4.7.8, still at 0 errors and 0 warnings. TypeScript 7 waits for svelte-check, which takes 5 and 6 only. Bundles are
+  minified by Vite's own minifier (Oxc); a browser build without `VOIPC_SELFTEST=1` still carries none of the
+  self-test.
+
+#### Fixed
+- **The AppImage shares with VAAPI on Arch, Fedora and other distributions besides Ubuntu.** It carried Ubuntu
+  24.04's libva 2.20, which finds drivers only in Ubuntu's path and loads none newer than it, so it shared with x264
+  there (1.14.0's Known list). The new FFmpeg opens the host's libva at runtime, and the AppImage no longer carries
+  one, so VAAPI uses the distribution's own driver.
+- **A device whose clock is more than 10 minutes slow is told so in a voice room.** Under the group key it refuses
+  every key header dated ahead of its clock (rule 7), so it hears nobody and nobody hears it; a text channel told it
+  once a post came late, but a voice room has no post, and the app sat in "Voice connected" saying nothing. The room
+  now shows "This device's clock is N min behind the server's", once a connection. Seen on a Windows machine whose
+  clock was half an hour behind; in 1.14.0 too.
+- **In the browser, a setting chosen in one tab is no longer undone by another tab of the same site.** All tabs share
+  one stored copy, and each wrote its whole view of it on every save. A background tab saves read marks every 15 s,
+  so its old view of the rest went over a theme, layout or volume just chosen in another tab. A save now writes only
+  what its own tab changed onto the stored copy. In 1.14.0 too.
+
 ## [1.14.0] - 2026-12-01
 
 Protocol 26: a 1.14 relay admits only 1.14 apps, so update the apps first. A 1.14 app still talks to older relays,

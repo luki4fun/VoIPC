@@ -13,17 +13,19 @@ nobody checks, so a new one comes with its test.
 **1.x keeps:**
 - A relay admits a client exactly when their `PROTOCOL_VERSION` is equal (12 in 1.0, 13 in
   1.3, 14 in 1.4, 15 in 1.5, 16 in 1.7, 17 in 1.8, 18 in 1.9, 19 in 1.10, 21 in 1.11, 20 in its rc.1 only,
-  23 in 1.12, 22 in its rc.1 only, 24 in 1.13, 26 in 1.14). 1.13 was never released (its changes
+  23 in 1.12, 22 in its rc.1 only, 24 in 1.13, 26 in 1.14, 27 in 1.15, 28 in 1.16). 1.13 was never released (its changes
   ship in 1.14), and 25 was a step on 1.14's own branch, never released either; `compat.rs` still
   has its shapes. The app version is informational only.
 - **Since 1.6, an app talks to relays from its own protocol down to `OLDEST_RELAY_PROTOCOL`**
-  (`crates/voipc-protocol/src/compat.rs`; 12 in 1.6 to 1.14), never fewer than three protocols back.
+  (`crates/voipc-protocol/src/compat.rs`; 12 in 1.6 to 1.16), never fewer than three protocols back.
   It asks with its own; a relay of an older protocol refuses with its own (below), and the app
   connects again speaking that one. It shows a banner there, and holds back what that relay's
   other apps could not read:
 
-  | Relay | What a 1.14 app does not offer there |
+  | Relay | What a 1.16 app does not offer there |
   |---|---|
+  | 1.15 (27) | cameras: that relay carries none, its channels read as allowing none (`ChannelInfo.cameras` false), and a camera message or the channel's camera switch is refused before it is sent. The share's same-clock marker: a share there says nothing of its clocks, so a viewer holds no picture to the share's sound, as before 1.16. AV1: a share there is never AV1, and a watch says nothing of the viewer's decoders. The relay's link counts to a sharer (`ShareLinkSummary`): a sharer there steps its quality by its viewers' loss reports alone, as before 1.16 |
+  | 1.14 (26) | the relay's count of your voice's loss (`VoiceLossSummary`): your voice's burst protection (DRED) stays off there, because that relay serves the 1.14 browser page, which would lose its in-band FEC on DRED packets (below), and the connection bars show no "lost on the way to the server" figure |
   | 1.13 (24, never released) | the group key: text channels there use the live path and voice rooms the 3N join, as before 1.14; edges: viewers there are served by the relay itself. That relay sends the lobby whole, as it always did, and the app reads it so. Approving a new device from another (pairing): its vault-key wrap is hybrid since 1.14 and too large for an older relay, so the app says it needs a server on 1.14 and sends nothing (`PAIR_PQ_SINCE`); the recovery key and the password still work |
   | 1.12 (23) | dropping a device's old key when the device is remembered again: there it stays until the relay's 90-day sweep |
   | 1.12.0-rc.1 (22) | a restriction's parts: a voice-only mute during the new-member wait reads as a time-out there, until the wait ends |
@@ -39,6 +41,15 @@ nobody checks, so a new one comes with its test.
   | 1.0 (12) | files, emotes and stickers, edits, reactions, pins, forwards, a new recovery key |
 
   The browser always loads the page of the relay it connects to, so it always matches.
+- **Voice between versions (1.15).** A 1.15 desktop or Android talker on a lossy path sends DRED (deep redundancy) in
+  its voice packets, in the Opus padding, and its packets are 200 bytes instead of 120 while it does. It does so only
+  on a 1.15 relay (protocol 27), the only one that asks for it (`VoiceLossSummary`), so only 1.15 listeners ever get
+  such packets. The browser page unpads one before it reads the in-band FEC (rusty-opus reads FEC from single-frame
+  packets only; the 1.14 page, served by 1.14 relays, would conceal every single loss in such a packet instead), and
+  the desktop and Android apps also rebuild runs of lost frames from the DRED (tests:
+  `crates/voipc-opus-wasm/tests/dred_packets.rs`; the bench's `dred_compat` shows a 1.14 app's libopus would play them
+  too). The DRED format is versioned inside libopus (1.6.1 writes version 12): a sender on another libopus with
+  another version is heard as before, without the rebuilt frames.
 - **Pairing across versions (1.14).** A 1.14 device and a device from before 1.14 cannot pair, either way round: the
   newer one refuses the older one's key, or the two show different codes, and nothing is handed over. The person sees
   the usual wrong-code or someone-may-be-trying-codes ending, which says nothing about versions. Update both devices,
@@ -107,7 +118,7 @@ out of servers that have not upgraded yet.
 - tighter checks on which origins may connect, as a security fix.
 - A breaking change is `sdk: 2`. The app keeps answering `sdk: 1` mods for all of 1.x.
 
-**Break detection:** `crates/voipc-audio/src/game.rs` and its tests (the pure SDK parsing), the
+**Break detection:** `crates/voipc-game/src/lib.rs` and its tests (the pure SDK parsing), the
 `game` fuzz target, and `sdk/test-mod.mjs` against a running app.
 
 ## 3. Server configuration
@@ -186,6 +197,10 @@ new-incarnation`, belongs to every restore of the database ([OPERATING.md](OPERA
   history.
 - **One channel message holds at most 16 KiB** on every path, the key on or off, voice rooms too: a
   1.12 relay let a voice room's chat run to its 60 KiB frame. Direct messages keep that.
+
+**What changed in 1.17:** `cameras_per_channel` (16) and `cameras_watched` (9) in `[media]`. The relay
+carries cameras on protocol 28, which 1.16 already spoke (a 1.16 relay refuses a camera start in
+words), so 1.16 and 1.17 apps and relays mix. An older relay refuses each of the new keys.
 
 **An older relay on a newer config:** it refuses the unknown key, never ignores it, so a relay
 cannot silently run without a setting it was given. The JSON files stay lenient: a rewrite of
@@ -332,7 +347,7 @@ loads the page its relay serves. The relay's side is in [OPERATING.md](OPERATING
     kept keys, posts, seals, self-rows and a past epoch served;
   - `client/src/lib/__fixtures__/0.12.0/`: browser settings, checked by `test-ui.mjs`
     section 18;
-- `crates/voipc-server/tests/migrations.rs`: a shipped migration's hash may not change;
+- `crates/voipc-relay-accounts/tests/migrations.rs`: a shipped migration's hash may not change;
 - a "newer than me" test per format.
 
 Each release adds its own fixture directories (a release-checklist step). 1.14's are
