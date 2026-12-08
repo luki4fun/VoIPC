@@ -243,6 +243,12 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   timestamp in the frame's header, which is not encrypted, so a relay that lowered a keyframe's timestamp had a
   picture decoded on the broken chain drawn (garbled pieces of the share). The viewer now goes by the order it
   decoded the frames in, as the app's viewer already did. Since 1.13.
+- **A browser's page load or file download no longer breaks off at its connection's 30 s mark.** The relay ends each
+  of a browser's page connections after 30 s and lets what is in flight finish, but then dropped the connection with
+  the browser's last frames unread, and the system answered that with a reset that threw away the response's tail
+  still on its way. A load that crossed the 30 s mark lost its 2.4 MB wasm (the CI's UI lane, twice in a row: the page
+  never connected), and a file download over the browser's connection could break off the same way. The relay now
+  closes the connection and reads until the browser closes too (5 s at most). Since 0.11.0.
 
 ### Testing
 - CI runs a picture gate on every change: four small rows of the share's offline picture bench (code scrolling, a
