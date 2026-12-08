@@ -2,7 +2,7 @@
 
 All notable changes to VoIPC are documented here.
 
-## [1.17.0] - in progress
+## [1.17.0] - release candidate
 
 Camera: people in a voice room can turn a camera on and see each other's, in the browser and the desktop app
 (Android shows them), inside the end-to-end encryption: the relay forwards sealed frames and learns whose camera is on
