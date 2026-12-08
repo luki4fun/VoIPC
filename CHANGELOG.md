@@ -4,12 +4,13 @@ All notable changes to VoIPC are documented here.
 
 ## [1.17.0] - release candidate
 
+Protocol 28, as 1.16: a 1.17 relay admits only 1.16 and 1.17 apps, so update the apps first. A 1.17 app still talks
+to older relays, down to 1.0. The camera's messages and packet types were on the wire already in 1.16, so 1.16 and
+1.17 apps and relays mix (a 1.16 relay refuses a camera start in words, and the app hides its camera button there).
+
 Camera: people in a voice room can turn a camera on and see each other's, in the browser and the desktop app
 (Android shows them), inside the end-to-end encryption: the relay forwards sealed frames and learns whose camera is on
 and who watches whose, never the picture. A camera yields first, so voice and the screen share do not get worse.
-
-Protocol 28, as 1.16: the camera's messages and packet types were on the wire already, so 1.16 and 1.17 apps and relays
-mix (a 1.16 relay refuses a camera start in words, and the app hides its camera button there).
 
 ### Security
 - **Two advisories fixed in the lockfiles:** `serde_json` 1.0.157 (RUSTSEC-2026-0649, a `RawValue` read from a map
