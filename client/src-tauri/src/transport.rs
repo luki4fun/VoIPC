@@ -1154,8 +1154,64 @@ fn tofu_pin(key: &str, seen: &FirstSight) -> Option<String> {
     info!("TOFU: pinning certificate for {} (first connection)", key);
     let text = fingerprint_text(&fingerprint);
     store.insert(key.to_string(), fingerprint);
-    tofu_save_to_disk(&store);
+    // Not here: this is the sign-in path, and the relay's clock for the first frame runs
+    tofu_save_soon(&store);
     Some(text)
+}
+
+/// The pin file's one writer. Only the newest pin set waits here (`next`), and one thread at a
+/// time writes (`busy`), so the set written last is the newest, whatever order pins and
+/// "Forget pinned certificate" came in. Fed under the `TOFU_STORE` lock: its order is the store's.
+struct PinFile {
+    next: Option<HashMap<String, Vec<u8>>>,
+    busy: bool,
+}
+
+static PIN_FILE: std::sync::Mutex<PinFile> = std::sync::Mutex::new(PinFile {
+    next: None,
+    busy: false,
+});
+
+/// Holds the pin file's writer back while a test looks at what is written before it runs.
+#[cfg(test)]
+static PIN_FILE_HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Save `store` to the pin file on a thread of its own. A first connect pins on the sign-in
+/// path, after the handshake, where the relay gives the first frame 5 s, and the write (a
+/// copy, a sync, a rename) sat in the 2.5 s a busy Windows machine lost there. The pin in
+/// memory is there already. An app ended before the write lands meets the server for the
+/// first time again next time, as when the write fails.
+fn tofu_save_soon(store: &HashMap<String, Vec<u8>>) {
+    let mut file = PIN_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+    file.next = Some(store.clone());
+    if std::mem::replace(&mut file.busy, true) {
+        return;
+    }
+    drop(file);
+    if let Err(e) = std::thread::Builder::new()
+        .name("voipc-pins".into())
+        .spawn(tofu_write_pending)
+    {
+        warn!("TOFU: no thread for the pin file ({e}), writing it here");
+        tofu_write_pending();
+    }
+}
+
+/// Write the pin set that waits, then the one that came meanwhile, until none waits.
+fn tofu_write_pending() {
+    loop {
+        let next = {
+            let mut file = PIN_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(next) = file.next.take() else {
+                file.busy = false;
+                return;
+            };
+            next
+        };
+        #[cfg(test)]
+        let _held = PIN_FILE_HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        tofu_save_to_disk(&next);
+    }
 }
 
 fn tofu_path() -> std::path::PathBuf {
@@ -1252,7 +1308,8 @@ pub fn tofu_forget(host: &str, port: u16) -> bool {
     }
     let removed = store.remove(&tofu_key(host, port)).is_some();
     if removed {
-        tofu_save_to_disk(&store);
+        // Through the one writer: a pin's write still waiting must not land after this
+        tofu_save_soon(&store);
     }
     removed
 }
@@ -1583,6 +1640,93 @@ mod tests {
             Some(ring::digest::digest(&ring::digest::SHA256, &[1u8]).as_ref())
         );
         TOFU_STORE.lock().unwrap().remove(&key);
+    }
+
+    /// What a verifier saw of a certificate, by its fingerprint.
+    fn sight(fingerprint: &[u8]) -> FirstSight {
+        Arc::new(std::sync::Mutex::new(Some(fingerprint.to_vec())))
+    }
+
+    /// Wait until the pin file's writer has written the newest pin set.
+    fn pins_written() {
+        let until = Instant::now() + Duration::from_secs(10);
+        while PIN_FILE.lock().unwrap_or_else(PoisonError::into_inner).busy {
+            assert!(
+                Instant::now() < until,
+                "the pin file's writer never finished"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// What the pin file holds now.
+    fn pins_on_disk() -> HashMap<String, Vec<u8>> {
+        // Never the real data directory (config::data_dir)
+        assert!(tofu_path().starts_with(std::env::temp_dir()));
+        match std::fs::read_to_string(tofu_path()) {
+            Ok(data) => tofu_parse(&data).expect("the pin file reads"),
+            Err(_) => HashMap::new(),
+        }
+    }
+
+    /// The slow first connect (1.17): a first connect's pin is saved off the sign-in path, so
+    /// `tofu_pin` returns before the file is written; pins made in quick succession, by
+    /// several connects at once, all reach the file.
+    #[test]
+    fn pins_made_in_quick_succession_all_reach_the_file() {
+        let keys: Vec<String> = (0..8u16)
+            .map(|i| tofu_key("pins-burst.invalid", 100 + i))
+            .collect();
+        let held = PIN_FILE_HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(tofu_pin(&keys[0], &sight(&[0])).is_some());
+        assert!(
+            !pins_on_disk().contains_key(&keys[0]),
+            "the pin was written on the sign-in path"
+        );
+        drop(held);
+        std::thread::scope(|s| {
+            for (i, key) in keys.iter().enumerate().skip(1) {
+                s.spawn(move || assert!(tofu_pin(key, &sight(&[i as u8])).is_some()));
+            }
+        });
+        pins_written();
+        let on_disk = pins_on_disk();
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(on_disk.get(key), Some(&vec![i as u8]), "{key}");
+        }
+        let mut store = TOFU_STORE.lock().unwrap();
+        for key in &keys {
+            store.remove(key);
+        }
+    }
+
+    /// "Forget pinned certificate" goes through the same writer: a pin's write still waiting
+    /// never lands after a later forget, nor a forget's after a later pin.
+    #[test]
+    fn forget_then_pin_leaves_only_the_new_pin_and_pin_then_forget_none() {
+        let (host, port) = ("pins-forget.invalid", 5);
+        let key = tofu_key(host, port);
+        // The old certificate's pin is being written when it is forgotten and the new one pinned
+        let held = PIN_FILE_HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(tofu_pin(&key, &sight(&[1])).is_some());
+        assert!(tofu_forget(host, port));
+        assert!(tofu_pin(&key, &sight(&[2])).is_some());
+        drop(held);
+        pins_written();
+        assert_eq!(pins_on_disk().get(&key), Some(&vec![2]));
+
+        // Forgotten while nothing else waits: not written on the caller's thread either, and
+        // what lands last is the set without it
+        let held = PIN_FILE_HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(tofu_forget(host, port));
+        assert_eq!(
+            pins_on_disk().get(&key),
+            Some(&vec![2]),
+            "the forget was written on the caller's thread"
+        );
+        drop(held);
+        pins_written();
+        assert!(!pins_on_disk().contains_key(&key));
     }
 
     #[test]

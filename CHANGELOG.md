@@ -144,6 +144,10 @@ and who watches whose, never the picture. A camera yields first, so voice and th
 - **A new watch's stats show its own picture size.** Switching from one share to another the window also decodes, the
   share's stats showed the last share's picture size until the new one drew its first picture (up to 2 s). Since
   1.13 on Android; reachable on Windows now that it decodes in its window.
+- **A guest's first connect on a busy computer has more time.** The desktop app's first Connect as a guest to a new
+  self-signed server could end "Server closed connection during authentication": it made its keys and wrote the
+  server's pin inside the 5 s the relay gives the first message, 3 s of them on a busy Windows PC. Now the keys are
+  made before dialing and the pin file is written aside. Since 0.2.
 
 ## [1.16.0] - release candidate
 

@@ -70,7 +70,7 @@ mod compat;
 mod control;
 mod lifecycle;
 mod live;
-use self::compat::guest_sign_in;
+use self::compat::{guest_keys, guest_sign_in};
 pub(crate) use self::compat::{note_refusal, older_relay, Refusal};
 use self::control::{control_reader_task, control_writer_task};
 pub(crate) use self::control::{send_tcp_message, send_tcp_message_sync, ConnCtx, ControlTx};

@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 /// Send a client message over the control stream.
 /// Why a connect attempt ended without a session: a relay of an older
 /// protocol that named the one to speak instead (1.6), or anything else.
@@ -44,36 +47,33 @@ pub(crate) fn older_relay(msg: &ServerMessage, proto: u32) -> Option<Refusal> {
     }
 }
 
-/// A guest's `Authenticate`, and the relay's answer.
-#[allow(clippy::too_many_arguments)]
+/// A guest's keys for one connect attempt, kept in `signal`: a fresh identity (ephemeral by
+/// design), its pre-keys, and the bundle the relay hands to peers. Made before dialing and off
+/// the async workers, as the browser does (`connecting.ts`): the relay gives the first frame
+/// 5 s from the session's start, and this took half a second of them on a busy machine.
+pub(super) async fn guest_keys(
+    signal: &Arc<std::sync::Mutex<SignalState>>,
+) -> Result<PreKeyBundleData, String> {
+    let signal = signal.clone();
+    tokio::task::spawn_blocking(move || {
+        init_signal(&signal, &voipc_crypto::generate_identity_key_pair())
+    })
+    .await
+    .map_err(|e| format!("failed to make the guest's keys: {e}"))?
+}
+
+/// A guest's `Authenticate`, with the bundle of its keys (`guest_keys`), and the relay's answer.
 pub(super) async fn guest_sign_in<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
-    app_handle: &tauri::AppHandle,
-    address: &str,
-    username: &str,
+    d: &super::connect::Dial<'_>,
+    bundle: PreKeyBundleData,
     signal: &Arc<std::sync::Mutex<SignalState>>,
     control_send: &mut S,
     control_recv: &mut R,
     buf: &mut BytesMut,
     proto: u32,
 ) -> Result<(u32, u32, Option<FileLimits>, Option<EmoteAccess>, bool), Refusal> {
-    let (identity_key, prekey_bundle) = {
-        let bundle = init_signal(signal, &voipc_crypto::generate_identity_key_pair())?;
-        (Some(bundle.identity_key.clone()), Some(bundle))
-    };
-    let auth_msg = ClientMessage::Authenticate {
-        username: username.to_string(),
-        protocol_version: proto,
-        app_version: APP_VERSION.to_string(),
-        identity_key,
-        prekey_bundle,
-        account: None,
-    };
-    // Authenticate has one shape at every protocol (COMPATIBILITY.md §1)
-    let data = encode_client_msg(&auth_msg).map_err(|e| format!("Failed to encode auth: {}", e))?;
-    control_send
-        .write_all(&data)
-        .await
-        .map_err(|e| format!("Failed to send auth: {}", e))?;
+    let (app_handle, address) = (d.app, d.address);
+    send_guest_auth(control_send, d.username, proto, bundle).await?;
 
     // Read until we get the Authenticated or AuthError response
     loop {
@@ -143,6 +143,30 @@ pub(super) async fn guest_sign_in<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
             }
         }
     }
+}
+
+/// A guest's `Authenticate`, carrying the bundle it is handed: no key work here, so it goes out
+/// as soon as the link is up.
+async fn send_guest_auth<S: AsyncWrite + Unpin>(
+    control_send: &mut S,
+    username: &str,
+    proto: u32,
+    bundle: PreKeyBundleData,
+) -> Result<(), String> {
+    let auth_msg = ClientMessage::Authenticate {
+        username: username.to_string(),
+        protocol_version: proto,
+        app_version: APP_VERSION.to_string(),
+        identity_key: Some(bundle.identity_key.clone()),
+        prekey_bundle: Some(bundle),
+        account: None,
+    };
+    // Authenticate has one shape at every protocol (COMPATIBILITY.md §1)
+    let data = encode_client_msg(&auth_msg).map_err(|e| format!("Failed to encode auth: {}", e))?;
+    control_send
+        .write_all(&data)
+        .await
+        .map_err(|e| format!("Failed to send auth: {}", e))
 }
 
 /// A refused connection's facts, for the "update" panel: which version the

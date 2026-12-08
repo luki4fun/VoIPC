@@ -612,11 +612,11 @@ pub async fn connect_to_server(
 
 /// Where a connect goes and as whom, for its sign-in (rule 7).
 #[derive(Clone, Copy)]
-struct Dial<'a> {
+pub(super) struct Dial<'a> {
     state: &'a AppState,
-    app: &'a tauri::AppHandle,
-    address: &'a str,
-    username: &'a str,
+    pub(super) app: &'a tauri::AppHandle,
+    pub(super) address: &'a str,
+    pub(super) username: &'a str,
     host: &'a str,
     port: u16,
     accept_invalid_certs: bool,
@@ -643,6 +643,13 @@ struct SignedIn {
     session: Granted,
     proto: u32,
     relay_version: Option<String>,
+}
+
+/// Who one connect attempt signs in as: an account, by its secrets (copied only once the link is
+/// up), or a guest, with the bundle of the keys made for it before dialing.
+enum Who<'a> {
+    Account(&'a crate::account::AccountArgs),
+    Guest(PreKeyBundleData),
 }
 
 /// The account's secrets for a connect, wiped when it ends.
@@ -674,6 +681,14 @@ async fn sign_in_any(
     let mut proto = PROTOCOL_VERSION;
     let mut relay_version = None;
     let (conn, control_send, control_recv, buf, session) = loop {
+        // Who signs in. A guest gets a fresh identity per attempt, made before dialing: the
+        // relay's clock for the first frame starts with the session (`guest_keys`). An
+        // account's comes out of its vault during the sign-in, and its stores are made then
+        // (`account::sign_in` calls `init_signal` itself).
+        let who = match &secrets.0 {
+            Some(args) => Who::Account(args),
+            None => Who::Guest(guest_keys(signal).await?),
+        };
         // QUIC and its control stream, or the TCP fallback when UDP does not
         // get through (every phase bounded, see transport.rs)
         let (
@@ -699,16 +714,13 @@ async fn sign_in_any(
         // Whatever arrives after the sign-in in the same read goes on to the
         // reader with the rest.
         let mut buf = BytesMut::with_capacity(4096);
-        // Guests get a fresh identity per connection (ephemeral by design); an
-        // account's comes out of its vault during the sign-in, and its stores
-        // are made then (`account::sign_in` calls `init_signal` itself).
-        let attempt = match secrets.0.clone() {
-            Some(args) => crate::account::sign_in(
+        let attempt = match who {
+            Who::Account(args) => crate::account::sign_in(
                 state,
                 app_handle,
                 address,
                 username,
-                args,
+                args.clone(),
                 signal,
                 &mut control_send,
                 &mut control_recv,
@@ -720,10 +732,9 @@ async fn sign_in_any(
             .map(|(user_id, session_id, link, files, emotes)| {
                 (user_id, session_id, Some(link), files, emotes, false)
             }),
-            None => guest_sign_in(
-                app_handle,
-                address,
-                username,
+            Who::Guest(bundle) => guest_sign_in(
+                d,
+                bundle,
                 signal,
                 &mut control_send,
                 &mut control_recv,
