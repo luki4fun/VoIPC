@@ -60,24 +60,44 @@ pub async fn serve_h2(
         let state = state.clone();
         async move { Ok::<_, Infallible>(handle_request(req, &wt, &state, peer.ip()).await) }
     });
+    serve_page_conn(tls, service, PAGE_CONN_LIFETIME, peer).await;
+}
+
+/// One page connection's life: served until it ends or `lifetime` passes, then sent away, and
+/// closed so that its last response reaches the browser whole (`linger`).
+pub(super) async fn serve_page_conn<T, S>(io: T, service: S, lifetime: Duration, peer: SocketAddr)
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: hyper::service::HttpService<Incoming, ResBody = Full<Bytes>>,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    S::Future: Send + 'static,
+{
+    let (io, back) = linger::Lent::new(io);
     // A page load needs a handful of streams; each `/f/` download in flight
     // may hold a chunk (files.rs `get`)
-    let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-        .max_concurrent_streams(MAX_H2_STREAMS)
-        .serve_connection(TokioIo::new(tls), service);
-    tokio::pin!(conn);
+    let mut conn = Box::pin(
+        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .max_concurrent_streams(MAX_H2_STREAMS)
+            .serve_connection(TokioIo::new(io), service),
+    );
     let result = tokio::select! {
         result = conn.as_mut() => result,
-        _ = tokio::time::sleep(PAGE_CONN_LIFETIME) => {
+        _ = tokio::time::sleep(lifetime) => {
             // GOAWAY: requests in flight finish; a peer that ignores the
             // goodbye, or never even sent its preface (hyper waits for it),
             // is dropped after as long again
             conn.as_mut().graceful_shutdown();
-            tokio::time::timeout(PAGE_CONN_LIFETIME, conn).await.unwrap_or(Ok(()))
+            tokio::time::timeout(lifetime, conn.as_mut()).await.unwrap_or(Ok(()))
         }
     };
     if let Err(e) = result {
         debug!(%peer, "h2 connection ended: {e}");
+    }
+    // hyper lets go of the stream, which comes back to be closed
+    drop(conn);
+    let io = back.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(io) = io {
+        linger::close(io).await;
     }
 }
 
@@ -300,3 +320,6 @@ pub(super) fn owned(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
     );
     resp
 }
+
+#[cfg(test)]
+mod tests;
