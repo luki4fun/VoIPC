@@ -23,10 +23,15 @@
 // A sharer's frames go out as they come while the link carries them, on either carrier. Once
 // its uplink queues (lib/video-pacer.ts UplinkControl: a frame's ack on WebTransport, a ping
 // through the tunnel), they go out paced at what the link delivers, a big frame spread over
-// time, until a spell with no queue lets them go as they come again; voice and control never
-// wait behind the pacer. Its clock is a worker's, as a hidden tab clamps the page's own timers.
+// time, until a spell with no queue lets them go as they come again; a keyframe that is a burst
+// among the share's frames leaves over about two round trips (keySpreadMs); voice and control
+// never wait behind the pacer. Its clock is a worker's, as a hidden tab clamps the page's own
+// timers. After a break in the link a frame past the relay's grant of streams waits for it, in
+// frame order, as the native sender's does (P4c).
 
 import {
+  HandedFrames,
+  keySpreadMs,
   PACE_LOOK_MS,
   PROBE_EVERY_MS,
   PROBE_LOST_MS,
@@ -82,6 +87,37 @@ const TUNNEL_CONTROL_CHUNK = 16 * 1024;
 const TUNNEL_MAX_DELTA_BACKLOG = 64 * 1024;
 /** ...and a keyframe, which ends a drop, while a little more is. */
 const TUNNEL_MAX_KEY_BACKLOG = 512 * 1024;
+/**
+ * Our voice older than this is not sent on the TCP fallback (1.15.0): it is not queued behind a
+ * socket that has not moved for this long, since after a stall it would only reach listeners as
+ * speech a second late, or be evicted there (native: transport.rs TUNNEL_MEDIA_MAX_AGE).
+ * WebTransport is left alone on purpose: Chromium already drops a queued datagram after
+ * max(1.25 x min RTT, 4 ms) when `outgoingMaxAge` is unset (QUICHE QuicDatagramQueue), so setting
+ * it to this would let voice wait longer on every link under 160 ms RTT, not shorter. That age
+ * counts only once QUICHE has the datagram: before that, the writable keeps what the congestion
+ * window has not taken, without limit (a lossy uplink held 350 datagrams, 4 s, of a share's sound,
+ * P4b), which `datagramsPending` counts and a share's sound is not written behind (share-sound-rules.ts).
+ */
+export const MEDIA_MAX_AGE_MS = 200;
+/**
+ * A sharer's link that acked no frame for this long has a break in it, not a queue (P4c): a frame
+ * the relay grants no stream past it waits for one (`wrapSession`). On the share bench a capped
+ * link's refused frames came 0-60 ms after an ack, a 300 ms hole's 341-432 ms.
+ */
+export const LINK_BREAK_MS = 200;
+
+/**
+ * Whether a sharer's link that last acked a frame at `lastAckAt` has a break in it at `now`
+ * (`LINK_BREAK_MS`). One that acked no frame of this share yet (-Infinity) has none: at a share's
+ * start the frames before the first ack are the link's queue (a capped link's start key), and
+ * held there they went out in a burst that cost a capped viewer 18 s of frozen picture (P4c).
+ */
+function linkBroke(lastAckAt: number, now: number): boolean {
+  return Number.isFinite(lastAckAt) && now - lastAckAt >= LINK_BREAK_MS;
+}
+
+/** A media ping's packet type (voipc_protocol VoicePacketType::Ping). */
+const PING = 0x03;
 
 /**
  * Lets out what `letOut` has due now, and looks again on the pace clock until nothing waits:
@@ -137,6 +173,12 @@ export interface Transport {
   /** Control frames not written out yet (only ever compared to 0). */
   controlBacklog(): number;
   sendDatagram(bytes: Uint8Array): void;
+  /**
+   * Datagrams written and not yet taken by the browser's connection (WebTransport: its writable
+   * holds them until the congestion window does, with no age limit); 0 on the TCP fallback, whose
+   * `sendDatagram` drops behind its own backlog.
+   */
+  datagramsPending(): number;
   /**
    * Write one encoded video frame on a unidirectional stream of its own, the
    * shape the server relays (see `pump_video_in` in voipc-server/src/web.rs).
@@ -325,24 +367,95 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
   }
   const controlWriter = (bidi.writable as WritableStream<Uint8Array>).getWriter();
   const datagramWriter = (wt.datagrams.writable as WritableStream<Uint8Array>).getWriter();
+  /** Datagrams written and not taken by the connection yet (`datagramsPending`). */
+  let datagramsPending = 0;
 
   let closed = false;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
   let idleMs = IDLE_TIMEOUT_MS;
   /** Frames whose stream has not finished writing (send-side backpressure), the paced included. */
   let framesInFlight = 0;
-  /** A frame on its way: its stream's writer once open, its writes so far in order, and when
-   *  its last bytes left the pacer (0 not yet). */
+  /** A frame on its way: its stream's writer once open (`opened` gives it), its writes so far in
+   *  order, and when its last bytes left the pacer (0 not yet). */
   type Paced = {
     writer: Promise<WritableStreamDefaultWriter<Uint8Array> | null>;
+    opened: (writer: WritableStreamDefaultWriter<Uint8Array> | null) => void;
     writes: Promise<void>;
     traced: number[] | null;
     bytes: number;
     outAt: number;
   };
+  /**
+   * Frames whose stream is not open yet, oldest first. One opens at a time, so the relay gets
+   * them in frame order (it reads a sharer's streams in that order). The relay grants 21 frame
+   * streams at once (24 uni streams, server web/quic.rs, less the three HTTP/3 keeps), and
+   * Chromium refuses one past the grant at once where quinn's open_uni waits for it (the native
+   * sender, network/send.rs). After a break in the link (`LINK_BREAK_MS`) a refused frame is not
+   * lost: it and the frames behind it wait for the grant, tried again when a frame is acked (the
+   * relay read it and grants another) and on the pace clock. Lost, after a 300 ms hole at 60 fps
+   * the five frames past the grant each cost a viewer its reorder window's wait and a keyframe's
+   * round trip (P4b). While acks still come the link is full, not broken, and a refused frame is
+   * lost as before: frames held there went out in a burst once granted, and the relay dropped
+   * a capped viewer's frames for its window 2-40 times as often (P4c).
+   */
+  const unopened: Paced[] = [];
+  /** A stream is being asked for (the head of `unopened`). */
+  let opening = false;
+  /** Frames wait for the grant (a refusal after a break), until none waits any more. */
+  let waitForGrant = false;
+  /** When a frame of this share was last acked (performance.now() ms; -Infinity: none yet). */
+  let lastAckAt = -Infinity;
+  const openNext = (): void => {
+    if (opening) return;
+    if (closed) {
+      for (const frame of unopened.splice(0)) frame.opened(null);
+      return;
+    }
+    const frame = unopened[0];
+    if (!frame) return;
+    opening = true;
+    (wt.createUnidirectionalStream() as Promise<WritableStream<Uint8Array>>).then(
+      (stream) => {
+        opening = false;
+        unopened.shift();
+        if (TRACED && frame.traced) traceWriteStage(frame.traced, 1);
+        frame.opened(stream.getWriter());
+        openNext();
+      },
+      () => {
+        opening = false;
+        if (waitForGrant || linkBroke(lastAckAt, performance.now())) {
+          // No grant yet: asked again at the next ack, or the pace clock's next look
+          if (!waitForGrant) lookForGrant();
+          return;
+        }
+        // Refused on a full link: the frame is lost, the viewers ask for a keyframe
+        unopened.shift();
+        frame.opened(null);
+        openNext();
+      },
+    );
+  };
+  const lookForGrant = (): void => {
+    waitForGrant = true;
+    let first = true;
+    void paceClock.until(() => {
+      // Not in the same turn as the refusal: a look per tick, never a loop of refusals
+      if (first) return (first = false);
+      if (closed || unopened.length === 0) {
+        waitForGrant = false;
+        openNext();
+        return true;
+      }
+      openNext();
+      return false;
+    });
+  };
   const pacer = new VideoPacer<Paced>(performance.now());
   // Each frame's ack measures what the link delivers: a find needs it steady
   const uplink = new UplinkControl(UPLINK_FLOOR_FRAMES, true);
+  // The share's frames lately: a key spread only if it is a burst among them (keySpreadMs)
+  const handed = new HandedFrames();
   /** Frames out of the pacer and not acked yet, oldest first. */
   const out = new Set<Paced>();
   /** Video the peer acked so far, bytes. */
@@ -367,14 +480,9 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
         out.add(frame);
       }
       if (slice.first) {
-        frame.writer = (wt.createUnidirectionalStream() as Promise<WritableStream<Uint8Array>>).then(
-          (stream) => {
-            if (TRACED && frame.traced) traceWriteStage(frame.traced, 1);
-            return stream.getWriter();
-          },
-          // Stream refused: the frame is lost, the viewers ask for a keyframe
-          () => null,
-        );
+        // Its stream after the frames before it got theirs (`unopened`)
+        unopened.push(frame);
+        openNext();
       }
       frame.writes = frame.writes.then(async () => {
         try {
@@ -387,6 +495,7 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
             // the way, ours in the browser included
             await writer.close();
             const acked = performance.now();
+            lastAckAt = acked;
             delivered += frame.bytes;
             uplink.sample(acked - frame.outAt, delivered, acked);
             if (TRACED && frame.traced) traceWriteStage(frame.traced, 3);
@@ -401,6 +510,8 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
         void frame.writes.finally(() => {
           framesInFlight--;
           out.delete(frame);
+          // The relay read it: a frame waiting for a stream may get one now
+          openNext();
         });
       }
     }
@@ -414,6 +525,8 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
   const finish = (reason: string) => {
     if (closed) return;
     closed = true;
+    // Frames still waiting for a stream go nowhere now
+    openNext();
     clearTimeout(watchdog);
     try {
       wt.close();
@@ -452,10 +565,15 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
     controlBacklog: () => controlInFlight,
     sendDatagram(bytes) {
       if (closed) return;
-      datagramWriter.write(bytes).catch(() => {
-        // Dropped: datagrams are unreliable by design.
-      });
+      datagramsPending++;
+      datagramWriter
+        .write(bytes)
+        .catch(() => {
+          // Dropped: datagrams are unreliable by design.
+        })
+        .finally(() => datagramsPending--);
     },
+    datagramsPending: () => datagramsPending,
     sendVideoFrame(body, key) {
       if (closed) return false;
       // A frame goes out whole or not at all: a half-written frame would
@@ -464,16 +582,27 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
       framesInFlight++;
       const traced = TRACED ? traceWriteStart(body.length) : null;
       lastFrameAt = performance.now();
-      pacer.push(body, { writer: Promise.resolve(null), writes: Promise.resolve(), traced, bytes: body.length, outAt: 0 });
+      let opened: Paced["opened"] = () => {};
+      const writer = new Promise<WritableStreamDefaultWriter<Uint8Array> | null>((resolve) => (opened = resolve));
+      // A keyframe that is a burst among the share's frames leaves over two of the link's round
+      // trips (its frames' least ack delay), not at once
+      pacer.push(
+        body,
+        { writer, opened, writes: Promise.resolve(), traced, bytes: body.length, outAt: 0 },
+        key ? keySpreadMs(uplink.least(), body.length, handed.meanBytes(lastFrameAt)) : 0,
+      );
+      handed.add(body.length, lastFrameAt);
       pace();
       return true;
     },
     videoBacklog: () => framesInFlight,
-    videoQueuedMs: () => pacer.queuedMs(),
+    videoQueuedMs: () => pacer.queuedMs(performance.now()),
     uplinkQueuedAt: () => uplink.queuedAt,
     uplinkReset() {
       if (TRACED) console.info(`uplink reset: least ${uplink.least()} ms`);
       uplink.reset();
+      lastAckAt = -Infinity;
+      handed.reset();
     },
     uplinkTick() {
       if (closed) return false;
@@ -500,6 +629,7 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
     async close() {
       if (closed) return;
       closed = true;
+      openNext();
       clearTimeout(watchdog);
       // Closing the send side flushes queued frames (the Disconnect message)
       // before the session goes away.
@@ -572,6 +702,8 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
   // The socket is one queue in send order, and the kernel's part of it shows in no counter
   // here: a ping through it waits behind every byte sent before, so its round trip is that queue
   const uplink = new UplinkControl(UPLINK_FLOOR_PROBES, false);
+  // The share's frames lately: a key spread only if it is a burst among them (keySpreadMs)
+  const handed = new HandedFrames();
   /** Video handed to the socket so far, bytes... */
   let sentVideo = 0;
   /** ...and when the first of it since the last ping was (NaN: none yet). */
@@ -638,12 +770,25 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
   ws.onclose = (ev) => finish(ev.code === 1000 ? "Server closed connection" : `Connection lost (code ${ev.code})`);
   armWatchdog();
 
+  /** The socket's backlog right after our last write, and when it was last seen to move: a
+   *  socket that took nothing for MEDIA_MAX_AGE_MS would only deliver our voice stale. */
+  let afterWrite = 0;
+  let movedAt = performance.now();
   const send = (data: Uint8Array) => {
     try {
-      ws.send(data);
+      // Frames are never over a SharedArrayBuffer; TypeScript 6 types send() for ArrayBuffer views only
+      ws.send(data as Uint8Array<ArrayBuffer>);
+      afterWrite = ws.bufferedAmount;
     } catch (e) {
       finish(`Write error: ${message(e)}`);
     }
+  };
+  /** Whether the socket has taken nothing for MEDIA_MAX_AGE_MS while holding a backlog. */
+  const stuck = (now: number): boolean => {
+    const backlog = ws.bufferedAmount;
+    if (backlog === 0 || backlog < afterWrite) movedAt = now;
+    afterWrite = Math.min(afterWrite, backlog);
+    return now - movedAt > MEDIA_MAX_AGE_MS;
   };
 
   return {
@@ -667,8 +812,14 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
     sendDatagram(bytes) {
       // A WebSocket cannot send voice ahead of the video queued before it,
       // so behind more than a delta's backlog it is dropped instead — late
-      // voice is lost voice, as on UDP
-      if (!closed && ws.bufferedAmount <= TUNNEL_MAX_DELTA_BACKLOG) send(bytes);
+      // voice is lost voice, as on UDP. So is voice behind a socket that has
+      // not moved for MEDIA_MAX_AGE_MS: a stalled link would otherwise hold
+      // seconds of it and play them late (the backlog bound alone is 8 s of
+      // voice when nothing else is sent)
+      if (closed || ws.bufferedAmount > TUNNEL_MAX_DELTA_BACKLOG) return;
+      // A ping goes anyway: it times the link, the stall included
+      if (bytes[0] !== PING && stuck(performance.now())) return;
+      send(bytes);
     },
     sendVideoFrame(body, key) {
       if (closed) return false;
@@ -676,15 +827,20 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
       // (PACE_GATE_MS), and counted in bytes it refused deltas on a link with room
       if (ws.bufferedAmount > (key ? TUNNEL_MAX_KEY_BACKLOG : TUNNEL_MAX_DELTA_BACKLOG)) return false;
       lastFrameAt = performance.now();
-      pacer.push(body, null);
+      // A keyframe that is a burst among the share's frames leaves over two of the link's round
+      // trips (its pings' least), not at once
+      pacer.push(body, null, key ? keySpreadMs(uplink.least(), body.length, handed.meanBytes(lastFrameAt)) : 0);
+      handed.add(body.length, lastFrameAt);
       pace();
       return true;
     },
+    datagramsPending: () => 0,
     videoBacklog: () => (ws.bufferedAmount > 0 || !pacer.empty() ? 1 : 0),
-    videoQueuedMs: () => pacer.queuedMs() + socketWaitMs(performance.now()),
+    videoQueuedMs: () => pacer.queuedMs(performance.now()) + socketWaitMs(performance.now()),
     uplinkQueuedAt: () => uplink.queuedAt,
     uplinkReset() {
       uplink.reset(sentVideo);
+      handed.reset();
       probesFrom = performance.now();
       // The last share's video, sent after its last ping, is not this share's first
       firstSince = NaN;
@@ -954,8 +1110,10 @@ async function readVideoStreams(streams: ReadableStream, handlers: Pick<Transpor
     for (;;) {
       const { value, done } = await reader.read();
       if (done) return;
-      // Frames are read one after another so packets reach the assembler in order.
-      await readVideoFrame(value, handlers);
+      // Every frame stream is read as it comes, not after the one before it: the browser hands
+      // streams over as their first bytes arrive, which is not frame order, and the assembler
+      // puts frames back in order by id (it waits a bounded time for a missing one).
+      void readVideoFrame(value, handlers);
     }
   } catch {
     // Session closed; `closed` reports the reason.

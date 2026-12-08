@@ -6,6 +6,10 @@
   import Icon from "./Icons.svelte";
   import { frameArrived, framePainted, latestFrame } from "../view-timing.js";
   import type { SharedFrame } from "../view-tally.js";
+  import { viewStats } from "../share-view-stats.js";
+  import { shareFigures } from "../stores/screenshare.js";
+  import { sampleShareStats, tellMainWindow } from "../stores/share-stats.js";
+  import ShareViewPill from "./ShareViewPill.svelte";
 
   let { sharerName = "Unknown" }: { sharerName: string } = $props();
 
@@ -15,23 +19,13 @@
   let rafScheduled = false;
   let audioReceiving = $state(false);
 
-  // Local video stats (independent polling since popout is a separate window)
-  let popoutFps = $state(0);
-  let popoutBitrate = $state(0);
-  let popoutResolution = $state("");
-  let popoutDropped = $state(0);
-
-  let popoutBitrateLabel = $derived(
-    popoutBitrate >= 1000
-      ? `${(popoutBitrate / 1000).toFixed(1)} Mbps`
-      : `${popoutBitrate} kbps`
-  );
 
   onMount(() => {
     const unlistenFns: Array<() => void> = [];
 
     // Register event listeners and collect unlisten functions
     listen<SharedFrame | string>("screenshare-frame", (event) => {
+      viewStats.cameShown(event.payload);
       pendingFrame = frameArrived(event.payload);
       if (!rafScheduled) {
         rafScheduled = true;
@@ -53,11 +47,9 @@
     }).then((fn) => unlistenFns.push(fn));
 
     let lastRecvCount = 0;
-    let lastFramesRecv = 0;
-    let lastBytesRecv = 0;
-    // The counters run from when watching began, not from when this window
-    // opened: the first answer is the baseline, or it read as "442 fps"
-    let primed = false;
+    // This window's own stats (a window of its own: its own draws, its own poll); the first
+    // read is the base, so the counts run from when it opened. What it drew also goes to the
+    // main window, which draws nothing of the share meanwhile
     const statsInterval = setInterval(() => {
       invoke<[number, number]>("get_screen_audio_status")
         .then(([, recvCount]) => {
@@ -65,35 +57,8 @@
           lastRecvCount = recvCount;
         })
         .catch(() => {});
-
-      invoke<[number, number, number, number, number, number]>("get_screen_share_stats")
-        .then(([, , framesRecv, framesDropped, bytesRecv, resPacked]) => {
-          const dt = 0.5;
-          if (!primed) {
-            primed = true;
-            lastFramesRecv = framesRecv;
-            lastBytesRecv = bytesRecv;
-            return;
-          }
-
-          // A restarted share resets the counters: never a negative rate
-          const recvDelta = Math.max(0, framesRecv - lastFramesRecv);
-          popoutFps = Math.round(recvDelta / dt);
-          lastFramesRecv = framesRecv;
-
-          const bytesDelta = Math.max(0, bytesRecv - lastBytesRecv);
-          popoutBitrate = Math.round((bytesDelta * 8) / (dt * 1000));
-          lastBytesRecv = bytesRecv;
-
-          if (resPacked > 0) {
-            const w = (resPacked >> 16) & 0xFFFF;
-            const h = resPacked & 0xFFFF;
-            popoutResolution = `${w}x${h}`;
-          }
-
-          popoutDropped = framesDropped;
-        })
-        .catch(() => {});
+      sampleShareStats(0);
+      tellMainWindow();
     }, 500);
 
     return () => {
@@ -130,19 +95,7 @@
         <span class="audio-label">No audio</span>
       {/if}
     </span>
-    {#if popoutResolution}
-      <span class="stats-pill">
-        <span class="stat">{popoutResolution}</span>
-        <span class="stat-sep"></span>
-        <span class="stat">{popoutFps} fps</span>
-        <span class="stat-sep"></span>
-        <span class="stat">{popoutBitrateLabel}</span>
-        {#if popoutDropped > 0}
-          <span class="stat-sep"></span>
-          <span class="stat dropped">{popoutDropped} dropped</span>
-        {/if}
-      </span>
-    {/if}
+    {#if $shareFigures?.resolution}<ShareViewPill figures={$shareFigures} />{/if}
     <button
       class="fullscreen-btn"
       onclick={toggleFullscreen}
@@ -159,7 +112,7 @@
     role="presentation"
   >
     {#if displayFrame}
-      <img src={displayFrame} alt="Screen share" class="frame" onload={() => framePainted(displaySeq)} />
+      <img src={displayFrame} alt="Screen share" class="frame" onload={() => { framePainted(displaySeq); viewStats.drawn(); }} />
     {:else}
       <div class="waiting">Waiting for video stream...</div>
     {/if}
@@ -233,34 +186,6 @@
   @keyframes pulse {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.3; }
-  }
-
-  .stats-pill {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 2px 8px;
-    font-size: var(--fs-micro);
-    color: var(--text-secondary);
-    background: var(--bg-tertiary);
-    border-radius: 10px;
-    flex-shrink: 1;
-    min-width: 0;
-    overflow: hidden;
-  }
-
-  .stat {
-    white-space: nowrap;
-  }
-
-  .stat-sep {
-    width: 1px;
-    height: 10px;
-    background: var(--border);
-  }
-
-  .stat.dropped {
-    color: var(--warning);
   }
 
   .fullscreen-btn {

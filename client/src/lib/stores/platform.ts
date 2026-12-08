@@ -1,6 +1,15 @@
 import { writable } from 'svelte/store';
 import { addNotification } from './notifications';
-import { leaveVoice, startTransmit, stopTransmit, toggleDeafen, toggleMute } from './voice';
+import {
+  headsetRoute,
+  leaveVoice,
+  muteForPhoneCall,
+  speakerMode,
+  startTransmit,
+  stopTransmit,
+  toggleDeafen,
+  toggleMute,
+} from './voice';
 import { back } from './back-stack';
 
 /** true in the browser build (web client), false in the Tauri app (desktop/Android). */
@@ -88,6 +97,20 @@ if (typeof window !== 'undefined') {
 
     (window as any).__voipc_toggle_deafen = () => {
       void toggleDeafen();
+    };
+
+    // A phone call was answered or dialled while in voice (MainActivity's
+    // focus watch). Mute only: never the toggle above, which would unmute
+    // somebody who had already muted.
+    (window as any).__voipc_mute_for_call = () => {
+      void muteForPhoneCall();
+    };
+
+    // Where the call is heard, after every route pick: "headset", "speaker"
+    // or "earpiece". The speaker button follows it.
+    (window as any).__voipc_audio_route = (route: string) => {
+      headsetRoute.set(route === 'headset');
+      if (route === 'speaker' || route === 'earpiece') speakerMode.set(route === 'speaker');
     };
 
     // The microphone was granted on joining (MainActivity asks then, not at

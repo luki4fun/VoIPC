@@ -10,7 +10,14 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 
 const ROOT = new URL("..", import.meta.url).pathname;
-const ALLOWED = new Set(["lib/media.ts", "lib/files.ts", "lib/image-prep.ts"]);
+const ALLOWED = new Set([
+  "lib/media.ts",
+  "lib/files.ts",
+  "lib/image-prep.ts",
+  // The share bench's own scene video, fetched from its asset server: only in a
+  // VOIPC_SELFTEST bundle (main.ts loads selftest.ts behind __SELFTEST__)
+  "web/selftest-share-bench.ts",
+]);
 
 function* sources(dir: string): Generator<string> {
   for (const name of readdirSync(dir)) {

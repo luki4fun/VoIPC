@@ -241,6 +241,31 @@ pub struct AppConfig {
 /// The `settings.json` format this build writes.
 pub const SETTINGS_FORMAT: u32 = 1;
 
+/// The voice gate's default level bar with noise suppression on: RNNoise's
+/// speech bar decides together with it, so the level bar can sit low and let
+/// the soft start of words through (1.15 T2.3).
+pub const VAD_THRESHOLD_NS_ON_DB: f32 = -50.0;
+/// The default with noise suppression off, 1.14's: the level bar then decides
+/// alone, and -50 dBFS sits inside a noisy room's own noise (W4R-3: 98 % of
+/// frames went out instead of 83 %, the gate closing half as often).
+pub const VAD_THRESHOLD_NS_OFF_DB: f32 = -40.0;
+
+/// The voice-activation threshold once noise suppression is switched to
+/// `noise_suppression`: a threshold still at the other setting's default
+/// moves to this one's, and one the user set stays where it is.
+pub fn vad_threshold_after_ns_switch(noise_suppression: bool, threshold_db: f32) -> f32 {
+    let (from, to) = if noise_suppression {
+        (VAD_THRESHOLD_NS_OFF_DB, VAD_THRESHOLD_NS_ON_DB)
+    } else {
+        (VAD_THRESHOLD_NS_ON_DB, VAD_THRESHOLD_NS_OFF_DB)
+    };
+    if threshold_db == from {
+        to
+    } else {
+        threshold_db
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -250,7 +275,7 @@ impl Default for AppConfig {
             input_gain: 1.0,
             noise_suppression: true,
             voice_mode: "ptt".into(),
-            vad_threshold_db: -40.0,
+            vad_threshold_db: VAD_THRESHOLD_NS_ON_DB,
             ptt_key: "Space".into(),
             ptt_hold_mode: true,
             mute_key: None,
@@ -481,6 +506,29 @@ pub fn delete_config() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// W4R-3: the default threshold follows noise suppression (-50 dBFS with
+    /// it on, 1.14's -40 with it off, where the level bar decides alone),
+    /// but only while it sits at a default: a threshold the user set stays.
+    #[test]
+    fn the_default_voice_threshold_follows_noise_suppression() {
+        let config = AppConfig::default();
+        assert!(config.noise_suppression);
+        assert_eq!(config.vad_threshold_db, VAD_THRESHOLD_NS_ON_DB);
+        let off = vad_threshold_after_ns_switch(false, config.vad_threshold_db);
+        assert_eq!(off, VAD_THRESHOLD_NS_OFF_DB);
+        assert_eq!(
+            vad_threshold_after_ns_switch(true, off),
+            VAD_THRESHOLD_NS_ON_DB
+        );
+        for user in [-60.0, -45.0, -42.5, -30.0] {
+            assert_eq!(vad_threshold_after_ns_switch(false, user), user);
+            assert_eq!(vad_threshold_after_ns_switch(true, user), user);
+        }
+        // switching to the setting it already has moves nothing
+        assert_eq!(vad_threshold_after_ns_switch(true, -50.0), -50.0);
+        assert_eq!(vad_threshold_after_ns_switch(false, -40.0), -40.0);
+    }
 
     #[test]
     fn write_atomic_replaces_the_file_and_leaves_no_tmp() {

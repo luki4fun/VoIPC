@@ -9,10 +9,17 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { writable } from "svelte/store";
 import { decodableCodecs, probeCodec, VideoSink, type ShareCodec, type SinkHost } from "./video-sink.js";
 import { frameCame, frameDrawn, setViewResolution } from "./view-timing.js";
+import { viewStats } from "./share-view-stats.js";
 import { GAP, KEY, records } from "./frame-records.js";
+import { pageSoundOffset } from "./playout-rules.js";
 
 /** Pulls that failed in a row before the share goes back to the native decoder. */
 const MOST_FAILED_PULLS = 3;
+
+/** How often the app is asked where the share's sound stands (row 5.6). */
+const SOUND_ASK_MS = 200;
+/** An answer older than this is no longer where the sound stands. */
+const SOUND_FRESH_MS = 1_000;
 
 /** The stream view draws to its canvas: a watch through the WebView is on. */
 export const canvasView = writable(false);
@@ -39,10 +46,19 @@ export interface PullEvents {
   tooLarge(): void;
 }
 
+/**
+ * Whose share it is, and whether its sharer stamps sound and picture off one clock
+ * (`same_clock`, protocol 28): only then is the picture held to its sound (row 5.6).
+ */
+export interface PullSync {
+  sharer: number;
+  sameClock: boolean;
+}
+
 /** A watch through the WebView: `gen` from its `watching-screenshare` event. */
-export function startPull(gen: number, codec: ShareCodec, events: PullEvents): void {
+export function startPull(gen: number, codec: ShareCodec, events: PullEvents, sync?: PullSync): void {
   stopPull();
-  current = new Pull(gen, codec, events);
+  current = new Pull(gen, codec, events, sync);
   void current.run();
 }
 
@@ -56,17 +72,47 @@ class Pull implements SinkHost {
   sink: VideoSink | null = null;
   private stopped = false;
   private shown = false;
+  /** Where the share's sound stands on this page's clock, and when the app said so. */
+  private sound: { offset: number; at: number } | null = null;
+  private soundAsk: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     private readonly gen: number,
     private readonly codec: ShareCodec,
     private readonly events: PullEvents,
-  ) {}
+    sync?: PullSync,
+  ) {
+    // The app's mixer plays the share's sound: ask it where that stands, a few times a second
+    if (sync?.sameClock) this.soundAsk = setInterval(() => this.askSound(sync.sharer), SOUND_ASK_MS);
+  }
 
   stop(): void {
     this.stopped = true;
+    if (this.soundAsk !== null) clearInterval(this.soundAsk);
+    this.soundAsk = null;
     this.sink?.close();
     this.sink = null;
+  }
+
+  private askSound(sharer: number): void {
+    invoke<number | null>("share_sound_offset", { sharer })
+      .then((epoch) => {
+        const offset = pageSoundOffset(epoch, performance.timeOrigin);
+        this.sound = offset === null ? null : { offset, at: performance.now() };
+      })
+      .catch(() => {
+        this.sound = null;
+      });
+  }
+
+  /**
+   * Where the share's sound stands (row 5.6, `heldToSound`): the desktop viewer holds the
+   * picture to it as the browser does; null without the sharer's same-clock marker, without
+   * sound, or when the app's last answer is stale.
+   */
+  soundOffset(): number | null {
+    const s = this.sound;
+    return s && performance.now() - s.at < SOUND_FRESH_MS ? s.offset : null;
   }
 
   async run(): Promise<void> {
@@ -103,8 +149,10 @@ class Pull implements SinkHost {
         if (this.stopped || !this.sink) return;
         if (f.flags & GAP) this.sink.lost();
         frameCame(f.seq, f.at);
-        // Rising within a watch: the queue numbers every frame it takes
-        this.sink.push(f.data, (f.flags & KEY) !== 0, f.seq * 1000);
+        viewStats.came(f.at, (f.flags & GAP) !== 0);
+        // The queue's number for the frame comes back in `drawn` (frameDrawn); the sharer's
+        // timestamp is the playout clock's (a hint)
+        this.sink.push(f.data, (f.flags & KEY) !== 0, f.seq * 1000, f.captured);
       }
     }
   }
@@ -131,6 +179,7 @@ class Pull implements SinkHost {
   }
 
   drawn(timestamp: number, width: number, height: number): void {
+    viewStats.drawn();
     frameDrawn(Math.round(timestamp / 1000));
     setViewResolution(((width & 0xffff) << 16) | (height & 0xffff));
     if (!this.shown) {

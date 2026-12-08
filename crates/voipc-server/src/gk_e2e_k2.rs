@@ -34,9 +34,11 @@ use voipc_protocol::messages::{AccountReply, AccountRequest, ClientMessage, Serv
 use voipc_protocol::types::{ChannelId, UserId, VaultBlob};
 
 use super::gk_e2e_tests::{account_session, drop_db, scratch_db, show, tracing_on, Holder};
-use crate::accounts::{gk as db, log};
-use crate::control::{ControlRx, ControlTx};
-use crate::state::{RateLimiter, ServerState};
+use crate::accounts::log;
+use crate::gk::tables as db;
+use crate::state::ServerState;
+use voipc_relay_control::{ControlRx, ControlTx};
+use voipc_relay_rate::RateLimiter;
 
 const CHAN: ChannelId = 9;
 const CONV: &str = "c:k2hall";
@@ -356,7 +358,7 @@ impl World {
             &self.state,
             &format!("u{}", rand::random::<u32>()),
         );
-        let (tx, rx) = crate::control::control_queue(Arc::default());
+        let (tx, rx) = voipc_relay_control::control_queue(Arc::default());
         {
             let mut s = self.state.sessions.get_mut(&sid).unwrap();
             s.identity_key = Some([&[0x05u8][..], &raw(ik)].concat());
@@ -440,13 +442,13 @@ impl World {
                             why,
                             detail: String::new(),
                         };
-                        let _ = crate::session::send_msg(&tx, &refused);
+                        let _ = voipc_relay_control::send_msg(&tx, &refused);
                         return;
                     }
                 };
                 for f in self.followers.clone() {
                     if f != sid {
-                        let _ = crate::session::send_msg(&self.queues[&f].0, &msg);
+                        let _ = voipc_relay_control::send_msg(&self.queues[&f].0, &msg);
                     }
                 }
             }
@@ -998,7 +1000,7 @@ async fn e2e_k2_a_page_handing_over_many_past_epochs_is_read_whole_and_every_exi
             _ => {
                 // As l4f's deletion leaves it (`Host::delete_user`), for the hourly sweep
                 tombstone(&w.db, a).await;
-                log::sweep(w.relay()).await.unwrap();
+                log::sweep::sweep(w.relay()).await.unwrap();
             }
         }
         assert!(w.opened(before, &[ann]).await, "exit {k} opened an epoch");

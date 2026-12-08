@@ -2,20 +2,29 @@
 resolver = "2"
 members = [
     "crates/voipc-protocol",
-    "crates/voipc-audio",
-    "crates/voipc-video",
+    "crates/voipc-game",
     "crates/voipc-crypto",
-    "crates/voipc-media",
+    "crates/voipc-share",
     "crates/voipc-import",
+    "crates/voipc-relay-control",
+    "crates/voipc-relay-accounts",
+    "crates/voipc-relay-files",
+    "crates/voipc-relay-gk",
+    "crates/voipc-relay-rate",
     "crates/voipc-server",
     "client/src-tauri",
 ]
 # The wasm crates are their own workspaces: they enable wasm-only features that
 # must never leak into the native build. fuzz/ runs on nightly.
-exclude = ["crates/voipc-web", "crates/voipc-opus-wasm", "crates/voipc-media-wasm", "fuzz"]
+exclude = [
+    "crates/voipc-web",
+    "crates/voipc-opus-wasm",
+    "crates/voipc-media-wasm",
+    "fuzz",
+]
 
 [workspace.package]
-version = "1.14.0"
+version = "1.16.0-rc.3"
 edition = "2021"
 license = "MIT"
 # The toolchain CI tests with (rust-toolchain.toml)
@@ -23,9 +32,36 @@ rust-version = "1.99"
 
 [workspace.dependencies]
 voipc-protocol = { path = "crates/voipc-protocol" }
-voipc-audio = { path = "crates/voipc-audio" }
-voipc-video = { path = "crates/voipc-video" }
+voipc-game = { path = "crates/voipc-game" }
 voipc-crypto = { path = "crates/voipc-crypto" }
+voipc-share = { path = "crates/voipc-share" }
+voipc-relay-control = { path = "crates/voipc-relay-control" }
+voipc-relay-accounts = { path = "crates/voipc-relay-accounts" }
+voipc-relay-files = { path = "crates/voipc-relay-files" }
+voipc-relay-gk = { path = "crates/voipc-relay-gk" }
+voipc-relay-rate = { path = "crates/voipc-relay-rate" }
+# Our libraries in their own repositories; a bump is a new tag here (and in fuzz/,
+# crates/voipc-media-wasm), with the CHANGELOG naming it.
+l4f-audio = { git = "https://github.com/luki4fun/l4f-audio.git", tag = "v0.1.1" }
+l4f-media = { git = "https://github.com/luki4fun/l4f-media.git", tag = "v0.1.0" }
+l4f-video = { git = "https://github.com/luki4fun/l4f-video.git", tag = "v0.1.1" }
+# The relay's accounts. To build against a checkout of l4f-accounts next to this repo, add
+#   [patch."https://github.com/luki4fun/l4f-accounts.git"]
+#   l4f-accounts = { path = "../l4f-accounts" }
+# to this file while you need it; commit neither that nor the Cargo.lock it changes.
+l4f-accounts = { git = "https://github.com/luki4fun/l4f-accounts.git", tag = "v0.15.0", features = ["postgres", "sqlite", "oauth"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "sqlite", "migrate", "macros"] }
+dashmap = "6"
+rand = "0.10"
+serde_json = "1.0"
+hex = "0.4"
+ring = "0.17"
+sha2 = "0.11"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+unicode-security = "0.1.2"
+unicode-normalization = "0.1"
+clap = { version = "4", features = ["derive"] }
 
 serde = { version = "1.0", features = ["derive"] }
 postcard = { version = "1.1", features = ["alloc"] }
@@ -34,7 +70,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 
-cpal = "0.15"
+cpal = "0.18"
 audiopus = "0.3.0-rc.0"
 
 tracing = "0.1"
@@ -61,3 +97,8 @@ debug = false
 # quietly ignores it.
 [patch.crates-io]
 wtransport = { git = "https://github.com/luki4fun/wtransport.git", tag = "0.7.2-voipc.1" }
+# The one libopus every build links (1.15.0): audiopus_sys 0.2.2's bindings over
+# xiph's libopus 1.6.1, built from the release tarball pinned by SHA-256 and
+# linked statically, never the system's (l4f-audiopus-sys's README.md).
+# fuzz/Cargo.toml carries the same line.
+audiopus_sys = { git = "https://github.com/luki4fun/l4f-audiopus-sys.git", tag = "v0.1.0" }

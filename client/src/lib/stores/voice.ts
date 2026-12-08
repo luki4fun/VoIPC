@@ -8,7 +8,7 @@ import { addNotification } from "./notifications.js";
 import { resetRoom } from "./room.js";
 import { resetScreenShareState } from "./screenshare.js";
 import { voiceRestriction } from "./restrictions.js";
-import { noiseSuppression } from "./settings.js";
+import { noiseSuppression, type AppConfig } from "./settings.js";
 import { playChannelSwitchSound } from "../sounds.js";
 import { speakingUsers } from "./users.js";
 import { transmitOrder } from "../transmit-order.js";
@@ -24,8 +24,24 @@ export const vadThreshold = writable<number>(-40);
 /** Current audio input level in dB. Updated periodically from backend. */
 export const audioLevel = writable<number>(-96);
 
-/** Whether speakerphone is enabled (Android only). Defaults to true. */
-export const speakerMode = writable<boolean>(true);
+/**
+ * Android: the user's pick between the loudspeaker (true, the default) and the
+ * earpiece. The app keeps it across starts (MainActivity), so the page starts
+ * from the app's answer.
+ */
+export const speakerMode = writable<boolean>(rememberedSpeaker());
+
+/** Android: a headset (wired, USB or Bluetooth) carries the call, whatever the pick above says. */
+export const headsetRoute = writable<boolean>(false);
+
+function rememberedSpeaker(): boolean {
+  try {
+    const on = (globalThis as any).__VoIPC?.getSpeakerphone?.();
+    return typeof on === "boolean" ? on : true;
+  } catch {
+    return true;
+  }
+}
 
 // ── Actions ────────────────────────────────────────────────────────────────
 //
@@ -143,6 +159,23 @@ export async function toggleMute(): Promise<void> {
   }
 }
 
+/**
+ * Android: a phone call took the microphone. Mutes, and only ever mutes: no
+ * path from here unmutes, the user does that when they are back. Through the
+ * `set_mute` command (1.15), which sets and never toggles.
+ */
+export async function muteForPhoneCall(): Promise<void> {
+  try {
+    // Sets, never toggles: a tap of the user's own racing it cannot unmute
+    const now = await invoke<boolean>("set_mute", { muted: true });
+    const was = get(isMuted);
+    setSelfMuted(now);
+    if (now && !was) addNotification("Muted for the phone call. Unmute when you are back.", "info");
+  } catch (e) {
+    console.error("Failed to mute for the phone call:", e);
+  }
+}
+
 export async function toggleDeafen(): Promise<void> {
   try {
     setSelfDeafened(await invoke<boolean>("toggle_deafen"));
@@ -154,6 +187,13 @@ export async function toggleDeafen(): Promise<void> {
 export async function toggleNoiseSuppression(): Promise<void> {
   try {
     noiseSuppression.set(await invoke<boolean>("toggle_noise_suppression"));
+    // The desktop moves a voice threshold still at one setting's default to
+    // the other's (W4R-3): show the one it now uses. Desktop only: the
+    // browser's gate is level-only at -40 either way, and its load_config
+    // re-applies every setting
+    if (!__WEB__) {
+      vadThreshold.set((await invoke<AppConfig>("load_config")).vad_threshold_db);
+    }
   } catch (e) {
     console.error("Failed to toggle noise suppression:", e);
   }
@@ -161,6 +201,8 @@ export async function toggleNoiseSuppression(): Promise<void> {
 
 /** Android only: route playback to the loudspeaker instead of the earpiece. */
 export function toggleSpeaker(): void {
+  // A headset has the call: the pick would change nothing that is heard
+  if (get(headsetRoute)) return;
   const next = !get(speakerMode);
   try {
     (window as any).__VoIPC?.setSpeakerphone(next);

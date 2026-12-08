@@ -18,7 +18,9 @@
 # frame, so the encoder needs its bitrate) set what alice's share sends (default 480p at
 # 15 fps, no noise). EXPECT_LADDER=1 is the capped-link lane (CI rates loopback):
 # bob's voice loses at most 2 %, his canvas gets pictures in every 10 s window, and
-# alice's quality ladder (its changes, as her sharer logs them) steps down at least once.
+# alice's quality ladder (its changes, as her sharer logs them) steps down at least once;
+# and bob's picture neither freezes nor lags far past what 1.16 does there
+# (tools/lane-share-view.mjs: its limits and where they come from).
 # Voice is counted over the first 4 s alice talks once video flows (the lane's own bar,
 # as it was measured over a 4 s talk), and over the 4 s after a climb, if one came while
 # she talked (shown, not gated). Give it DURATION=45000, and TALK_MS (how long alice
@@ -670,6 +672,16 @@ if [ "${EXPECT_LADDER:-}" = 1 ]; then
     echo "$verdict $what"
     if [ "$verdict" != PASS ]; then echo "FAIL $what" >> "$WORK/fails.txt"; fail=1; fi
   done < <(tail -n +2 <<< "$ladder")
+  # What bob saw (row 6.3): how long his picture stood still and how far behind alice's capture it was, against
+  # limits far past what 1.16 does here (tools/lane-share-view.mjs says which and why)
+  if ! view=$(node tools/lane-share-view.mjs "$WORK/alice.txt" "$WORK/bob.txt" 2>&1); then
+    view=$(printf '%s\nFAIL tools/lane-share-view.mjs failed: %s' "$(head -1 <<< "$view")" "$(tail -n +2 <<< "$view" | tr '\n' ' ')")
+  fi
+  echo "--- capped link view: $(head -1 <<< "$view")"
+  while read -r verdict what; do
+    echo "$verdict $what"
+    if [ "$verdict" != PASS ]; then echo "FAIL $what" >> "$WORK/fails.txt"; fail=1; fi
+  done < <(tail -n +2 <<< "$view")
 fi
 if grep -q 'screenshare-error' "$WORK/alice.txt" "$WORK/bob.txt"; then
   echo "FAIL screen share error reported:" | tee -a "$WORK/fails.txt"
@@ -747,7 +759,7 @@ elif [ "$BROWSER_ALICE" = chromium ] || [ "$BROWSER_BOB" = chromium ]; then
   # RELAY_LOG: a lane that starts its own relay logs it there, at debug, so a failure can say
   # what the relay refused or ended at that moment (lane_verdict)
   # shellcheck disable=SC2086
-  run_lane() { RELAY_LOG="$WORK/$1-relay.log" RUST_LOG="${RUST_LOG:-voipc_server=debug,accounts=info}" CHROME="$CHROME" TMPDIR="$WORK" exec node "$SCRIPT_DIR/"${lane_args[$1]}; }
+  run_lane() { RELAY_LOG="$WORK/$1-relay.log" RUST_LOG="${RUST_LOG:-voipc_server=debug,voipc_relay=debug,accounts=info}" CHROME="$CHROME" TMPDIR="$WORK" exec node "$SCRIPT_DIR/"${lane_args[$1]}; }
   # A lane has ended: its verdict, and on a failure what it said goes to fails.txt
   lane_verdict() { # name exit-status
     # On every run, green too: connections and QUIC sessions (web.rs logs those as sessions)

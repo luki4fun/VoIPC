@@ -32,7 +32,9 @@
 //                        the viewer its voice counters as they move (voice-tick)
 //   trace=1              log what share-trace.ts kept at the end (trace-* lines): the
 //                        sharer's frames as they went to the link, voice packets out
-//                        and in, and the main thread's late moments (capped-link lane)
+//                        and in, and the main thread's late moments (capped-link lane);
+//                        and the viewer's drawn pictures with their share-clock stamps
+//                        (trace-draws), its freeze and lag limits (lane-share-view.mjs)
 //   proximity=off|2d|3d  proximity mode for a channel this run creates
 //   pos=<x,y,z>          stand here (metres) and share the position with the
 //                        channel, so peers receive a position beacon
@@ -42,13 +44,38 @@
 //                        (1 MiB of text, which deflates, then random bytes);
 //                        the peer fetches it and checks it byte for byte. Both
 //                        report the main thread's long tasks meanwhile.
+//   bench=1              the voice bench (tools/voice-bench/live-browser.sh, selftest-bench.ts):
+//                        no lane or mic effects, the talker's sent audio and the listener's
+//                        mixer output recorded for the driver, each side's loop ending with
+//                        the talk; bench_apm=0 asks the talker's getUserMedia for no AEC/NS/AGC
+//   sharebench=1         the share bench (tools/share-bench/lane_browser.sh, selftest-share-bench.ts):
+//                        the share shows a scene (scene=<webm url>, scene_w/h/fps, scene_audio=<wav
+//                        url>) instead of the synthetic canvas, the sharer logs each frame's number
+//                        and capture time, the viewer each drawn frame's (probe=0: time only), both
+//                        record the share's sound; pic_every=N keeps every Nth frame as a PNG;
+//                        watch_delay_ms=<ms> watches that long after the share started (late
+//                        viewer); talk=0 keeps the talker silent (sound runs); no voice effects
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { parseInviteFragment } from "../lib/invite";
 import { checkGoldenValues, testLabel, type ProximityMode } from "../lib/spatial";
 import { share, type ShareSender } from "./backend/share";
-import { traceFrames, traceLag, traceLagStart, traceVoiceIn, traceVoiceOut, traceWrites } from "./backend/share-trace";
+import { viewStats } from "../lib/share-view-stats";
+import type { ShareStats } from "../lib/share-stats";
+import {
+  traceDraws,
+  traceFrames,
+  traceLag,
+  traceLagStart,
+  traceShareClock,
+  traceShareHeard,
+  traceVoiceIn,
+  traceVoiceOut,
+  traceWrites,
+} from "./backend/share-trace";
+import { installBench } from "./selftest-bench";
+import { installShareBench } from "./selftest-share-bench";
 
 interface ChannelInfo { channel_id: number; name: string; text?: boolean }
 interface UserInfo { user_id: number; username: string; channel_id: number; is_screen_sharing?: boolean }
@@ -183,19 +210,39 @@ export async function run(params: URLSearchParams): Promise<void> {
   let framesDrawn = 0;
   /** Pictures the viewer drew on our canvas (the frame event comes once). */
   let canvasDraws = 0;
+  /** The frame rate the viewer's stats show (share-view-stats.ts, row 6.1), read every 500 ms
+   *  as the pill reads it: summed per 10 s window and over the whole watch. */
+  const shown = { sum: 0, n: 0, allSum: 0, allN: 0 };
   /** Every 10 s while sharing or watching: what went out, or what was drawn, in that window. */
   let shareWindows: ReturnType<typeof setInterval> | null = null;
   const startShareWindows = () => {
     if (shareWindows !== null) return;
     let lastBytes = 0;
     let lastDraws = 0;
+    let lastRecv = 0;
+    setInterval(() => {
+      if (!watching) return;
+      const fps = viewStats.read().fps;
+      shown.sum += fps;
+      shown.n++;
+      shown.allSum += fps;
+      shown.allN++;
+    }, 500);
     shareWindows = setInterval(() => {
-      invoke<[number, number, number, number, number, number]>("get_screen_share_stats")
-        .then(([sent, bytesSent]) => {
-          const kbps = Math.round(((bytesSent - lastBytes) * 8) / 10_000);
-          lastBytes = bytesSent;
-          log("share-window", { frames_sent: sent, kbps, drawn: canvasDraws - lastDraws });
+      invoke<ShareStats>("get_screen_share_stats")
+        .then((st) => {
+          const kbps = Math.round(((st.bytes_sent - lastBytes) * 8) / 10_000);
+          lastBytes = st.bytes_sent;
+          log("share-window", {
+            frames_sent: st.frames_sent,
+            kbps,
+            drawn: canvasDraws - lastDraws,
+            came: st.frames_recv - lastRecv,
+            shown_fps: shown.n > 0 ? Math.round((shown.sum / shown.n) * 10) / 10 : null,
+          });
           lastDraws = canvasDraws;
+          lastRecv = st.frames_recv;
+          shown.sum = shown.n = 0;
         })
         .catch(() => {});
     }, 10_000);
@@ -271,6 +318,22 @@ export async function run(params: URLSearchParams): Promise<void> {
     }
   }
 
+  // The voice bench, before connect: it wraps the worklet nodes the app builds on joining
+  const bench = params.get("bench") === "1" ? installBench(role, params, () => myUserId, log) : null;
+  // The share bench, before connect too: the scene is loaded while nothing is connected
+  const shareBench = params.get("sharebench") === "1" ? installShareBench(role, params, log) : null;
+  const watchDelayMs = Number(params.get("watch_delay_ms") ?? 0);
+  const mayTalk = params.get("talk") !== "0";
+  /** When this side first knew a peer shares (the viewer's late-watch clock). */
+  let sharerSeenAt = 0;
+  if (shareBench) {
+    try {
+      await shareBench.prepare();
+    } catch (e) {
+      log("error", { message: `sharebench prepare: ${String(e)}` });
+    }
+  }
+
   const watched = [
     "channel-list", "user-list", "user-joined", "user-left", "media-key-installed",
     "media-key-missing", "user-speaking", "channel-chat-message", "direct-chat-message",
@@ -337,7 +400,10 @@ export async function run(params: URLSearchParams): Promise<void> {
       if (ev === "server-disconnected") kicked = true;
       if (ev === "screenshare-started") {
         const p = e.payload as { user_id: number };
-        if (p.user_id !== myUserId) sharerUserId = p.user_id;
+        if (p.user_id !== myUserId) {
+          sharerUserId = p.user_id;
+          if (sharerSeenAt === 0) sharerSeenAt = Date.now();
+        }
       }
       if (ev === "screenshare-frame") framesDrawn++;
       if (ev === "direct-chat-message") {
@@ -614,7 +680,7 @@ export async function run(params: URLSearchParams): Promise<void> {
     // an exception anywhere in the worklet's mix stops the stats message this
     // run asserts on. Deliberately not its own check line — one that cannot
     // fail is worse than none.
-    if (!effectsSet && peers.length > 0) {
+    if (!effectsSet && peers.length > 0 && !bench && !shareBench) {
       effectsSet = true;
       try {
         await invoke("set_user_fx", {
@@ -667,7 +733,7 @@ export async function run(params: URLSearchParams): Promise<void> {
     if (doShare && !sharing && peers.length > 0 && Date.now() - started > 3000) {
       sharing = true;
       try {
-        fakeDisplayCapture(shareFps, shareRes, shareNoise);
+        if (!shareBench) fakeDisplayCapture(shareFps, shareRes, shareNoise);
         await invoke("start_screen_share", {
           sourceType: "display",
           sourceId: "0",
@@ -686,20 +752,23 @@ export async function run(params: URLSearchParams): Promise<void> {
     if (doWatch && !watching && Date.now() - started > 4000) {
       const target =
         sharerUserId || peers.find((u) => u.is_screen_sharing)?.user_id || 0;
-      if (target !== 0) {
+      if (target !== 0 && sharerSeenAt === 0) sharerSeenAt = Date.now();
+      if (target !== 0 && Date.now() - sharerSeenAt >= watchDelayMs) {
         watching = true;
         try {
           // The viewer component's job: hand the canvas to the web backend
           const canvas = document.createElement("canvas");
           document.body.appendChild(canvas);
           // Every picture the viewer puts on it, counted (the frame event comes once)
-          const g = canvas.getContext("2d")!;
+          const g = canvas.getContext("2d", shareBench ? { willReadFrequently: true } : undefined)!;
           const draw = g.drawImage.bind(g) as (...a: unknown[]) => void;
           (g as unknown as { drawImage: (...a: unknown[]) => void }).drawImage = (...a: unknown[]) => {
             canvasDraws++;
             draw(...a);
           };
+          shareBench?.watchCanvas(canvas, g);
           (window as any).__voipc_web?.setVideoCanvas(canvas);
+          shareBench?.watchAsked();
           await invoke("watch_screen_share", { sharerUserId: target });
           log("watch-requested", { sharer: target });
           startShareWindows();
@@ -709,7 +778,7 @@ export async function run(params: URLSearchParams): Promise<void> {
         }
       }
     }
-    if (role === "talker" && !talked && peers.length > 0 && Date.now() - started > 5000) {
+    if (role === "talker" && mayTalk && !talked && peers.length > 0 && Date.now() - started > 5000) {
       talked = true;
       try {
         await invoke("start_transmit");
@@ -724,7 +793,16 @@ export async function run(params: URLSearchParams): Promise<void> {
         log("error", { message: `transmit: ${String(e)}` });
       }
     }
+    // The voice bench: the talker stays 3 s after her talk (its last packets are on their way),
+    // the listener until that talk is over
+    if (bench && role === "talker" && talked) {
+      await sleep(3000);
+      break;
+    }
+    if (bench?.listenerDone()) break;
   }
+  if (bench) await bench.finish();
+  if (shareBench) await shareBench.finish();
 
   // Everything this side can read in the text channel, named rather than
   // counted: a missing group key shows up here as the message that is absent.
@@ -770,21 +848,31 @@ export async function run(params: URLSearchParams): Promise<void> {
     dump("voice-out", traceVoiceOut);
     dump("voice-in", traceVoiceIn);
     dump("lag", traceLag);
+    // Kept by the viewer (video.ts), from the stamp its feeder gave the sink: the sink's
+    // decoder sees its own chunk count (video-sink.ts), not the share clock
+    dump("draws", traceDraws);
+    dump("share-clock", traceShareClock);
+    dump("share-heard", traceShareHeard);
   }
   if (doShare || doWatch) {
     try {
-      const [sent, bytesSent, recv, dropped, bytesRecv, resolution] =
-        await invoke<[number, number, number, number, number, number]>("get_screen_share_stats");
+      const st = await invoke<ShareStats>("get_screen_share_stats");
       log("screenshare-stats", {
-        frames_sent: sent,
-        bytes_sent: bytesSent,
-        frames_recv: recv,
-        frames_dropped: dropped,
-        bytes_recv: bytesRecv,
-        width: resolution >>> 16,
-        height: resolution & 0xffff,
+        frames_sent: st.frames_sent,
+        bytes_sent: st.bytes_sent,
+        frames_recv: st.frames_recv,
+        frames_dropped: st.frames_dropped,
+        bytes_recv: st.bytes_recv,
+        width: st.resolution >>> 16,
+        height: st.resolution & 0xffff,
         frames_drawn: framesDrawn,
         canvas_draws: canvasDraws,
+        // What the stats showed (row 6.1): the mean of the pill's fps over the watch, the
+        // freezes it counted, and the share sound's counts
+        shown_fps: shown.allN > 0 ? Math.round((shown.allSum / shown.allN) * 10) / 10 : null,
+        view: viewStats.read(),
+        level: st.level,
+        sound: [st.sound_frames, st.sound_lost, st.sound_concealed],
       });
     } catch (e) {
       log("error", { message: `screenshare-stats: ${String(e)}` });

@@ -6,7 +6,7 @@
   // the call is on another one, and its leave button leaves the call there.
 
   import { connectionState, latency, viaTcp, TCP_HINT } from "../../stores/connection.js";
-  import { lossPercent, quality } from "../../stores/connection-quality.js";
+  import { lossPercent, quality, uplinkLossPercent } from "../../stores/connection-quality.js";
   import { viewingVoice, voiceChannel, voiceServer } from "../../stores/channels.js";
   import { isMobile } from "../../stores/platform.js";
   import { leaveVoice } from "../../stores/voice.js";
@@ -15,7 +15,13 @@
   import { heldLine } from "../../restrict-rules.js";
   import { serverEntries } from "../../connect.js";
   import ScreenShareControls from "../ScreenShareControls.svelte";
+  import CallStatsPanel from "./CallStatsPanel.svelte";
   import Icon from "../Icons.svelte";
+
+  // The colour is what you hear, the number what the network lost (2 s windows)
+  const QUALITY_HINT =
+    "Colour: voice the call had to patch over. Number: voice packets lost on the way to you, " +
+    "most of them rebuilt from the next packet (last 2 s). Click for the call's numbers";
 
   const voiceState = connectionState.at(voiceServer);
   const voiceLatency = latency.at(voiceServer);
@@ -28,6 +34,8 @@
   const inVoice = $derived($voiceState === "connected" && $voiceServer !== null);
   // The channel's gate names who speaks, and we are not one: nobody hears us
   const listening = $derived(!!$voiceChannel && $voiceListenOnly.has($voiceChannel.channel_id));
+  // The call's numbers, under the ping while open (1.15 T5.1)
+  let showStats = $state(false);
 </script>
 
 {#if inVoice}
@@ -45,13 +53,19 @@
       <span class="channel"
         >{channelName}{#if !$viewingVoice}&nbsp;· {serverName}{/if}</span
       >
-      <span
+      <button
+        type="button"
         class="ping quality-{$quality}"
-        title={$voiceTcp ? `${TCP_HINT} Voice packet loss (2s window)` : "Voice packet loss (2s window)"}
+        aria-expanded={showStats}
+        title={$voiceTcp ? `${TCP_HINT} ${QUALITY_HINT}` : QUALITY_HINT}
+        onclick={() => (showStats = !showStats)}
       >
-        {$voiceLatency}ms{#if $voiceTcp}&nbsp;· TCP{/if}{#if $lossPercent > 0}&nbsp;· {$lossPercent}%{/if}
-      </span>
+        {$voiceLatency}ms{#if $voiceTcp}&nbsp;· TCP{/if}{#if $lossPercent > 0}&nbsp;· {$lossPercent}%{/if}{#if $uplinkLossPercent !== null && $uplinkLossPercent > 0}&nbsp;· ↑{$uplinkLossPercent}%{/if}
+      </button>
     </div>
+    {#if showStats}
+      <CallStatsPanel />
+    {/if}
     {#if listening}
       <div class="listen-only" role="status" title="This channel's groups say who speaks; nobody hears you here">
         <Icon name="lock" size={14} /> Listening only
@@ -142,6 +156,20 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .ping {
+    flex-shrink: 0;
+    padding: 0;
+    border: none;
+    background: none;
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .ping:hover {
+    text-decoration: underline;
   }
 
   .ping.quality-warn {

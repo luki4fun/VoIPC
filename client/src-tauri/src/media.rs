@@ -1,4 +1,4 @@
-//! Pictures other people made, made safe to show (`voipc_media`): decoded by
+//! Pictures other people made, made safe to show (`l4f_media`): decoded by
 //! memory-safe Rust, written out again as PNG. A few at a time, off the async
 //! threads, and never more pixels at once than a budget: two 50-megapixel
 //! photos on a phone would be over a gigabyte. A decoder that panics fails
@@ -7,8 +7,8 @@
 
 use std::sync::{Mutex, PoisonError};
 
+use l4f_media::{Clean, Motion, Profile};
 use tokio::sync::Semaphore;
-use voipc_media::{Clean, Motion, Profile};
 
 /// Pictures sanitized at once.
 static SLOTS: Semaphore = Semaphore::const_new(if cfg!(target_os = "android") { 2 } else { 4 });
@@ -20,7 +20,7 @@ static MEGAPIXELS: Semaphore = Semaphore::const_new(PIXELS as usize);
 /// What a picture weighs against `MEGAPIXELS`: its canvas from its header, at
 /// least one; half the budget where its header says nothing.
 fn weight(bytes: &[u8]) -> u32 {
-    voipc_media::probe(bytes).map_or(PIXELS / 2, |(w, h)| {
+    l4f_media::probe(bytes).map_or(PIXELS / 2, |(w, h)| {
         (u64::from(w) * u64::from(h))
             .div_ceil(1_000_000)
             .clamp(1, u64::from(PIXELS)) as u32
@@ -47,7 +47,7 @@ pub async fn sanitize(
         .await
         .map_err(|e| e.to_string())?;
     let run = move || {
-        std::panic::catch_unwind(|| voipc_media::sanitize_capped(&bytes, profile, max_out, motion))
+        std::panic::catch_unwind(|| l4f_media::sanitize_capped(&bytes, profile, max_out, motion))
     };
     match tokio::task::spawn_blocking(run).await {
         Ok(Ok(Ok(clean))) => Ok(clean),

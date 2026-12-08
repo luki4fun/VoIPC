@@ -248,7 +248,7 @@ impl FileLimits {
 /// member gets the list and fetches each file by its hash. They are the
 /// server's own, like its channel names: the relay holds the files as they
 /// came, readable, and never decodes them. Members' clients show only what
-/// their own sanitizer writes from one (crates/voipc-media).
+/// their own sanitizer writes from one (l4f-media).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Emote {
     /// `:name:` in a message: `^[a-z0-9_]{2,30}$`, one per server.
@@ -269,7 +269,7 @@ pub struct Emote {
     pub h: u16,
 }
 
-/// The box an emote is fitted into, and a sticker (voipc-media's profiles).
+/// The box an emote is fitted into, and a sticker (l4f-media's profiles).
 pub const EMOTE_BOX: u16 = 128;
 pub const STICKER_BOX: u16 = 320;
 
@@ -987,7 +987,11 @@ pub struct BanInfo {
 /// of the share. H.264 is the default because every viewer decodes it (browsers
 /// included); H.265 is smaller but browsers expose no HEVC decoder on Linux and
 /// Firefox none at all. VP8/VP9 exist because a Firefox sharer cannot encode
-/// H.264 (Bugzilla 1918769) — no client encodes them natively.
+/// H.264 (Bugzilla 1918769) — no client encodes them natively. AV1 (protocol 28) is
+/// on the wire for browser sharers, whose AV1 encoder has screen-content tools; no app
+/// sends it yet. A sharer may pick it only on a relay at 28 and only when every viewer
+/// said it decodes it (`ClientMessage::WatchScreenShare.decodes`, summed up for the sharer
+/// in `ServerMessage::ShareViewerCodecs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum VideoCodec {
@@ -996,6 +1000,7 @@ pub enum VideoCodec {
     H265 = 1,
     Vp8 = 2,
     Vp9 = 3,
+    Av1 = 4,
 }
 
 impl VideoCodec {
@@ -1005,8 +1010,16 @@ impl VideoCodec {
             1 => Self::H265,
             2 => Self::Vp8,
             3 => Self::Vp9,
+            4 => Self::Av1,
             _ => Self::H264,
         }
+    }
+
+    /// This codec's bit in a set of codecs (`decodes`, `codecs`): bit `n` is the codec
+    /// whose value is `n`. An empty set is a viewer that said nothing (an app before
+    /// protocol 28, or one that has not probed its decoders): read it as "not AV1".
+    pub fn bit(self) -> u16 {
+        1 << self as u8
     }
 }
 
@@ -1155,6 +1168,11 @@ pub struct ChannelInfo {
     /// is anonymous or hides its members (a log's members see each other).
     #[serde(default)]
     pub log: String,
+    /// Whether cameras may be turned on here (protocol 28): by anyone who may speak, unless
+    /// an admin switched them off for the channel. Default true, as `screen_share`; a text
+    /// channel carries none. A relay before 28 has no cameras, and its channels read false.
+    #[serde(default = "default_true")]
+    pub cameras: bool,
 }
 
 /// The options a `SetChannelOptions` asks for; `None` leaves one as it is.
@@ -1189,10 +1207,14 @@ pub struct ChannelOptions {
     /// Mark the channel 18+ (protocol v11). See `ChannelInfo::nsfw`.
     #[serde(default)]
     pub nsfw: Option<bool>,
+    /// Let cameras be turned on here (protocol 28; voice rooms only). See
+    /// `ChannelInfo::cameras`. Never sent to a relay before 28 (`compat`).
+    #[serde(default)]
+    pub cameras: Option<bool>,
 }
 
-/// An empty channel with every option off, but screen sharing on (as an
-/// older peer's message reads too): what a literal fills in with
+/// An empty channel with every option off, but screen sharing and cameras on
+/// (as a JSON caller's message that leaves them out reads too): what a literal fills in with
 /// `..Default::default()`, so a new field is one edit, not one per site.
 impl Default for ChannelInfo {
     fn default() -> Self {
@@ -1217,6 +1239,7 @@ impl Default for ChannelInfo {
             slow_mode_secs: 0,
             nsfw: false,
             log: String::new(),
+            cameras: true,
         }
     }
 }
@@ -1277,6 +1300,7 @@ mod tests {
             slow_mode_secs: 30,
             nsfw: true,
             log: "c:abc".into(),
+            cameras: false,
         };
         let bytes = postcard::to_allocvec(&info).unwrap();
         let decoded: ChannelInfo = postcard::from_bytes(&bytes).unwrap();
@@ -1290,6 +1314,7 @@ mod tests {
         assert!(!decoded.screen_share);
         assert!(decoded.announce && decoded.nsfw);
         assert_eq!(decoded.slow_mode_secs, 30);
+        assert!(!decoded.cameras);
     }
 
     #[test]
@@ -1309,6 +1334,7 @@ mod tests {
         );
         assert_eq!(info.proximity, ProximityMode::Off);
         assert!(!info.announce && !info.nsfw && info.slow_mode_secs == 0);
+        assert!(info.cameras, "cameras stay allowed unless switched off");
     }
 
     #[test]

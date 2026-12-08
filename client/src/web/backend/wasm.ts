@@ -256,17 +256,31 @@ export interface MediaKeys {
   [Symbol.dispose](): void;
 }
 
+/** A whole frame out of the assembler, in frame id order. */
+export interface AssembledFrame {
+  frame: Uint8Array;
+  is_keyframe: boolean;
+  /** The sharer's ms since the share started: a hint, not authenticated. */
+  timestamp: number;
+  /** Frames before it were given up: the reference chain breaks here unless it is a key. */
+  gap_before: boolean;
+}
+
 export interface VideoAssembler {
   /**
-   * Feed one encrypted video fragment packet (0x13/0x14). Returns the
-   * reassembled frame when complete. Throws on decrypt failure.
+   * Feed one encrypted video fragment packet (0x13/0x14) at `nowMs` (performance.now()).
+   * Returns the fragment's own keyframe flag and the frames it made whole, in frame id order
+   * (a frame that overtook a missing one waits for it, up to the reorder wait). Throws on
+   * decrypt failure.
    */
-  push(keys: MediaKeys, channelId: number, bytes: Uint8Array): {
-    frame?: Uint8Array;
+  push(keys: MediaKeys, channelId: number, bytes: Uint8Array, nowMs: number): {
     is_keyframe: boolean;
-    timestamp: number;
-    frame_dropped: boolean;
+    frames: AssembledFrame[];
   };
+  /** The frames whose missing predecessors waited past the reorder wait by `nowMs`. */
+  poll(nowMs: number): AssembledFrame[];
+  /** When `poll` has something to give up (the `push` clock), or undefined. */
+  deadline(): number | undefined;
   reset(): void;
   free(): void;
   [Symbol.dispose](): void;

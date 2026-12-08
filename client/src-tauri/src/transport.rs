@@ -335,11 +335,21 @@ fn media_transport() -> QuicTransportConfig {
         .max_concurrent_uni_streams(24u32.into())
         .receive_window((2u32 * 1024 * 1024).into())
         .send_fairness(false)
-        // Stale voice is dropped, oldest first, instead of a 1 MiB backlog
-        // bursting out after a stall (as on the relay, web.rs)
-        .datagram_send_buffer_size(64 * 1024);
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
     transport
 }
+
+/// What quinn holds of our media datagrams before it drops the oldest: our
+/// voice, our share's audio, position beacons and pings (video goes on
+/// streams, never here). quinn sends datagrams ahead of stream data, so they
+/// wait only while the link is stalled or the congestion window is spent.
+/// 64 KiB held about 8.7 s of voice: after an uplink stall (a Wi-Fi roam, a
+/// mobile handover) all of it burst out, the relay's voice budget (55
+/// packets a second) let the oldest second through and dropped the newest,
+/// and listeners heard speech over a second old. 4 KiB holds about 200 ms of
+/// voice with the share's audio beside it (each datagram counts its bytes
+/// plus 32), or about 440 ms of voice alone (1.15.0).
+const DATAGRAM_SEND_BUFFER: usize = 4 * 1024;
 
 // ── Media edges ──────────────────────────────────────────────────────────
 
@@ -536,8 +546,9 @@ const TUNNEL_SIGN_IN_IDLE: Duration = Duration::from_secs(310);
 /// channel works from the first byte on (authentication runs over it).
 pub struct Tunnel {
     /// Voice, screen audio and pings, sent ahead of everything else. A full
-    /// lane drops the packet, as UDP would.
-    pub datagrams: mpsc::Sender<Vec<u8>>,
+    /// lane drops the packet, as UDP would, and the writer drops what waited
+    /// too long ([`TUNNEL_MEDIA_MAX_AGE`]).
+    pub datagrams: DatagramLane,
     /// Video fragments, sent after control. Small: the backpressure belongs
     /// in the sharer's own queue (network.rs `video_tx`), where it is measured.
     pub video: mpsc::Sender<Vec<u8>>,
@@ -755,6 +766,7 @@ where
     let (control_down, control_recv) = tokio::io::duplex(TUNNEL_CONTROL_BUFFER);
     let (control_send, control_up) = tokio::io::duplex(TUNNEL_CONTROL_CHUNK * 4);
     let (datagrams, datagrams_rx) = mpsc::channel(64);
+    let datagrams = DatagramLane(datagrams);
     let (video, video_rx) = mpsc::channel(16);
     let (datagrams_in_tx, datagrams_in) = mpsc::channel(256);
     let (video_in_tx, video_in) = mpsc::channel(512);
@@ -854,7 +866,7 @@ async fn tunnel_reader<R: AsyncRead + Unpin>(
 async fn tunnel_writer<W: AsyncWrite + Unpin>(
     mut tls: W,
     mut control: DuplexStream,
-    mut datagrams: mpsc::Receiver<Vec<u8>>,
+    mut datagrams: mpsc::Receiver<(Instant, Vec<u8>)>,
     mut video: mpsc::Receiver<Vec<u8>>,
 ) {
     let mut buf = vec![0u8; TUNNEL_CONTROL_CHUNK];
@@ -867,7 +879,12 @@ async fn tunnel_writer<W: AsyncWrite + Unpin>(
         tokio::select! {
             biased;
             packet = datagrams.recv(), if datagrams_open => match packet {
-                Some(packet) => ws::encode_frame(&mut out, ws::OP_BINARY, &[&packet], Some(rand::random())),
+                Some((queued, packet)) => {
+                    if media_too_old(queued, &packet) {
+                        continue;
+                    }
+                    ws::encode_frame(&mut out, ws::OP_BINARY, &[&packet], Some(rand::random()))
+                }
                 None => {
                     datagrams_open = false;
                     continue;
@@ -903,6 +920,38 @@ async fn tunnel_writer<W: AsyncWrite + Unpin>(
     );
     let _ = send_frame(&mut tls, &out).await;
     let _ = tls.shutdown().await;
+}
+
+/// Media that waited longer than this in the tunnel's lane is not sent: it
+/// would only arrive as stale voice, played over a second late or evicted by
+/// every listener. The lane holds 64 packets, which after a stalled socket
+/// was 1.3 s of voice released in a burst (1.15.0). Pings are the exception:
+/// they time the link, the stall included.
+pub const TUNNEL_MEDIA_MAX_AGE: Duration = Duration::from_millis(200);
+
+/// Whether a media packet queued at `queued` is too old for the wire now.
+fn media_too_old(queued: Instant, packet: &[u8]) -> bool {
+    packet.first() != Some(&(voipc_protocol::voice::VoicePacketType::Ping as u8))
+        && queued.elapsed() > TUNNEL_MEDIA_MAX_AGE
+}
+
+/// The tunnel's datagram lane: each packet is stamped as it goes in, so the
+/// writer can drop what waited too long ([`TUNNEL_MEDIA_MAX_AGE`]).
+#[derive(Clone)]
+pub struct DatagramLane(mpsc::Sender<(Instant, Vec<u8>)>);
+
+impl DatagramLane {
+    /// Queue a packet, or give it back: the lane is full (drop it, as UDP
+    /// would) or gone.
+    pub fn try_send(&self, packet: Vec<u8>) -> Result<(), mpsc::error::TrySendError<Vec<u8>>> {
+        use mpsc::error::TrySendError;
+        self.0
+            .try_send((Instant::now(), packet))
+            .map_err(|e| match e {
+                TrySendError::Full((_, p)) => TrySendError::Full(p),
+                TrySendError::Closed((_, p)) => TrySendError::Closed(p),
+            })
+    }
 }
 
 async fn send_frame<W: AsyncWrite + Unpin>(tls: &mut W, frame: &[u8]) -> std::io::Result<()> {
@@ -1583,6 +1632,46 @@ mod tests {
         let mut rest = Vec::new();
         control_recv.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty());
+    }
+
+    /// Voice that waited in the tunnel's lane past TUNNEL_MEDIA_MAX_AGE (a
+    /// stalled socket) is not sent, so a stall does not end in a burst of
+    /// stale voice; a ping is sent however long it waited, it times the link.
+    #[tokio::test]
+    async fn the_tunnel_drops_voice_that_waited_too_long() {
+        let (ours, mut server) = tokio::io::duplex(1 << 20);
+        // The control sender held: dropping it would close the tunnel
+        let Link {
+            conn,
+            control_send: _control,
+            ..
+        } = start_tunnel(ours, Vec::new(), None);
+        let Conn::Tunnel(tunnel) = conn else {
+            unreachable!("start_tunnel builds a tunnel")
+        };
+        let stale = Instant::now() - TUNNEL_MEDIA_MAX_AGE - Duration::from_millis(1);
+        let lane = &tunnel.datagrams.0;
+        lane.try_send((stale, vec![0x05, 1])).unwrap(); // voice, too old
+        lane.try_send((stale, vec![0x03, 2])).unwrap(); // a ping, as old
+        lane.try_send((stale, vec![0x02, 3])).unwrap(); // an end of transmission, too old
+        tunnel.datagrams.try_send(vec![0x05, 4]).unwrap(); // voice, fresh
+        let mut decoder = Decoder::new(true, TUNNEL_MAX_MESSAGE);
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while got.len() < 2 {
+            let n = server.read(&mut chunk).await.unwrap();
+            decoder.feed(&chunk[..n]);
+            while let Some(message) = decoder.next().unwrap() {
+                got.push(message);
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                Message::Binary(vec![0x03, 2]),
+                Message::Binary(vec![0x05, 4])
+            ]
+        );
     }
 
     /// One server message on the tunnel, as a server writes it.

@@ -25,7 +25,8 @@ registerHooks({
     if (url.endsWith("/web/backend/wasm.ts")) {
       return { format: "module", source: "export const wasm = () => ({ buildEotPacket: () => new Uint8Array(1) });", shortCircuit: true };
     }
-    if (url.endsWith("/web/backend/audio.ts")) {
+    // Transform, not strip: these hold parameter properties (Capture's constructor)
+    if (/\/web\/backend\/(audio|capture)\.ts$/.test(url)) {
       const source = stripTypeScriptTypes(readFileSync(fileURLToPath(url), "utf8"), { mode: "transform" });
       return { format: "module", source, shortCircuit: true };
     }
@@ -104,13 +105,17 @@ test("F9: a release and a press while the retry opens the device leave no captur
     // The retry's open lands now
     opens[1].land();
     await flush();
-    // The key goes up for good
+    // The key goes up for good: push-to-talk keeps the one microphone the engine holds open
+    // for the next press (1.15), and nothing else
     await e.stopTransmit();
     assert.deepEqual(
       opens.map((o) => o.cap.closed),
-      [true, true, true],
+      [true, true, false],
       "a microphone is still open with the key up and nothing left to close it",
     );
+    assert.equal(e.capture, opens[2].cap, "the one left open is the engine's own");
+    await e.closeForLeave();
+    assert.ok(opens.every((o) => o.cap.closed), "leaving closes it");
   } finally {
     mock.timers.reset();
   }
@@ -170,6 +175,9 @@ test("F8: while the chosen one is gone, another chosen in Settings is what the r
     opens[1].land();
     await flush();
     await e.stopTransmit();
+    assert.ok(opens[0].cap.closed);
+    assert.equal(e.capture, opens[1].cap, "push-to-talk keeps the new one open between presses");
+    await e.closeForLeave();
     assert.ok(opens.every((o) => o.cap.closed));
   } finally {
     mock.timers.reset();
@@ -286,8 +294,8 @@ test("F7: a move to another room needs an ask on the connection carrying the cal
 });
 
 test("F10 and F7: the browser closes the microphone at a leave, and at a move it refused", () => {
-  const commands = read(new URL("./commands.ts", import.meta.url), "utf8");
-  assert.match(commands, /join_channel: async[^]*?if \(channel !== 0\) s\.askVoice\(\);[^]*?else if \(session\.voiceSession\(\) === s\) await audio\.closeForLeave\(\);/);
-  const session = read(new URL("./session.ts", import.meta.url), "utf8");
-  assert.match(session, /if \(seatNeedsAsk\(channelId, voiceOwner === this, this\.channelId\) && !this\.takeVoiceAsk\(\)\) \{\n.*\n\s*if \(voiceOwner === this\) void audio\.closeForLeave\(\);/);
+  const commands = read(new URL("./commands/channels.ts", import.meta.url), "utf8");
+  assert.match(commands, /join_channel: async[^]*?if \(channel !== 0\) s\.askVoice\(\);[^]*?else if \(voiceSession\(\) === s\) await audio\.closeForLeave\(\);/);
+  const roster = read(new URL("./roster.ts", import.meta.url), "utf8");
+  assert.match(roster, /if \(seatNeedsAsk\(channelId, voiceOwner === this\.s, this\.s\.channelId\) && !this\.s\.takeVoiceAsk\(\)\) \{\n.*\n\s*if \(voiceOwner === this\.s\) void audio\.closeForLeave\(\);/);
 });

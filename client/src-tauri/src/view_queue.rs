@@ -28,13 +28,16 @@ const PULL_WAIT: Duration = Duration::from_millis(250);
 pub const KEY: u8 = 1;
 /// A frame went missing just before this one: the decoder's chain is broken.
 pub const GAP: u8 = 2;
-/// `[u32 len][u8 flags][u32 seq][u64 assembled_ms]`, little-endian, then `len` bytes.
-pub const HEADER: usize = 17;
+/// `[u32 len][u8 flags][u32 seq][u64 assembled_ms][u32 captured_ms]`, little-endian, then `len`
+/// bytes. `captured_ms` is the sharer's timestamp (ms since its share started; a hint, not
+/// authenticated), which the WebView's playout clock draws frames by (playout-rules.ts).
+pub const HEADER: usize = 21;
 
 struct Frame {
     flags: u8,
     seq: u32,
     assembled_ms: u64,
+    captured_ms: u32,
     data: Vec<u8>,
 }
 
@@ -85,11 +88,21 @@ impl Queue {
         self.want_key = false;
     }
 
-    fn push(&mut self, data: Vec<u8>, key: bool, gap: bool, assembled_ms: u64) -> Pushed {
+    fn push(&mut self, f: Whole, assembled_ms: u64) -> Pushed {
+        let Whole {
+            data,
+            key,
+            gap,
+            captured_ms,
+        } = f;
         let Some(codec) = self.codec.filter(|_| self.gen != 0) else {
             return Pushed::Native(data);
         };
-        if key && !voipc_video::frame_size::keyframe_fits(codec, &data) {
+        // A codec this build has no coder for (AV1) is not measured: its decoder refuses it
+        if key
+            && voipc_share::codec::codec_of(codec)
+                .is_some_and(|c| !l4f_video::frame_size::keyframe_fits(c, &data))
+        {
             self.gap = true;
             return Pushed::TooLarge;
         }
@@ -108,6 +121,7 @@ impl Queue {
             flags,
             seq: self.seq,
             assembled_ms,
+            captured_ms,
             data,
         });
         Pushed::Queued
@@ -128,6 +142,7 @@ impl Queue {
             body.push(f.flags);
             body.extend_from_slice(&f.seq.to_le_bytes());
             body.extend_from_slice(&f.assembled_ms.to_le_bytes());
+            body.extend_from_slice(&f.captured_ms.to_le_bytes());
             body.extend_from_slice(&f.data);
         }
         Ok(Some(body))
@@ -178,12 +193,21 @@ pub fn wants_key() -> bool {
     q.gen != 0 && q.want_key
 }
 
+/// A whole frame for the WebView: its bytes, whether it is a keyframe, whether one went
+/// missing before it, and the sharer's timestamp.
+pub struct Whole {
+    pub data: Vec<u8>,
+    pub key: bool,
+    pub gap: bool,
+    pub captured_ms: u32,
+}
+
 /// A frame put together: queued for the WebView, or handed back for the native decoder.
-pub fn push(data: Vec<u8>, key: bool, gap: bool) -> Pushed {
+pub fn push(frame: Whole) -> Pushed {
     let assembled_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    let pushed = queue().push(data, key, gap, assembled_ms);
+    let pushed = queue().push(frame, assembled_ms);
     if pushed == Pushed::Queued {
         ARRIVED.notify_one();
     }
@@ -249,23 +273,45 @@ mod tests {
         (q, gen)
     }
 
-    /// The body as (flags, seq, assembled_ms, data) per frame.
-    fn frames(body: &[u8]) -> Vec<(u8, u32, u64, Vec<u8>)> {
+    /// (flags, seq, assembled_ms, data) of one frame.
+    type Record = (u8, u32, u64, Vec<u8>);
+
+    /// The body as records.
+    fn frames(body: &[u8]) -> Vec<Record> {
+        stamped(body).into_iter().map(|(f, _)| f).collect()
+    }
+
+    /// The same, each with its captured_ms.
+    fn stamped(body: &[u8]) -> Vec<(Record, u32)> {
         let mut out = Vec::new();
         let mut p = 0;
         while p < body.len() {
             let len = u32::from_le_bytes(body[p..p + 4].try_into().unwrap()) as usize;
             let seq = u32::from_le_bytes(body[p + 5..p + 9].try_into().unwrap());
             let at = u64::from_le_bytes(body[p + 9..p + 17].try_into().unwrap());
+            let captured = u32::from_le_bytes(body[p + 17..p + 21].try_into().unwrap());
             out.push((
-                body[p + 4],
-                seq,
-                at,
-                body[p + HEADER..p + HEADER + len].to_vec(),
+                (
+                    body[p + 4],
+                    seq,
+                    at,
+                    body[p + HEADER..p + HEADER + len].to_vec(),
+                ),
+                captured,
             ));
             p += HEADER + len;
         }
         out
+    }
+
+    /// A frame of `data`, stamped 0.
+    fn whole(data: Vec<u8>, key: bool, gap: bool) -> Whole {
+        Whole {
+            data,
+            key,
+            gap,
+            captured_ms: 0,
+        }
     }
 
     #[test]
@@ -275,7 +321,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(q.watch(VideoCodec::H264), None);
-        assert_eq!(q.push(vec![1], false, false, 0), Pushed::Native(vec![1]));
+        assert_eq!(
+            q.push(whole(vec![1], false, false), 0),
+            Pushed::Native(vec![1])
+        );
         assert!(q.take(0).is_err());
         assert!(q.watch(VideoCodec::Vp9).is_some());
     }
@@ -284,10 +333,15 @@ mod tests {
     fn a_pull_takes_everything_queued_in_order() {
         let (mut q, gen) = watching(&[VideoCodec::Vp8]);
         assert_eq!(q.take(gen), Ok(None));
-        assert_eq!(q.push(vec![1, 2], false, false, 7), Pushed::Queued);
-        assert_eq!(q.push(vec![3], false, true, 8), Pushed::Queued);
-        let got = frames(&q.take(gen).unwrap().unwrap());
-        assert_eq!(got, vec![(0, 1, 7, vec![1, 2]), (GAP, 2, 8, vec![3])]);
+        let mut first = whole(vec![1, 2], false, false);
+        first.captured_ms = 1033;
+        assert_eq!(q.push(first, 7), Pushed::Queued);
+        assert_eq!(q.push(whole(vec![3], false, true), 8), Pushed::Queued);
+        let got = stamped(&q.take(gen).unwrap().unwrap());
+        assert_eq!(
+            got,
+            vec![((0, 1, 7, vec![1, 2]), 1033), ((GAP, 2, 8, vec![3]), 0)]
+        );
         assert_eq!(q.take(gen), Ok(None), "taken once");
     }
 
@@ -295,7 +349,7 @@ mod tests {
     fn an_overflow_drops_the_oldest_and_marks_the_gap() {
         let (mut q, gen) = watching(&[VideoCodec::Vp8]);
         for i in 0..MOST_QUEUED as u8 + 2 {
-            q.push(vec![i], false, false, 0);
+            q.push(whole(vec![i], false, false), 0);
         }
         let got = frames(&q.take(gen).unwrap().unwrap());
         assert_eq!(got.len(), MOST_QUEUED);
@@ -311,11 +365,11 @@ mod tests {
         let huge = vec![
             0x50, 0x2f, 0x02, 0x9d, 0x01, 0x2a, 0x00, 0x10, 0x00, 0x09, 0, 0,
         ];
-        assert_eq!(q.push(huge, true, false, 0), Pushed::TooLarge);
+        assert_eq!(q.push(whole(huge, true, false), 0), Pushed::TooLarge);
         let ok = vec![
             0x50, 0x2f, 0x02, 0x9d, 0x01, 0x2a, 0x56, 0x05, 0x00, 0x03, 0, 0,
         ];
-        assert_eq!(q.push(ok.clone(), true, false, 0), Pushed::Queued);
+        assert_eq!(q.push(whole(ok.clone(), true, false), 0), Pushed::Queued);
         assert_eq!(
             frames(&q.take(gen).unwrap().unwrap()),
             vec![(KEY | GAP, 1, 0, ok)]
@@ -325,13 +379,16 @@ mod tests {
     #[test]
     fn a_pull_of_an_earlier_watch_is_over() {
         let (mut q, gen) = watching(&[VideoCodec::Vp8]);
-        q.push(vec![1], false, false, 0);
+        q.push(whole(vec![1], false, false), 0);
         let next = q.watch(VideoCodec::Vp8).unwrap();
         assert_ne!(next, gen);
         assert!(q.take(gen).is_err(), "the old watch");
         assert_eq!(q.take(next), Ok(None), "its frames went with it");
         q.native();
         assert!(q.take(next).is_err());
-        assert_eq!(q.push(vec![1], false, false, 0), Pushed::Native(vec![1]));
+        assert_eq!(
+            q.push(whole(vec![1], false, false), 0),
+            Pushed::Native(vec![1])
+        );
     }
 }

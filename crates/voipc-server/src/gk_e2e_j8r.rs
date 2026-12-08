@@ -60,10 +60,10 @@ impl Account {
             &public,
         )
         .unwrap();
-        crate::accounts::gk::put_seat_keys(
+        crate::gk::tables::put_seat_keys(
             db,
             &id.0,
-            &crate::accounts::gk::SeatKeys {
+            &crate::gk::tables::SeatKeys {
                 n: keys.n,
                 kem: public.kem_bytes().into(),
                 dh: public.dh_bytes().into(),
@@ -169,7 +169,7 @@ async fn lounge() -> (
     String,
 ) {
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();
@@ -601,7 +601,7 @@ async fn j8r_d4r2_a_log_leave_cut_off_by_a_stop_exits_at_the_next_start() {
         .on_log_leave("lounge", ann.a, cause::LEAVE)
         .await;
     // The relay stops there; another starts over the same database and someone follows
-    let inc = crate::accounts::gk::gk_incarnation(&db)
+    let inc = crate::gk::tables::gk_incarnation(&db)
         .await
         .unwrap()
         .unwrap();
@@ -614,7 +614,7 @@ async fn j8r_d4r2_a_log_leave_cut_off_by_a_stop_exits_at_the_next_start() {
     let kept = exit_kept(&db, &id).await;
     let mut left = vec![];
     for _ in 0..100 {
-        left = crate::accounts::gk::exit_asks(&db, &id).await.unwrap();
+        left = crate::gk::tables::exit_asks(&db, &id).await.unwrap();
         if left.is_empty() {
             break;
         }

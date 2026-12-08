@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { connect, openEdgeView, type EdgeViewCodec, type Transport } from "./transport.ts";
+import { connect, LINK_BREAK_MS, MEDIA_MAX_AGE_MS, openEdgeView, type EdgeViewCodec, type Transport } from "./transport.ts";
 import { CUT_FACTOR, PACE_GATE_MS, PROBE_LOST_MS } from "../../lib/video-pacer.ts";
 
 const USUAL = 150_000;
@@ -19,11 +19,15 @@ class FakeSocket {
   onopen: (() => void) | null = null;
   onclose: ((ev: { code: number }) => void) | null = null;
   onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+  /** What was written, in order. */
+  sent: Uint8Array[] = [];
   constructor() {
     FakeSocket.last = this;
     queueMicrotask(() => this.onopen?.());
   }
-  send() {}
+  send(data: Uint8Array) {
+    this.sent.push(data);
+  }
   close() {}
 }
 
@@ -65,12 +69,84 @@ test("WebTransport: a control frame counts until the stream has taken it", async
   }
 });
 
+test("WebTransport: a datagram counts as pending until the browser's connection has taken it (P4b)", async () => {
+  const held: (() => void)[] = [];
+  class HeldTransport extends FakeWebTransport {
+    override datagrams = {
+      readable: new ReadableStream(),
+      writable: new WritableStream<Uint8Array>({ write: () => new Promise<void>((r) => void held.push(r)) }, { highWaterMark: 1 }),
+    };
+  }
+  const { link } = await open({ WebTransport: HeldTransport, search: "", tcp: false });
+  assert.equal(link.datagramsPending(), 0);
+  for (let i = 0; i < 5; i++) link.sendDatagram(new Uint8Array([0x15, i]));
+  assert.equal(link.datagramsPending(), 5, "the congestion window took none of them yet");
+  for (let i = 0; i < 5; i++) {
+    await settle();
+    held.shift()?.();
+  }
+  for (let i = 0; i < 3; i++) await settle();
+  assert.equal(link.datagramsPending(), 0);
+});
+
+test("the TCP fallback: no datagram is pending there (its sendDatagram drops behind its own backlog)", async () => {
+  const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true });
+  link.sendDatagram(new Uint8Array([0x15, 1]));
+  assert.equal(link.datagramsPending(), 0);
+});
+
 test("the TCP fallback: a control frame's backlog is what voice would not go behind", async () => {
   const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true });
   FakeSocket.last.bufferedAmount = 64 * 1024;
   assert.equal(link.controlBacklog(), 0, "video and voice share this queue, and it may never be empty");
   FakeSocket.last.bufferedAmount = 64 * 1024 + 1;
   assert.equal(link.controlBacklog(), 1);
+});
+
+test("WebTransport: the datagram age limit stays the browser's own, which is tighter than MEDIA_MAX_AGE_MS", async () => {
+  // Chromium's datagram stream has outgoingMaxAge; null means its default, max(1.25 x min RTT,
+  // 4 ms). Setting MEDIA_MAX_AGE_MS there would hold voice longer on any link under 160 ms RTT.
+  class AgingTransport extends FakeWebTransport {
+    override datagrams = {
+      readable: new ReadableStream(),
+      writable: new WritableStream(),
+      outgoingMaxAge: null as number | null,
+    };
+  }
+  const { link } = await open({ WebTransport: AgingTransport, search: "", tcp: false });
+  link.sendDatagram(new Uint8Array([0x05, 1]));
+  assert.equal((FakeWebTransport.last as AgingTransport).datagrams.outgoingMaxAge, null);
+});
+
+test("the TCP fallback: voice is not queued behind a socket that took nothing for MEDIA_MAX_AGE_MS; a ping is", async () => {
+  const perf = performance as unknown as { now: () => number };
+  const realNow = perf.now;
+  let now = 1_000_000;
+  perf.now = () => now;
+  try {
+    const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true });
+    const socket = FakeSocket.last;
+    const voice = (n: number) => new Uint8Array([0x05, n]);
+    const sent = () => socket.sent.map((b) => b[1]);
+    link.sendDatagram(voice(1));
+    // The link stalls with that packet still in the socket
+    socket.bufferedAmount = 151;
+    now += 100;
+    link.sendDatagram(voice(2));
+    socket.bufferedAmount = 302;
+    assert.deepEqual(sent(), [1, 2], "a socket stalled this briefly still takes voice");
+    now += MEDIA_MAX_AGE_MS;
+    link.sendDatagram(voice(3));
+    link.sendDatagram(new Uint8Array([0x03, 4]));
+    assert.deepEqual(sent(), [1, 2, 4], "voice behind a stalled socket is dropped, a ping is not");
+    // It moves again: voice goes
+    socket.bufferedAmount = 151;
+    now += 20;
+    link.sendDatagram(voice(5));
+    assert.deepEqual(sent(), [1, 2, 4, 5]);
+  } finally {
+    perf.now = realNow;
+  }
 });
 
 /** A frame body of `n` records of 1200 bytes, each filled with `fill`. */
@@ -99,13 +175,13 @@ function holdStreams() {
   return { written, writes, acks, done: () => delete (FakeWebTransport.prototype as any).createUnidirectionalStream };
 }
 
-test("WebTransport: while the link shows no queue a frame goes out at once, whole, in one write", async () => {
+test("WebTransport: while the link shows no queue a delta goes out at once, whole, in one write", async () => {
   const streams = holdStreams();
   try {
     const { link } = await open({ WebTransport: FakeWebTransport, search: "", tcp: false });
     link.uplinkPong(1, 40);
     const big = frameOf(90, 3);
-    assert.ok(link.sendVideoFrame(big, true));
+    assert.ok(link.sendVideoFrame(big, false));
     assert.ok(link.sendVideoFrame(frameOf(1, 7), false));
     assert.equal(link.videoQueuedMs(), 0, "nothing waits: unpaced");
     for (let i = 0; i < 5; i++) await settle();
@@ -118,6 +194,64 @@ test("WebTransport: while the link shows no queue a frame goes out at once, whol
     assert.equal(link.uplinkQueuedAt(), 0);
   } finally {
     streams.done();
+  }
+});
+
+test("WebTransport: unpaced, a keyframe leaves over two of the link's round trips, the frame behind it after it; voice meanwhile at once; a share's first key at once", async () => {
+  let clock = 10_000;
+  const now = mock.method(performance, "now", () => clock);
+  const streams = holdStreams();
+  const voice: number[] = [];
+  class VoiceTransport extends FakeWebTransport {
+    override datagrams = {
+      readable: new ReadableStream(),
+      writable: new WritableStream<Uint8Array>({ write: (d) => void voice.push(d[1]) }),
+    };
+  }
+  try {
+    const { link } = await open({ WebTransport: VoiceTransport, search: "", tcp: false });
+    link.uplinkPong(1, 40); // the keepalive: the link's least, 40 ms
+    // The share's first key: no frames to weigh it against, so at once (rc.3), then small frames
+    const first = frameOf(90, 1);
+    assert.ok(link.sendVideoFrame(first, true));
+    for (let i = 0; i < 3; i++) await settle();
+    assert.deepEqual([streams.writes[0], streams.written[0].length], [1, first.length], "a share's first key: at once, whole");
+    link.uplinkReset(); // the share starts: what was handed before is no rate of this share
+    for (const fill of [4, 5, 6]) {
+      assert.ok(link.sendVideoFrame(frameOf(2, fill), fill === 4));
+      clock += 33;
+      for (let i = 0; i < 3; i++) await settle();
+    }
+    assert.equal(streams.written.length, 4, "the small key and deltas went at once");
+    const key = frameOf(90, 3); // 108 KB among 2.4 KB frames: a burst
+    assert.ok(link.sendVideoFrame(key, true));
+    assert.ok(link.sendVideoFrame(frameOf(2, 9), false));
+    for (let i = 0; i < 3; i++) await settle();
+    assert.equal(streams.written.length, 5, "the delta waits behind the key");
+    assert.ok(streams.written[4].length < key.length / 4, `no burst: ${streams.written[4].length} bytes at once`);
+    assert.ok(link.videoQueuedMs() > 0 && link.videoQueuedMs() <= 80, `${link.videoQueuedMs()} ms left of it`);
+    let keyDoneAt = -1;
+    let sentVoice = 0;
+    const keyAt = clock;
+    for (let k = 0; k < 20 && streams.written.length < 6; k++) {
+      clock += 10;
+      link.sendDatagram(new Uint8Array([0x05, k]));
+      sentVoice++;
+      for (let i = 0; i < 3; i++) await settle();
+      assert.equal(voice.length, sentVoice, "voice went at once, never behind the key");
+      link.uplinkTick();
+      for (let i = 0; i < 3; i++) await settle();
+      if (keyDoneAt < 0 && streams.written[4].length === key.length) keyDoneAt = clock - keyAt;
+    }
+    for (let i = 0; i < 5; i++) await settle();
+    assert.deepEqual(streams.written[4], [...key], "the key whole, in order");
+    assert.ok(keyDoneAt >= 70 && keyDoneAt <= 80, `over two round trips: done at ${keyDoneAt} ms`);
+    assert.deepEqual(streams.written[5], [...frameOf(2, 9)], "then the delta, whole");
+    streams.acks.forEach((ack) => ack());
+    for (let i = 0; i < 5; i++) await settle();
+  } finally {
+    streams.done();
+    now.mock.restore();
   }
 });
 
@@ -169,6 +303,114 @@ test("WebTransport: frames acked late one after another pace what follows; a big
     streams.acks.forEach((ack) => ack());
     for (let k = 0; k < 5; k++) await settle();
   } finally {
+    streams.done();
+    now.mock.restore();
+  }
+});
+
+/** Real time passing (setTimeout is mocked here; the pace clock runs on setInterval). */
+const elapse = (ms: number) =>
+  new Promise<void>((r) => {
+    const t = setInterval(() => {
+      clearInterval(t);
+      r();
+    }, ms);
+  });
+
+test("WebTransport: after a break in the link a frame past the relay's stream grant waits for it, in frame order; at a share's start and on a full link it is lost (P4c)", async () => {
+  let clock = 10_000;
+  const now = mock.method(performance, "now", () => clock);
+  const streams = holdStreams();
+  const opens = (FakeWebTransport.prototype as any).createUnidirectionalStream;
+  // The relay's grant of streams (24 uni, three of them HTTP/3's): Chromium refuses one past
+  // it at once, as here, instead of waiting for it
+  let grant = 2;
+  let refused = 0;
+  (FakeWebTransport.prototype as any).createUnidirectionalStream = function (this: unknown) {
+    if (grant === 0) {
+      refused++;
+      return Promise.reject(new TypeError("stream limit"));
+    }
+    grant--;
+    return opens.call(this);
+  };
+  const order = () => streams.written.map((w) => w[2]);
+  const turn = async () => {
+    for (let i = 0; i < 5; i++) await settle();
+  };
+  let opened: Transport | undefined;
+  try {
+    const { link } = await open({ WebTransport: FakeWebTransport, search: "", tcp: false });
+    opened = link;
+    link.uplinkPong(1, 40);
+    link.uplinkReset();
+    // A share's start: nothing acked yet, however long ago it began. Past the grant there the
+    // frames are the link's queue (a capped link's start key), and a refused one is lost
+    for (let i = 1; i <= 3; i++) assert.ok(link.sendVideoFrame(frameOf(1, i), false));
+    clock += LINK_BREAK_MS;
+    await turn();
+    assert.deepEqual(order(), [1, 2]);
+    assert.equal(link.videoBacklog(), 2, "the third lost, not waiting");
+    streams.acks[0]();
+    await turn();
+    // A break: nothing acked for LINK_BREAK_MS since, and the grant is out
+    clock += LINK_BREAK_MS;
+    for (let i = 4; i <= 5; i++) assert.ok(link.sendVideoFrame(frameOf(1, i), false), `frame ${i} taken`);
+    await turn();
+    assert.deepEqual(order(), [1, 2], "the frames past the grant wait");
+    assert.equal(link.videoBacklog(), 3, "a frame waiting for its stream is in flight");
+    // Asked again a look at a time, not in a loop
+    const before = refused;
+    await elapse(45);
+    assert.ok(refused - before <= 8, `${refused - before} refusals in 45 ms`);
+    // The relay read frame 2 and grants another stream: frame 4 gets it at the ack
+    grant++;
+    streams.acks[1]();
+    await turn();
+    assert.deepEqual(order(), [1, 2, 4], "the oldest waiting frame first");
+    // A grant that comes after the acks: the pace clock finds it, though an ack came lately
+    grant++;
+    await elapse(30);
+    assert.deepEqual(order(), [1, 2, 4, 5]);
+    assert.deepEqual(streams.written[3], [...frameOf(1, 5)], "whole");
+    streams.acks.forEach((ack) => ack());
+    await turn();
+    assert.equal(link.videoBacklog(), 0);
+    // A full link: acks still come (the last LINK_BREAK_MS - 1 ago) and the grant is out. The
+    // refused frame is lost, as before: held, it adds a burst to a full link
+    clock += LINK_BREAK_MS - 1;
+    assert.ok(link.sendVideoFrame(frameOf(1, 6), false));
+    await turn();
+    assert.equal(link.videoBacklog(), 0, "lost, not waiting");
+    grant++;
+    await elapse(30);
+    assert.equal(streams.written.length, 4, "and never written");
+    // A new share starts again: the last share's acks say nothing of its link
+    link.uplinkReset();
+    grant = 0;
+    clock += LINK_BREAK_MS;
+    assert.ok(link.sendVideoFrame(frameOf(1, 7), false));
+    await turn();
+    assert.equal(link.videoBacklog(), 0, "lost at the new share's start");
+    // Frames still waiting when the link closes leave the backlog
+    grant = 1;
+    assert.ok(link.sendVideoFrame(frameOf(1, 8), false));
+    await turn();
+    streams.acks[4]();
+    await turn();
+    clock += LINK_BREAK_MS;
+    assert.ok(link.sendVideoFrame(frameOf(1, 9), false));
+    await turn();
+    assert.equal(link.videoBacklog(), 1, "waits: the link broke");
+    const closing = link.close();
+    mock.timers.tick(500);
+    await closing;
+    await turn();
+    assert.equal(link.videoBacklog(), 0, "released at the close");
+    assert.deepEqual(order(), [1, 2, 4, 5, 8], "and never written");
+  } finally {
+    // A failed check leaves frames waiting: closed, the pace clock stops looking
+    void opened?.close();
     streams.done();
     now.mock.restore();
   }

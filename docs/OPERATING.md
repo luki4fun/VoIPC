@@ -422,7 +422,8 @@ migrated, by design. Release candidates (`-rc.N`) are for testing on a relay you
 - **The account system's own lines** (target `accounts`): its warnings and errors are on by
   default, among them why a Discord sign-in failed (`outcome="oauth_failed"`) and database
   errors, with a hashed address and account ids. A `RUST_LOG` of your own replaces the default,
-  so add `accounts=warn` to it. `accounts=info` adds each sign-in's outcome, and names the first
+  so add `voipc_relay=info,accounts=warn` to it (`voipc_relay`: the relay's own parts, such as
+  its accounts database and group key). `accounts=info` adds each sign-in's outcome, and names the first
   admin account when it is made.
 - **The journal:** it keeps what the service prints. Set its retention to match the backup
   policy, e.g. `MaxRetentionSec=30day` in `journald.conf`.
@@ -443,7 +444,7 @@ The simplest way is a host directory that user 65532 owns:
     install -d -o 65532 -g 65532 -m 0700 /srv/voipc
     install -o 65532 -g 65532 -m 0600 server.toml cert.pem key.pem /srv/voipc/
     docker run -d --name voipc -v /srv/voipc:/data \
-      -p 9987:9987/tcp -p 9987:9987/udp ghcr.io/luki4fun/voipc-server:1.14.0
+      -p 9987:9987/tcp -p 9987:9987/udp ghcr.io/luki4fun/voipc-server:1.16.0-rc.3
     docker exec voipc /voipc-server --config /data/server.toml admin grant <name> admin
 
 With a named volume instead, copy the files in with a throwaway container first, then run the
@@ -900,6 +901,17 @@ viewer and a smaller one 2, so an `egress_mbit` of 8000 has room for 2,000 or 4,
 - **Logs.** The relay: `edge fra1 offline (why); N viewers moved, M refused` when one goes. The edge: its link going up
   and down with the reason, and in a minute when anything happened one `last minute:` line: viewers, shares, Mbit/s,
   frames dropped, tickets refused and why, and datagrams its socket dropped.
+- **Video the relay drops itself** (1.16), whole frames counted by share and by why, never by what they hold: `budget`
+  (over its sharer's budget at the relay: no viewer gets it), and for a viewer `admission` (its queue had no room for
+  the whole frame), `window wait` (it waited too long for room in the viewer's link), `overflow` (the viewer's queue
+  was full), `behind` (a delta while the viewer's link was queued and its frames late) and `give-up` (the deltas after a
+  drop, until the keyframe that ends it). Each minute with any, the Load tab's last-minute list says
+  `video dropped, <sharer>'s share: behind 3, give-up 40` and the relay's `last minute:` line `video dropped: share of
+  session <id>: …`; when a share ends, the relay logs its whole: `share ended; video the relay dropped of it: …`. Many
+  `behind`, `window wait` or `give-up` for one share are a viewer whose link cannot carry it (the relay keeps that cost
+  with that viewer); `budget` is a share sending past ~12 Mbit/s. What the relay drops on its way to an edge (the
+  edge's feed) counts here too, as a viewer's drops do: every viewer on that edge loses those frames. An edge counts the
+  frames it drops for its own viewers in its `frames dropped` (frames, not keyframe asks).
 - **Upgrading: the relay first, then its edges.** A relay and an edge talk when they speak the same pool version, whatever
   their releases (1.14 speaks 1; both log it when they link); the client protocol has nothing to do with it. A relay
   refuses an edge of another pool version, and says in its log and the Load tab which one to update. That edge logs an

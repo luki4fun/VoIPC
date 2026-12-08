@@ -34,8 +34,8 @@ use voipc_protocol::messages::{ClientMessage, ServerMessage};
 use voipc_protocol::types::{ChannelId, GroupLoad, UserId};
 
 use super::gk_e2e_tests::{account_session, drop_db, scratch_db, show, tracing_on};
-use crate::control::{ControlRx, ControlTx};
 use crate::state::ServerState;
+use voipc_relay_control::{ControlRx, ControlTx};
 
 pub(super) const CHAN: ChannelId = 11;
 pub(super) const CONV: &str = "c:j8hall";
@@ -101,10 +101,10 @@ impl Account {
             &public,
         )
         .unwrap();
-        crate::accounts::gk::put_seat_keys(
+        crate::gk::tables::put_seat_keys(
             db,
             &id.0,
-            &crate::accounts::gk::SeatKeys {
+            &crate::gk::tables::SeatKeys {
                 n: keys.n,
                 kem: public.kem_bytes().into(),
                 dh: public.dh_bytes().into(),
@@ -409,7 +409,7 @@ impl Drop for World {
 
 /// A relay with the group key on over `db`.
 pub(super) async fn relay(db: &Store) -> Arc<ServerState> {
-    let inc = crate::accounts::gk::gk_start(db, true)
+    let inc = crate::gk::tables::gk_start(db, true)
         .await
         .unwrap()
         .unwrap();
@@ -492,7 +492,7 @@ impl World {
             &self.state,
             &format!("u{}", rand::random::<u32>()),
         );
-        let (tx, rx) = crate::control::control_queue(Arc::default());
+        let (tx, rx) = voipc_relay_control::control_queue(Arc::default());
         {
             let mut s = self.state.sessions.get_mut(&sid).unwrap();
             s.identity_key = Some([&[0x05u8][..], &raw(&acc.ik)].concat());

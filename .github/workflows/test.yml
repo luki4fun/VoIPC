@@ -49,18 +49,40 @@ jobs:
         # No token left in .git/config for build scripts to find
         with: { persist-credentials: false }
 
-      # The same list the Linux release job installs; voipc-video links FFmpeg
-      # and voipc-client links the desktop stack even for `cargo test`.
+      # The same list the Linux release job installs: voipc-client links the
+      # desktop stack even for `cargo test`. FFmpeg is the pinned build below.
+      # The last line is the picture gate's: its venv and the DejaVu fonts its
+      # scenes are drawn with.
       - name: System dependencies
         run: |
           bash tools/ci-apt.sh \
             build-essential curl ca-certificates pkg-config nasm cmake protobuf-compiler \
-            libavcodec-dev libavformat-dev libavfilter-dev libavdevice-dev \
-            libavutil-dev libswscale-dev libx264-dev libx265-dev \
             libpipewire-0.3-dev libgbm-dev libasound2-dev libturbojpeg0-dev \
             libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
             libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev \
-            libssl-dev libclang-dev
+            libssl-dev libclang-dev \
+            python3-venv fonts-dejavu-core fonts-dejavu-mono
+
+      # The pinned FFmpeg every build compiles against and ships
+      # (tools/tasks/ffmpeg.mjs), not Ubuntu's: FFMPEG_DIR and LD_LIBRARY_PATH
+      # for every later step. The key is the pin file's hash.
+      - name: Restore the pinned FFmpeg
+        id: ffmpeg
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/voipc/ffmpeg-linux64
+          key: voipc-ffmpeg-linux64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
+
+      - name: FFmpeg
+        run: node tools/voipc.mjs ffmpeg linux64 --github-env
+
+      - name: Save the pinned FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/voipc/ffmpeg-linux64
+          key: voipc-ffmpeg-linux64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
 
       - name: Rust toolchain
         run: rustup toolchain install
@@ -90,12 +112,11 @@ jobs:
       # Through tools/ci-run.sh so a failure repeats its tail as an annotation:
       # Actions logs need admin rights to read through the API, annotations do
       # not, so this is the only part of a red run anyone can actually see.
-      - run: bash tools/ci-run.sh "cargo test" cargo test --workspace --locked
+      - id: cargo-test
+        run: bash tools/ci-run.sh "cargo test" cargo test --workspace --locked
 
-      # The picture sanitizer against the hardest pictures there are, timed:
-      # only a release build says anything about time (voipc-media tests.rs)
-      - name: Pictures are sanitized in time
-        run: bash tools/ci-run.sh "picture timing" cargo test --locked --release -p voipc-media every_hard_picture
+      # The picture timing test and the voice bench gate run in the CI of the libraries
+      # they measure (l4f-media, l4f-audio), on every push there.
 
       # The browser half of the spatial maths and the room presets, under
       # Node's own test runner. Needs Node 22 for --experimental-strip-types;
@@ -126,6 +147,22 @@ jobs:
         run: bash ../../tools/ci-run.sh "opus wasm crate test" cargo test --locked
         working-directory: crates/voipc-opus-wasm
 
+      # The share's picture (row 6.3): four small rows of the offline picture bench
+      # (code scrolling, a 16:10 chart that keeps its shape, slides at the bottom rung,
+      # motion), through the video_bench example `cargo test` just built, on the pinned
+      # FFmpeg's libx264 (no GPU here), scored with VMAF, PSNR and SSIM against
+      # tools/share-bench/picture_gate.json. Red only past the margin the run-to-run spread
+      # sets (5 runs on 4 CPUs; at least 1.5 VMAF), or when a row sends 15 % more bits or
+      # more keyframes than its baseline. Its controls: a 0.6 rate, a 1.6 rate, 1.15's 4 s
+      # periodic keyframe and 1.15's stretched 16:10 source each went red. About 2 minutes.
+      # A change that moves the picture on purpose re-measures the baseline (picture_gate.py
+      # `measure 5`, then `baseline`) in the same change.
+      # Last, so a red picture hides no other step; after any of them but a red `cargo test`,
+      # which may not have built the bench.
+      - name: Picture gate
+        if: ${{ !cancelled() && steps.cargo-test.outcome == 'success' }}
+        run: bash tools/ci-run.sh "picture gate" bash tools/share-bench/picture_gate.sh
+
   # Formatting, clippy and the front end's types, all as errors. Clippy and
   # rustfmt come from rust-toolchain.toml, so a new lint arrives only with a
   # deliberate toolchain bump, fixed in the same change.
@@ -143,12 +180,31 @@ jobs:
         run: |
           bash tools/ci-apt.sh \
             build-essential curl ca-certificates pkg-config nasm cmake protobuf-compiler \
-            libavcodec-dev libavformat-dev libavfilter-dev libavdevice-dev \
-            libavutil-dev libswscale-dev libx264-dev libx265-dev \
             libpipewire-0.3-dev libgbm-dev libasound2-dev libturbojpeg0-dev \
             libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
             libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev \
             libssl-dev libclang-dev
+
+      # The pinned FFmpeg every build compiles against and ships
+      # (tools/tasks/ffmpeg.mjs), not Ubuntu's: FFMPEG_DIR and LD_LIBRARY_PATH
+      # for every later step. The key is the pin file's hash.
+      - name: Restore the pinned FFmpeg
+        id: ffmpeg
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/voipc/ffmpeg-linux64
+          key: voipc-ffmpeg-linux64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
+
+      - name: FFmpeg
+        run: node tools/voipc.mjs ffmpeg linux64 --github-env
+
+      - name: Save the pinned FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/voipc/ffmpeg-linux64
+          key: voipc-ffmpeg-linux64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
 
       - name: Rust toolchain
         run: rustup toolchain install && rustup target add wasm32-unknown-unknown
@@ -177,12 +233,12 @@ jobs:
               cargo clippy --locked --target wasm32-unknown-unknown --all-targets -- -D warnings)
           done
 
-      # The relay decodes no picture (voipc-media is the clients'), and
+      # The relay decodes no picture (l4f-media is the clients'), and
       # zune-jpeg's SIMD paths, its only unsafe code, stay off everywhere
       - name: Picture decoders
         run: |
-          if cargo tree --locked -p voipc-server -e normal --prefix none | grep -q '^voipc-media '; then
-            echo "::error::voipc-server depends on voipc-media: the relay must not decode pictures"; exit 1
+          if cargo tree --locked -p voipc-server -e normal --prefix none | grep -q '^l4f-media '; then
+            echo "::error::voipc-server depends on l4f-media: the relay must not decode pictures"; exit 1
           fi
           if cargo tree --locked --workspace -e features -i zune-jpeg | grep -E 'zune-jpeg feature "(x86|neon)"'; then
             echo "::error::zune-jpeg is built with its SIMD (unsafe) features"; exit 1
@@ -284,8 +340,6 @@ jobs:
         run: |
           bash tools/ci-apt.sh \
             build-essential curl ca-certificates pkg-config nasm cmake protobuf-compiler \
-            libavcodec-dev libavformat-dev libavfilter-dev libavdevice-dev \
-            libavutil-dev libswscale-dev libx264-dev libx265-dev \
             libpipewire-0.3-dev libgbm-dev libasound2-dev libturbojpeg0-dev \
             libssl-dev libclang-dev \
             libnss3-tools \
@@ -477,6 +531,11 @@ jobs:
       # The "capped link trace" line says where voice went: one-way delay, packets that
       # never came, and the share's first 4 s as it went out (share-trace.ts; the raw rows in the
       # kept alice.txt and bob.txt); the share-ladder line in alice's output lists each find.
+      # Since 1.16 (row 6.3) it also gates what bob saw ("capped link view", tools/lane-share-view.mjs):
+      # his picture stood still at most 2.5 s at a time and froze at most 20 times, and was at most
+      # 0.75 s behind alice's capture at the median and 1.5 s at p95. 1.16 here: 0.21-0.31 s, 1-2,
+      # 123-129 ms and 284-468 ms in 5 runs of the CI twin (the script says where each limit comes from).
+      # It guards against gross breakage (seconds of freeze or lag) only: 1.15 would pass it too.
       - name: Capped link (netem rate)
         if: ${{ !cancelled() && matrix.part == 'lanes' }}
         timeout-minutes: 15
@@ -513,12 +572,12 @@ jobs:
           done
       # --release: `npm run web` has built every dependency that way already. Only the tests
       # that take a second database: all the others stay on SQLite whatever this says. `gk`:
-      # the group key's store (accounts::gk) and the relay tests that run on it (gk_tests,
+      # the group key's tables (accounts::gk_tables_tests) and the relay tests that run on it (gk_tests,
       # gk_e2e_*).
       - name: Accounts tests on Postgres
         if: matrix.part == 'postgres'
         timeout-minutes: 15
-        run: bash tools/ci-run.sh "accounts tests on Postgres" cargo test --release --locked -p voipc-server --bin voipc-server -- moderator_group accounts::placeholder::tests gk
+        run: bash tools/ci-run.sh "accounts tests on Postgres" cargo test --release --locked -p voipc-server --bin voipc-server -- moderator_group accounts::placeholder_tables_tests gk
         env: { VOIPC_SELFTEST: '1', VOIPC_TEST_POSTGRES: 'postgres://voipc:voipc@127.0.0.1:5432/tests' }
       - name: Community lane on Postgres
         if: ${{ !cancelled() && matrix.part == 'postgres' }}
@@ -527,7 +586,7 @@ jobs:
         env:
           COMMUNITY_DATABASE: 'postgres://voipc:voipc@127.0.0.1:5432/community'
           RELAY_LOG: ${{ github.workspace }}/browser-logs/postgres-community-relay.log
-          RUST_LOG: voipc_server=debug,accounts=info
+          RUST_LOG: voipc_server=debug,voipc_relay=debug,accounts=info
       - name: Moderation lane on Postgres
         if: ${{ !cancelled() && matrix.part == 'postgres' }}
         timeout-minutes: 15
@@ -535,7 +594,7 @@ jobs:
         env:
           MODERATION_DATABASE: 'postgres://voipc:voipc@127.0.0.1:5432/moderation'
           RELAY_LOG: ${{ github.workspace }}/browser-logs/postgres-moderation-relay.log
-          RUST_LOG: voipc_server=debug,accounts=info
+          RUST_LOG: voipc_server=debug,voipc_relay=debug,accounts=info
       - name: Move lane on Postgres
         if: ${{ !cancelled() && matrix.part == 'postgres' }}
         timeout-minutes: 15
@@ -543,7 +602,7 @@ jobs:
         env:
           MOVE_DATABASE: 'postgres://voipc:voipc@127.0.0.1:5432/move'
           RELAY_LOG: ${{ github.workspace }}/browser-logs/postgres-move-relay.log
-          RUST_LOG: voipc_server=debug,accounts=info
+          RUST_LOG: voipc_server=debug,voipc_relay=debug,accounts=info
 
       # What the lanes said and their relays logged, for a red job: a timeout's diagnosis
       # names the requests a page was waiting on, and the relay log what it refused then
@@ -605,7 +664,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/share/voipc/ffmpeg-win64
-          key: voipc-ffmpeg-win64-${{ hashFiles('tools/tasks/windows-cross.mjs') }}
+          key: voipc-ffmpeg-win64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
 
       # check:windows downloads FFmpeg only on a cache miss, checked against
       # its pinned SHA-256. A miss is the usual case: caches are scoped by ref,

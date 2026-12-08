@@ -1,0 +1,14 @@
+# The voice bench's downloaded assets (tools/voice-bench/setup.sh checks them).
+# Directories: SHA-256 over `find . -type f -name '*.wav' | LC_ALL=C sort | xargs sha256sum`
+# run inside the directory (a hash of the sorted per-file hashes), then the file count.
+# Files: plain SHA-256.
+#
+# VoiceBank-DEMAND test sets, 48 kHz (Valentini-Botinhao 2017, University of Edinburgh
+# DataShare, doi:10.7488/ds/2117, CC BY 4.0): speakers p232 and p257.
+dir  raw/clean_testset_wav  0200fa33d43f9aff4d0686b36a13e91c4257e980e2aaa6d8bf6ef7c98389236a  824  https://datashare.ed.ac.uk/bitstream/handle/10283/2791/clean_testset_wav.zip
+dir  raw/noisy_testset_wav  89197818f090bfd1ce407d4e822ce53c7842fb24bb4cae6f7abefcecd2da261e  824  https://datashare.ed.ac.uk/bitstream/handle/10283/2791/noisy_testset_wav.zip
+# DNSMOS P.835 / P.808 models and reference script (microsoft/DNS-Challenge, CC BY 4.0)
+file dnsmos/sig_bak_ovr.onnx  269fbebdb513aa23cddfbb593542ecc540284a91849ac50516870e1ac78f6edd  -  https://raw.githubusercontent.com/microsoft/DNS-Challenge/master/DNSMOS/DNSMOS/sig_bak_ovr.onnx
+file dnsmos/model_v8.onnx  9246480c58567bc6affd4200938e77eef49468c8bc7ed3776d109c07456f6e91  -  https://raw.githubusercontent.com/microsoft/DNS-Challenge/master/DNSMOS/DNSMOS/model_v8.onnx
+file dnsmos/dnsmos_local.py  1ab566afe006daab32ac7073296a5d0ef99f8b82f91c7266f3ccf26113d7a28b  -  https://raw.githubusercontent.com/microsoft/DNS-Challenge/master/DNSMOS/dnsmos_local.py
+file dnsmos/LICENSE  d6239afa918961b465b07bf7411cbe34ff6685854f58553db7966f4881a0211f  -  https://raw.githubusercontent.com/microsoft/DNS-Challenge/master/LICENSE
