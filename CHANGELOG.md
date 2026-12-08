@@ -11,6 +11,11 @@ and who watches whose, never the picture. A camera yields first, so voice and th
 Protocol 28, as 1.16: the camera's messages and packet types were on the wire already, so 1.16 and 1.17 apps and relays
 mix (a 1.16 relay refuses a camera start in words, and the app hides its camera button there).
 
+### Security
+- **Two advisories fixed in the lockfiles:** `serde_json` 1.0.157 (RUSTSEC-2026-0649, a `RawValue` read from a map
+  that skips the JSON check; RUSTSEC-2026-0650, a nesting that gets past the depth limit and can overflow the stack).
+  The relay has the affected `raw_value` feature through sqlx, the desktop app through Tauri.
+
 ### Added
 - **A 1.17 relay carries cameras.** Anyone who may speak in a voice room may turn a camera on while the room's
   `cameras` option is on (on by default, set in the channel's settings or as `cameras` in channels.json, and kept
