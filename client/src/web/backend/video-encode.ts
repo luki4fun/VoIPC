@@ -1,8 +1,18 @@
 // The WebCodecs encoder parts both of the browser's video senders use, our share (share.ts) and
-// our camera (camera.ts): which encoder this browser really has, frames off a capture track, a
-// frame drawn at the encoder's size, and closing what they opened.
+// our camera (camera.ts): which encoder this browser really has, each one's encoder settings,
+// frames off a capture track, a frame drawn at the encoder's size, and closing what they opened.
 
 import type { VideoCodec } from "./types";
+
+/**
+ * A screen is text: keep detail over motion. +1.3 dB on text for H.264 in
+ * Chromium, fewer bits for VP9 (H3-16). Not in TypeScript's DOM types yet, and
+ * a browser that does not know it ignores it.
+ */
+const SHARE_CONTENT_HINT = { contentHint: "detail" } as const;
+
+/** A face moves: keep motion smooth over detail (the share's is "detail"). */
+const CAMERA_CONTENT_HINT = { contentHint: "motion" } as const;
 
 /** Encoder candidates in preference order: first one that really encodes wins. */
 export const ENCODER_CANDIDATES: { codec: VideoCodec; webCodec: string }[] = [
@@ -12,6 +22,49 @@ export const ENCODER_CANDIDATES: { codec: VideoCodec; webCodec: string }[] = [
   { codec: "Vp9", webCodec: "vp09.00.10.08" },
   { codec: "Vp8", webCodec: "vp8" },
 ];
+
+/** The share's encoder settings: `webCodec` (which makes `codec`) at `width` x `height`, `bitrate`
+ *  bps and `framerate`. */
+export function shareEncoderConfig(
+  codec: VideoCodec,
+  webCodec: string,
+  width: number,
+  height: number,
+  bitrate: number,
+  framerate: number,
+): VideoEncoderConfig {
+  return {
+    codec: webCodec,
+    width,
+    height,
+    bitrate,
+    framerate,
+    latencyMode: "realtime",
+    ...(codec === "H264" ? { avc: { format: "annexb" as const } } : {}),
+    ...SHARE_CONTENT_HINT,
+  };
+}
+
+/** Our camera's encoder settings: `webCodec` (which makes `codec`) at `width` x `height`, at the
+ *  face ladder rung's rate and frame rate. */
+export function cameraEncoderConfig(
+  codec: VideoCodec,
+  webCodec: string,
+  width: number,
+  height: number,
+  rung: { kbps: number; fps: number },
+): VideoEncoderConfig {
+  return {
+    codec: webCodec,
+    width,
+    height,
+    bitrate: rung.kbps * 1000,
+    framerate: rung.fps,
+    latencyMode: "realtime",
+    ...(codec === "H264" ? { avc: { format: "annexb" as const } } : {}),
+    ...CAMERA_CONTENT_HINT,
+  };
+}
 
 /** Chromium reads the capture track directly; Firefox goes through a <video>. */
 export function hasTrackProcessor(): boolean {

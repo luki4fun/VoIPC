@@ -61,6 +61,7 @@ import {
   playing,
   pickEncoder,
   readTrack,
+  shareEncoderConfig,
   stopStream,
 } from "./video-encode";
 
@@ -626,16 +627,14 @@ export class ShareSender implements ShareApi {
 
   private encoderConfig(): VideoEncoderConfig {
     [this.encWidth, this.encHeight] = rungSize(this.width, this.height, rungOf(this.content, this.level)[2]);
-    return {
-      codec: this.webCodec,
-      width: this.encWidth,
-      height: this.encHeight,
-      bitrate: this.currentBitrate(),
-      framerate: this.currentFps(),
-      latencyMode: "realtime",
-      ...(this.codec === "H264" ? { avc: { format: "annexb" as const } } : {}),
-      ...CONTENT_HINT,
-    };
+    return shareEncoderConfig(
+      this.codec,
+      this.webCodec,
+      this.encWidth,
+      this.encHeight,
+      this.currentBitrate(),
+      this.currentFps(),
+    );
   }
 
   private openEncoder(): void {
@@ -892,12 +891,5 @@ export class ShareSender implements ShareApi {
     this.keyframeRequested = true;
   }
 }
-
-/**
- * A screen is text: keep detail over motion. +1.3 dB on text for H.264 in
- * Chromium, fewer bits for VP9 (H3-16). Not in TypeScript's DOM types yet, and
- * a browser that does not know it ignores it.
- */
-const CONTENT_HINT = { contentHint: "detail" } as const;
 
 export const share: ShareApi = new ShareSender();

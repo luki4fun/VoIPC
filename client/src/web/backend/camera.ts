@@ -22,6 +22,7 @@ import {
 } from "../../lib/camera-rules";
 import { MAX_FRAME_BYTES, paceFrame } from "../../lib/share-rules";
 import {
+  cameraEncoderConfig,
   closeEncoder,
   drawnAt,
   frameOf,
@@ -33,8 +34,6 @@ import {
 } from "./video-encode";
 import type { VideoCodec } from "./types";
 
-/** A face moves: keep motion smooth over detail (the share's is "detail"). */
-const CONTENT_HINT = { contentHint: "motion" } as const;
 /** Encoder errors in a row, with no chunk in between, before the camera is turned off. */
 const MAX_ENCODER_FAILURES = 3;
 /** Frames that had to yield (no room, `cameraRoom`) within a second that count as trouble: a
@@ -388,16 +387,7 @@ export class Camera {
       error: (e) => this.onEncoderError(e),
     });
     try {
-      encoder.configure({
-        codec: this.codec.webCodec,
-        width,
-        height,
-        bitrate: rung.kbps * 1000,
-        framerate: rung.fps,
-        latencyMode: "realtime",
-        ...(this.codec.codec === "H264" ? { avc: { format: "annexb" as const } } : {}),
-        ...CONTENT_HINT,
-      });
+      encoder.configure(cameraEncoderConfig(this.codec.codec, this.codec.webCodec, width, height, rung));
     } catch (e) {
       this.onEncoderError(e instanceof Error ? e : new Error(String(e)));
       return;
