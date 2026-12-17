@@ -15,6 +15,7 @@ const _: () = {
 };
 
 mod account;
+mod app_log;
 mod app_state;
 #[cfg(not(target_os = "android"))]
 mod camera_capture;
@@ -37,6 +38,8 @@ mod media;
 mod mumblelink;
 mod native_confirm;
 mod network;
+mod perf_check;
+mod problem_report;
 mod screenshare;
 #[cfg(not(target_os = "android"))]
 mod sdk;
@@ -70,53 +73,8 @@ pub fn run() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 
-    // Android: log to logcat via tracing-android; try_init avoids panic on Activity recreation.
-    // Desktop: log to stderr via fmt subscriber.
-    #[cfg(target_os = "android")]
-    {
-        use tracing_subscriber::prelude::*;
-        if let Ok(layer) = tracing_android::layer("VoIPC") {
-            // Filtered, because this layer had none. Two reasons, and the
-            // second is the serious one.
-            //
-            // Volume: the JNI wrapper traces three lines per call and quinn
-            // traces every packet, which on a phone idling in a voice channel
-            // measured ~20,000 lines and 6.7 MB a second.
-            //
-            // Contents: logcat outlives the session and lands in any bug
-            // report, and at `info` the Signal implementation writes base
-            // keys, prekey ids and sender-key distribution ids into it. In an
-            // app whose whole argument is that the keys stay with the people
-            // talking, that is the last place they should be.
-            //
-            // So the default is our own crates at info and everything else at
-            // warn — third-party problems still surface, third-party
-            // bookkeeping does not. RUST_LOG overrides it for a debugging run.
-            let filter =
-                tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                    "warn,\
-                 voipc_client_lib=info,\
-                 l4f_audio=info,\
-                 voipc_crypto=info,\
-                 voipc_protocol=info,\
-                 l4f_video=info"
-                        .into()
-                });
-            let _ = tracing_subscriber::registry()
-                .with(filter)
-                .with(layer)
-                .try_init();
-        }
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "voipc_client_lib=info".into()),
-            )
-            .init();
-    }
+    // The console as before, and the kept copy the problem report carries (app_log.rs)
+    app_log::init();
 
     // The codec every call runs through: one pinned libopus, linked
     // statically (1.15.0). Before, a stale target directory or a build host
@@ -176,6 +134,8 @@ pub fn run() {
                 let data_dir = app.path().app_data_dir()
                     .expect("failed to resolve Android app data directory");
                 config::init_data_dir(data_dir);
+                // The kept log held its lines in memory until now
+                app_log::keep_in(&config::data_dir());
             }
 
             // Load persistent config
@@ -566,6 +526,12 @@ pub fn run() {
             network::camera_view::watch_cameras,
             network::camera_view::report_camera_view,
             network::camera_view::camera_view_fallback,
+            perf_check::perf_check_encode,
+            perf_check::perf_check_play,
+            perf_check::perf_check_tiles,
+            perf_check::perf_check_status,
+            perf_check::perf_check_stop,
+            perf_check::perf_check_webcam,
             network::share::stop_watching_screen_share,
             screenshare::control::start_screen_capture,
             screenshare::control::stop_screen_capture,
@@ -645,6 +611,10 @@ pub fn run() {
             updater::third_party_notices,
             updater::install_update,
             updater::set_check_updates,
+            // The problem report (1.17): facts, the kept log, its issue page
+            problem_report::problem_report_facts,
+            problem_report::problem_report_log,
+            problem_report::problem_report_open_issue,
         ])
         .build(tauri::generate_context!())
         .map(|app| {

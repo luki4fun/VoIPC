@@ -577,6 +577,21 @@ Off unless the operator sets `[accounts] mode`. Then the server keeps a database
 - No tracking of any kind
 - No third-party data sharing
 
+## Reporting a problem
+
+In the app: **Settings → About → Report a problem**. It makes a plain-text report on your device: the app's version,
+your system (OS, graphics card, WebView or browser), the call's figures if you are in one, and the app's recent log,
+with names and server addresses blanked. Read it, save it, then **Open GitHub issue** and attach the file. VoIPC
+sends nothing by itself. The desktop app keeps its log for this run and the one before in its data folder
+(`logs/`), which is what the report reads after a crash.
+
+**Windows with a graphics card?** **Settings → About → Performance check** (about two minutes, no server) measures
+a 1080p60 share with four camera tiles beside it, the share and camera encoders, and optionally your webcam. Please
+attach its result to a [Performance check issue](https://github.com/luki4fun/VoIPC/issues/new?template=performance-check.yml):
+cameras have not been measured on such a PC yet.
+
+A security problem goes to [SECURITY.md](SECURITY.md), never to a public issue.
+
 ## Contributing
 
 VoIPC is MIT licensed. Contributions are welcome.

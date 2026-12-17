@@ -8,6 +8,12 @@ Protocol 28, as 1.16: a 1.17 relay admits only 1.16 and 1.17 apps, so update the
 to older relays, down to 1.0. The camera's messages and packet types were on the wire already in 1.16, so 1.16 and
 1.17 apps and relays mix (a 1.16 relay refuses a camera start in words, and the app hides its camera button there).
 
+**Help wanted: a Windows PC with a graphics card.** Cameras and the screen share were measured on Linux and on a
+Windows test machine without a graphics card, never on a Windows PC with one. If you have one, please run Settings,
+About, "Performance check" (about two minutes, no server needed, nothing is sent), then "Open GitHub issue" and attach
+the result file it saved. Anything wrong, in any app: Settings, About, "Report a problem" makes a report file, with
+names and server addresses blanked, to read and attach to an issue. VoIPC sends neither by itself.
+
 Camera: people in a voice room can turn a camera on and see each other's, in the browser and the desktop app
 (Android shows them), inside the end-to-end encryption: the relay forwards sealed frames and learns whose camera is on
 and who watches whose, never the picture. A camera yields first, so voice and the screen share do not get worse.
@@ -98,6 +104,43 @@ and who watches whose, never the picture. A camera yields first, so voice and th
   it; now they stop within a second and come back when the app does (so a camera's sender sees its count of watchers
   drop while a viewer's app is in the background, and the relay sees it too: docs/THREAT-MODEL.md). Not yet tried on
   a real phone. Cost: one WebCodecs decoder per camera watched.
+- **Report a problem from the app.** Settings, About, "Report a problem…" makes one plain-text report on your
+  device: the version and protocol, the system (Windows edition and build, an N edition named as such), processor,
+  memory, graphics, WebView or browser, screens, which video codecs the window decodes, camera support, the call's
+  figures when you are in one, the last performance check, the app's log of this run and the one before, the page's
+  last warnings and errors, and on Windows the last week's crashes of VoIPC and its WebView (from the system's event
+  log). Names, server addresses, host names, IP addresses, e-mail addresses and home folders are blanked before you see it. You
+  read it, save it, and attach it to the GitHub issue the app opens with the version and system filled in; VoIPC
+  sends nothing itself. A security problem goes to the private advisory page instead, as before. In the browser
+  and every app. Not yet run on Windows (its system facts and crash events compile there and are tested against the
+  event log's format). Cost: none until it is opened.
+- **The desktop app keeps a log file.** `logs/voipc.log` in VoIPC's settings folder (`%APPDATA%\VoIPC` on Windows,
+  `~/.config/VoIPC` on Linux), the run before beside it as `voipc.previous.log`, 4 MiB each at most, so a report
+  made after a crash still has what happened. It holds what VoIPC's own parts log at their usual level, only
+  warnings of everything else, and nothing of the Signal library, whose lines name keys, on a filter `RUST_LOG`
+  cannot widen; like the settings file beside it, it names the servers you use and your account (on Linux the
+  folder is 0700 and its files 0600). A second VoIPC started while one runs leaves the files alone and keeps its own
+  log in memory, and its report says so. The console's output is unchanged.
+  Cost: one writer thread and up to 4,000 lines in memory; a line the writer cannot take at once is dropped and
+  counted (the report says how many), so no part of the app ever waits on the disk.
+- **A performance check: can this device watch a 1080p60 share with four camera tiles beside it?** Settings,
+  About, "Performance check…" (the desktop app on Windows and Linux, and the browser) takes about two minutes, needs
+  no server and sends nothing. It encodes a test screen (1080p60) and a test camera (640x360 at 30 fps) as a call
+  does, then plays them in its own window: the share alone, then with four camera tiles beside it, twice, counting
+  the pictures drawn. It passes when the tiles cost the share at most 1.1 fps, and says "not decided", with each
+  reason, when the screen drew under 58 times a second, the window was hidden, or the share alone fell short. It
+  also names the share encoder that opened (and why the ones before it did not), whether it keeps 60 fps, what one
+  camera costs of a CPU core, and, after "Test my camera", how many pictures a second your camera delivers. Save
+  the result, or open a GitHub issue that is filled in to attach it to. It does not start during a call, stops
+  the moment you join voice, and its pictures never reach a real share or tile. The desktop app plays them through
+  the same path a watched share and camera tiles take in its window; the network, decryption and putting frames
+  together are not part of it. The Windows app asks once, a while after it starts and never during a call, whether
+  you would run it. Measured: in Chromium on the Linux test rig it passes (the tiles cost 0.2 and 0.7 fps in two
+  runs); in the Linux desktop app the share encoder is NVENC at 1.8 ms a picture (95th percentile). The Linux app's
+  window does not decode shares itself by default, so there the drawing step is skipped with the reason; with
+  `WEBKIT_DISABLE_DMABUF_RENDERER=0`, WebKit's decoder failed on the test share on that rig, and the check says so.
+  Cost: none until it is run; while it runs, one encoder, one decoder and the window's drawing for about two
+  minutes, and about 4 MB of encoded test pictures in memory.
 
 ### Changed
 - **The Windows app decodes a watched share and the camera tiles in its window.** The app hands each whole frame,

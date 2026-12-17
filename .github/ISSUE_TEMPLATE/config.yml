@@ -1,0 +1,6 @@
+# Blank issues stay allowed; a security problem is pointed at the private advisory page.
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem
+    url: https://github.com/luki4fun/VoIPC/security/advisories/new
+    about: Report a security problem privately, never in a public issue (SECURITY.md).

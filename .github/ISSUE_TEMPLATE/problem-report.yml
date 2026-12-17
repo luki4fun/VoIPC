@@ -1,0 +1,46 @@
+# The form VoIPC's "Report a problem…" opens (Settings > About). The app fills in the title,
+# `version` and `system` from the address; the report itself is a file the person attaches,
+# never part of the address.
+name: Problem report
+description: Something in VoIPC went wrong. Attach the report the app made.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time. In VoIPC, **Settings > About > Report a problem…** makes a
+        report file: save it and drop it below. VoIPC sends nothing on its own.
+
+        A security problem goes to the [private advisory page](https://github.com/luki4fun/VoIPC/security/advisories/new) instead, never into a public issue.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: VoIPC version
+      description: Settings > About shows it. The app fills this in.
+      placeholder: 1.17.0
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: The system, graphics and WebView or browser. The app fills this in.
+      placeholder: Windows 11 Pro 24H2 · NVIDIA GeForce RTX 4070 · WebView 131
+  - type: textarea
+    id: report
+    attributes:
+      label: The report
+      description: Drop the report file here (voipc-report-….txt).
+      placeholder: Drop the report file here
+  - type: checkboxes
+    id: read
+    attributes:
+      label: Before you attach it
+      options:
+        - label: I read the report. Names and server addresses are blanked, and I left nothing in it I do not want public.
+          required: true

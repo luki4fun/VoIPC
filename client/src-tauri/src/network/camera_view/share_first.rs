@@ -82,7 +82,7 @@ fn next_every(every: u32, arrived: u32, drawn: u32) -> u32 {
 
 /// Whether a tile's `n`-th decoded picture (from 1) goes to the page when it hands every
 /// `every`-th: the first always does, so a new tile shows at once.
-pub(super) fn shows(n: u32, every: u32) -> bool {
+pub(crate) fn shows(n: u32, every: u32) -> bool {
     n.saturating_sub(1).is_multiple_of(every.max(1))
 }
 
@@ -106,7 +106,7 @@ pub(crate) fn every_for_tests(every: Option<u32>) {
 }
 
 /// Every how many decoded pictures a camera tile hands the page now.
-pub(super) fn picture_every() -> u32 {
+pub(crate) fn picture_every() -> u32 {
     #[cfg(test)]
     if let Some(every) = EVERY_FOR_TESTS.with(std::cell::Cell::get) {
         return every;

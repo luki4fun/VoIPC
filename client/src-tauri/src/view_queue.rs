@@ -192,6 +192,22 @@ impl Queue {
         Pushed::Queued
     }
 
+    /// A frame for watch `gen` only: handed back (`Native`) once that watch is no longer the one
+    /// on, so a feeder of its own (the performance check's replay) never reaches another watch.
+    fn push_to(&mut self, gen: u64, f: Whole, assembled_ms: u64) -> Pushed {
+        if gen == 0 || gen != self.gen {
+            return Pushed::Native(f.data);
+        }
+        self.push(f, assembled_ms)
+    }
+
+    /// Watch `gen` ends, if it is still the one on: a later watch is left alone.
+    fn end(&mut self, gen: u64) {
+        if gen != 0 && gen == self.gen {
+            self.native();
+        }
+    }
+
     /// Everything queued for watch `gen`, as one body; Err for a watch that is over.
     fn take(&mut self, gen: u64) -> Result<Option<Vec<u8>>, ()> {
         if gen == 0 || gen != self.gen {
@@ -367,6 +383,24 @@ pub fn push(frame: Whole) -> Pushed {
         ARRIVED.notify_one();
     }
     pushed
+}
+
+/// A frame for watch `gen` only (the performance check's own watch): `Native` once that watch is
+/// over or another began, and it never reaches the other.
+pub fn push_to(gen: u64, frame: Whole) -> Pushed {
+    let pushed = queue().push_to(gen, frame, now_ms());
+    if pushed == Pushed::Queued {
+        ARRIVED.notify_one();
+    }
+    pushed
+}
+
+/// Watch `gen` ends, if it is still the one on (the performance check's, at its end): a watch
+/// that began since is left alone.
+pub fn end(gen: u64) {
+    queue().end(gen);
+    // A pull waiting under it ends now
+    ARRIVED.notify_one();
 }
 
 /// One camera tile's queue, and when frames last came for it (`Cameras::pushes`).
@@ -1138,6 +1172,36 @@ mod tests {
         // Shown by the native decoder: nothing to take over, its pictures go to the pop-out
         q.native();
         assert_eq!(q.handover(), None);
+    }
+
+    #[test]
+    fn a_push_for_one_watch_never_reaches_another() {
+        let (mut q, gen) = watching(&[VideoCodec::Vp8]);
+        assert_eq!(
+            q.push_to(gen, whole(vec![1], true, false), 0),
+            Pushed::Queued
+        );
+        // Another watch began: the old one's frames come back, and the new one has none of them
+        let next = q.watch(share(VideoCodec::Vp8)).unwrap();
+        assert_eq!(
+            q.push_to(gen, whole(vec![2], false, false), 0),
+            Pushed::Native(vec![2])
+        );
+        assert_eq!(q.take(next), Ok(None));
+        assert_eq!(
+            q.push_to(0, whole(vec![3], false, false), 0),
+            Pushed::Native(vec![3]),
+            "never the native decoder's frames either"
+        );
+        // The old watch's end leaves the new one on; its own end ends it
+        q.end(gen);
+        assert_eq!(q.take(next), Ok(None), "still on");
+        q.end(next);
+        assert!(q.take(next).is_err(), "over");
+        assert_eq!(
+            q.push_to(next, whole(vec![4], false, false), 0),
+            Pushed::Native(vec![4])
+        );
     }
 
     #[test]

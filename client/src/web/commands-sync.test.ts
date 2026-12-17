@@ -34,8 +34,9 @@ const invoked = new Set(
   files(src).flatMap((f) => [...readFileSync(f, "utf8").matchAll(/\binvoke\b[^(\n]*\(\s*"(\w+)"/g)].map((m) => m[1])),
 );
 
-/** The browser's own: questions only it has to ask. */
-const WEB_ONLY = new Set(["can_pick_output", "get_voice_decoder"]);
+/** The browser's own: questions only it has to ask. `problem_report_devices` lists the devices
+ *  without asking for the microphone (the desktop's report asks its device commands). */
+const WEB_ONLY = new Set(["can_pick_output", "get_voice_decoder", "problem_report_devices"]);
 
 test("every invoked command exists in a backend", () => {
   assert.deepEqual([...invoked].filter((c) => !native.has(c) && !web.has(c)), []);

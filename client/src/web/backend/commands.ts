@@ -18,9 +18,11 @@ import { moderationCommands } from "./commands/moderation";
 import { voiceCommands } from "./commands/voice";
 import { shareCommands } from "./commands/share";
 import { cameraCommands } from "./commands/camera";
+import { perfCheckCommands } from "./commands/perf-check";
 import { historyCommands } from "./commands/history";
 import { soundsCommands } from "./commands/sounds";
 import { configCommands } from "./commands/config";
+import { problemReportCommands } from "./commands/problem-report";
 import type { Args, Handler } from "./commands/args";
 
 const handlers: Record<string, Handler> = {
@@ -34,9 +36,11 @@ const handlers: Record<string, Handler> = {
   ...voiceCommands,
   ...shareCommands,
   ...cameraCommands,
+  ...perfCheckCommands,
   ...historyCommands,
   ...soundsCommands,
   ...configCommands,
+  ...problemReportCommands,
 };
 
 /** Run one invoke() command. Unknown commands reject with an Error, failed ones with a string. */

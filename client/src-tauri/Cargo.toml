@@ -117,6 +117,9 @@ windows = { version = "0.62", features = [
     # MumbleLink: the block is a named file mapping on Windows
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
+    # The problem report's facts (1.17): the Windows edition and processor, and the memory
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT",

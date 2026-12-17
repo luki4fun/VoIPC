@@ -8,6 +8,7 @@
   import ScreenShareSourcePicker from "./lib/components/ScreenShareSourcePicker.svelte";
   import SettingsPanel from "./lib/components/SettingsPanel.svelte";
   import Toast from "./lib/components/Toast.svelte";
+  import PerfCheckInvite from "./lib/components/PerfCheckInvite.svelte";
   import ConfirmDialog from "./lib/components/ConfirmDialog.svelte";
   import InvitePopup from "./lib/components/InvitePopup.svelte";
   import PokePopup from "./lib/components/PokePopup.svelte";
@@ -770,6 +771,7 @@
 <AdminDialogs />
 
 <ConfirmDialog />
+<PerfCheckInvite />
 <Toast />
 <InvitePopup />
 <PokePopup />

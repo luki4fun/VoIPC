@@ -20,6 +20,11 @@ export const isWeb: boolean = __WEB__;
 export const isAndroidApp: boolean =
   !isWeb && typeof navigator !== "undefined" && /android/i.test(navigator.userAgent);
 
+/** The desktop app on Windows, whose cameras and share were never measured on a PC with a graphics card: its
+ *  About tab says so and it asks once for the performance check (1.17). */
+export const isWindowsApp: boolean =
+  !isWeb && typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent);
+
 /** Whether this build reads Discord servers: the desktop app only, since a page would
  *  hand the bot's token to whatever served it. A test build's page has the wizard with
  *  `?wizard`, answered from a fixture, so its own screens get clicked. */

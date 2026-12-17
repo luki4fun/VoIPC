@@ -18,7 +18,10 @@
   import { connectionState } from "../../stores/connection.js";
   import { olderRelay } from "../../stores/relay.js";
   import { serverName } from "../../stores/servers.js";
-  // Settings, About tab: connecting at start-up, updates, and the third-party licences.
+  import { isAndroidApp, isWindowsApp } from "../../stores/platform.js";
+  import ProblemReportDialog from "../ProblemReportDialog.svelte";
+  import PerfCheckDialog from "./PerfCheckDialog.svelte";
+  // Settings, About tab: connecting at start-up, updates, problems and testing, and the third-party licences.
 
   const updateStates = connectionState.all();
   const olderRelays = olderRelay.all();
@@ -38,6 +41,11 @@
     // The list it reopens: written now, or dropped when nothing else keeps it
     void saveOpenServers();
   }
+
+  /** The problem report's dialog is open. */
+  let reportOpen = $state(false);
+  /** The performance check's dialog is open. */
+  let perfOpen = $state(false);
 
   // Updates (B6): what the last "Check now" or install said
   let upToDate = $state(false);
@@ -136,6 +144,30 @@
     {#if updateError}<span class="toggle-hint">{updateError}</span>{/if}
   </div>
 {/if}
+
+<div class="section">
+  <h4>Problems and testing</h4>
+  <span class="toggle-hint">
+    Something wrong? Make a report on this device, read it, and attach it to a GitHub issue. VoIPC sends nothing by
+    itself.
+  </span>
+  <button class="mic-test-btn" onclick={() => (reportOpen = true)}>Report a problem…</button>
+  {#if !isAndroidApp}
+    <span class="toggle-hint">
+      {#if isWindowsApp}
+        Cameras and screen sharing have not been measured on a Windows PC with a graphics card yet. The performance
+        check takes about two minutes, needs no server and sends nothing: its result, attached to an issue, helps.
+      {:else}
+        How well this device draws a 1080p60 share with four camera tiles beside it, and how fast it encodes. About
+        two minutes, no server, nothing sent.
+      {/if}
+    </span>
+    <button class="mic-test-btn" onclick={() => (perfOpen = true)}>Performance check…</button>
+  {/if}
+</div>
+
+{#if reportOpen}<ProblemReportDialog onclose={() => (reportOpen = false)} />{/if}
+{#if perfOpen}<PerfCheckDialog onclose={() => (perfOpen = false)} />{/if}
 
 <div class="section">
   <h4>Licences</h4>
