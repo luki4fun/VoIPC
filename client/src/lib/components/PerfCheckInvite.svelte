@@ -1,12 +1,15 @@
 <script lang="ts">
   // The Windows app asks once whether to run the performance check (1.17): cameras and the
   // share were never measured on a Windows PC with a graphics card, and a volunteer's result is
-  // how they will be. A bar under every dialog, a while after start and never during a call;
+  // how they will be. A bar under every dialog, a while after start, never during a call and
+  // never while the connect dialog covers the window (the bar would sit under it, unanswerable);
   // either answer is final (`perf_check_asked`), and Settings > About has the check any time.
   import { onDestroy } from "svelte";
   import { isWindowsApp } from "../stores/platform.js";
   import { uiPrefs, uiPrefsReady, updateUiPrefs } from "../stores/ui-prefs.js";
   import { voice } from "../stores/channels.js";
+  import { serverAddress } from "../stores/connection.js";
+  import { showConnectDialog } from "../connect.js";
   import PerfCheckDialog from "./settings/PerfCheckDialog.svelte";
 
   /** How long after start the bar may show: past the first-run screens and the first connect. */
@@ -19,7 +22,15 @@
   let checkOpen = $state(false);
 
   const ask = $derived(
-    isWindowsApp && settled && $uiPrefsReady && !$uiPrefs.perf_check_asked && $voice === null && !checkOpen,
+    isWindowsApp &&
+      settled &&
+      $uiPrefsReady &&
+      !$uiPrefs.perf_check_asked &&
+      $voice === null &&
+      // The connect dialog's own condition (App.svelte): while it is up, the bar waits
+      !!$serverAddress &&
+      !$showConnectDialog &&
+      !checkOpen,
   );
 
   function answer(run: boolean): void {

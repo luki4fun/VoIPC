@@ -154,6 +154,14 @@ async function hardwareH264(): Promise<boolean | null> {
 }
 
 /** The host as the result names it. */
+/** Where the page's WebGL hides the adapter (WebKitGTK says "Apple GPU"), the desktop app names
+ *  it itself: the first adapter its problem report lists (`problem_report_facts`). */
+async function nativeGpu(): Promise<string | null> {
+  if (isWeb) return null;
+  const facts = await invoke<{ gpus?: string[] }>("problem_report_facts").catch(() => null);
+  return facts?.gpus?.[0]?.slice(0, 200) ?? null;
+}
+
 export function hostName(): string {
   const ua = typeof navigator === "undefined" ? "" : navigator.userAgent;
   const os = /Windows/.test(ua) ? "Windows" : /Android/.test(ua) ? "Android" : /Mac OS/.test(ua) ? "macOS" : /Linux/.test(ua) ? "Linux" : "another system";
@@ -201,7 +209,7 @@ export class PerfCheckRunner {
       this.progress({ step: "probe", doing: "How often the screen draws, and the graphics adapter" });
       result.probe = {
         refreshHz: Math.round((await refreshRate(PROBE_MS)) * 10) / 10,
-        gpu: gpuName(),
+        gpu: gpuName() ?? (await nativeGpu()),
         hardwareH264: await hardwareH264(),
         cores: typeof navigator !== "undefined" ? navigator.hardwareConcurrency || null : null,
       };

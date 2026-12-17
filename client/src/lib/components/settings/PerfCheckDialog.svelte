@@ -141,8 +141,22 @@
     }
   }
 
-  const stateOf = (s: StepName) =>
-    done.has(s) ? "done" : progress?.step === s ? "now" : s === "draw" && result?.draw?.skipped ? "skipped" : "";
+  /** A step's mark: while the check runs, done or now; once there is a result, what each step
+   *  came to (a skipped drawing step or a camera that failed is no tick). */
+  function stateOf(s: StepName): "done" | "now" | "skipped" | "failed" | "" {
+    if (progress?.step === s) return "now";
+    if (!result) return done.has(s) ? "done" : "";
+    switch (s) {
+      case "probe":
+        return "done";
+      case "encode":
+        return result.encode === null ? "" : "error" in result.encode ? "failed" : "done";
+      case "draw":
+        return result.draw === null ? "" : result.draw.skipped ? "skipped" : "done";
+      case "webcam":
+        return result.webcam === null ? "" : "error" in result.webcam ? "failed" : "done";
+    }
+  }
 </script>
 
 <div class="overlay" role="presentation" onclick={backdrop(close)}>
@@ -170,7 +184,7 @@
       {#each STEPS as s (s.step)}
         {@const st = stateOf(s.step)}
         <li class={st}>
-          <span class="mark" aria-hidden="true">{st === "done" ? "✓" : st === "now" ? "…" : st === "skipped" ? "–" : "·"}</span>
+          <span class="mark" aria-hidden="true">{st === "done" ? "✓" : st === "now" ? "…" : st === "skipped" ? "–" : st === "failed" ? "✗" : "·"}</span>
           {s.name}
           {#if st === "now" && progress}
             <span class="doing">— {progress.doing}{progress.secondsLeft !== undefined ? ` (${progress.secondsLeft} s)` : ""}</span>
@@ -310,6 +324,10 @@
   .steps .now,
   .steps .done {
     color: var(--text-primary);
+  }
+
+  .steps .failed {
+    color: var(--danger);
   }
 
   .mark {

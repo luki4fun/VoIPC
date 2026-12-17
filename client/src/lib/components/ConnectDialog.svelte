@@ -18,7 +18,9 @@
     savedServers,
     type SavedServer,
   } from "../stores/settings.js";
-  import { isWeb } from "../stores/platform.js";
+  import { isAndroidApp, isWeb } from "../stores/platform.js";
+  import ProblemReportDialog from "./ProblemReportDialog.svelte";
+  import PerfCheckDialog from "./settings/PerfCheckDialog.svelte";
   import { pendingInvite, pendingJoin, serverAddress } from "../stores/connection.js";
   import { parseInviteLink, parseJoinLink } from "../invite.js";
   import { DOWNLOAD_PAGE, RESET_DONE, USE_PASSWORD, connectTo, serverId, showConnectDialog, signInAgain, updateNeeded, type AccountSignIn } from "../connect.js";
@@ -372,6 +374,10 @@
   const pageServer = isWeb ? serverId(location.hostname, Number(location.port) || 443) : "";
   // Refused for an older protocol: look for an update at once, not tomorrow
   let lookedForUpdate = $state(false);
+  /** Settings sits behind this dialog until a server is connected, so a report (most often:
+   *  "I cannot connect") and the performance check, which needs no server, open from here too. */
+  let reportOpen = $state(false);
+  let perfOpen = $state(false);
   let updateError = $state("");
   $effect(() => {
     if (!update || isWeb || update.server_protocol <= update.our_protocol) return;
@@ -794,10 +800,42 @@
         {connecting ? "Connecting…" : "Connect"}
       </button>
     </div>
+
+    <div class="help-row">
+      <button type="button" class="help-link" onclick={() => (reportOpen = true)}>Report a problem…</button>
+      {#if !isAndroidApp}
+        <button type="button" class="help-link" onclick={() => (perfOpen = true)}>Performance check…</button>
+      {/if}
+    </div>
   </div>
 </div>
 
+{#if reportOpen}<ProblemReportDialog onclose={() => (reportOpen = false)} />{/if}
+{#if perfOpen}<PerfCheckDialog onclose={() => (perfOpen = false)} />{/if}
+
 <style>
+  .help-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 4px 16px;
+    margin-top: 4px;
+  }
+
+  .help-link {
+    background: none;
+    border: none;
+    padding: 2px 0;
+    color: var(--text-secondary);
+    font-size: var(--fs-sm);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+
+  .help-link:hover {
+    color: var(--text-primary);
+  }
+
   .mode-switch {
     display: flex;
     gap: 4px;
