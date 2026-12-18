@@ -1,10 +1,18 @@
-// Voice packet loss over a rolling two-second window.
+// The call's quality over a rolling two-second window, for the connection bars.
 //
-// From the jitter buffer's conceal counts, which is the only number that says
-// "the call sounds bad" rather than "the network is fine". Lived in StatusBar
-// until the modern layout needed the same figure in its voice panel; polling
-// it twice would have been two intervals asking the same backend the same
-// question and computing two different answers from interleaved samples.
+// The colour is what a listener hears: voice frames the jitter buffer had to
+// conceal (Opus PLC, and the frames that bridge a packet not here yet). A frame
+// the next packet's FEC rebuilt is not a hole, and a single concealed frame in a
+// window is never a colour of its own: until 1.15.0 every recovered frame
+// counted as lost, so the bars turned yellow at 1 % of scattered loss with
+// nothing audible missing, and red at 3 %. Screen-share audio is not the call
+// and is not counted. The network's loss is shown beside the colour as a
+// number: voice frames whose packet never came, rebuilt or not.
+//
+// Lived in StatusBar until the modern layout needed the same figure in its
+// voice panel; polling it twice would have been two intervals asking the same
+// backend the same question and computing two different answers from
+// interleaved samples.
 
 import { derived, writable, type Readable } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
@@ -14,16 +22,55 @@ import { connectionState } from "./connection.js";
 
 const POLL_MS = 2000;
 
-export const lossPercent = writable(0);
+/** More concealed frames than this in a window before the bars change colour
+ *  at all: one frame is 20 ms, and one in a 2 s window is never heard as damage. */
+export const QUIET_CONCEALED_FRAMES = 1;
+/** Share of a window's voice frames concealed from which the bars turn yellow, and red. */
+export const WARN_CONCEALED_PERCENT = 1;
+export const BAD_CONCEALED_PERCENT = 5;
+
+/** One poll window of the voice lanes' counts (see `get_voice_stats`). */
+export interface VoiceWindow {
+  /** Voice frames played: decoded, rebuilt from FEC, or concealed. */
+  frames: number;
+  /** Of those, concealed: heard as a repair. */
+  concealed: number;
+  /** Of those, frames whose packet the network lost, rebuilt or not. */
+  networkLost: number;
+}
+
+export type Quality = "good" | "warn" | "bad";
+
+/** The colour of one window: by concealed frames, past a single one. */
+export function judgeWindow(w: VoiceWindow): Quality {
+  if (w.frames <= 0 || w.concealed <= QUIET_CONCEALED_FRAMES) return "good";
+  const pct = (w.concealed / w.frames) * 100;
+  return pct >= BAD_CONCEALED_PERCENT ? "bad" : pct >= WARN_CONCEALED_PERCENT ? "warn" : "good";
+}
+
+/** The network's loss in a window, in whole percent (shown as a number). */
+export function networkLossOf(w: VoiceWindow): number {
+  return w.frames > 0 ? Math.round((w.networkLost / w.frames) * 100) : 0;
+}
+
+/** The voice lanes' counts of the last window: what the colour is made of. */
+export const voiceWindow = writable<VoiceWindow>({ frames: 0, concealed: 0, networkLost: 0 });
+
+/** Voice packets the network lost on their way to us, last window, percent. */
+export const lossPercent: Readable<number> = derived(voiceWindow, networkLossOf);
+
+/** Our own voice lost on the way to the server, percent: the relay's count
+ *  (`VoiceLossSummary`, protocol 27, once a second while we talk), which older relays
+ *  never send. Null while no count came lately: nothing is shown rather than a number
+ *  this end cannot know. */
+export const uplinkLossPercent = writable<number | null>(null);
 
 /** Buckets the bars colour themselves by. */
-export const quality: Readable<"good" | "warn" | "bad"> = derived(lossPercent, ($loss) =>
-  $loss >= 5 ? "bad" : $loss >= 1 ? "warn" : "good",
-);
+export const quality: Readable<Quality> = derived(voiceWindow, judgeWindow);
 
 let interval: ReturnType<typeof setInterval> | null = null;
-let lastPlayed = 0;
-let lastLost = 0;
+/** The last poll's cumulative voice counts [frames, concealed, networkLost]. */
+let last: [number, number, number] = [0, 0, 0];
 
 /** The server carrying voice, while it is connected; null otherwise. The loss
  *  is the call's, wherever the user is looking. */
@@ -36,7 +83,8 @@ voiceConnection.subscribe(($server) => {
   if (interval) {
     clearInterval(interval);
     interval = null;
-    lossPercent.set(0);
+    voiceWindow.set({ frames: 0, concealed: 0, networkLost: 0 });
+    uplinkLossPercent.set(null);
   }
   if ($server === null) return;
   // Counters are per connection; a reconnect or a move to another server
@@ -44,18 +92,19 @@ voiceConnection.subscribe(($server) => {
   // enormous loss spike. The first tick only takes the baseline.
   let primed = false;
   interval = setInterval(() => {
-    invoke<[number, number]>("get_voice_stats")
-      .then(([played, lost]) => {
-        const dPlayed = played - lastPlayed;
-        const dLost = lost - lastLost;
-        lastPlayed = played;
-        lastLost = lost;
+    // [played, lost] of every lane (the self-test's), then the voice lanes'
+    // [frames, concealed, networkLost], then the uplink figure (null: none lately)
+    invoke<[number, number, number, number, number, (number | null)?]>("get_voice_stats")
+      .then(([, , frames, hidden, netLost, uplink]) => {
+        uplinkLossPercent.set(uplink ?? null);
+        const now: [number, number, number] = [frames, hidden, netLost];
+        const [f0, c0, n0] = last;
+        last = now;
         if (!primed) {
           primed = true;
           return;
         }
-        const total = dPlayed + dLost;
-        lossPercent.set(total > 0 ? Math.round((dLost / total) * 100) : 0);
+        voiceWindow.set({ frames: frames - f0, concealed: hidden - c0, networkLost: netLost - n0 });
       })
       .catch(() => {});
   }, POLL_MS);

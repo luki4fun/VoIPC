@@ -2,6 +2,13 @@ import { mount } from "svelte";
 import "./app.css";
 import { buildLine } from "./lib/build-info";
 import { paintRememberedTheme } from "./lib/theme-cache";
+import { installPageLog } from "./lib/page-log";
+
+// The page's warnings and errors, kept for a problem report: first, so nothing fails unseen.
+// A self-test build leaves the console unwrapped: the test lanes judge a console error by its
+// top frame (test-cdp.mjs), which a wrapper would always make the page's own. Errors and
+// rejections nobody caught are kept in every build.
+installPageLog({ console: !__SELFTEST__ });
 
 // The palette this window last showed, before anything loads: the real one
 // follows with the config, and until then the page is not a different colour

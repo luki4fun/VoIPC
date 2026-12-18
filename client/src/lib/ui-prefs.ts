@@ -162,6 +162,8 @@ export interface UiPrefs {
   play_media: boolean | null;
   /** Stickers others send are shown (else named only). */
   show_stickers: boolean;
+  /** The Windows app asked once whether to run the performance check (1.17): never again. */
+  perf_check_asked: boolean;
   /** Moving emotes and stickers: always, on hover, or never (their first
    *  frame). Reduced motion on the system means never, whatever this says. */
   animate_emotes: "always" | "hover" | "never";
@@ -243,6 +245,7 @@ export function defaultUiPrefs(): UiPrefs {
     discord_bot_gone: [],
     play_media: null,
     show_stickers: true,
+    perf_check_asked: false,
     animate_emotes: "always",
     emotes_mobile_ok: [],
     blocked: {},
@@ -496,6 +499,7 @@ export function sanitizeUiPrefs(raw: unknown): UiPrefs {
     discord_bot_gone: nsfwOk(r.discord_bot_gone),
     play_media: typeof r.play_media === "boolean" ? r.play_media : null,
     show_stickers: bool(r.show_stickers, d.show_stickers),
+    perf_check_asked: bool(r.perf_check_asked, d.perf_check_asked),
     animate_emotes: r.animate_emotes === "hover" || r.animate_emotes === "never" ? r.animate_emotes : "always",
     emotes_mobile_ok: nsfwOk(r.emotes_mobile_ok),
     blocked: blockedLists(r.blocked),

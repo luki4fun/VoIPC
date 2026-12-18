@@ -121,11 +121,12 @@ jobs:
 
           # Where the third-party code in the binaries comes from, with its
           # source (GPL FFmpeg, AGPL libsignal), read from the pins themselves.
-          release=$(sed -n "s/^const FFMPEG_RELEASE = '\(.*\)';/\1/p" tools/tasks/windows-cross.mjs)
-          asset=$(sed -n "s/^const DEFAULT_ASSET = '\(.*\)';/\1/p" tools/tasks/windows-cross.mjs)
+          release=$(sed -n "s/^const FFMPEG_RELEASE = '\(.*\)';/\1/p" tools/tasks/ffmpeg.mjs)
+          asset=$(sed -n "s/^const WIN64_ASSET = '\(.*\)';/\1/p" tools/tasks/ffmpeg.mjs)
+          lasset=$(sed -n "s/^const LINUX64_ASSET = '\(.*\)';/\1/p" tools/tasks/ffmpeg.mjs)
           ffmpeg=$(sed -n 's/^ffmpeg-\(n[^-]*-[0-9]*-g[0-9a-f]*\)-.*/\1/p' <<< "$asset")
           signal=$(grep -m1 -o 'libsignal?tag=[^"]*' Cargo.lock | sed 's/.*tag=\([^#]*\)#\(.*\)/\1 \2/')
-          if [ -z "$release" ] || [ -z "$ffmpeg" ] || [ -z "$signal" ]; then
+          if [ -z "$release" ] || [ -z "$ffmpeg" ] || [ -z "$lasset" ] || [ -z "$signal" ]; then
             echo "::error::could not read the FFmpeg or libsignal pin for the notes"
             exit 1
           fi
@@ -133,13 +134,11 @@ jobs:
           cat >> notes.md <<EOF
 
           ### Third-party code and its source
-          - **FFmpeg** (GPL), in the Windows installer: \`$asset\` from
-            [BtbN/FFmpeg-Builds $release](https://github.com/BtbN/FFmpeg-Builds/releases/tag/$release).
+          - **FFmpeg** (GPL), in the Windows installer (\`$asset\`), the AppImage and the .deb
+            (\`$lasset\`), from [BtbN/FFmpeg-Builds $release](https://github.com/BtbN/FFmpeg-Builds/releases/tag/$release).
             Source: [FFmpeg ${ffmpeg}](https://github.com/FFmpeg/FFmpeg/tree/${ffmpeg##*-g}), and the
             [build scripts at $release](https://github.com/BtbN/FFmpeg-Builds/tree/$release), which pin
             every library built into it (x264, x265 and the others).
-          - **FFmpeg, x264 and x265** (GPL), in the AppImage: Ubuntu 24.04's packages, whose source is
-            Ubuntu's (\`apt-get source ffmpeg x264 x265\`, or <https://launchpad.net/ubuntu/noble/+source/ffmpeg>).
           - **libsignal** (AGPL-3.0-only), in every build:
             [$signal_tag](https://github.com/signalapp/libsignal/tree/$signal_rev).
           - **Every crate and npm package** in the builds, with its licence and the notices it asks
@@ -174,8 +173,6 @@ jobs:
         run: |
           bash tools/ci-apt.sh \
             build-essential curl ca-certificates pkg-config nasm cmake protobuf-compiler \
-            libavcodec-dev libavformat-dev libavfilter-dev libavdevice-dev \
-            libavutil-dev libswscale-dev libx265-dev \
             libpipewire-0.3-dev libgbm-dev libasound2-dev libturbojpeg0-dev \
             libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
             libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev \
@@ -186,6 +183,26 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: client/package-lock.json
+
+      # The pinned FFmpeg the AppImage and the .deb carry (tools/tasks/ffmpeg.mjs),
+      # not Ubuntu's: FFMPEG_DIR and LD_LIBRARY_PATH for every later step.
+      - name: Restore the pinned FFmpeg
+        id: ffmpeg
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/voipc/ffmpeg-linux64
+          key: voipc-ffmpeg-linux64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
+
+      - name: FFmpeg
+        run: node tools/voipc.mjs ffmpeg linux64 --github-env
+
+      - name: Save the pinned FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/voipc/ffmpeg-linux64
+          key: voipc-ffmpeg-linux64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
 
       - name: Rust toolchain
         run: rustup toolchain install && rustup target add x86_64-unknown-linux-musl wasm32-unknown-unknown
@@ -232,6 +249,15 @@ jobs:
           [ -n "$VITE_DEFAULT_SERVER" ] || unset VITE_DEFAULT_SERVER
           bash tools/ci-run.sh "linux desktop client" node tools/voipc.mjs build
 
+      # The lane's camera past the portal is a test build's only (cargo feature `test-camera`):
+      # its environment variable is in no shipped binary
+      - name: No test camera in the build
+        run: |
+          if grep -aq VOIPC_TEST_CAMERA_NODE target/release/voipc-client; then
+            echo "::error title=No test camera in the build::the desktop client was built with test-camera"
+            exit 1
+          fi
+
       - name: Collect artifacts
         env:
           v: ${{ needs.meta.outputs.version }}
@@ -268,8 +294,9 @@ jobs:
   # succeeded: vcpkg follows FFmpeg head — the runner image's vcpkg is on 9.0.1
   # — while ffmpeg-sys-next 8.1 stops at libavcodec 62, so every attempt
   # compiled for eight minutes and then died in the bindings, after a 40-minute
-  # FFmpeg build that a failing job never got to cache. The cross build pins
-  # FFmpeg 8.1 and verifies its ABI major before compiling anything.
+  # FFmpeg build that a failing job never got to cache. The cross build uses the
+  # FFmpeg pin of tools/tasks/ffmpeg.mjs and verifies its ABI major before
+  # compiling anything.
   windows:
     needs: [meta, test]
     runs-on: ubuntu-24.04
@@ -333,8 +360,8 @@ jobs:
           path: ~/.cargo/bin/cargo-xwin
           key: cargo-xwin-${{ env.CARGO_XWIN_VERSION }}
 
-      # The prebuilt Windows FFmpeg the task downloads. The task pins the asset
-      # and its SHA-256, so the key is the task file's hash: a new pin is a new
+      # The prebuilt Windows FFmpeg the task downloads. ffmpeg.mjs pins the asset
+      # and its SHA-256, so the key is that file's hash: a new pin is a new
       # key, and a cached copy is always the pinned one. setup:windows then
       # checks that libavcodec really is the major ffmpeg-next expects.
       - name: Restore the pinned Windows FFmpeg
@@ -342,7 +369,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/share/voipc/ffmpeg-win64
-          key: voipc-ffmpeg-win64-${{ hashFiles('tools/tasks/windows-cross.mjs') }}
+          key: voipc-ffmpeg-win64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
 
       - name: Windows toolchain and FFmpeg
         run: bash tools/ci-run.sh "windows setup" node tools/voipc.mjs setup:windows
@@ -353,7 +380,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/share/voipc/ffmpeg-win64
-          key: voipc-ffmpeg-win64-${{ hashFiles('tools/tasks/windows-cross.mjs') }}
+          key: voipc-ffmpeg-win64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
 
       # auditImports() fails the build if the exe imports ucrtbased.dll, or any
       # DLL that is neither part of Windows nor bundled beside it — what the old

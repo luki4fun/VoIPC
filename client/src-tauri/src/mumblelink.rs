@@ -48,7 +48,7 @@ const POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// that stops updating), and the last position is stale.
 const STALE: std::time::Duration = std::time::Duration::from_secs(1);
 
-use voipc_audio::game::{parse_link, Link, LINK_HEAD as HEAD};
+use voipc_game::{parse_link, Link, LINK_HEAD as HEAD};
 
 /// Where the block lives, and how to read it.
 #[cfg(target_os = "linux")]
@@ -383,7 +383,7 @@ async fn apply(app: &tauri::AppHandle, link: Link) -> bool {
         .clamp(crate::app_state::MIN_GLIDE, crate::app_state::MAX_GLIDE);
     spatial.last_update = Some(now);
 
-    let target = voipc_audio::spatial::Listener {
+    let target = l4f_audio::spatial::Listener {
         pos: link.pos,
         fwd: link.fwd,
     };

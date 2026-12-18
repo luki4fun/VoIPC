@@ -55,6 +55,16 @@ pub const OPUS_SAMPLE_RATE: u32 = 48_000;
 pub const OPUS_CHANNELS: u32 = 1; // mono
 pub const OPUS_FRAME_SIZE: usize = 960; // 20ms at 48kHz
 pub const OPUS_BITRATE: i32 = 48_000; // 48 kbps
+/// Every voice packet's Opus payload since 1.15.0: the encoder runs at a
+/// constant bitrate (OPUS_BITRATE over one 20 ms frame), with no DTX, so a
+/// voice packet's length never depends on what is said. Older senders still
+/// send variable sizes; receivers never relied on either.
+pub const OPUS_CBR_PACKET_BYTES: usize = OPUS_BITRATE as usize * 20 / 1000 / 8;
+
+/// A path that loses this many voice packets per thousand is lossy (3 %): the relay counts
+/// a listener as lossy from here in `ServerMessage::VoiceLossSummary` (protocol 27), and a
+/// talker switches its burst protection on from here.
+pub const VOICE_LOSSY_PERMILLE: u16 = 30;
 
 /// A voice packet transmitted as a media datagram.
 ///

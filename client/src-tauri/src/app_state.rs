@@ -6,7 +6,7 @@ use std::sync::{Arc, PoisonError};
 use ring::aead::LessSafeKey;
 use tokio::sync::{mpsc, RwLock};
 
-use voipc_audio::spatial::{Effect, Gains, Listener, Source};
+use l4f_audio::spatial::{Effect, Gains, Listener, Source};
 use voipc_crypto::media_keys::MediaKeyRing;
 use voipc_crypto::stores::SignalStores;
 use voipc_crypto::ChannelKeying;
@@ -58,7 +58,7 @@ pub struct AppState {
     pub share_gate: tokio::sync::Mutex<()>,
     /// What the voice mixer plays, for the microphone's echo canceller.
     #[cfg(not(target_os = "android"))]
-    pub echo_reference: Arc<voipc_audio::echo::EchoReference>,
+    pub echo_reference: Arc<l4f_audio::echo::EchoReference>,
     /// The server whose voice channel we are in, if any.
     ///
     /// Stored, not derived from which connection has a channel other than 0:
@@ -107,6 +107,13 @@ pub struct AppState {
     pub is_deafened: Arc<AtomicBool>,
     /// Master output volume as f32 bits.
     pub master_volume: Arc<AtomicU32>,
+    /// The volume of a watched share's sound as f32 bits (0.0-2.0, 1.0 = as sent; row 5.7):
+    /// its own, never the sharer's voice volume. The page remembers it on this device and sets
+    /// it (`network::mixer::set_share_volume`).
+    pub share_volume: Arc<AtomicU32>,
+    /// Where each share's sound stands as this device plays it (row 5.6,
+    /// `network::mixer::share_sound_offset`).
+    pub share_sound_clock: Arc<crate::network::mixer::ShareSoundClock>,
     /// 0 = PTT, 1 = VAD, 2 = Always On (see `VoiceMode`).
     pub voice_mode: Arc<AtomicU8>,
     /// VAD threshold in dB.
@@ -252,6 +259,8 @@ impl AppState {
             is_muted: Arc::new(AtomicBool::new(false)),
             is_deafened: Arc::new(AtomicBool::new(false)),
             master_volume: Arc::new(AtomicU32::new(0)),
+            share_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            share_sound_clock: Arc::default(),
             voice_mode: Arc::new(AtomicU8::new(0)),
             vad_threshold_db: Arc::new(AtomicI32::new(0)),
             noise_suppression: Arc::new(AtomicBool::new(false)),
@@ -655,6 +664,8 @@ pub struct ActiveConnection {
     /// Voice frames played / concealed (jitter-buffer loss) — for the quality indicator.
     pub voice_frames_played: Arc<AtomicU32>,
     pub voice_frames_lost: Arc<AtomicU32>,
+    /// What the connection bars show: voice lanes' frames, concealed and lost.
+    pub voice_quality: Arc<crate::network::VoiceQuality>,
     /// Output device override read by the mixer when rebuilding playback.
     pub output_device_live: Arc<std::sync::Mutex<Option<String>>>,
     /// Set to make the mixer (re)build the playback stream — by the cpal
@@ -669,47 +680,16 @@ pub struct ActiveConnection {
     pub screen_share_codec: VideoCodec,
     /// Handle to the screen capture task (when sharing).
     pub screen_capture_task: Option<tokio::task::JoinHandle<()>>,
-    /// Flag to signal the capture task to stop.
-    pub screen_share_active: Arc<AtomicBool>,
-    /// Flag set when a viewer requests a keyframe.
-    pub keyframe_requested: Arc<AtomicBool>,
-    /// Epoch ms of the last frame-loss signal for our screen share (a
-    /// viewer's report, our own path stats or local send backpressure); the
-    /// encoder steps its bitrate/fps down while these keep coming. 0 = none.
-    pub share_loss_ms: Arc<AtomicU64>,
-    /// Recent viewer loss reports; only a majority of viewers steps the share
-    /// down, so one flaky (or hostile) viewer cannot degrade it for everyone.
-    pub share_loss_tally: Arc<std::sync::Mutex<LossTally>>,
-    /// How many people watch our share, as the server last said. Capture can
-    /// run with none (the sharer's own preview); nothing is encoded or sent then.
-    pub share_viewers: Arc<AtomicU32>,
-    /// The sharer's own preview is on screen: the capture task renders to it.
-    pub share_preview: Arc<AtomicBool>,
     /// The user_id of the screenshare we're currently watching (if any).
     pub watching_user_id: Option<UserId>,
-    /// Shared atomic version of watching_user_id for cross-task access (0 = not watching).
-    pub watching_user_id_shared: Arc<AtomicU32>,
     /// Active capture session (keeps screen capture alive while sharing).
     pub capture_session: Option<crate::screenshare::CaptureSession>,
-    /// Whether screen share audio is enabled (toggle for the sharer).
-    pub screen_audio_enabled: Arc<AtomicBool>,
-    /// Counter of screen audio packets sent (for activity indicator).
-    pub screen_audio_send_count: Arc<AtomicU32>,
-    /// Counter of screen audio packets received (for activity indicator).
-    pub screen_audio_recv_count: Arc<AtomicU32>,
-    // ── Screen share video stats ──
-    /// Total video frames successfully encoded and sent (sender side).
-    pub screen_video_frames_sent: Arc<AtomicU32>,
-    /// Total bytes sent as video fragments (sender side, for bitrate calc).
-    pub screen_video_bytes_sent: Arc<AtomicU64>,
-    /// Total video frames assembled from fragments (receiver side).
-    pub screen_video_frames_received: Arc<AtomicU32>,
-    /// Video frames dropped because decode channel was full (receiver side).
-    pub screen_video_frames_dropped: Arc<AtomicU32>,
-    /// Total bytes received as video fragments (receiver side, for bitrate calc).
-    pub screen_video_bytes_received: Arc<AtomicU64>,
-    /// Resolution of the screen share: packed as (width << 16) | height (receiver side).
-    pub screen_video_resolution: Arc<AtomicU32>,
+    /// The screen share's handles every task of this connection shares (`ShareHandles`).
+    pub screen: ShareHandles,
+    /// The cameras we watch on this connection (`network/camera_view.rs`).
+    pub cameras: Arc<crate::network::camera_view::CameraView>,
+    /// Our own camera on this connection (`network/camera.rs`).
+    pub camera: Arc<crate::network::camera::OwnCamera>,
     /// Current channel's media encryption key (shared with capture/receive tasks).
     /// Updated when the user joins a channel or receives a new media key.
     pub current_media_key: Arc<std::sync::Mutex<MediaKeyRing>>,
@@ -762,7 +742,16 @@ impl ActiveConnection {
     }
 }
 
-pub use voipc_audio::game::{Motion, MAX_GLIDE, MIN_GLIDE};
+pub use voipc_game::{Motion, MAX_GLIDE, MIN_GLIDE};
+
+/// The audio engine's copy of a channel's proximity mode.
+fn audio_mode(mode: ProximityMode) -> l4f_audio::spatial::Mode {
+    match mode {
+        ProximityMode::Off => l4f_audio::spatial::Mode::Off,
+        ProximityMode::TwoD => l4f_audio::spatial::Mode::TwoD,
+        ProximityMode::ThreeD => l4f_audio::spatial::Mode::ThreeD,
+    }
+}
 
 /// Everything the mixer needs to render voices positionally.
 ///
@@ -843,11 +832,11 @@ impl SpatialTest {
         master: f32,
         elapsed_secs: f32,
     ) -> ((f32, f32), f32) {
-        let source = voipc_audio::spatial::test_source(self.mode, elapsed_secs);
+        let source = l4f_audio::spatial::test_source(audio_mode(self.mode), elapsed_secs);
         let g = if spatial_enabled {
-            voipc_audio::spatial::gains(self.mode, &Listener::default(), Some(&source))
+            l4f_audio::spatial::gains(audio_mode(self.mode), &Listener::default(), Some(&source))
         } else {
-            voipc_audio::spatial::FLAT
+            l4f_audio::spatial::FLAT
         };
         // Stopping: one frame ramped to silence, then the test is dropped
         let target = if self.stopping {
@@ -868,7 +857,7 @@ pub struct SpatialTest {
     /// Stopping: the mixer ramps this source to silence over one frame, then
     /// drops it. A hard cut would click.
     pub stopping: bool,
-    pub mix: voipc_audio::mixer::SourceMixState,
+    pub mix: l4f_audio::mixer::SourceMixState,
 }
 
 impl Default for SpatialState {
@@ -911,7 +900,7 @@ impl SpatialState {
         // A viewer who wants a share centred gets it centred, whatever else is
         // going on. This one really is a placement preference and nothing else.
         if screen_audio && !self.screen_audio_spatial {
-            return voipc_audio::spatial::FLAT;
+            return l4f_audio::spatial::FLAT;
         }
         match self.sources.get(&key) {
             Some(src) => {
@@ -931,8 +920,8 @@ impl SpatialState {
             }
             // A game lists everyone who should be audible; anyone else is out
             // of range. Without a game, an unplaced user just sounds flat.
-            None if self.sdk_active => voipc_audio::spatial::SILENT,
-            None => voipc_audio::spatial::FLAT,
+            None if self.sdk_active => l4f_audio::spatial::SILENT,
+            None => l4f_audio::spatial::FLAT,
         }
     }
 
@@ -953,7 +942,7 @@ impl SpatialState {
                 },
                 None => self.listener,
             };
-            voipc_audio::spatial::gains(self.mode, &listener, Some(src))
+            l4f_audio::spatial::gains(audio_mode(self.mode), &listener, Some(src))
         } else if src.direct {
             // Exactly what `gains` does for a direct source, minus nothing:
             // a radio is not coming from a place, so a wall is not in its way.
@@ -971,14 +960,14 @@ impl SpatialState {
             // out (handled by the caller). Returning FLAT for everyone made
             // unticking a checkbox in Settings a way to hear the whole map
             // through every wall, while `effect_for` went on playing radios.
-            let level = src.volume * voipc_audio::spatial::muffle_cut(src.muffle);
+            let level = src.volume * l4f_audio::spatial::muffle_cut(src.muffle);
             Gains {
                 l: level,
                 r: level,
-                lp_a: voipc_audio::spatial::muffle_lp_a(src.muffle),
+                lp_a: l4f_audio::spatial::muffle_lp_a(src.muffle),
             }
         };
-        voipc_audio::spatial::pan_gains(g, src.pan)
+        l4f_audio::spatial::pan_gains(g, src.pan)
     }
 
     /// What a game is told in the `proximity` field: the channel's mode, or
@@ -1035,8 +1024,112 @@ impl SpatialState {
     }
 }
 
+/// One stream's share handles on a connection: every flag and counter its tasks share about
+/// our share and the one we watch. Made once in `connect_to_server` and cloned whole into the
+/// connection, its control reader (`ConnCtx`) and the tasks that take a handle of it, so no
+/// task can hold a copy of its own (CLAUDE.md rule 7). A further stream kind gets its own set.
+#[derive(Clone)]
+pub struct ShareHandles {
+    // ── Our share ──
+    /// Flag to signal the capture task to stop.
+    pub active: Arc<AtomicBool>,
+    /// Keyframe requests (a viewer's, the relay's) the capture loop has not taken yet
+    /// (`voipc_share::keys::Keys`, which tells the start's own apart).
+    pub keyframe_requests: Arc<AtomicU32>,
+    /// Epoch ms of the last frame-loss signal for our screen share (a
+    /// viewer's report, our own path stats or local send backpressure); the
+    /// encoder steps its bitrate/fps down while these keep coming. 0 = none.
+    pub loss_ms: Arc<AtomicU64>,
+    /// Recent viewer loss reports; only a majority of viewers steps the share
+    /// down, so one flaky (or hostile) viewer cannot degrade it for everyone.
+    pub loss_tally: Arc<std::sync::Mutex<LossTally>>,
+    /// Epoch ms of the relay's last `ShareLinkSummary` that counted a viewer of our share
+    /// dropped for or behind (protocol 28), 0 = none: one viewer's report steps the share
+    /// down only with it (network/send.rs `reports_step_down`).
+    pub link_ms: Arc<AtomicU64>,
+    /// Our video frames written into the connection and not yet delivered: the bottom rung's
+    /// yield to voice waits for them (row 4.3, `network::VideoInFlight`).
+    pub video_in_flight: Arc<crate::network::VideoInFlight>,
+    /// How many people watch our share, as the server last said. Capture can
+    /// run with none (the sharer's own preview); nothing is encoded or sent then.
+    pub viewers: Arc<AtomicU32>,
+    /// The sharer's own preview is on screen: the capture task renders to it.
+    pub preview: Arc<AtomicBool>,
+    /// Whether screen share audio is enabled (toggle for the sharer).
+    pub audio_enabled: Arc<AtomicBool>,
+    /// Counter of screen audio packets sent (for activity indicator).
+    pub audio_send_count: Arc<AtomicU32>,
+    /// Epoch ms of the last viewer report of loss on our share, 0 = none: any one viewer's,
+    /// not the ladder's majority. The share's sound goes out twice, one frame apart, for a
+    /// while after it (row 5.4, `screenshare::SOUND_COPIES_MS`).
+    pub sound_loss_ms: Arc<AtomicU64>,
+    /// Channels our share's sound goes out in: 2 towards a relay on protocol 28 or later, 1 to
+    /// an older one (row 5.3, `screenshare::sound_channels`), fixed for the connection.
+    pub sound_channels: usize,
+    /// Total video frames successfully encoded and sent (sender side).
+    pub video_frames_sent: Arc<AtomicU32>,
+    /// Total bytes sent as video fragments (sender side, for bitrate calc).
+    pub video_bytes_sent: Arc<AtomicU64>,
+    /// The level, size and frame rate our last frame went out at (the sharer's stats, row 6.1).
+    pub video_going_out: Arc<voipc_share::stats::GoingOut>,
+    // ── The share we watch ──
+    /// Whose share we watch, for cross-task access (0 = not watching).
+    pub watching_user_id: Arc<AtomicU32>,
+    /// Codec of the share we are watching (VideoCodec as u8), set from
+    /// WatchingScreenShare before its first frame arrives.
+    pub watching_codec: Arc<AtomicU8>,
+    /// Render suppression flag — set by the decode task while its reference chain
+    /// is broken; the stream receiver re-requests a keyframe while it is set.
+    pub needs_keyframe: Arc<AtomicBool>,
+    /// Counter of screen audio packets received (for activity indicator).
+    pub audio_recv_count: Arc<AtomicU32>,
+    /// What the watched share's sound lost and concealed, as the mixer counts it (row 6.1).
+    pub share_sound: Arc<crate::network::ShareSoundCounts>,
+    /// Total video frames assembled from fragments (receiver side).
+    pub video_frames_received: Arc<AtomicU32>,
+    /// Video frames dropped because decode channel was full (receiver side).
+    pub video_frames_dropped: Arc<AtomicU32>,
+    /// Total bytes received as video fragments (receiver side, for bitrate calc).
+    pub video_bytes_received: Arc<AtomicU64>,
+    /// Resolution of the screen share: packed as (width << 16) | height (receiver side).
+    pub video_resolution: Arc<AtomicU32>,
+}
+
+impl ShareHandles {
+    /// A connection's set before anything was shared or watched: share sound on (mono until
+    /// the connection says its relay's protocol), the watched codec H.264, everything else zero.
+    pub fn new() -> Self {
+        ShareHandles {
+            active: Arc::new(AtomicBool::new(false)),
+            keyframe_requests: Arc::new(AtomicU32::new(0)),
+            loss_ms: Arc::new(AtomicU64::new(0)),
+            loss_tally: Arc::new(std::sync::Mutex::new(LossTally::default())),
+            link_ms: Arc::new(AtomicU64::new(0)),
+            video_in_flight: Arc::default(),
+            viewers: Arc::new(AtomicU32::new(0)),
+            preview: Arc::new(AtomicBool::new(false)),
+            audio_enabled: Arc::new(AtomicBool::new(true)),
+            audio_send_count: Arc::new(AtomicU32::new(0)),
+            sound_loss_ms: Arc::new(AtomicU64::new(0)),
+            sound_channels: 1,
+            video_frames_sent: Arc::new(AtomicU32::new(0)),
+            video_bytes_sent: Arc::new(AtomicU64::new(0)),
+            video_going_out: Arc::default(),
+            watching_user_id: Arc::new(AtomicU32::new(0)),
+            watching_codec: Arc::new(AtomicU8::new(VideoCodec::H264 as u8)),
+            needs_keyframe: Arc::new(AtomicBool::new(false)),
+            audio_recv_count: Arc::new(AtomicU32::new(0)),
+            share_sound: Arc::default(),
+            video_frames_received: Arc::new(AtomicU32::new(0)),
+            video_frames_dropped: Arc::new(AtomicU32::new(0)),
+            video_bytes_received: Arc::new(AtomicU64::new(0)),
+            video_resolution: Arc::new(AtomicU32::new(0)),
+        }
+    }
+}
+
 /// Who reported frame loss on our screen share; compared against
-/// `ActiveConnection::share_viewers`. See `network::majority_reached`.
+/// `ShareHandles::viewers`. See `network::send::reports_step_down`.
 #[derive(Default)]
 pub struct LossTally {
     /// Viewer user id → epoch ms of its last report of dropped frames.
@@ -1120,13 +1213,13 @@ pub fn merge_source(
             .unwrap_or(if prev.is_some() {
                 old.range
             } else {
-                voipc_audio::spatial::DEFAULT_RANGE
+                l4f_audio::spatial::DEFAULT_RANGE
             })
             .max(0.01),
         volume: volume.unwrap_or(old.volume).clamp(0.0, 2.0),
         muffle: muffle
             .unwrap_or(old.muffle)
-            .min(voipc_audio::spatial::MAX_MUFFLE),
+            .min(l4f_audio::spatial::MAX_MUFFLE),
         direct: direct.unwrap_or(old.direct),
         // The room view and the panel place people, never radios: an effect
         // the listener chose lives in `user_fx`, where the SDK cannot wipe it.
@@ -1202,8 +1295,8 @@ mod tests {
         assert_eq!(whole[..2], [0, 1]);
     }
 
-    use voipc_audio::game::TELEPORT_M;
-    use voipc_audio::spatial::{Source, FLAT, MAX_MUFFLE};
+    use l4f_audio::spatial::{Source, FLAT, MAX_MUFFLE};
+    use voipc_game::TELEPORT_M;
 
     fn test_state(mode: ProximityMode, stopping: bool) -> SpatialTest {
         SpatialTest {
@@ -1367,7 +1460,7 @@ mod tests {
         let heard = state.gains_for(7, false, Instant::now());
         assert_eq!(heard.l, heard.r, "there is no direction without placement");
         // volume 0.5 and a full muffle's level cut, and the filter with it
-        let want = 0.5 * voipc_audio::spatial::muffle_cut(10);
+        let want = 0.5 * l4f_audio::spatial::muffle_cut(10);
         assert!((heard.l - want).abs() < 1e-6, "{heard:?} is not {want}");
         assert!(
             heard.lp_a < 0.1,
@@ -1377,7 +1470,7 @@ mod tests {
         // Someone the game did not list is out of earshot, here as anywhere
         assert_eq!(
             state.gains_for(9, false, Instant::now()),
-            voipc_audio::spatial::SILENT
+            l4f_audio::spatial::SILENT
         );
         // …but with no game driving, an unplaced user is just a user
         state.sdk_active = false;
@@ -1607,13 +1700,13 @@ mod tests {
 
         // A first placement takes the documented defaults, and clamps
         let fresh = merge_source(None, [0.0; 3], None, None, None, None);
-        assert_eq!(fresh.range, voipc_audio::spatial::DEFAULT_RANGE);
+        assert_eq!(fresh.range, l4f_audio::spatial::DEFAULT_RANGE);
         assert_eq!((fresh.volume, fresh.muffle, fresh.direct), (1.0, 0, false));
         let wild = merge_source(None, [0.0; 3], Some(0.0), Some(9.0), Some(250), None);
         assert_eq!(wild.range, 0.01);
         assert_eq!(
             (wild.volume, wild.muffle),
-            (2.0, voipc_audio::spatial::MAX_MUFFLE)
+            (2.0, l4f_audio::spatial::MAX_MUFFLE)
         );
     }
 

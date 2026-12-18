@@ -32,9 +32,10 @@ use voipc_protocol::types::{ChannelId, GroupLoad, UserId, VaultBlob};
 
 use super::gk_e2e_tests::{account_session, drop_db, scratch_db, show, tracing_on};
 use crate::config::{AccountsConfig, AccountsMode, ServerConfig};
-use crate::control::{ControlRx, ControlTx};
 use crate::settings::ServerSettings;
-use crate::state::{RateLimiter, ServerState};
+use crate::state::ServerState;
+use voipc_relay_control::{ControlRx, ControlTx};
+use voipc_relay_rate::RateLimiter;
 
 const CHAN: ChannelId = 12;
 const CONV: &str = "c:d2kept";
@@ -319,7 +320,7 @@ async fn hall(db: &Store) -> Arc<ServerState> {
     );
     state.accounts = Some(Arc::new(relay));
     let state = Arc::new(state);
-    crate::gk_switch(&state, db, true).await.unwrap();
+    crate::startup::gk_switch(&state, db, true).await.unwrap();
     crate::state::test_support::put_in_channel(&state, CHAN, &[]).await;
     {
         let mut channels = state.channels.write().await;
@@ -443,7 +444,7 @@ impl World {
             &self.state,
             &format!("u{}", rand::random::<u32>()),
         );
-        let (tx, rx) = crate::control::control_queue(Arc::default());
+        let (tx, rx) = voipc_relay_control::control_queue(Arc::default());
         {
             let mut s = self.state.sessions.get_mut(&sid).unwrap();
             s.identity_key = Some([&[0x05u8][..], &raw(ik)].concat());
@@ -511,7 +512,7 @@ impl World {
                         why,
                         detail: String::new(),
                     };
-                    let _ = crate::session::send_msg(&tx, &refused);
+                    let _ = voipc_relay_control::send_msg(&tx, &refused);
                     return;
                 }
                 let taken = (group.clone(), post_digest(&ciphertext));
@@ -532,7 +533,7 @@ impl World {
                 };
                 for f in self.followers.clone() {
                     if f != sid {
-                        let _ = crate::session::send_msg(&self.queues[&f].0, &msg);
+                        let _ = voipc_relay_control::send_msg(&self.queues[&f].0, &msg);
                     }
                 }
                 // As session.rs does once a post went: its writer is told

@@ -7,7 +7,7 @@
 import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 
-import { joinedTextChannelIds } from "./chat.js";
+import { joinedTextChannelIds } from "./chat-state.js";
 import { channels } from "./channels.js";
 import { channelRosters, goneFrom, onlineById, setRoster, textSeats } from "./rosters.js";
 import { accountHex } from "./account.js";

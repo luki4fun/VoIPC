@@ -17,7 +17,7 @@ import { levelOf, nextLevel, type NotifyLevel } from "../notify-rules.js";
 import { adminOps, livePath } from "../relay-rules.js";
 import { marksChannel, toFollow } from "../follow-rules.js";
 
-import { channelLayout, channels, currentChannelId, previewChannelId, previewUsers, voiceServer } from "./channels.js";
+import { channelLayout, channelName, channels, currentChannelId, previewChannelId, previewUsers, voiceServer } from "./channels.js";
 import {
   channelPassword,
   forgetChannelPassword,
@@ -28,20 +28,9 @@ import {
   userId,
 } from "./connection.js";
 import { scoped } from "./scoped.js";
-import {
-  activeDmUserId,
-  activeTextChannelId,
-  clearChannelUnread,
-  closeDm,
-  dmConversations,
-  joinedTextChannelIds,
-  openDm,
-  openTextChannel,
-  renameChannelChat,
-  channelLogNames,
-  noteChannelLogNames,
-  onArchiveRead,
-} from "./chat.js";
+import { closeDm, openDm, openTextChannel, renameChannelChat } from "./chat.js";
+import { activeDmUserId, activeTextChannelId, dmConversations, joinedTextChannelIds } from "./chat-state.js";
+import { clearChannelUnread, channelLogNames, noteChannelLogNames, onArchiveRead } from "./chat-unread.js";
 import { openServers } from "./servers.js";
 import { currentRosterOf, onlineById } from "./rosters.js";
 import { refreshList } from "./sweep.js";
@@ -501,10 +490,6 @@ export function cycleChannelNotify(server: string, channel: NotifyChannel): void
   });
 }
 
-function channelName(server: string, channelId: number): string | undefined {
-  return get(channels.peek(server)).find((c) => c.channel_id === channelId)?.name;
-}
-
 /** Whether an id names a text channel, per the list that server sent. */
 export function isTextChannel(server: string, channelId: number): boolean {
   return get(channels.peek(server)).some((c) => c.channel_id === channelId && c.text);
@@ -756,6 +741,8 @@ export const settingsProximity = writable<ProximityMode>("off");
 export const settingsHidden = writable(false);
 export const settingsAnonymous = writable(false);
 export const settingsScreenShare = writable(true);
+/** Cameras may be turned on here (protocol 28; voice rooms only). */
+export const settingsCameras = writable(true);
 export const settingsHideMembers = writable(false);
 export const settingsRouted = writable(false);
 /** Seconds a message written here lives; 0 is no timer. */
@@ -777,6 +764,7 @@ const OPTIONS: [Writable<any>, string, boolean | number][] = [
   [settingsHidden, "hidden", false],
   [settingsAnonymous, "anonymous", false],
   [settingsScreenShare, "screen_share", true],
+  [settingsCameras, "cameras", true],
   [settingsHideMembers, "hide_members", false],
   [settingsRouted, "routed", false],
   [settingsMessageTtl, "message_ttl_secs", 0],

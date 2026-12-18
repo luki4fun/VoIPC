@@ -2,11 +2,14 @@
 // protocol + Signal orchestration) owns the connection; audio.ts and video.ts
 // own the media pipelines and only see the session through `SessionContext`.
 
+import type { CallStats } from "../../lib/call-stats";
+import type { ShareStats } from "../../lib/share-stats";
 import type { MediaKeys } from "./wasm";
 import type { ProximityMode } from "../../lib/spatial";
 
-/** Codec of a screen share, as the protocol names it (voipc-protocol types.rs). */
-export type VideoCodec = "H264" | "H265" | "Vp8" | "Vp9";
+/** Codec of a screen share, as the protocol names it (voipc-protocol types.rs). AV1 is on
+ *  the wire since protocol 28; no sharer picks it yet. */
+export type VideoCodec = "H264" | "H265" | "Vp8" | "Vp9" | "Av1";
 
 /**
  * Whether a channel is a voice room whose keys come from the group key (plan part 5): on a
@@ -80,12 +83,14 @@ export interface SessionContext {
   /**
    * Monotonic per-connection video frame id and screen-audio sequence. Like the
    * voice sequence they must never restart: they feed the AES-GCM nonce under
-   * the channel key (screenshare/mod.rs SHARE_FRAME_ID / SHARE_AUDIO_SEQ).
+   * the channel key (voipc-share sender.rs SHARE_FRAME_ID, screenshare/mod.rs SHARE_AUDIO_SEQ).
    */
   nextVideoFrameId(): number;
   nextScreenAudioSequence(): number;
   /** Send one raw media packet as a QUIC datagram. No-op when not connected. */
   sendDatagram(bytes: Uint8Array): void;
+  /** Datagrams sent and not yet taken by the connection (0 when not connected; Transport.datagramsPending). */
+  datagramsPending(): number;
   /**
    * Send one encoded video frame on a stream of its own; false = dropped,
    * uplink full. A keyframe (`key`) may use a few slots a delta may not.
@@ -100,6 +105,8 @@ export interface SessionContext {
   videoQueuedMs(): number;
   /** When our own uplink was last found queued (performance.now() ms), 0 never (lib/video-pacer.ts). */
   uplinkQueuedAt(): number;
+  /** Whether this session runs over the TCP fallback (its share starts lower, row 4.4). */
+  onTunnel(): boolean;
   /** A share's video starts: sent unpaced, its uplink judged afresh. */
   uplinkReset(): void;
   /** The sharer's tick (a worker's clock): judge the uplink, time it with a ping where that is how. */
@@ -123,7 +130,98 @@ export interface SessionContext {
 }
 
 /** audio.ts — implemented by class AudioEngine. */
+
+/** Set on the mixer key of screen-share audio sources (network.rs SCREEN_AUDIO_FLAG). */
+export const SCREEN_AUDIO_FLAG = 0x8000_0000;
+
+/** Where people are in a proximity channel: what the session and the commands tell spatial.ts. */
+export interface SpatialApi {
+  /** The current channel's proximity mode changed under us. */
+  setProximityMode(proximity: ProximityMode): void;
+  /** Raw 0x06 encrypted position beacon from a member sharing their position. */
+  onPositionPacket(bytes: Uint8Array): void;
+  setUserPosition(
+    userId: number,
+    pos: [number, number, number] | null,
+    opts?: { range?: number; volume?: number; muffle?: number; direct?: boolean },
+  ): void;
+  setOwnPosition(pos: [number, number, number], fwd?: [number, number]): void;
+  setPositionSync(enabled: boolean): void;
+  clearPositions(): void;
+  setSpatialSetting(key: string, value: boolean): void;
+  /** Settings-panel spatial test (start_spatial_test / stop_spatial_test). */
+  startSpatialTest(mode: ProximityMode): Promise<void>;
+  stopSpatialTest(): void;
+}
+
+/** The settings panel's device tests (device-tests.ts). */
+export interface DeviceTestsApi {
+  /** `monitor` plays the microphone back through the sender effect. */
+  startMicTest(monitor?: boolean): Promise<void>;
+  stopMicTest(): void;
+  /** The synthetic voice, hard left then hard right, until stopped. */
+  startOutputTest(): Promise<void>;
+  stopOutputTest(): void;
+}
+
+/** Our own share's sound (screen-audio.ts). */
+export interface ScreenAudioApi {
+  /** Send the desktop audio of a share we host (share.ts); no-op without an audio track. */
+  startScreenAudio(stream: MediaStream, clock: import("../../lib/share-clock").ShareClock): void;
+  stopScreenAudio(): void;
+  /** How many watch our share: its sound is sent only to someone (row 5.5). */
+  setViewers(viewers: number): void;
+  /** A viewer of our share reported loss (page clock): its sound goes out twice a while (row 5.4). */
+  noteLoss(at: number): void;
+}
+
+/** What we hear of the call (mixer.ts): what the session and the commands tell it. */
+export interface MixerApi {
+  /** Raw 0x05 packet from the server (decrypt with ctx.mediaKeys inside). */
+  onVoicePacket(bytes: Uint8Array): void;
+  /** Raw 0x02 EndOfTransmission packet. */
+  onEotPacket(bytes: Uint8Array): void;
+  /** Raw 0x15 encrypted screen-share audio packet. */
+  onScreenAudioPacket(bytes: Uint8Array): void;
+  setUserVolume(userId: number, volume: number): void;
+  /** A watched share's sound's own volume, 0-2 (row 5.7). */
+  setShareVolume(volume: number): void;
+  /** Where `sharer`'s share sound stands as heard: page ms minus sender ms (row 5.6); null: not heard lately. */
+  soundOffset(sharer: number): number | null;
+  getUserVolume(userId: number): number;
+  /**
+   * One incoming lane: an effect plus muffle, reverb and water, each 0-10.
+   * Exactly the four controls our own microphone has.
+   */
+  setUserFx(userId: number, effect: string, muffle: number, reverb: number, water: number): void;
+  getUserFx(userId: number): [string, number, number, number];
+  /** Every source's level, keyed by user id, for the mixer's meters. */
+  getSourceLevels(): Record<number, number>;
+  voiceDecoder(): "worklet" | "webcodecs";
+  /** [frames_played, frames_lost] of every lane, then the voice lanes' [frames, concealed,
+   *  network-lost], cumulative, then our voice's loss on the way to the server in percent
+   *  (null with no recent VoiceLossSummary), for get_voice_stats (connection-quality.ts). */
+  getVoiceStats(): [number, number, number, number, number, number | null];
+  /** The call's numbers for the stats panel (get_call_stats, call-stats.ts). */
+  getCallStats(): CallStats;
+  /** The relay's VoiceLossSummary for our voice (protocol 27): the uplink figure, and the
+   *  listeners of our voice with how many of them have a lossy path (the stats panel). */
+  onVoiceLossSummary(uplinkPermille: number, listeners?: number, lossyListeners?: number): void;
+  /** [send_count, recv_count] cumulative screen-audio packets, for get_screen_audio_status. */
+  getScreenAudioStatus(): [number, number];
+  /** What the share's sound played, lost on the way and concealed (get_screen_share_stats). */
+  shareSound(): Pick<ShareStats, "sound_frames" | "sound_lost" | "sound_concealed">;
+}
+
 export interface AudioApi {
+  /** Our own share's sound (screen-audio.ts). */
+  readonly screenAudio: ScreenAudioApi;
+  /** The settings panel's microphone and output tests (device-tests.ts). */
+  readonly tests: DeviceTestsApi;
+  /** Where people are in a proximity channel (spatial.ts). */
+  readonly spatial: SpatialApi;
+  /** What we hear of the call (mixer.ts). */
+  readonly mixer: MixerApi;
   /** Bind to the voice session (session.ts, once a server confirms a voice channel). */
   attach(ctx: SessionContext): void;
   /** Voice ended or moved to another server: stop capture, drop all playback sources, emit nothing. */
@@ -133,18 +231,8 @@ export interface AudioApi {
    * and take on the new channel's proximity mode.
    */
   onChannelChanged(proximity?: ProximityMode): void;
-  /** The current channel's proximity mode changed under us. */
-  setProximityMode(proximity: ProximityMode): void;
   /** A leave of ours is out and not answered yet: the microphone stays shut for it. */
   readonly leavePending: boolean;
-  /** Raw 0x05 packet from the server (decrypt with ctx.mediaKeys inside). */
-  onVoicePacket(bytes: Uint8Array): void;
-  /** Raw 0x02 EndOfTransmission packet. */
-  onEotPacket(bytes: Uint8Array): void;
-  /** Raw 0x15 encrypted screen-share audio packet. */
-  onScreenAudioPacket(bytes: Uint8Array): void;
-  /** Raw 0x06 encrypted position beacon from a member sharing their position. */
-  onPositionPacket(bytes: Uint8Array): void;
   /** A user left the channel: forget where they stood. */
   onUserLeft(userId: number): void;
 
@@ -163,30 +251,8 @@ export interface AudioApi {
   toggleNoiseSuppression(): Promise<boolean>;
   setInputGain(gain: number): void;
   setVolume(volume: number): void;
-  setUserVolume(userId: number, volume: number): void;
-  getUserVolume(userId: number): number;
-  /**
-   * One incoming lane: an effect plus muffle, reverb and water, each 0-10.
-   * Exactly the four controls our own microphone has.
-   */
-  setUserFx(userId: number, effect: string, muffle: number, reverb: number, water: number): void;
-  getUserFx(userId: number): [string, number, number, number];
-  /** Every source's level, keyed by user id, for the mixer's meters. */
-  getSourceLevels(): Record<number, number>;
   /** Our own microphone's lane — the same four controls, and everyone hears it. */
   setMicFx(effect: string, muffle: number, reverb: number, water: number): void;
-  setUserPosition(
-    userId: number,
-    pos: [number, number, number] | null,
-    opts?: { range?: number; volume?: number; muffle?: number; direct?: boolean },
-  ): void;
-  setOwnPosition(pos: [number, number, number], fwd?: [number, number]): void;
-  setPositionSync(enabled: boolean): void;
-  clearPositions(): void;
-  setSpatialSetting(key: string, value: boolean): void;
-  /** Settings-panel spatial test (start_spatial_test / stop_spatial_test). */
-  startSpatialTest(mode: ProximityMode): Promise<void>;
-  stopSpatialTest(): void;
   setVoiceMode(mode: string): Promise<void>;
   setVadThreshold(thresholdDb: number): void;
   getAudioLevel(): number;
@@ -194,24 +260,10 @@ export interface AudioApi {
   getOutputDevices(): Promise<{ name: string; is_default: boolean }[]>;
   setInputDevice(name: string): Promise<void>;
   setOutputDevice(name: string): Promise<void>;
-  /** `monitor` plays the microphone back through the sender effect. */
-  startMicTest(monitor?: boolean): Promise<void>;
-  stopMicTest(): void;
-  /** The synthetic voice, hard left then hard right, until stopped. */
-  startOutputTest(): Promise<void>;
-  stopOutputTest(): void;
   /** Whether this browser can send audio to a device the user picks. */
   canPickOutput(): boolean;
   /** Ask for the microphone, and throw the refusal rather than swallow it. */
   requestMicrophone(): Promise<void>;
-  /** [frames_played, frames_lost] cumulative, for get_voice_stats. */
-  voiceDecoder(): "worklet" | "webcodecs";
-  getVoiceStats(): [number, number];
-  /** [send_count, recv_count] cumulative screen-audio packets, for get_screen_audio_status. */
-  getScreenAudioStatus(): [number, number];
-  /** Send the desktop audio of a share we host (share.ts); no-op without an audio track. */
-  startScreenAudio(stream: MediaStream): void;
-  stopScreenAudio(): void;
   /** Restore persisted state at startup / after load_config. */
   applySettings(s: {
     muted: boolean;
@@ -237,11 +289,11 @@ export interface VideoApi {
   /** One reassembled record from a per-frame uni stream: a raw 0x13/0x14 packet. */
   onVideoPacket(bytes: Uint8Array): void;
   /** watch_screen_share was accepted (WatchingScreenShare); start decoding `codec`. */
-  startWatching(sharerUserId: number, codec: VideoCodec): Promise<void>;
+  startWatching(sharerUserId: number, codec: VideoCodec, sameClock?: boolean): Promise<void>;
   /** Stopped watching (any reason): drop decoder, clear canvas. */
   stopWatching(): void;
-  /** [frames_sent, bytes_sent, frames_recv, frames_dropped, bytes_recv, (w<<16)|h] */
-  getStats(): [number, number, number, number, number, number];
+  /** The watched share's half of get_screen_share_stats. */
+  getStats(): Pick<ShareStats, "frames_recv" | "frames_dropped" | "bytes_recv" | "resolution">;
   /** Canvas the viewer draws into (ScreenShareViewer binds it on web). */
   setCanvas(canvas: HTMLCanvasElement | null): void;
 }
@@ -270,20 +322,28 @@ export interface ShareApi {
   /** ScreenShareError: a refused share must release the capture we already hold. */
   onServerError(): void;
   /** start_screen_capture / stop_screen_capture: viewers arrived or all left. */
-  startEncoding(resolution: number, fps: number): void;
+  startEncoding(resolution: number, fps: number, content?: "text" | "video"): void;
   stopEncoding(): void;
   /** A viewer asked for a keyframe (KeyframeRequested). */
   requestKeyframe(): void;
-  /** A viewer reported lost frames (VideoLossReported): step the quality down. */
-  onLossReport(framesDropped: number): void;
+  /** `viewer` reported lost frames (VideoLossReported): a strict majority steps the quality down
+   *  (one viewer only with the relay's link counts, share-rules.ts reportsStepDown). */
+  onLossReport(viewer: number, framesDropped: number): void;
   /**
    * Above 8 viewers the relay counts the reports instead (VideoLossSummary,
    * protocol 26): `reporters` of `viewers` lost frames lately. A majority steps
    * the quality down.
    */
   onLossSummary(reporters: number, viewers: number): void;
+  /** The relay's counts of our viewers' links (ShareLinkSummary, protocol 28): viewers it dropped
+   *  frames for lately and viewers behind; most of them step the quality down. */
+  onLinkSummary(viewers: number, dropped: number, behind: number): void;
+  /** How many watch our share (ViewerCountChanged): what a majority of reports is counted against. */
+  onViewerCount(viewers: number): void;
   /** toggle_screen_audio: returns the new state. */
   toggleAudio(): boolean;
-  /** [frames_sent, bytes_sent] for get_screen_share_stats. */
-  getStats(): [number, number];
+  /** Our share's half of get_screen_share_stats: what went out, and at what. */
+  getStats(): Pick<ShareStats, "frames_sent" | "bytes_sent" | "level" | "width" | "height" | "fps" | "codec">;
 }
+
+export type { CallStats };

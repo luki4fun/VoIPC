@@ -1,12 +1,8 @@
 <script lang="ts">
   import { dialog } from "../actions/dialog.js";
   import { invoke } from "@tauri-apps/api/core";
-  import {
-    chatUnlocked,
-    chatHistoryStatus,
-    populateFromArchive,
-    type ChatHistoryStatus,
-  } from "../stores/chat.js";
+  import { chatUnlocked, chatHistoryStatus, type ChatHistoryStatus } from "../stores/chat-state.js";
+  import { populateFromArchive } from "../stores/chat-load.js";
   import { chatHistoryDisabled, chatHistoryLater } from "../stores/settings.js";
 
   // Skip the vault entirely: chat stays in-memory (persistence no-ops

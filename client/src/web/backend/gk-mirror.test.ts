@@ -3,7 +3,7 @@
 // another tab's, forgotten with its device. IndexedDB is a stand-in here, with what the store
 // and devices.ts use of it; the wasm's merge is a stand-in too (voipc-web gk.rs tests its own).
 // The last case runs commands.ts `forget_device` with session.ts's live connections stood in
-// for (session.ts itself, which `Session`'s writes come from, loads as it is).
+// for (gk.ts itself, which the connection's writes come from, loads as it is).
 
 import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
@@ -87,14 +87,16 @@ const idb = new FakeIdb();
 (globalThis as any).indexedDB = idb;
 (globalThis as any).localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 await import("../../lib/stores/node-stores.mjs");
-// commands.ts's session.ts: its live connections, as the case sets them (`live`)
+// The command table's session.ts: its live connections, as the case sets them (`live`)
 const LIVE = `
   export const forgetKept = () => {};
   export const forgetMirrorOf = (server, name) => globalThis.__live?.(server, name) ?? null;
 `;
 registerHooks({
   resolve(specifier, context, next) {
-    if (specifier === "./session" && context.parentURL?.endsWith("/web/backend/commands.ts")) return { url: "live-stand-in:session", shortCircuit: true };
+    // The command table is split by area (commands/*.ts); each of them reaches session.ts, and
+    // what a connection keeps (forgetKept, forgetMirrorOf) through kept.ts
+    if ((specifier === "../session" || specifier === "../kept") && context.parentURL?.includes("/web/backend/commands/")) return { url: "live-stand-in:session", shortCircuit: true };
     return next(specifier, context);
   },
   load(url, context, next) {
@@ -231,29 +233,29 @@ test("with no IndexedDB the counters last the page, and nothing throws", async (
 
 test("a forgotten device's row stays gone though its account is still connected, with a device record or none", async () => {
   const { dispatch } = await import("./commands.ts");
-  const { Session } = await import("./session.ts");
+  const { Gk } = await import("./gk.ts");
   const { saveDevice } = await import("./devices.ts");
   // The store the connection writes to (commands.ts's and session.ts's copy), opened
   await (await import("./gk-mirror.ts")).loadMirrors();
   const SERVER = "relay.example:4433";
-  // A signed-in connection to SERVER as `writer` (a session.ts `Session`), its counters moved
-  // at each write
+  // A signed-in connection to SERVER as `writer`: its group key (a gk.ts `Gk`), its counters
+  // moved at each write
   let moved = 0;
-  const live = Object.assign(Object.create(Session.prototype), {
-    gkMirrorKey: null as string | null,
-    gkMirrorTimer: undefined,
-    signal: { gkMirror: () => new Uint8Array([++moved]) },
+  const live = Object.assign(Object.create(Gk.prototype), {
+    mirrorKey: null as string | null,
+    mirrorTimer: undefined,
+    s: { signal: { gkMirror: () => new Uint8Array([++moved]) } },
   });
-  (globalThis as any).__live = (server: string, name: string) => (server === SERVER ? live.gkMirrorForget(name) : null);
+  (globalThis as any).__live = (server: string, name: string) => (server === SERVER ? live.mirrorForget(name) : null);
   const until = async (done: () => boolean) => {
     for (let i = 0; i < 500 && !done(); i++) await new Promise((r) => setTimeout(r, 1));
   };
   try {
     for (const record of [true, false]) {
       const how = record ? "with a device record" : "signed in by password, no record";
-      live.gkMirrorKey = KEY;
+      live.mirrorKey = KEY;
       if (record) await saveDevice({ server: SERVER, name: "writer", relay_id: [9, 9], device_id: [1], device_key: [2], dek: [3] });
-      live.gkMirrorSave();
+      live.mirrorSave();
       await until(() => mirrorRows().has(KEY));
       assert.ok(mirrorRows().has(KEY), `${how}: the connection kept its counters`);
       await dispatch("forget_device", { server: SERVER, name: "other" });
@@ -261,7 +263,7 @@ test("a forgotten device's row stays gone though its account is still connected,
       await dispatch("forget_device", { server: SERVER, name: "writer" });
       assert.equal(mirrorRows().has(KEY), false, `${how}: forgotten`);
       // Its counters move again: the 1 s timer, a hidden page, pagehide, the connection's end
-      live.gkMirrorSave();
+      live.mirrorSave();
       await new Promise((r) => setTimeout(r, 100));
       assert.equal(mirrorRows().has(KEY), false, `${how}: the live connection does not write it back`);
     }

@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { backdrop, dialog } from "../actions/dialog.js";
   import type { Snippet } from "svelte";
 
   interface Props {
@@ -23,50 +22,43 @@
   import { confirmAction } from "../stores/confirm.js";
   import { get } from "svelte/store";
   import { account, accountHex } from "../stores/account.js";
-  import { can, chatMods, noteReported, reportTakers, wasReported } from "../stores/powers.js";
+  import { can, chatMods, wasReported } from "../stores/powers.js";
   import { myRestriction } from "../stores/restrictions.js";
   import { heldLine } from "../restrict-rules.js";
   import { blocked, foldedAt, revealedRows } from "../stores/blocks.js";
-  import { foldedLine, isBlocked } from "../block-rules.js";
+  import { foldedLine } from "../block-rules.js";
   import { users } from "../stores/users.js";
   import { emoteLimits, emoteSets, noteEmotes, pendingImport } from "../stores/emotes.js";
   import { showAdminPanel } from "../stores/admin-ui.js";
-  import { EMOTE_TOKEN, isEmoteReaction, stickerText, tokenize, tokensFor } from "../emote-rules.js";
-  import { chatEvents, emoteTokenHex } from "../relay-rules.js";
+  import { isEmoteReaction, stickerText } from "../emote-rules.js";
+  import { chatEvents } from "../relay-rules.js";
   import { olderRelay } from "../stores/relay.js";
-  import { expiryFor, messageRefs, pinnedOf, rowKey, sameRow, splitChatKey, type ChatPlace } from "../chat-rules.js";
+  import { pinnedOf, rowKey, sameRow, splitChatKey, type ChatPlace } from "../chat-rules.js";
   import { threadView } from "../thread-rules.js";
-  import type { ChatEvent, ChatMessage, FileConv, FileRef, Forwarded } from "../types.js";
+  import type { ChatEvent, ChatMessage, FileConv, FileRef } from "../types.js";
   import { fetchFile, fileLimits, sendFile } from "../files.js";
-  import { linkFacts, mentionNames as mentionNamesOf, plainText } from "../markdown.js";
+  import { mentionNames as mentionNamesOf, plainText } from "../markdown.js";
   import { powerTokens } from "../mention-rules.js";
   import { community, livePath, moderation, moves } from "../relay-rules.js";
   import { groupStyles } from "../stores/channels.js";
-  import { awayHint, liveIdOf, reach, writeToId } from "../dm-rules.js";
+  import { awayHint, liveIdOf, reach } from "../dm-rules.js";
   import { prepare } from "../image-prep.js";
   import { sealedLen } from "../file-rules.js";
+  import { attachDm, closeDm } from "../stores/chat.js";
   import {
-    addDmMessage,
-    applyDmEvent,
-    attachDm,
     dmConversations,
     activeDmUserId,
     activeDmUsername,
-    closeDm,
-    forgetClearedBefore,
     joinedTextChannelIds,
     unreadPerChannel,
-    clearChannelChat,
-    clearDmChat,
     chatKey,
     dmKey,
-    forgetNewMessages,
-    newMessagesAt,
     channelMessages,
     dmMessages,
-    ensureAwayDm,
-    receivedNow,
-  } from "../stores/chat.js";
+  } from "../stores/chat-state.js";
+  import { receivedNow } from "../stores/chat-hides.js";
+  import { forgetNewMessages, newMessagesAt } from "../stores/chat-unread.js";
+  import { forgetClearedBefore, clearChannelChat, clearDmChat } from "../stores/chat-purge.js";
   import { historyPrefix, historyScopes, inScope } from "../stores/history-scope.js";
   import {
     channelMessageTtl,
@@ -79,20 +71,17 @@
     lastPostAt,
     leftTextChannelNames,
     me,
-    notePost,
     messageJump,
     settingsAsk,
     showMessage,
     nsfwConsented,
     setDmMessageTtl,
     listenOnly,
-    unhurriedOn,
   } from "../stores/channel-ui.js";
   import { canManage, needsNsfwConsent, postBlock, slowModeLabel } from "../channel-post-rules.js";
   import { marksChannel } from "../follow-rules.js";
   import { modNote } from "../stores/admin-ops.js";
   import { allowed } from "../scopes.js";
-  import { currentChannelId } from "../stores/channels.js";
   import { displayChannelId, displayRoster, isPreviewing, shownMessages } from "../stores/roster.js";
   import { channelRosters, goneFrom, textSeats } from "../stores/rosters.js";
   import { askSharers, channelOpened, handOffs } from "../stores/handoff.js";
@@ -110,7 +99,11 @@
   import { importedHas, importedRound, probeImported } from "../stores/imported.js";
   import type { Hit } from "../search-rules.js";
   import { shortName } from "../username.js";
-  import { MAX_REPORT_WHY, passedOn, reportMark, takersFor, type NotATaker } from "../report-rules.js";
+  import { type NotATaker } from "../report-rules.js";
+  import { fileConvOf, sendTo, type Target } from "../stores/chat-send.js";
+  import ForwardDialog from "./chat/ForwardDialog.svelte";
+  import ReportDialog from "./chat/ReportDialog.svelte";
+  import LinkPopup from "./chat/LinkPopup.svelte";
 
   let messagesContainer = $state<HTMLDivElement | null>(null);
 
@@ -119,33 +112,6 @@
   // with its host on its own line and a word for what is no web address
   // (R2-12).
   let linkPopupUrl = $state<string | null>(null);
-  let linkInputEl = $state<HTMLInputElement | null>(null);
-  const link = $derived(linkPopupUrl === null ? null : linkFacts(linkPopupUrl));
-
-  $effect(() => {
-    if (linkPopupUrl !== null && linkInputEl) {
-      linkInputEl.focus();
-      linkInputEl.select();
-    }
-  });
-
-  async function copyLink() {
-    if (link === null) return;
-    let copied = false;
-    try {
-      await navigator.clipboard.writeText(link.shown);
-      copied = true;
-    } catch {
-      linkInputEl?.focus();
-      linkInputEl?.select();
-      copied = document.execCommand("copy");
-    }
-    if (copied) {
-      addNotification("Link copied", "info", 2500);
-      linkPopupUrl = null;
-    }
-    // Not copied: leave the popup open with the URL selected for manual Ctrl+C
-  }
 
   let isDmMode = $derived($activeDmUserId !== null);
   /** The direct conversation on screen, by the name it is filed under: what
@@ -200,6 +166,11 @@
   let now = $state(Date.now());
   /** Bumped on every send, so the countdown starts without waiting for a tick. */
   let sentCount = $state(0);
+  /** A post slow mode counts (chat-send.ts `onSlowPost`): the countdown starts now. */
+  function restartCountdown() {
+    now = Date.now();
+    sentCount++;
+  }
   /** The channel's gate lets us only read here (`ListenOnly`). */
   let listening = $derived(!isDmMode && !!effectiveChannel && $listenOnly.has(effectiveChannel.channel_id));
   /** A moderator or the new-member wait holds us back here: said in the composer's
@@ -651,9 +622,6 @@
    * takes a while to upload, and the conversation on screen may change
    * meanwhile; its message must still go where its file went.
    */
-  type Target =
-    | { server: string; dm: { peer: number; name: string; away?: string } }
-    | { server: string; channelId: number };
   function targetNow(): Target {
     const server = $serverAddress;
     if (isDmMode) {
@@ -663,19 +631,6 @@
     return { server, channelId: $displayChannelId };
   }
 
-  /**
-   * The conversation a file is posted in and fetched from, as the relay names
-   * it: a channel by id; a direct one by the other's user id, the one its
-   * words go to (a slot of this server run: a reconnect forgets it, see
-   * `resetServer`), else by their account while they are away; null where
-   * neither names them. Not `users`: that is our voice room, and the other
-   * may well be talking elsewhere.
-   */
-  function fileConvOf(t: Target): FileConv | null {
-    if (!("dm" in t)) return t.channelId ? { channel: t.channelId } : null;
-    if (t.dm.peer > 0) return { direct: t.dm.peer };
-    return t.dm.away ? { account: t.dm.away } : null;
-  }
   const fileConv = $derived.by(() => fileConvOf(targetNow()));
 
   /**
@@ -691,90 +646,7 @@
     replyingTo = null;
     const replyTo = refs?.replyTo ?? answering?.id ?? null;
     const thread = refs?.thread ?? answering?.thread ?? null;
-    await sendTo(targetNow(), content, replyTo, thread, file);
-  }
-
-  /** Send to `t`; false (and a notice) where it did not go. `more`: a
-   *  forwarded message's label, or the event it is instead of a message;
-   *  `ttlCap`, the most seconds it may live, whatever the conversation says. */
-  async function sendTo(
-    t: Target,
-    content: string,
-    replyTo: string | null,
-    thread: string | null,
-    file?: FileRef,
-    more: { fwd?: Forwarded; event?: ChatEvent; ttlCap?: number } = {},
-  ): Promise<boolean> {
-    const { fwd, event, ttlCap } = more;
-    const capped = (ttl: number) => (ttlCap === undefined ? ttl || null : Math.min(ttl || Infinity, ttlCap));
-    const server = t.server;
-    // `:name:` of a server emote goes as its token (emote-rules.ts), as long
-    // as the relay's readers read it
-    const hex = emoteTokenHex(get(olderRelay.peek(server))?.protocol ?? null);
-    content = tokensFor(tokenize(content, get(emoteSets.peek(server)).emotes), hex);
-    noteEmotes(server, [...content.matchAll(EMOTE_TOKEN)].map((m) => m[1]));
-    try {
-      // The destruction timer this conversation carries, stamped inside the
-      // ciphertext so every copy of the message dies at the same moment: the
-      // channel's own, or for a direct message the one this user set for that
-      // person. Zero is no timer, which the backend reads as none.
-      if ("dm" in t) {
-        // Their row stands under the id this goes to, so our echo is filed there
-        if (t.dm.peer > 0) attachDm(server, t.dm.name, t.dm.peer);
-        const ttlSecs = capped(dmMessageTtl(server, t.dm.name));
-        if (t.dm.away) {
-          // They are away: the server's copy is the one way it reaches them,
-          // and this is our own copy of it.
-          const id = await invoke<string>("send_kept_dm", { server, account: t.dm.away, content, ttlSecs, replyTo, thread, file, fwd, event });
-          const own = get(account.peek(server));
-          const myId = get(userId.peek(server));
-          const now = Date.now();
-          const by = { user_id: myId, username: own?.name ?? "", account: own ? accountHex(own.info.id) : undefined };
-          if (event) {
-            applyDmEvent(server, myId, myId, by.username, t.dm.peer, { event, by, at: now, content });
-            return true;
-          }
-          addDmMessage(server, myId, myId, own?.name ?? "", t.dm.peer, {
-            user_id: myId,
-            username: own?.name ?? "",
-            content,
-            timestamp: now,
-            id,
-            account: own ? accountHex(own.info.id) : undefined,
-            expires_at: expiryFor(now, ttlSecs, ttlSecs),
-            ...messageRefs({ reply_to: replyTo, thread, file, fwd }),
-          });
-        } else {
-          await invoke("send_direct_message", { server, targetUserId: t.dm.peer, content, ttlSecs, replyTo, thread, file, fwd, event });
-        }
-      } else {
-        const channelId = t.channelId;
-        // The countdown of the channel written in, which a forward may not
-        // be the one on screen
-        const slow = get(channels.peek(server)).find((c) => c.channel_id === channelId)?.slow_mode_secs ?? 0;
-        if (slow > 0 && !unhurriedOn(server)) {
-          notePost(server, channelId);
-          now = Date.now();
-          sentCount++;
-        }
-        await invoke("send_channel_message", {
-          server,
-          content,
-          channelId,
-          ttlSecs: capped(channelMessageTtl(server, channelId)),
-          replyTo,
-          thread,
-          file,
-          fwd,
-          event,
-        });
-      }
-    } catch (e) {
-      console.error("Failed to send message:", e);
-      addNotification(`Failed to send message: ${e}`, "error");
-      return false;
-    }
-    return true;
+    await sendTo(targetNow(), content, replyTo, thread, file, { onSlowPost: restartCountdown });
   }
 
   /**
@@ -802,7 +674,7 @@
     const { bytes: _, compress: __, ...about } = ready;
     const replyTo = refs?.replyTo ?? answering?.id ?? null;
     const thread = refs?.thread ?? answering?.thread ?? null;
-    if (!(await sendTo(t, caption, replyTo, thread, { ...blob, ...about }))) {
+    if (!(await sendTo(t, caption, replyTo, thread, { ...blob, ...about }, { onSlowPost: restartCountdown }))) {
       throw new Error("Not sent");
     }
   }
@@ -824,7 +696,7 @@
   async function sendEvent(t: Target, event: ChatEvent, m: ChatMessage, content = ""): Promise<boolean> {
     const left = m.expires_at === undefined ? undefined : Math.floor((m.expires_at - Date.now()) / 1000);
     if (left !== undefined && left < 1) return false;
-    return sendTo(t, content, null, null, undefined, { event, ttlCap: left });
+    return sendTo(t, content, null, null, undefined, { event, ttlCap: left, onSlowPost: restartCountdown });
   }
 
   /**
@@ -904,102 +776,6 @@
   /** The message being forwarded, and where it is fetched from (its file). */
   let forwarding = $state.raw<{ m: ChatMessage; from: FileConv | null; server: string } | null>(null);
 
-  interface Dest {
-    key: string;
-    label: string;
-    target: Target;
-    /** Why a post would be refused there now. */
-    blocked?: string;
-  }
-
-  /** Where a message can be forwarded on this server: the channels we may
-   *  write in, and our direct conversations. */
-  const destinations = $derived.by((): Dest[] => {
-    if (!forwarding) return [];
-    const server = forwarding.server;
-    const out: Dest[] = [];
-    for (const ch of $channels) {
-      const here = ch.text ? $joinedTextChannelIds.has(ch.channel_id) : ch.channel_id !== 0 && ch.channel_id === $currentChannelId;
-      if (!here) continue;
-      const b = postBlock(ch, canManage(ch, $me), lastPostAt(server, ch.channel_id), Date.now(), unhurried);
-      out.push({
-        key: `c${ch.channel_id}`,
-        label: ch.text ? `#${ch.name}` : ch.name,
-        target: { server, channelId: ch.channel_id },
-        blocked: $myRestriction?.text
-          ? "You cannot write on this server for now"
-          : $listenOnly.has(ch.channel_id)
-          ? "You can only read here"
-          : b?.kind === "announce"
-            ? "Only moderators post here"
-            : b?.kind === "slow"
-              ? `Slow mode: ${slowModeLabel(b.remainingSecs)}`
-              : undefined,
-      });
-    }
-    for (const c of $dmConversations) {
-      // Keyed by name, as the sidebar's rows (dm-rules `listRows`), and like them
-      // without someone blocked
-      if (out.some((d) => d.key === `d${c.username}`) || isBlocked($blocked, c, false)) continue;
-      const seen = writeToId(c.user_id, liveIdOf(c.username, $users, $channelRosters));
-      const r = reach(c.user_id, seen, c.account, !!$account?.cloud);
-      if (r === "readonly") continue;
-      const dm = { peer: seen ?? c.user_id, name: c.username, away: r === "kept" ? c.account : undefined };
-      out.push({
-        key: `d${c.username}`,
-        label: `@${shortName(c.username)}`,
-        target: { server, dm },
-        blocked: $myRestriction?.direct ? "You cannot write direct messages yet" : undefined,
-      });
-    }
-    return out;
-  });
-
-  /** What is left of a message's timer, in whole seconds; undefined with none. */
-  function timeLeft(m: ChatMessage): number | undefined {
-    return m.expires_at === undefined ? undefined : Math.floor((m.expires_at - Date.now()) / 1000);
-  }
-
-  /**
-   * `f`'s message as a new one of ours in `t`, under the label `fwd`. Its file goes as
-   * it is: the same blob and key, posted there too (`forward_file`), after loading it
-   * here if it is not. A failed file stops it unless `textAnyway`, when the words still
-   * go. A copy only ever dies sooner: no later than the message it copies, whatever
-   * timer its new conversation has.
-   */
-  async function copyTo(f: { m: ChatMessage; from: FileConv | null; server: string }, t: Target, fwd: Forwarded, textAnyway: boolean): Promise<boolean> {
-    const { m } = f;
-    const left = timeLeft(m);
-    if (left !== undefined && left < 1) {
-      addNotification("That message's timer has run out", "warning");
-      return false;
-    }
-    let file = m.file;
-    if (file) {
-      try {
-        const to = fileConvOf(t);
-        if (!to) throw new Error("files cannot be sent to them now");
-        if (f.from) await fetchFile(f.server, f.from, file);
-        await invoke("forward_file", { server: t.server, conv: to, hash: file.hash });
-      } catch (e) {
-        addNotification(`Could not forward the file: ${e}`, "error");
-        if (!textAnyway) return false;
-        file = undefined;
-      }
-    }
-    return sendTo(t, m.content, null, null, file, { fwd, ttlCap: left });
-  }
-
-  /** Forward the message as a new one of ours in `d`, labelled with who wrote it first and when. */
-  async function forwardTo(d: Dest) {
-    const f = forwarding;
-    forwarding = null;
-    if (!f) return;
-    const { m } = f;
-    const fwd = passedOn(m.fwd ?? { name: m.username, at: m.timestamp }, m.username);
-    if (await copyTo(f, d.target, fwd, false)) addNotification(`Forwarded to ${d.label}`, "info", 2500);
-  }
-
   // ── Reports ──────────────────────────────────────────────────────────────
   //
   // One direct message per person who takes them, carrying a marked forward
@@ -1007,19 +783,6 @@
 
   /** The message being reported, and what it was read as when the item was pressed. */
   let reporting = $state.raw<{ m: ChatMessage; from: FileConv | null; server: string; channel: string; writer: NotATaker } | null>(null);
-  /** Unticked, by name. */
-  let reportOff = $state.raw<readonly string[]>([]);
-  let reportWhy = $state("");
-  /** Keep a sealed copy for those away. Cloud copies on have said yes already. */
-  let reportKeep = $state(false);
-  /** Its file goes too, which shows the relay where it came from (`forward_file`). */
-  let reportFile = $state(true);
-  let reportNoAnswer = $state(false);
-  let reportWaiting: ReturnType<typeof setTimeout> | undefined;
-
-  /** chat_rate is 5 at once and 5 a second, and a report comes right after reading. */
-  const REPORT_GAP_MS = 250;
-  const REPORT_NO_ANSWER_MS = 6000;
 
   function openReport(m: ChatMessage) {
     const server = $serverAddress;
@@ -1036,19 +799,9 @@
       // An id says who wrote it only on the connection it arrived on
       writer: { name: m.username, account: m.account, user_id: receivedNow(server, m) ? m.user_id : undefined },
     };
-    reportOff = [];
-    reportWhy = "";
-    reportKeep = !!$account?.cloud;
-    reportFile = true;
-    reportNoAnswer = false;
-    reportTakers.of(server).set(null);
-    clearTimeout(reportWaiting);
-    reportWaiting = setTimeout(() => (reportNoAnswer = true), REPORT_NO_ANSWER_MS);
-    invoke("report_takers_get", { server }).catch((e) => addNotification(`Could not ask who takes reports: ${e}`, "error"));
   }
 
   function closeReport() {
-    clearTimeout(reportWaiting);
     reporting = null;
   }
 
@@ -1057,40 +810,6 @@
   $effect(() => {
     if (reporting && $serverAddress !== reporting.server) untrack(closeReport);
   });
-
-  /** Who may get this report: the writer never. */
-  const reportList = $derived(reporting ? takersFor($reportTakers ?? [], reporting.writer) : []);
-  /** Who it goes to as the dialog stands. */
-  const reportTo = $derived(reportList.filter((t) => !reportOff.includes(t.name) && (t.user_id !== null || reportKeep)));
-  /** A room's pseudonym is what they would see, and nothing can be kept under one. */
-  const underPseudonym = $derived($channels.some((c) => c.anonymous && c.channel_id === $currentChannelId));
-
-  function toggleTaker(name: string, on: boolean) {
-    reportOff = on ? reportOff.filter((n) => n !== name) : [...reportOff, name];
-  }
-
-  async function sendReport() {
-    const r = reporting;
-    if (!r) return;
-    const to = reportTo;
-    const fwd = reportMark(r.m, r.channel, reportWhy);
-    // Words only: no `forward_file`, so the relay files nothing under this conversation
-    const what = reportFile ? r : { ...r, m: { ...r.m, file: undefined } };
-    closeReport();
-    // Before it goes, since going takes a while, and taken back if none of it went
-    const { username: writer, id } = r.m;
-    if (id) noteReported(r.server, writer, id, true);
-    const sent: string[] = [];
-    for (const [i, t] of to.entries()) {
-      if (i > 0) await new Promise((done) => setTimeout(done, REPORT_GAP_MS));
-      // Someone in a hidden channel is on no list here, so this is the only place
-      // that says who they are. The row comes first: it is where the copy is filed.
-      const dm = t.user_id !== null ? { peer: t.user_id, name: t.name } : { peer: ensureAwayDm(r.server, t.name, t.account!), name: t.name, away: t.account! };
-      if (await copyTo(what, { server: r.server, dm }, fwd, true)) sent.push(shortName(t.name));
-    }
-    if (sent.length > 0) addNotification(`Report sent to ${sent.join(", ")}`, "info", 4000);
-    else if (id) noteReported(r.server, writer, id, false);
-  }
 
   /** What a message of the conversation on screen says instead of itself, if it does. */
   function foldedHere(m: ChatMessage): string | null {
@@ -1569,122 +1288,17 @@
 </div>
 
 {#if forwarding}
-  {@const m = forwarding.m}
-  <div class="link-overlay" role="presentation" onclick={backdrop(() => (forwarding = null))}>
-    <div class="link-dialog forward-dialog" aria-label="Forward message" use:dialog={{ onclose: () => (forwarding = null) }}>
-      <span class="link-title">Forward to…</span>
-      <p class="forward-quote"><strong>{shortName(m.fwd?.name ?? m.username)}</strong> {oneLine(m)}</p>
-      {#if destinations.length === 0}
-        <p class="ttl-note">Join a channel, or open a conversation with someone, to forward this there.</p>
-      {/if}
-      <ul class="forward-list">
-        {#each destinations as d (d.key)}
-          <li>
-            <button class="forward-dest" type="button" disabled={!!d.blocked} onclick={() => forwardTo(d)}>
-              <span>{d.label}</span>
-              {#if d.blocked}<span class="forward-why">{d.blocked}</span>{/if}
-            </button>
-          </li>
-        {/each}
-      </ul>
-      <div class="link-actions">
-        <button class="link-close-btn" onclick={() => (forwarding = null)}>Cancel</button>
-      </div>
-    </div>
-  </div>
+  <ForwardDialog {forwarding} quote={oneLine(forwarding.m)} {unhurried} onclose={() => (forwarding = null)} onSlowPost={restartCountdown} />
 {/if}
 
 {#if reporting}
-  {@const m = reporting.m}
-  <div class="link-overlay" role="presentation" onclick={backdrop(closeReport)}>
-    <div class="link-dialog report-dialog" aria-label="Report message" use:dialog={{ onclose: closeReport }}>
-      <span class="link-title">Report this message</span>
-      <p class="forward-quote"><strong>{shortName(m.username)}</strong> {oneLine(m)}</p>
-      {#if $reportTakers === null}
-        <p class="ttl-note report-asking">
-          {reportNoAnswer ? "The server did not answer. Try again in a minute." : "Asking who takes reports…"}
-        </p>
-      {:else if reportList.length === 0}
-        <p class="ttl-note report-none">Nobody takes reports on this server right now</p>
-      {:else}
-        <ul class="forward-list report-takers">
-          {#each reportList as t (t.name)}
-            <li>
-              <label class="report-taker">
-                <input type="checkbox" checked={!reportOff.includes(t.name)} onchange={(e) => toggleTaker(t.name, e.currentTarget.checked)} />
-                <span>{shortName(t.name)}</span>
-                {#if t.user_id === null}<span class="forward-why report-away">away</span>{/if}
-              </label>
-            </li>
-          {/each}
-        </ul>
-        <textarea
-          class="link-input report-why"
-          aria-label="Why you report this (optional)"
-          placeholder="Why (optional)"
-          maxlength={MAX_REPORT_WHY}
-          rows="2"
-          bind:value={reportWhy}
-        ></textarea>
-        {#if reportList.some((t) => t.user_id === null)}
-          <label class="report-taker report-keep">
-            <input type="checkbox" bind:checked={reportKeep} />
-            <span>Keep it on the server, sealed, until they are back</span>
-          </label>
-        {/if}
-        {#if m.file}
-          <label class="report-taker report-file">
-            <input type="checkbox" bind:checked={reportFile} />
-            <span>Send the file too. The server can then see which conversation it came from. Untick this to send the words only.</span>
-          </label>
-        {/if}
-        {#if underPseudonym}
-          <p class="ttl-note report-pseudonym">You stand under a pseudonym here. It goes only to those online, and they see that name.</p>
-        {/if}
-        <p class="ttl-note report-note">
-          They will see {underPseudonym ? "your pseudonym" : "your name"} and this message as you have it. The server sees that you wrote to them, not what.
-        </p>
-        {#if $myRestriction?.direct}
-          <p class="ttl-note report-held">New members cannot send direct messages on this server yet, and a report is one.</p>
-        {/if}
-      {/if}
-      <div class="link-actions">
-        {#if reportList.length > 0 && $reportTakers !== null}
-          <button class="link-copy-btn report-send" disabled={reportTo.length === 0 || !!$myRestriction?.direct} onclick={sendReport}>Send report</button>
-        {/if}
-        <button class="link-close-btn" onclick={closeReport}>Cancel</button>
-      </div>
-    </div>
-  </div>
+  {#key reporting}
+    <ReportDialog {reporting} quote={oneLine(reporting.m)} onclose={closeReport} onSlowPost={restartCountdown} />
+  {/key}
 {/if}
 
 {#if linkPopupUrl !== null}
-  <div class="link-overlay" role="presentation" onclick={backdrop(() => (linkPopupUrl = null))}>
-    <div
-      class="link-dialog"
-      aria-label="Copy link"
-      use:dialog={{ onclose: () => (linkPopupUrl = null) }}
-    >
-      <span class="link-title">Copy link</span>
-      <input
-        class="link-input"
-        readonly
-        aria-label="Where the link goes"
-        bind:this={linkInputEl}
-        value={link?.shown ?? ""}
-        onfocus={(e) => e.currentTarget.select()}
-      />
-      {#if link?.web}
-        <p class="link-host">Goes to <strong>{link.host}</strong></p>
-      {:else}
-        <p class="link-host not-web">Not a web address: check it before you paste it anywhere</p>
-      {/if}
-      <div class="link-actions">
-        <button class="link-copy-btn" onclick={copyLink}>Copy</button>
-        <button class="link-close-btn" onclick={() => (linkPopupUrl = null)}>Close</button>
-      </div>
-    </div>
-  </div>
+  <LinkPopup url={linkPopupUrl} onclose={() => (linkPopupUrl = null)} />
 {/if}
 
 <style>
@@ -1978,85 +1592,6 @@
     font-style: italic;
   }
 
-  .link-overlay {
-    position: fixed;
-    inset: 0;
-    background: var(--scrim);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: var(--z-popover);
-  }
-
-  .link-dialog {
-    background: var(--bg-secondary);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 20px;
-    width: 420px;
-    max-width: 90vw;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    /* The window can be 640×480: the dialog scrolls, its buttons stay reachable */
-    max-height: calc(100dvh - 32px);
-    overflow-y: auto;
-  }
-
-  .link-title {
-    font-size: var(--fs-md);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .link-host {
-    margin: -4px 0 0;
-    font-size: var(--fs-sm);
-    color: var(--text-secondary);
-    overflow-wrap: anywhere;
-  }
-
-  .link-host strong {
-    color: var(--text-primary);
-  }
-
-  .link-host.not-web {
-    color: var(--danger);
-  }
-
-  .link-input {
-    width: 100%;
-    font-size: var(--fs-body);
-    padding: 8px;
-    background: var(--bg-tertiary);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    color: var(--text-primary);
-  }
-
-  .link-actions {
-    display: flex;
-    gap: 8px;
-    justify-content: flex-end;
-  }
-
-  .link-copy-btn {
-    background: var(--accent);
-    color: var(--on-accent);
-    padding: 6px 16px;
-    font-size: var(--fs-body);
-    border-radius: 4px;
-  }
-
-  .link-close-btn {
-    background: transparent;
-    color: var(--text-secondary);
-    border: 1px solid var(--border);
-    padding: 6px 16px;
-    font-size: var(--fs-body);
-    border-radius: 4px;
-  }
-
   .pins-btn {
     gap: 2px;
     font-size: var(--fs-sm);
@@ -2090,79 +1625,6 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     color: var(--text-secondary);
-  }
-
-  .forward-quote {
-    margin: 0;
-    padding-left: 8px;
-    border-left: 2px solid var(--border);
-    font-size: var(--fs-sm);
-    color: var(--text-secondary);
-    overflow-wrap: anywhere;
-  }
-
-  .forward-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    max-height: 50vh;
-    overflow-y: auto;
-  }
-
-  .forward-dest {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    width: 100%;
-    min-height: var(--hit);
-    padding: 0 10px;
-    border: none;
-    border-radius: var(--r-sm);
-    background: none;
-    color: var(--text-primary);
-    font-size: var(--fs-body);
-    text-align: left;
-    cursor: pointer;
-  }
-
-  .forward-dest:hover:not(:disabled),
-  .forward-dest:focus-visible {
-    background: var(--bg-hover);
-  }
-
-  .forward-dest:disabled {
-    color: var(--text-muted);
-    cursor: default;
-  }
-
-  .forward-why {
-    font-size: var(--fs-micro);
-    color: var(--text-secondary);
-  }
-
-  .report-taker {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-height: var(--hit);
-    padding: 0 10px;
-    font-size: var(--fs-body);
-    color: var(--text-primary);
-    cursor: pointer;
-  }
-
-  .report-why {
-    resize: vertical;
-    font-family: inherit;
-  }
-
-  .report-send:disabled {
-    opacity: 0.5;
-    cursor: default;
   }
 
   .preview-label {

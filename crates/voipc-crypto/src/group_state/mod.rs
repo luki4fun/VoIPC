@@ -962,8 +962,15 @@ impl GroupKeying {
     /// Where keys come late on this device because its clock is more than `CLOCK_SLACK` off
     /// the relay's, the channel is told so, once a connection: rule 7 refuses headers dated
     /// ahead of a slow clock, and a fast one counts every epoch past the writers' 70 min,
-    /// and "keys late" alone points at the keyholders (dive 2 F5).
+    /// and "keys late" alone points at the keyholders (dive 2 F5). A channel whose header
+    /// rule 7 refused is told too: a voice room has no post to come late, and its members
+    /// sat in "Voice connected" hearing nobody and told nothing.
     fn clock_note(&mut self, out: &mut GkOut) {
+        let refused: Vec<u32> = self
+            .groups
+            .values_mut()
+            .filter_map(|m| m.take_refused_ahead().then_some(m.t.channel_id))
+            .collect();
         let off = self.skew.unsigned_abs();
         if off <= CLOCK_SLACK {
             return;
@@ -982,6 +989,7 @@ impl GroupKeying {
                 } => Some(*channel_id),
                 _ => None,
             })
+            .chain(refused)
             .collect();
         for channel_id in late {
             if self.clock_told.insert(channel_id) {

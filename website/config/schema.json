@@ -100,6 +100,18 @@
       "doc": "OPERATING.md#13-configuration-files"
     },
     {
+      "key": "media.cameras_per_channel", "file": "toml", "group": "capacity", "type": "int", "default": 16, "min": 0, "since": "1.17",
+      "help": "Cameras on at once in one voice room; one more is refused.",
+      "ref": "Anyone who may speak in a room may turn a camera on while the room's cameras option is on.",
+      "doc": "OPERATING.md#10b-big-screen-shares"
+    },
+    {
+      "key": "media.cameras_watched", "file": "toml", "group": "capacity", "type": "int", "default": 9, "min": 0, "since": "1.17",
+      "help": "Cameras one viewer watches at once, the tiles a screen shows.",
+      "ref": "Each camera watched costs up to 0.7 Mbit/s of video_egress_mbit; a viewer's cameras take what the shares leave, and no edge carries them.",
+      "doc": "OPERATING.md#10b-big-screen-shares"
+    },
+    {
       "key": "server_name", "file": "settings", "group": "settings", "type": "string", "default": null, "warnMaxLength": 32,
       "help": "What the server calls itself, shown above its address.",
       "ref": "Read on a relay without accounts; with accounts an admin sets it in the app, which goes first. Over 32 characters, or shaped like an address, the apps show none.",

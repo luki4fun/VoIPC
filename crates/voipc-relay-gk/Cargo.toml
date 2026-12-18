@@ -1,0 +1,26 @@
+[package]
+name = "voipc-relay-gk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+# The hooks and short clocks the relay's own tests drive the engine with (what `cfg(test)`
+# gave them while the engine was a module of the relay). Never on in a build.
+test-support = []
+
+[dependencies]
+voipc-crypto = { workspace = true }
+voipc-protocol = { workspace = true }
+voipc-relay-control = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+postcard = { workspace = true }
+dashmap = { workspace = true }
+rand = { workspace = true }
+l4f-accounts = { workspace = true }
+sqlx = { workspace = true }

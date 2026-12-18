@@ -1,5 +1,6 @@
 <script lang="ts">
-  // The virtual room, the mixing desk and a screen share, full screen.
+  // The virtual room, the mixing desk, the call's cameras and a screen share,
+  // full screen.
   //
   // VoIPC's centre column is a slot the classic layout swaps between chat, room
   // and mixer. This layout has no such column and nothing equivalent, so
@@ -13,6 +14,9 @@
   //
   // A share — watched, or the preview of our own — comes with its chat when
   // asked for (StreamStage), so this view no longer costs the conversation.
+  //
+  // It covers Settings, so a watched share and the cameras, whose figures a problem report
+  // carries, offer "Report a problem…" in its bar.
 
   import { dialog } from "../../actions/dialog.js";
   import { pushLayer } from "../../stores/back-stack.js";
@@ -21,6 +25,8 @@
   import RoomView from "../RoomView.svelte";
   import MixerView from "../MixerView.svelte";
   import StreamStage from "../StreamStage.svelte";
+  import CameraGallery from "../CameraGallery.svelte";
+  import ProblemReportDialog from "../ProblemReportDialog.svelte";
   import Icon from "../Icons.svelte";
 
   interface Props {
@@ -33,7 +39,9 @@
   const watching = $derived($streamStage === "watch");
   const showRoom = $derived($centreView === "room" && $currentProximity !== "off");
   const showMixer = $derived($centreView === "mixer");
-  const open = $derived($streamStage !== null || showRoom || showMixer);
+  const showCameras = $derived($centreView === "cameras");
+  const open = $derived($streamStage !== null || showRoom || showMixer || showCameras);
+  let reportOpen = $state(false);
 
   const title = $derived(
     watching
@@ -44,7 +52,9 @@
           ? "Virtual room"
           : showMixer
             ? "Mixing desk"
-            : "",
+            : showCameras
+              ? "Cameras"
+              : "",
   );
 
   function close() {
@@ -84,11 +94,16 @@
   >
     <div class="activity-bar">
       <span class="activity-title">{title}</span>
-      {#if !watching}
-        <button aria-label="Close (Esc)" class="activity-close" onclick={close} title="Close (Esc)">
-          <Icon name="close" size={18} />
-        </button>
-      {/if}
+      <span class="activity-actions">
+        {#if watching || showCameras}
+          <button type="button" class="activity-report" onclick={() => (reportOpen = true)}>Report a problem…</button>
+        {/if}
+        {#if !watching}
+          <button aria-label="Close (Esc)" class="activity-close" onclick={close} title="Close (Esc)">
+            <Icon name="close" size={18} />
+          </button>
+        {/if}
+      </span>
     </div>
     <div class="activity-body">
       {#if $streamStage !== null}
@@ -97,10 +112,14 @@
         <RoomView />
       {:else if showMixer}
         <MixerView />
+      {:else if showCameras}
+        <CameraGallery />
       {/if}
     </div>
   </div>
 {/if}
+
+{#if reportOpen}<ProblemReportDialog onclose={() => (reportOpen = false)} />{/if}
 
 <style>
   .activity {
@@ -131,6 +150,26 @@
   .activity-title {
     font-size: var(--fs-body);
     font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .activity-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .activity-report {
+    background: none;
+    border: none;
+    padding: 2px 4px;
+    color: var(--text-secondary);
+    font-size: var(--fs-sm);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+
+  .activity-report:hover {
     color: var(--text-primary);
   }
 

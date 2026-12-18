@@ -4,10 +4,9 @@
 // off the audio thread, which is what lets one copy of the DSP serve the
 // worklet, the sender path and this test.
 //
-// Every relationship asserted here is asserted in
-// crates/voipc-audio/src/mixer.rs too, so the Rust mixer and the browser
-// worklet cannot drift apart: `cargo test -p voipc-audio` and `npm test` fail
-// together.
+// Every relationship asserted here is asserted in l4f-audio's src/mixer.rs
+// too. The two suites run in different repositories, so a change is made in
+// both; then the Rust mixer and the browser worklet cannot drift apart.
 //
 // House rule, learned the hard way: assert a dB ratio, never "energy above an
 // epsilon". The first version of these tests passed while the reverb sat 35 dB
@@ -47,7 +46,7 @@ function rms(samples: number[]): number {
 
 /**
  * Band-limited noise shaped like speech, from the same xorshift and the same
- * two filters as `speechlike` in crates/voipc-audio/src/mixer.rs — so the two
+ * two filters as `speechlike` in l4f-audio/src/mixer.rs — so the two
  * suites measure the reverb with the *same* signal and can share its numbers.
  *
  * Not a tone: a single frequency can sit in a comb null, and a 400 Hz tone
@@ -76,7 +75,7 @@ function through(hz: number, amp: number, fx: number, frames: number, skip: numb
   const makeup = p ? p.gain : 1;
   const kept: number[] = [];
   // The mixer opens the transmission before the first sample (a radio owes its
-  // squelch burst here), and `preset_pass` in crates/voipc-audio/src/mixer.rs
+  // squelch burst here), and `preset_pass` in l4f-audio/src/mixer.rs
   // does the same — without it the two languages measure different chains.
   fxStart(st, fx);
   for (let f = 0; f < frames; f++) {
@@ -127,7 +126,7 @@ test("there are several grades of radio and of phone", () => {
 });
 
 test("every preset matches the level pinned in Rust", () => {
-  // The same thirteen numbers are asserted in crates/voipc-audio/src/mixer.rs
+  // The same thirteen numbers are asserted in l4f-audio/src/mixer.rs
   // (PRESET_PINS). Thirteen presets in two languages is exactly where a typo
   // hides, and a level is sensitive to every part of the chain: a wrong
   // coefficient, a missing stage, a reordered one, a drifted makeup gain.
@@ -273,7 +272,7 @@ test("the reverb is loud enough to hear, at the levels Rust measures", () => {
   // only that the energy was above 1e-6, against a value of 3.8e-3.
   //
   // Same excitation, same estimator and the same three numbers as
-  // `the_reverb_is_loud_enough_to_hear` in crates/voipc-audio/src/mixer.rs, so
+  // `the_reverb_is_loud_enough_to_hear` in l4f-audio/src/mixer.rs, so
   // this is a cross-language pin rather than two suites agreeing to differ:
   // it was measured on its own noise, against targets 2.5 dB away, inside a
   // ±4 dB band — which is wide enough for the browser to drift audibly with

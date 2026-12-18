@@ -32,6 +32,7 @@
     settingsProximity,
     settingsRouted,
     settingsScreenShare,
+    settingsCameras,
     settingsSlowMode,
     settingsGate,
     submitChannelSettings,
@@ -40,6 +41,11 @@
   } from "../stores/channel-ui.js";
   import { adminGate } from "../stores/admin-ops.js";
   import { SLOW_MODE_CHOICES, slowModeLabel } from "../channel-post-rules.js";
+  import { olderRelay } from "../stores/relay.js";
+  import { relayCarriesCameras } from "../camera-stage-rules.js";
+
+  // A relay before protocol 28 has no cameras: its channels show no such option
+  const camerasCarried = $derived(relayCarriesCameras($olderRelay?.protocol ?? null));
 
   // A value from channels.json the list does not offer is still shown as it
   // is, rather than as an empty select that would save as something else.
@@ -231,6 +237,12 @@
         <input type="checkbox" data-opt="screen-share" bind:checked={$settingsScreenShare} />
         Allow screen sharing
       </label>
+      {#if camerasCarried}
+        <label class="dialog-check">
+          <input type="checkbox" data-opt="cameras" bind:checked={$settingsCameras} />
+          Allow cameras (anyone who may speak here can turn theirs on)
+        </label>
+      {/if}
       <label class="dialog-check">
         <input type="checkbox" data-opt="routed" bind:checked={$settingsRouted} />
         Routed — the server forwards each voice only to whoever should hear it

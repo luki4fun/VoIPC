@@ -1,0 +1,25 @@
+[package]
+name = "voipc-game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+l4f-audio = { workspace = true }
+voipc-protocol = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+
+# src/fuzz.rs parses an SDK message the way the app does
+[dev-dependencies]
+serde_json = "1"
+
+[target.'cfg(fuzzing)'.dependencies]
+serde_json = "1"
+
+# fuzz/ builds this crate with --cfg fuzzing (src/fuzz.rs)
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

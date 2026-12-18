@@ -1,4 +1,4 @@
-//! The browser's picture sanitizer: `voipc_media` for the file worker, which
+//! The browser's picture sanitizer: `l4f_media` for the file worker, which
 //! must never hand a picture somebody else made to the browser's own decoder.
 //!
 //! A raw C ABI rather than wasm-bindgen, as voipc-opus-wasm: no glue, and an
@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 
-use voipc_media::{read_pack, sanitize_capped, strip, Motion, Pack, Profile};
+use l4f_media::{read_pack, sanitize_capped, strip, Motion, Pack, Profile};
 
 #[derive(Default)]
 struct State {
@@ -32,10 +32,10 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
 
-/// `voipc_media::SANITIZER_VERSION`: what the page keys its cache by.
+/// `l4f_media::SANITIZER_VERSION`: what the page keys its cache by.
 #[no_mangle]
 pub extern "C" fn media_version() -> u32 {
-    voipc_media::SANITIZER_VERSION
+    l4f_media::SANITIZER_VERSION
 }
 
 /// Room for `len` bytes of input; the worker writes them there.
@@ -89,7 +89,7 @@ pub extern "C" fn media_sanitize(profile: u32, max_out: u32, side: u32, keep_mb:
     })
 }
 
-/// The input without its metadata (`voipc_media::strip`), read back at
+/// The input without its metadata (`l4f_media::strip`), read back at
 /// [`media_png`]. 0 when done, 1 when refused, with the reason at
 /// [`media_error`].
 #[no_mangle]
@@ -128,7 +128,7 @@ pub extern "C" fn media_still_len() -> usize {
 }
 
 /// Why a moving picture is shown as its first frame alone (UTF-8;
-/// `voipc_media::Clean::stilled`), empty when it is not.
+/// `l4f_media::Clean::stilled`), empty when it is not.
 #[no_mangle]
 pub extern "C" fn media_stilled() -> *const u8 {
     with(|s| s.stilled.as_ptr())

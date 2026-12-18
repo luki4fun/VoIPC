@@ -1,0 +1,18 @@
+[package]
+name = "voipc-relay-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+voipc-protocol = { workspace = true }
+anyhow = { workspace = true }
+bytes = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[features]
+# Hooks for the tests of crates that use this one
+test-support = []

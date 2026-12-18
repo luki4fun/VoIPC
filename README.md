@@ -310,7 +310,7 @@ Client-side data at rest:
 | **Serialization** | postcard | Binary, no_std compatible, minimal overhead |
 | **Server Runtime** | Tokio | Async, single-binary, DashMap lock-free concurrency |
 | **Client Backend** | Tauri 2 (Rust) | Native IPC, audio/video/crypto all in Rust |
-| **Client Frontend** | Svelte 5 + TypeScript | Runes ($state, $derived, $effect), Vite 6 |
+| **Client Frontend** | Svelte 5 + TypeScript | Runes ($state, $derived, $effect), Vite 8 |
 | **Web Client** | WebAssembly + WebCodecs | Same Svelte UI; Signal + media crypto in wasm, Opus and video via WebCodecs, WebTransport for control and media |
 | **Audio I/O** | cpal / Oboe | ALSA (Linux), WASAPI (Windows), Oboe (Android) |
 | **Screen Capture** | Platform-native | PipeWire ScreenCast (Linux), Windows.Graphics.Capture (Windows) |
@@ -329,19 +329,22 @@ Client-side data at rest:
 
 ### Project Structure
 
+The voice engine, video codecs and picture sanitizer are our own libraries in their own repositories:
+[l4f-audio](https://github.com/luki4fun/l4f-audio), [l4f-video](https://github.com/luki4fun/l4f-video) and
+[l4f-media](https://github.com/luki4fun/l4f-media), with the pinned libopus in
+[l4f-audiopus-sys](https://github.com/luki4fun/l4f-audiopus-sys). `Cargo.toml` pins each by tag.
+
 ```
 VoIPC/
 ├── crates/
 │   ├── voipc-protocol/     # Message types, packet formats, codec
 │   ├── voipc-server/       # Server binary (QUIC/WebTransport endpoint, HTTPS page, TCP fallback)
-│   ├── voipc-audio/        # Capture, playback, Opus, RNNoise, VAD, jitter buffer
-│   ├── voipc-video/        # H.264/H.265 encoding, H.264/H.265/VP8/VP9 decoding, fragment assembly
+│   ├── voipc-game/         # Game SDK contract: mod messages and MumbleLink into placements
 │   ├── voipc-crypto/       # Signal Protocol, AES-256-GCM, key management
-│   ├── voipc-media/        # Sanitizes pictures from others (chat photos, emotes, stickers)
 │   ├── voipc-import/       # Reads a Discord server for the desktop importer; no HTTP client, no disk
 │   ├── voipc-web/          # wasm build of protocol + crypto for the browser client
 │   ├── voipc-opus-wasm/    # The browser's Opus decoder, run in the mixer's AudioWorklet
-│   └── voipc-media-wasm/   # voipc-media for the browser's file worker
+│   └── voipc-media-wasm/   # l4f-media for the browser's file worker
 ├── client/
 │   ├── src-tauri/src/      # Tauri Rust backend (network, crypto, state, commands)
 │   │   ├── screenshare/    # Platform-specific capture (linux.rs, windows.rs)
@@ -574,6 +577,21 @@ Off unless the operator sets `[accounts] mode`. Then the server keeps a database
 - No tracking of any kind
 - No third-party data sharing
 
+## Reporting a problem
+
+In the app: **Settings → About → Report a problem**. It makes a plain-text report on your device: the app's version,
+your system (OS, graphics card, WebView or browser), the call's figures if you are in one, and the app's recent log,
+with names and server addresses blanked. Read it, save it, then **Open GitHub issue** and attach the file. VoIPC
+sends nothing by itself. The desktop app keeps its log for this run and the one before in its data folder
+(`logs/`), which is what the report reads after a crash.
+
+**Windows with a graphics card?** **Settings → About → Performance check** (about two minutes, no server) measures
+a 1080p60 share with four camera tiles beside it, the share and camera encoders, and optionally your webcam. Please
+attach its result to a [Performance check issue](https://github.com/luki4fun/VoIPC/issues/new?template=performance-check.yml):
+cameras have not been measured on such a PC yet.
+
+A security problem goes to [SECURITY.md](SECURITY.md), never to a public issue.
+
 ## Contributing
 
 VoIPC is MIT licensed. Contributions are welcome.
@@ -604,9 +622,9 @@ does so under those terms as well:
 - **[libsignal](https://github.com/signalapp/libsignal)**, the end-to-end encryption, is
   **AGPL-3.0-only**. It is linked into the desktop and Android clients, the server and the
   browser client's WebAssembly.
-- **FFmpeg** is **GPL** in the builds VoIPC bundles: the Windows installer ships BtbN's
-  `gpl-shared` build, and the AppImage carries FFmpeg with x264 and x265. The `.deb` uses the
-  system's FFmpeg. Each release's notes name the exact FFmpeg build and link its source.
+- **FFmpeg** is **GPL** in the builds VoIPC bundles: the Windows installer, the AppImage and
+  the `.deb` ship BtbN's `gpl-shared` build, with x264 and x265 built in. Each release's notes
+  name the exact FFmpeg build and link its source.
 
 Every build carries `THIRD-PARTY-NOTICES.txt` beside its page: each Rust crate and npm package
 in it, the licence VoIPC uses it under, and the copyright and licence texts those licences ask

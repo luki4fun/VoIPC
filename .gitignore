@@ -16,6 +16,7 @@
 client/src-tauri/target/
 client/src-tauri/external-dlls/
 client/src-tauri/appimage-libs/
+client/src-tauri/deb-libs/
 client/node_modules/
 client/dist/
 

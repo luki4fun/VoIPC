@@ -86,8 +86,9 @@ if (Test-Path $vsWhere) {
 }
 
 # --- FFmpeg ---
-# Nothing to install: the first build downloads the pinned FFmpeg 8.x the
-# releases use (SHA-256 checked), unless FFMPEG_DIR points at one already.
+# Nothing to install: the first build downloads the pinned FFmpeg the
+# releases use (tools/tasks/ffmpeg.mjs, SHA-256 checked), unless FFMPEG_DIR
+# points at one already.
 
 # --- npm ci ---
 if (Test-Command "npm") {

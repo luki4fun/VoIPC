@@ -615,18 +615,22 @@ async fn frames_a_viewers_queue_dropped_ask_for_a_keyframe_through_the_same_merg
     // Fed, so the share is not asked for again
     edge.datagram(audio(7));
     told(&mut core);
-    let KeyframeHook::Edge(dropped) = edge.keyframe_hook() else {
+    let KeyframeHook::Edge { ask, dropped } = edge.keyframe_hook() else {
         panic!("not an edge's hook");
     };
     // Within a second of the join's ask: they wait, and go as one
-    dropped(7);
-    dropped(7);
+    ask(7);
+    ask(7);
     assert_eq!(told(&mut core), []);
-    assert_eq!(edge.stats.frames_dropped.load(Ordering::Relaxed), 2);
+    // The frames its pumps dropped count, not the asks (a drop on a link with room asks again
+    // while it lasts: W5 review R4)
+    assert_eq!(edge.stats.frames_dropped.load(Ordering::Relaxed), 0);
+    dropped(3);
+    assert_eq!(edge.stats.frames_dropped.load(Ordering::Relaxed), 3);
     edge.tick(Instant::now() + ms(1_000));
     assert_eq!(told(&mut core), [EdgeMsg::KeyframeWanted { share: 7 }]);
     // Of a share not carried here: nothing to ask
-    dropped(8);
+    ask(8);
     edge.tick(Instant::now() + ms(5_000));
     assert_eq!(told(&mut core), []);
 }

@@ -80,7 +80,7 @@ export interface WireProfile {
 export const MAX_PICTURE_BYTES = 32 * 1024;
 
 /** What to ask the sanitizer for when only its PNG is wanted, not a file to upload:
- *  as much as it keeps of any picture this size (voipc-media `Profile::Emote`). Asking
+ *  as much as it keeps of any picture this size (l4f-media `Profile::Emote`). Asking
  *  for less refuses a detailed picture before anything has tried to make it smaller. */
 export const SANITIZE_ONLY_BYTES = 2 << 20;
 

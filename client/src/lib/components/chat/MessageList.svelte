@@ -52,7 +52,8 @@
   import { hiddenLine, isHidden, notSentLine } from "../../chat-rules.js";
   import { ambiguousTarget, findTarget, indexById, isOwn } from "../../thread-rules.js";
   import { reactionChips, rowKey, sameRow } from "../../chat-rules.js";
-  import { channelMessages, chatKey, receivedNow } from "../../stores/chat.js";
+  import { channelMessages, chatKey } from "../../stores/chat-state.js";
+  import { receivedNow } from "../../stores/chat-hides.js";
   import { REPORT_CHECK, reportCheck, reportLine, reportPlace } from "../../report-rules.js";
   import { confirmAction } from "../../stores/confirm.js";
   import { QUICK_REACTIONS } from "../../emoji.js";

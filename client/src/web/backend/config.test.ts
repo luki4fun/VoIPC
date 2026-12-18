@@ -107,3 +107,56 @@ test("this tab's own move goes through", async () => {
   assert.equal(saved().share_channel_history, true);
   assert.deepEqual(moved, [], "nobody else moved it");
 });
+
+test("another tab's choices survive this tab's save", async () => {
+  start({ share_off_once: true, input_gain: 1, ui_prefs: { palette: "night", layout_asked_version: 0, marks: {} } });
+  const a = await load();
+  const b = await load();
+  b.updateConfig((c: any) => {
+    c.input_gain = 2;
+    c.ui_prefs = { ...c.ui_prefs, palette: "day", layout_asked_version: 2 };
+  });
+  // A background tab with its old view flushes a read mark: the whole blob, as set_ui_prefs does
+  a.updateConfig((c: any) => {
+    c.ui_prefs = { ...c.ui_prefs, marks: { room: 7 } };
+  });
+  assert.equal(saved().input_gain, 2, "a field this tab never touched");
+  assert.deepEqual(saved().ui_prefs, { palette: "day", layout_asked_version: 2, marks: { room: 7 } });
+  // Its next save, with the same old view, still does not put them back
+  a.updateConfig((c: any) => {
+    c.open_servers = ["a:1"];
+  });
+  assert.equal(saved().input_gain, 2);
+  assert.equal(saved().ui_prefs.palette, "day");
+});
+
+test("this tab's own change wins, also over another tab's earlier one", async () => {
+  start({ share_off_once: true, volume: 1 });
+  const a = await load();
+  const b = await load();
+  b.updateConfig((c: any) => {
+    c.volume = 0.8;
+  });
+  a.updateConfig((c: any) => {
+    c.volume = 0.5;
+  });
+  assert.equal(saved().volume, 0.5);
+  b.updateConfig((c: any) => {
+    c.volume = 0.8;
+  });
+  assert.equal(saved().volume, 0.5, "B wrote what it already had: no change, A's stays");
+  b.updateConfig((c: any) => {
+    c.volume = 0.6;
+  });
+  assert.equal(saved().volume, 0.6, "B moved it, so B's change goes in");
+});
+
+test("an unreadable stored copy is replaced by this tab's", async () => {
+  start(null);
+  const { updateConfig } = await load();
+  stored.set(KEY, "{not json");
+  updateConfig((c: any) => {
+    c.volume = 0.3;
+  });
+  assert.equal(saved().volume, 0.3);
+});

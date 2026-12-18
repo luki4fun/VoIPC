@@ -1,4 +1,4 @@
-import { derived, writable, type Readable } from "svelte/store";
+import { derived, get, writable, type Readable } from "svelte/store";
 import type { ChannelInfo, UserInfo } from "../types.js";
 import type { ChannelLayout } from "../channel-groups.ts";
 import type { GroupStyle } from "../member-sections.ts";
@@ -60,3 +60,17 @@ export const viewingVoice: Readable<boolean> = derived(
   [serverAddress, voiceServer],
   ([$viewed, $voice]) => $voice !== null && $viewed === $voice,
 );
+
+/** A channel's name by its id, per the list that server sent. */
+export function channelName(server: string, channelId: number): string | undefined {
+  return get(channels.peek(server)).find((c) => c.channel_id === channelId)?.name;
+}
+
+// Look up channel name by numeric ID (stable key for chat history). Per
+// server: an id is a slot in one server's list and means nothing on another.
+export function channelNameById(server: string, channelId: number): string {
+  return channelName(server, channelId) ?? "";
+}
+
+/** `server` carries our voice. */
+export const inVoice = (server: string) => get(voice)?.server === server;

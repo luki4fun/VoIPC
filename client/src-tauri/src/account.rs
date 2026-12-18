@@ -1012,7 +1012,7 @@ pub async fn send_kept_dm(
     let connections = state.connections.read().await;
     let (connection, link) = signed_in(&connections, &server)?;
     let id = crate::crypto::new_message_id();
-    let extras = crate::commands::checked_extras(reply_to, thread, file, fwd, event)?;
+    let extras = crate::network::messaging::checked_extras(reply_to, thread, file, fwd, event)?;
     let payload = crate::crypto::envelope_with(&id, &content, ttl_secs, &extras);
     // A report kept for this one message: the dialog asked. Anything else needs
     // cloud copies on.

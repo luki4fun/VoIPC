@@ -1,0 +1,4 @@
+# Share bench Python (target/share-q/venv; run scripts with its python -I). Pinned.
+numpy==2.3.5
+pillow==11.3.0
+# Also needed on PATH (not pip): ffmpeg built with libvmaf (9.1 here), tesseract 5 with eng data.

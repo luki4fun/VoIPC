@@ -5,7 +5,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 const { invoked } = await import("./node-stores.mjs");
-const { chatUnlocked, flushChatSave, noteReadUpto } = await import("./chat.ts");
+const { chatUnlocked } = await import("./chat-state.ts");
+const { flushChatSave, noteReadUpto } = await import("./chat-save.ts");
 const { chatHistoryDisabled } = await import("./settings.ts");
 
 const calls = (command: string) =>

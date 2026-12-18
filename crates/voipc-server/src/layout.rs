@@ -20,14 +20,14 @@ use voipc_protocol::types::{
     ImportChannel, ImportGate, SessionId,
 };
 
-use crate::accounts::import::{KIND_CATEGORY, KIND_CHANNEL};
+use crate::accounts::db::import::{KIND_CATEGORY, KIND_CHANNEL};
 use crate::accounts::layout::KeptRows;
 use crate::accounts::placeholder::id_ok;
 use crate::accounts::{Powers, Relay};
 use crate::channels::{validate_entries, ChannelEntry, MAX_SLOW_MODE_SECS};
-use crate::control::ControlTx;
-use crate::session::send_msg;
 use crate::state::{Channel, ServerState};
+use voipc_relay_control::send_msg;
+use voipc_relay_control::ControlTx;
 
 const GONE: &str = "Something went wrong. Please try again.";
 const NOT_THE_APPS: &str = "This channel comes from channels.json: change it there.";
@@ -154,7 +154,7 @@ pub async fn load(state: &ServerState, kept: KeptRows, apps: &[String]) {
         );
     }
     if let Some(relay) = &state.accounts {
-        if let Err(e) = relay.layout_write(&rows, &[]).await {
+        if let Err(e) = relay.layout_write::<ChannelEntry>(&rows, &[]).await {
             warn!("placing the channels from the file: {e:#}");
         }
     }
@@ -805,7 +805,16 @@ async fn import_channel(
     let position = next_position(state).await;
     let private = row.see != ImportGate::Open;
     if let Err(e) = relay
-        .import_channel_put(run, row.dc_id, &entry, &gate, position, category, private)
+        .import_channel_put(
+            run,
+            row.dc_id,
+            entry.log_conv(),
+            &entry,
+            &gate,
+            position,
+            category,
+            private,
+        )
         .await
     {
         state.channels.write().await.remove(&channel_id);
@@ -966,7 +975,7 @@ pub async fn channel_delete(
     let relay = state.accounts.clone().ok_or(GONE)?;
     channel_delete_refusal(state, session_id, channel_id).await?;
     let (info, gate, _, conv) = reachable(state, session_id, channel_id).await?;
-    let row = crate::accounts::modlog::Entry {
+    let row = crate::accounts::db::modlog::Entry {
         action: "channel_delete",
         channel_key: &conv,
         channel_name: &info.name,
@@ -1081,7 +1090,7 @@ async fn channel_gone(
 
 /// A channel an undo takes: as `channel_delete`, with nobody to ask and no list told, which
 /// the undo does once at its end. What it filed in the archive goes with its row
-/// (`archive::tidy`). One from channels.json is the file's. Whether there was one to take.
+/// (`archive::worker::tidy`). One from channels.json is the file's. Whether there was one to take.
 pub async fn import_purge(
     state: &Arc<ServerState>,
     relay: &Relay,

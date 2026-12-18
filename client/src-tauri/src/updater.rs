@@ -212,7 +212,7 @@ mod desktop {
         if state.voice_id().is_some() {
             return Err("Leave the call first: installing the update restarts VoIPC.".into());
         }
-        crate::commands::flush_chat_to_disk(&state).await;
+        crate::chat_history::flush_chat_to_disk(&state).await;
         // The quickest restart there is: every server hears the goodbye first, or the
         // restarted app's sign-in meets its own old session (L-5). Before `install`, which on
         // Windows starts the installer and exits by itself.

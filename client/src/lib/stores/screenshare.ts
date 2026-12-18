@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { derived, get, writable } from "svelte/store";
 import { addNotification } from "./notifications.js";
 import { uiPrefs } from "./ui-prefs.js";
+import type { ShareFigures } from "../share-stats.js";
 
 export interface ScreenShareInfo {
   user_id: number;
@@ -76,9 +77,47 @@ isSharingScreen.subscribe((sharing) => {
   }
 });
 
+/**
+ * The share's size tier unless the sharer picks another (owner, 1.16): 1080p. Its pixels are a
+ * budget, not a box: the desktop sharer keeps the source's shape and never scales it up
+ * (voipc-share size.rs), so a 1080p or smaller screen or window goes out 1:1. 720p and 480p stay
+ * choices.
+ */
+export const DEFAULT_SHARE_RESOLUTION = 1080;
+
 // Settings chosen when starting share (needed for start_screen_capture later)
-export const shareResolution = writable<number>(720);
+export const shareResolution = writable<number>(DEFAULT_SHARE_RESOLUTION);
 export const shareFps = writable<number>(30);
+/** What the share shows (the dialog's "Text & slides" or "Video & games", share-rules.ts ShareContent): what its quality ladder gives up on a small link. On this device only. */
+export const shareContent = writable<"text" | "video">("text");
+
+const SHARE_VOLUME_KEY = "voipc.shareSoundVolume";
+
+/** The share sound's volume this device last chose (1: as sent). */
+function storedShareVolume(): number {
+  if (typeof localStorage === "undefined") return 1;
+  try {
+    const raw = localStorage.getItem(SHARE_VOLUME_KEY);
+    const v = raw === null ? NaN : Number(raw);
+    return Number.isFinite(v) && v >= 0 && v <= 2 ? v : 1;
+  } catch {
+    return 1;
+  }
+}
+
+/**
+ * A watched share's sound's own volume, 0-2 (row 5.7): it used to play at its sharer's voice
+ * volume. Remembered on this device; the share viewer hands it to the backend.
+ */
+export const shareSoundVolume = writable<number>(storedShareVolume());
+shareSoundVolume.subscribe((v) => {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(SHARE_VOLUME_KEY, String(v));
+  } catch {
+    // None here, or full: it is only a preference
+  }
+});
 
 // Whether the source picker modal is open
 export const showSourcePicker = writable<boolean>(false);
@@ -97,13 +136,9 @@ export const screenAudioEnabled = writable<boolean>(true);
 export const screenAudioSending = writable<boolean>(false);
 export const screenAudioReceiving = writable<boolean>(false);
 
-// Screen share video stats (computed by polling in App.svelte)
-export const senderFps = writable<number>(0);
-export const senderBitrate = writable<number>(0);      // kbps
-export const receiverFps = writable<number>(0);
-export const receiverBitrate = writable<number>(0);     // kbps
-export const receiverResolution = writable<string>("");  // "1280x720"
-export const receiverFramesDropped = writable<number>(0);
+/** What the share's stats show now (row 6.1), while a share is sent or watched; null otherwise.
+ *  Read every 500 ms by stores/share-stats.ts. */
+export const shareFigures = writable<ShareFigures | null>(null);
 
 export function addScreenShare(info: ScreenShareInfo) {
   activeScreenShares.update((shares) => {
@@ -133,7 +168,7 @@ export function resetScreenShareState() {
   currentFrame.set(null);
   previewFrame.set(null);
   previewStage.set(false);
-  shareResolution.set(720);
+  shareResolution.set(DEFAULT_SHARE_RESOLUTION);
   shareFps.set(30);
   showSourcePicker.set(false);
   pickerSwitchMode.set(false);
@@ -142,12 +177,7 @@ export function resetScreenShareState() {
   screenAudioEnabled.set(true);
   screenAudioSending.set(false);
   screenAudioReceiving.set(false);
-  senderFps.set(0);
-  senderBitrate.set(0);
-  receiverFps.set(0);
-  receiverBitrate.set(0);
-  receiverResolution.set("");
-  receiverFramesDropped.set(0);
+  shareFigures.set(null);
 }
 
 /**

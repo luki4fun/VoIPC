@@ -16,9 +16,13 @@ pub fn fuzz_web_media(data: &[u8]) {
     let _ = media::parse_position_packet(&mut keys, 1, data);
     let _ = media::parse_screen_audio_packet(&mut keys, 1, data);
     let mut video = VideoAssemblerCore::new();
-    for chunk in data.chunks(data.first().map_or(1, |&b| b.max(16) as usize)) {
-        let _ = video.push(&mut keys, 1, chunk);
+    for (at, chunk) in data
+        .chunks(data.first().map_or(1, |&b| b.max(16) as usize))
+        .enumerate()
+    {
+        let _ = video.push(&mut keys, 1, chunk, at as u64);
     }
+    let _ = video.poll(u64::MAX / 2);
 }
 
 #[cfg(test)]

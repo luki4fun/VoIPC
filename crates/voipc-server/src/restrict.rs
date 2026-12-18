@@ -18,11 +18,13 @@ use voipc_protocol::codec::encode_server_msg;
 use voipc_protocol::messages::ServerMessage;
 use voipc_protocol::types::{Restriction, SessionId, UserId};
 
+pub use crate::accounts::db::restrict::Held;
 use crate::accounts::{holds_power, modlog, without_share, Powers};
 use crate::bans::{addr_key, now_secs, Key};
-use crate::control::ControlTx;
-use crate::session::{admin_error, ban_reason, banned_by, handle_stop_screen_share, send_msg};
+use crate::session::{admin_error, ban_reason, banned_by, handle_stop_screen_share};
 use crate::state::{ServerState, UserSession};
+use voipc_relay_control::send_msg;
+use voipc_relay_control::ControlTx;
 
 /// How often the relay tells everyone what ran out.
 pub const TICK_SECS: u64 = 5;
@@ -48,24 +50,6 @@ pub const CLOCKS_MAX: usize = 100_000;
 pub struct GuestClock {
     pub(crate) first: i64,
     pub(crate) last: i64,
-}
-
-/// A moderator's restriction, as kept.
-#[derive(Clone, Debug)]
-pub struct Held {
-    pub voice: bool,
-    pub text: bool,
-    /// An account's name or "admin token".
-    pub by: String,
-    pub reason: String,
-    /// Unix seconds; None: until lifted.
-    pub expires_at: Option<i64>,
-}
-
-impl Held {
-    fn active(&self, now: i64) -> bool {
-        self.expires_at.is_none_or(|t| t > now)
-    }
 }
 
 /// What holds a member now. Its own field and not `listen_only`, which every
@@ -184,7 +168,7 @@ fn wait_ends(state: &ServerState, s: &UserSession, now: i64) -> Option<i64> {
             .saturating_add(wait),
         None => state
             .guest_clocks
-            .get(&crate::limit_key(s.peer_ip))
+            .get(&voipc_relay_rate::limit_key(s.peer_ip))
             .map_or(s.silence.direct_until, |c| c.first.saturating_add(wait)),
     };
     (end > now).then_some(end)
@@ -279,10 +263,11 @@ fn tell(state: &ServerState, rows: &[Restriction], skip: Option<UserId>) {
 }
 
 /// Works out again what holds these sessions: whoever that changed for is told to
-/// everyone, and a share stops if they just lost their voice.
+/// everyone, and a share and a camera stop if they just lost their voice.
 pub async fn settle_all(state: &Arc<ServerState>, sessions: &[SessionId], now: i64) {
     let mut rows = Vec::new();
     let mut sharers = Vec::new();
+    let mut lost = Vec::new();
     for sid in sessions {
         let Some(mut s) = state.sessions.get_mut(sid) else {
             continue;
@@ -299,8 +284,15 @@ pub async fn settle_all(state: &Arc<ServerState>, sessions: &[SessionId], now: i
         if lost_voice && s.is_screen_sharing {
             sharers.push((*sid, s.user_id, s.control_tx.clone()));
         }
+        if lost_voice {
+            lost.push(s.user_id);
+        }
     }
     tell(state, &rows, None);
+    // A camera is for who may speak: one on stops (none on: nothing happens)
+    for uid in lost {
+        crate::session::end_camera(state, uid, crate::state::CAMERA_NOW_HELD).await;
+    }
     for (sid, uid, tx) in sharers {
         let _ = handle_stop_screen_share(state, uid, sid, &tx).await;
         // Viewers are told by that; this stops the sharer's own capture
@@ -346,7 +338,7 @@ pub fn admit(state: &ServerState, session_id: SessionId) {
 /// A guest from `ip` came: their clock starts, or its last-seen moves. False: there was
 /// no room for one. No clock's guard is held over the length, which walks them all.
 fn clock_seen(state: &ServerState, ip: IpAddr, now: i64) -> bool {
-    let key = crate::limit_key(ip);
+    let key = voipc_relay_rate::limit_key(ip);
     let known = state.guest_clocks.get_mut(&key).map(|mut c| c.last = now);
     if known.is_some() {
         return true;
@@ -462,7 +454,7 @@ pub fn prune_clocks(state: &ServerState, now: i64) {
         .sessions
         .iter()
         .filter(|e| e.value().account.is_none())
-        .map(|e| crate::limit_key(e.value().peer_ip))
+        .map(|e| voipc_relay_rate::limit_key(e.value().peer_ip))
         .collect();
     for ip in online {
         if let Some(mut clock) = state.guest_clocks.get_mut(&ip) {
@@ -610,12 +602,12 @@ async fn restrict(
         what.to_string()
     };
     let reason = ban_reason(ask.reason);
-    let row = modlog::Entry {
+    let row = crate::accounts::db::modlog::Entry {
         action: "restrict",
         target: row_target,
         target_name: row_name,
         reason: &reason,
-        detail: &modlog::ban_detail(&covers, u64::from(duration)),
+        detail: &crate::accounts::db::modlog::ban_detail(&covers, u64::from(duration)),
         ..Default::default()
     };
     if let Err(e) = modlog::put(state, session_id, row).await {
@@ -627,7 +619,7 @@ async fn restrict(
     let held = Held {
         voice: ask.voice,
         text: ask.text,
-        by: modlog::clip(&banned_by(state, session_id), 64),
+        by: crate::accounts::db::modlog::clip(&banned_by(state, session_id), 64),
         reason,
         expires_at: (duration > 0).then(|| now.saturating_add(i64::from(duration))),
     };
@@ -655,7 +647,7 @@ async fn lift(
         admin_error(tx, "no moderator has restricted them").await;
         return false;
     }
-    let row = modlog::Entry {
+    let row = crate::accounts::db::modlog::Entry {
         action: "unrestrict",
         target: row_target,
         target_name: row_name,

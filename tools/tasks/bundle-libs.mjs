@@ -7,7 +7,9 @@
 // Walks ldd output breadth-first from the compiled binary, drops the libraries
 // that must come from the host, and stages the rest in appimage-libs/ with
 // their soname symlinks intact. The build task's --config maps that directory
-// to /usr/lib inside the AppDir.
+// to /usr/lib inside the AppDir. The pinned FFmpeg's libraries among them
+// (FFMPEG_DIR/lib) also go to deb-libs/, which the .deb carries in
+// /usr/lib/voipc: exactly the ones the binary loads, by soname.
 import { existsSync, mkdirSync, rmSync, copyFileSync, symlinkSync, readdirSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { CLIENT, ROOT, capture, fail, info, ok } from '../lib.mjs';
@@ -22,6 +24,9 @@ const EXCLUDE = new RegExp([
   'libgcc_s\\.so', 'libstdc\\+\\+\\.so',
   'libGL\\.so', 'libEGL\\.so', 'libGLdispatch\\.so', 'libGLX\\.so', 'libOpenGL\\.so',
   'libdrm\\.so', 'libglapi\\.so', 'libvulkan\\.so', 'libgbm\\.so',
+  // FFmpeg opens libva at runtime; the host's finds the host's drivers, and a
+  // bundled one finds none outside its build distribution's path.
+  'libva\\.so', 'libva-(drm|x11|wayland|glx)\\.so',
   'libxcb\\.so', 'libX11\\.so', 'libX11-xcb\\.so',
   'libwayland-client\\.so', 'libwayland-server\\.so', 'libwayland-cursor\\.so',
   'libdbus-1\\.so',
@@ -56,6 +61,11 @@ function findInLdCache(pattern) {
 
 export default function bundleLibs() {
   const staging = join(CLIENT, 'src-tauri', 'appimage-libs');
+  const debStaging = join(CLIENT, 'src-tauri', 'deb-libs');
+  const ffmpegLib = process.env.FFMPEG_DIR && existsSync(join(process.env.FFMPEG_DIR, 'lib'))
+    ? realpathSync(join(process.env.FFMPEG_DIR, 'lib'))
+    : null;
+  const ffmpegLibs = new Map(); // soname -> file
 
   const candidates = [
     join(ROOT, 'target', 'release', 'voipc-client'),
@@ -88,11 +98,20 @@ export default function bundleLibs() {
     } catch {
       continue;
     }
+    if (ffmpegLib && dirname(real) === ffmpegLib) ffmpegLibs.set(basename(lib), real);
     if (seen.has(real)) continue;
     seen.add(real);
     if (EXCLUDE.test(basename(real))) continue;
     bundle.add(real);
     queue.push(...lddDeps(real));
+  }
+
+  rmSync(debStaging, { recursive: true, force: true });
+  mkdirSync(debStaging, { recursive: true });
+  for (const [soname, real] of ffmpegLibs) copyFileSync(real, join(debStaging, soname));
+  if (ffmpegLib) {
+    if (!ffmpegLibs.size) fail(`the binary loads nothing from FFMPEG_DIR (${ffmpegLib}) — is it linked against another FFmpeg?`);
+    ok(`staged ${ffmpegLibs.size} FFmpeg libraries for the .deb: ${[...ffmpegLibs.keys()].sort().join(' ')}`);
   }
 
   if (bundle.size === 0) {

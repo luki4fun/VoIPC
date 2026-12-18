@@ -256,17 +256,31 @@ export interface MediaKeys {
   [Symbol.dispose](): void;
 }
 
+/** A whole frame out of the assembler, in frame id order. */
+export interface AssembledFrame {
+  frame: Uint8Array;
+  is_keyframe: boolean;
+  /** The sharer's ms since the share started: a hint, not authenticated. */
+  timestamp: number;
+  /** Frames before it were given up: the reference chain breaks here unless it is a key. */
+  gap_before: boolean;
+}
+
 export interface VideoAssembler {
   /**
-   * Feed one encrypted video fragment packet (0x13/0x14). Returns the
-   * reassembled frame when complete. Throws on decrypt failure.
+   * Feed one encrypted video fragment packet (0x13/0x14) at `nowMs` (performance.now()).
+   * Returns the fragment's own keyframe flag and the frames it made whole, in frame id order
+   * (a frame that overtook a missing one waits for it, up to the reorder wait). Throws on
+   * decrypt failure.
    */
-  push(keys: MediaKeys, channelId: number, bytes: Uint8Array): {
-    frame?: Uint8Array;
+  push(keys: MediaKeys, channelId: number, bytes: Uint8Array, nowMs: number): {
     is_keyframe: boolean;
-    timestamp: number;
-    frame_dropped: boolean;
+    frames: AssembledFrame[];
   };
+  /** The frames whose missing predecessors waited past the reorder wait by `nowMs`. */
+  poll(nowMs: number): AssembledFrame[];
+  /** When `poll` has something to give up (the `push` clock), or undefined. */
+  deadline(): number | undefined;
   reset(): void;
   free(): void;
   [Symbol.dispose](): void;
@@ -576,6 +590,8 @@ export interface WasmApi {
   qrSvg(text: string): string | undefined;
   newMediaKeys(): MediaKeys;
   newVideoAssembler(): VideoAssembler;
+  /** One sender's camera's assembler (protocol 28): it takes only 0x16/0x17. */
+  newCameraAssembler(): VideoAssembler;
   /** Largest opaque blob the relay will re-wrap and forward. */
   maxRelayCiphertext(): number;
   /** Whether a channel post of `len` envelope bytes, sealed as it goes (`underKey`: under the
@@ -683,6 +699,15 @@ export interface WasmApi {
     isKeyframe: boolean,
     frame: Uint8Array,
   ): Uint8Array;
+  /** A camera's frame as its stream's body, as `buildVideoFrameStream`, on 0x16/0x17. */
+  buildCameraFrameStream(
+    keys: MediaKeys,
+    sessionId: number,
+    frameId: number,
+    timestamp: number,
+    isKeyframe: boolean,
+    frame: Uint8Array,
+  ): Uint8Array;
 }
 
 let api: WasmApi | null = null;
@@ -725,6 +750,7 @@ export async function loadWasm(): Promise<WasmApi> {
     qrSvg: (text) => mod.qrSvg(text),
     newMediaKeys: () => new mod.MediaKeys(),
     newVideoAssembler: () => new mod.VideoAssembler(),
+    newCameraAssembler: () => mod.VideoAssembler.camera(),
     maxRelayCiphertext: () => mod.maxRelayCiphertext(),
     postFits: (len, underKey) => mod.postFits(len, underKey),
     maxPostSealed: () => mod.maxPostSealed(),
@@ -767,6 +793,7 @@ export async function loadWasm(): Promise<WasmApi> {
     parseScreenAudioPacket: (keys, c, b) => mod.parseScreenAudioPacket(keys, c, b),
     buildScreenAudioPacket: (keys, s, q, t, o) => mod.buildScreenAudioPacket(keys, s, q, t, o),
     buildVideoFrameStream: (keys, s, f, t, k, d) => mod.buildVideoFrameStream(keys, s, f, t, k, d),
+    buildCameraFrameStream: (keys, s, f, t, k, d) => mod.buildCameraFrameStream(keys, s, f, t, k, d),
   };
   return api;
 }

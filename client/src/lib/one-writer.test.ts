@@ -96,23 +96,23 @@ test("nothing survives of the floating effects panel", () => {
   }
 });
 
-/** Each named listener in a source, from its name up to the next listener. */
+/** Each named listener in an events table, from its name up to the next one. */
 function listenerBody(source: string, event: string): string {
-  const start = source.indexOf(`"${event}"`);
+  const start = source.indexOf(`"${event}":`);
   assert.ok(start >= 0, `no listener for ${event}`);
-  const end = source.indexOf("listenServer", start);
-  return source.slice(start, end < 0 ? undefined : end);
+  const next = source.slice(start + 1).search(/\n {2}"[\w-]+": /);
+  return source.slice(start, next < 0 ? undefined : start + 1 + next);
 }
 
 test("what a relay lists is held each once before anything draws it", () => {
   // A repeated id stops a keyed each and the whole window with it, in production too, and
   // these three lists draw every member list and channel sidebar. App.svelte cannot load under
   // Node, so this holds the order of the lines, not the window.
-  const app = readFileSync(join(SRC, "App.svelte"), "utf8");
+  const roster = readFileSync(join(SRC, "lib/events/roster.ts"), "utf8");
   for (const event of ["channel-list", "user-list", "channel-users"]) {
-    assert.ok(listenerBody(app, event).includes("eachOnce("), `${event} files its list raw`);
+    assert.ok(listenerBody(roster, event).includes("eachOnce("), `${event} files its list raw`);
   }
-  const raw = 'listenServer<ChannelInfo[]>("channel-list", (server, list) => { channels.of(server).set(list); });';
+  const raw = '  "channel-list": (server: string, list: ChannelInfo[]) => { channels.of(server).set(list); },\n  "x": () => {},';
   assert.ok(!listenerBody(raw, "channel-list").includes("eachOnce("), "the check above cannot see a raw write");
 });
 

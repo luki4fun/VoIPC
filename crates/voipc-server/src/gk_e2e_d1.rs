@@ -78,10 +78,10 @@ impl Account {
             &public,
         )
         .unwrap();
-        crate::accounts::gk::put_seat_keys(
+        crate::gk::tables::put_seat_keys(
             db,
             &id.0,
-            &crate::accounts::gk::SeatKeys {
+            &crate::gk::tables::SeatKeys {
                 n: keys.n,
                 kem: public.kem_bytes().into(),
                 dh: public.dh_bytes().into(),
@@ -331,7 +331,7 @@ impl World {
                 self.relay.send(sid, msg).await;
             }
             if !rows.is_empty() {
-                crate::accounts::gk::put_self_rows(&self.db, &account, &rows)
+                crate::gk::tables::put_self_rows(&self.db, &account, &rows)
                     .await
                     .unwrap();
             }
@@ -391,7 +391,7 @@ struct Outcome {
 async fn gate_off_and_on(away: bool, current_period_only: bool) -> Outcome {
     let _ = tracing_on();
     let (db, file) = scratch_db().await;
-    let inc = crate::accounts::gk::gk_start(&db, true)
+    let inc = crate::gk::tables::gk_start(&db, true)
         .await
         .unwrap()
         .unwrap();

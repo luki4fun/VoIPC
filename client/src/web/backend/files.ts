@@ -781,7 +781,7 @@ export async function fileImage(
   return pick(out);
 }
 
-/** Why a moving picture stands still, when it does (voipc-media
+/** Why a moving picture stands still, when it does (l4f-media
  *  `Clean::stilled`, set exactly when `trimmed` left it one frame): the
  *  crate's own words where the worker hands them on, else its words for a
  *  frame too big. */
@@ -812,7 +812,7 @@ export async function sanitizeImage(bytes: Uint8Array, profile: number, maxOut =
   return inWorker<Sanitized>({ op: "sanitize", bytes, profile, maxOut, media: await mediaModule() });
 }
 
-/** Any picture `bytes` without their metadata, in a worker (voipc-media `strip`). */
+/** Any picture `bytes` without their metadata, in a worker (l4f-media `strip`). */
 export async function stripImage(bytes: Uint8Array): Promise<Uint8Array> {
   return inWorker<Uint8Array>({ op: "strip", bytes, media: await mediaModule() });
 }

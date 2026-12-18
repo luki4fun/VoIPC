@@ -14,7 +14,7 @@ test("a page that is no provider's is not opened", () => {
 });
 
 test("the backend's command opens a page through it, with the real check", () => {
-  const commands = readFileSync(new URL("./commands.ts", import.meta.url), "utf8");
+  const commands = readFileSync(new URL("./commands/accounts.ts", import.meta.url), "utf8");
   const handler = commands.slice(commands.indexOf("account_open_page:"), commands.indexOf("account_provider_answer:"));
   assert.match(handler, /openProviderPage\(page, \(u\) => wasm\(\)\.providerPageOk\(u\)/);
   assert.doesNotMatch(handler, /window\.open\(page/, "and opens nothing on its own");

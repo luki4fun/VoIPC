@@ -60,7 +60,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use l4f_accounts::store::Store;
-use rand::seq::SliceRandom;
+use rand::seq::IndexedRandom;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify};
 use voipc_crypto::group_key::timers::exit_gap_ms;
@@ -1785,9 +1785,7 @@ impl Batch {
 /// Up to `want` of `churn` that are not away, each once.
 fn pick_exits(churn: &[usize], away: &[bool], want: usize) -> Vec<usize> {
     let free: Vec<usize> = churn.iter().copied().filter(|&i| !away[i]).collect();
-    free.choose_multiple(&mut rand::thread_rng(), want)
-        .copied()
-        .collect()
+    free.sample(&mut rand::rng(), want).copied().collect()
 }
 
 async fn exits(opts: &Opts, name: &str, x: &Exits) -> Result<Row, Error> {

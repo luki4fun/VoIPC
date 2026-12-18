@@ -37,17 +37,11 @@
     type AccountPrompt,
   } from "../stores/account.js";
   import { privilegeLabel } from "../scopes.js";
-  import {
-    applyChannelEvent,
-    applyStoredDmEvent,
-    fileStoredDm,
-    joinedTextChannelIds,
-    decideLegacyHistory,
-    loadBrowserMarks,
-    noteReadUpto,
-    purgeWritten,
-    releaseBrowserMarks,
-  } from "../stores/chat.js";
+  import { applyChannelEvent, applyStoredDmEvent, fileStoredDm } from "../stores/chat.js";
+  import { joinedTextChannelIds } from "../stores/chat-state.js";
+  import { decideLegacyHistory } from "../stores/chat-legacy.js";
+  import { loadBrowserMarks, noteReadUpto, releaseBrowserMarks } from "../stores/chat-save.js";
+  import { purgeWritten } from "../stores/chat-purge.js";
   import { setHistoryScope } from "../stores/history-scope.js";
   import { onAccountBlocks } from "../stores/blocks.js";
   import { channels, currentChannelId } from "../stores/channels.js";

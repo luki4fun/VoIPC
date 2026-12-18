@@ -47,7 +47,7 @@ use wtransport::config::{DnsLookupFuture, DnsResolver, QuicTransportConfig};
 use wtransport::endpoint::endpoint_side::Client;
 use wtransport::tls::client::ServerHashVerification;
 use wtransport::tls::Sha256Digest;
-use wtransport::{ClientConfig, Connection, Endpoint, RecvStream, VarInt};
+use wtransport::{ClientConfig, Connection, Endpoint, VarInt};
 
 use voipc_protocol::pool::VIEW_PATH;
 use voipc_protocol::video::RecordReader;
@@ -335,11 +335,21 @@ fn media_transport() -> QuicTransportConfig {
         .max_concurrent_uni_streams(24u32.into())
         .receive_window((2u32 * 1024 * 1024).into())
         .send_fairness(false)
-        // Stale voice is dropped, oldest first, instead of a 1 MiB backlog
-        // bursting out after a stall (as on the relay, web.rs)
-        .datagram_send_buffer_size(64 * 1024);
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
     transport
 }
+
+/// What quinn holds of our media datagrams before it drops the oldest: our
+/// voice, our share's audio, position beacons and pings (video goes on
+/// streams, never here). quinn sends datagrams ahead of stream data, so they
+/// wait only while the link is stalled or the congestion window is spent.
+/// 64 KiB held about 8.7 s of voice: after an uplink stall (a Wi-Fi roam, a
+/// mobile handover) all of it burst out, the relay's voice budget (55
+/// packets a second) let the oldest second through and dropped the newest,
+/// and listeners heard speech over a second old. 4 KiB holds about 200 ms of
+/// voice with the share's audio beside it (each datagram counts its bytes
+/// plus 32), or about 440 ms of voice alone (1.15.0).
+const DATAGRAM_SEND_BUFFER: usize = 4 * 1024;
 
 // ── Media edges ──────────────────────────────────────────────────────────
 
@@ -445,68 +455,102 @@ impl DatagramIn {
     }
 }
 
-/// Server → client video records (`[u16 len]`-framed packets), in arrival
-/// order: QUIC's per-frame streams read one after another, or the tunnel's
-/// messages, one record each.
+/// Server → client video records (`[u16 len]`-framed packets), in arrival order: QUIC's
+/// per-frame streams read side by side by a task of their own ([`read_side_by_side`]), or the
+/// tunnel's messages, one record each.
 pub enum VideoIn {
     Quic {
-        connection: Connection,
-        /// The frame stream being read, its record reader and its size so far.
-        frame: Option<(RecvStream, RecordReader, u64)>,
-        chunk: Vec<u8>,
+        /// Each read's whole records, one stream's at a time.
+        records: mpsc::Receiver<Vec<Vec<u8>>>,
+        /// The task that accepts and reads the streams; it ends with this input.
+        _reader: AbortOnDrop,
     },
     Tunnel(mpsc::Receiver<Vec<u8>>),
 }
 
+/// Batches of records waiting for the video receiver.
+const VIDEO_BATCHES_QUEUED: usize = 64;
+
 impl VideoIn {
     pub fn quic(connection: Connection) -> Self {
+        let (tx, records) = mpsc::channel(VIDEO_BATCHES_QUEUED);
+        let accept = move || {
+            let connection = connection.clone();
+            async move {
+                connection
+                    .accept_uni()
+                    .await
+                    .map_err(|e| info!("video stream accept ended: {e}"))
+                    .ok()
+            }
+        };
         VideoIn::Quic {
-            connection,
-            frame: None,
-            chunk: vec![0; 16 * 1024],
+            records,
+            _reader: AbortOnDrop(tokio::spawn(read_side_by_side(accept, tx))),
         }
     }
 
-    /// The records that arrived next — none, when a read ended mid-record —
-    /// or `None` once the link is gone. Records are handed on as they arrive:
-    /// waiting for a frame's FIN would add its whole transmission time to the
-    /// latency.
+    /// The records that arrived next, or `None` once the link is gone. Records are handed on
+    /// as they arrive: waiting for a frame's FIN would add its whole transmission time to the
+    /// latency. Cancel-safe: what was read waits in the queue.
     pub async fn next(&mut self) -> Option<Vec<Vec<u8>>> {
-        let (connection, frame, chunk) = match self {
-            VideoIn::Tunnel(rx) => return rx.recv().await.map(|record| vec![record]),
-            VideoIn::Quic {
-                connection,
-                frame,
-                chunk,
-            } => (connection, frame, chunk),
+        match self {
+            VideoIn::Tunnel(rx) => rx.recv().await.map(|record| vec![record]),
+            VideoIn::Quic { records, .. } => records.recv().await,
+        }
+    }
+}
+
+/// A task that ends when this is dropped.
+pub struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Takes each frame stream `accept` gives and reads it on a task of its own, its records to
+/// `out` as they come; ends when `accept` gives none (the link is gone), its readers with it.
+/// The relay sends a frame's stream per frame, a camera's under the share's priority: read
+/// one after another, a share frame whose bytes had come waited behind a camera frame whose
+/// stream was accepted first, until that one's last byte (cam-b review F4). How many are read
+/// at once is QUIC's bound: `max_concurrent_uni_streams` in [`media_transport`].
+async fn read_side_by_side<S, A, F>(mut accept: A, out: mpsc::Sender<Vec<Vec<u8>>>)
+where
+    A: FnMut() -> F,
+    F: std::future::Future<Output = Option<S>>,
+    S: AsyncRead + Unpin + Send + 'static,
+{
+    let mut readers = tokio::task::JoinSet::new();
+    while let Some(stream) = accept().await {
+        while readers.try_join_next().is_some() {}
+        readers.spawn(read_frame_stream(stream, out.clone()));
+    }
+}
+
+/// One frame stream's records to `out`, until its end. A reset (the relay gave the frame up)
+/// ends it: the assembler sees the gap. A stream past [`MAX_FRAME_STREAM_BYTES`] or not made of
+/// records is dropped.
+async fn read_frame_stream<S: AsyncRead + Unpin>(mut stream: S, out: mpsc::Sender<Vec<Vec<u8>>>) {
+    let mut reader = RecordReader::default();
+    let mut chunk = vec![0; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
         };
-        loop {
-            if frame.is_none() {
-                match connection.accept_uni().await {
-                    Ok(stream) => *frame = Some((stream, RecordReader::default(), 0)),
-                    Err(e) => {
-                        info!("video stream accept ended: {e}");
-                        return None;
-                    }
-                }
-            }
-            let (stream, reader, total) = frame.as_mut().expect("opened above");
-            // Err = reset by the server: the frame is lost, the assembler sees the gap
-            match stream.read(chunk).await {
-                Ok(Some(n)) => {
-                    *total += n as u64;
-                    if *total > MAX_FRAME_STREAM_BYTES {
-                        *frame = None;
-                        continue;
-                    }
-                    let records = reader.push(&chunk[..n]);
-                    if reader.is_broken() {
-                        *frame = None;
-                    }
-                    return Some(records);
-                }
-                Ok(None) | Err(_) => *frame = None,
-            }
+        total += n as u64;
+        if total > MAX_FRAME_STREAM_BYTES {
+            return;
+        }
+        let records = reader.push(&chunk[..n]);
+        if !records.is_empty() && out.send(records).await.is_err() {
+            return;
+        }
+        if reader.is_broken() {
+            return;
         }
     }
 }
@@ -536,8 +580,9 @@ const TUNNEL_SIGN_IN_IDLE: Duration = Duration::from_secs(310);
 /// channel works from the first byte on (authentication runs over it).
 pub struct Tunnel {
     /// Voice, screen audio and pings, sent ahead of everything else. A full
-    /// lane drops the packet, as UDP would.
-    pub datagrams: mpsc::Sender<Vec<u8>>,
+    /// lane drops the packet, as UDP would, and the writer drops what waited
+    /// too long ([`TUNNEL_MEDIA_MAX_AGE`]).
+    pub datagrams: DatagramLane,
     /// Video fragments, sent after control. Small: the backpressure belongs
     /// in the sharer's own queue (network.rs `video_tx`), where it is measured.
     pub video: mpsc::Sender<Vec<u8>>,
@@ -755,6 +800,7 @@ where
     let (control_down, control_recv) = tokio::io::duplex(TUNNEL_CONTROL_BUFFER);
     let (control_send, control_up) = tokio::io::duplex(TUNNEL_CONTROL_CHUNK * 4);
     let (datagrams, datagrams_rx) = mpsc::channel(64);
+    let datagrams = DatagramLane(datagrams);
     let (video, video_rx) = mpsc::channel(16);
     let (datagrams_in_tx, datagrams_in) = mpsc::channel(256);
     let (video_in_tx, video_in) = mpsc::channel(512);
@@ -806,7 +852,9 @@ async fn tunnel_reader<R: AsyncRead + Unpin>(
                             return;
                         }
                     }
-                    Some(0x13 | 0x14) => {
+                    // The share's video and the cameras' (0x16/0x17, 1.17): one frame stream
+                    // each, read by the video receiver, which routes them by type
+                    Some(0x13 | 0x14 | 0x16 | 0x17) => {
                         idle = TUNNEL_IDLE_TIMEOUT;
                         let _ = video.try_send(data);
                     }
@@ -854,7 +902,7 @@ async fn tunnel_reader<R: AsyncRead + Unpin>(
 async fn tunnel_writer<W: AsyncWrite + Unpin>(
     mut tls: W,
     mut control: DuplexStream,
-    mut datagrams: mpsc::Receiver<Vec<u8>>,
+    mut datagrams: mpsc::Receiver<(Instant, Vec<u8>)>,
     mut video: mpsc::Receiver<Vec<u8>>,
 ) {
     let mut buf = vec![0u8; TUNNEL_CONTROL_CHUNK];
@@ -867,7 +915,12 @@ async fn tunnel_writer<W: AsyncWrite + Unpin>(
         tokio::select! {
             biased;
             packet = datagrams.recv(), if datagrams_open => match packet {
-                Some(packet) => ws::encode_frame(&mut out, ws::OP_BINARY, &[&packet], Some(rand::random())),
+                Some((queued, packet)) => {
+                    if media_too_old(queued, &packet) {
+                        continue;
+                    }
+                    ws::encode_frame(&mut out, ws::OP_BINARY, &[&packet], Some(rand::random()))
+                }
                 None => {
                     datagrams_open = false;
                     continue;
@@ -903,6 +956,38 @@ async fn tunnel_writer<W: AsyncWrite + Unpin>(
     );
     let _ = send_frame(&mut tls, &out).await;
     let _ = tls.shutdown().await;
+}
+
+/// Media that waited longer than this in the tunnel's lane is not sent: it
+/// would only arrive as stale voice, played over a second late or evicted by
+/// every listener. The lane holds 64 packets, which after a stalled socket
+/// was 1.3 s of voice released in a burst (1.15.0). Pings are the exception:
+/// they time the link, the stall included.
+pub const TUNNEL_MEDIA_MAX_AGE: Duration = Duration::from_millis(200);
+
+/// Whether a media packet queued at `queued` is too old for the wire now.
+fn media_too_old(queued: Instant, packet: &[u8]) -> bool {
+    packet.first() != Some(&(voipc_protocol::voice::VoicePacketType::Ping as u8))
+        && queued.elapsed() > TUNNEL_MEDIA_MAX_AGE
+}
+
+/// The tunnel's datagram lane: each packet is stamped as it goes in, so the
+/// writer can drop what waited too long ([`TUNNEL_MEDIA_MAX_AGE`]).
+#[derive(Clone)]
+pub struct DatagramLane(mpsc::Sender<(Instant, Vec<u8>)>);
+
+impl DatagramLane {
+    /// Queue a packet, or give it back: the lane is full (drop it, as UDP
+    /// would) or gone.
+    pub fn try_send(&self, packet: Vec<u8>) -> Result<(), mpsc::error::TrySendError<Vec<u8>>> {
+        use mpsc::error::TrySendError;
+        self.0
+            .try_send((Instant::now(), packet))
+            .map_err(|e| match e {
+                TrySendError::Full((_, p)) => TrySendError::Full(p),
+                TrySendError::Closed((_, p)) => TrySendError::Closed(p),
+            })
+    }
 }
 
 async fn send_frame<W: AsyncWrite + Unpin>(tls: &mut W, frame: &[u8]) -> std::io::Result<()> {
@@ -1069,8 +1154,64 @@ fn tofu_pin(key: &str, seen: &FirstSight) -> Option<String> {
     info!("TOFU: pinning certificate for {} (first connection)", key);
     let text = fingerprint_text(&fingerprint);
     store.insert(key.to_string(), fingerprint);
-    tofu_save_to_disk(&store);
+    // Not here: this is the sign-in path, and the relay's clock for the first frame runs
+    tofu_save_soon(&store);
     Some(text)
+}
+
+/// The pin file's one writer. Only the newest pin set waits here (`next`), and one thread at a
+/// time writes (`busy`), so the set written last is the newest, whatever order pins and
+/// "Forget pinned certificate" came in. Fed under the `TOFU_STORE` lock: its order is the store's.
+struct PinFile {
+    next: Option<HashMap<String, Vec<u8>>>,
+    busy: bool,
+}
+
+static PIN_FILE: std::sync::Mutex<PinFile> = std::sync::Mutex::new(PinFile {
+    next: None,
+    busy: false,
+});
+
+/// Holds the pin file's writer back while a test looks at what is written before it runs.
+#[cfg(test)]
+static PIN_FILE_HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Save `store` to the pin file on a thread of its own. A first connect pins on the sign-in
+/// path, after the handshake, where the relay gives the first frame 5 s, and the write (a
+/// copy, a sync, a rename) sat in the 2.5 s a busy Windows machine lost there. The pin in
+/// memory is there already. An app ended before the write lands meets the server for the
+/// first time again next time, as when the write fails.
+fn tofu_save_soon(store: &HashMap<String, Vec<u8>>) {
+    let mut file = PIN_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+    file.next = Some(store.clone());
+    if std::mem::replace(&mut file.busy, true) {
+        return;
+    }
+    drop(file);
+    if let Err(e) = std::thread::Builder::new()
+        .name("voipc-pins".into())
+        .spawn(tofu_write_pending)
+    {
+        warn!("TOFU: no thread for the pin file ({e}), writing it here");
+        tofu_write_pending();
+    }
+}
+
+/// Write the pin set that waits, then the one that came meanwhile, until none waits.
+fn tofu_write_pending() {
+    loop {
+        let next = {
+            let mut file = PIN_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(next) = file.next.take() else {
+                file.busy = false;
+                return;
+            };
+            next
+        };
+        #[cfg(test)]
+        let _held = PIN_FILE_HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        tofu_save_to_disk(&next);
+    }
 }
 
 fn tofu_path() -> std::path::PathBuf {
@@ -1167,7 +1308,8 @@ pub fn tofu_forget(host: &str, port: u16) -> bool {
     }
     let removed = store.remove(&tofu_key(host, port)).is_some();
     if removed {
-        tofu_save_to_disk(&store);
+        // Through the one writer: a pin's write still waiting must not land after this
+        tofu_save_soon(&store);
     }
     removed
 }
@@ -1500,6 +1642,93 @@ mod tests {
         TOFU_STORE.lock().unwrap().remove(&key);
     }
 
+    /// What a verifier saw of a certificate, by its fingerprint.
+    fn sight(fingerprint: &[u8]) -> FirstSight {
+        Arc::new(std::sync::Mutex::new(Some(fingerprint.to_vec())))
+    }
+
+    /// Wait until the pin file's writer has written the newest pin set.
+    fn pins_written() {
+        let until = Instant::now() + Duration::from_secs(10);
+        while PIN_FILE.lock().unwrap_or_else(PoisonError::into_inner).busy {
+            assert!(
+                Instant::now() < until,
+                "the pin file's writer never finished"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// What the pin file holds now.
+    fn pins_on_disk() -> HashMap<String, Vec<u8>> {
+        // Never the real data directory (config::data_dir)
+        assert!(tofu_path().starts_with(std::env::temp_dir()));
+        match std::fs::read_to_string(tofu_path()) {
+            Ok(data) => tofu_parse(&data).expect("the pin file reads"),
+            Err(_) => HashMap::new(),
+        }
+    }
+
+    /// The slow first connect (1.17): a first connect's pin is saved off the sign-in path, so
+    /// `tofu_pin` returns before the file is written; pins made in quick succession, by
+    /// several connects at once, all reach the file.
+    #[test]
+    fn pins_made_in_quick_succession_all_reach_the_file() {
+        let keys: Vec<String> = (0..8u16)
+            .map(|i| tofu_key("pins-burst.invalid", 100 + i))
+            .collect();
+        let held = PIN_FILE_HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(tofu_pin(&keys[0], &sight(&[0])).is_some());
+        assert!(
+            !pins_on_disk().contains_key(&keys[0]),
+            "the pin was written on the sign-in path"
+        );
+        drop(held);
+        std::thread::scope(|s| {
+            for (i, key) in keys.iter().enumerate().skip(1) {
+                s.spawn(move || assert!(tofu_pin(key, &sight(&[i as u8])).is_some()));
+            }
+        });
+        pins_written();
+        let on_disk = pins_on_disk();
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(on_disk.get(key), Some(&vec![i as u8]), "{key}");
+        }
+        let mut store = TOFU_STORE.lock().unwrap();
+        for key in &keys {
+            store.remove(key);
+        }
+    }
+
+    /// "Forget pinned certificate" goes through the same writer: a pin's write still waiting
+    /// never lands after a later forget, nor a forget's after a later pin.
+    #[test]
+    fn forget_then_pin_leaves_only_the_new_pin_and_pin_then_forget_none() {
+        let (host, port) = ("pins-forget.invalid", 5);
+        let key = tofu_key(host, port);
+        // The old certificate's pin is being written when it is forgotten and the new one pinned
+        let held = PIN_FILE_HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(tofu_pin(&key, &sight(&[1])).is_some());
+        assert!(tofu_forget(host, port));
+        assert!(tofu_pin(&key, &sight(&[2])).is_some());
+        drop(held);
+        pins_written();
+        assert_eq!(pins_on_disk().get(&key), Some(&vec![2]));
+
+        // Forgotten while nothing else waits: not written on the caller's thread either, and
+        // what lands last is the set without it
+        let held = PIN_FILE_HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(tofu_forget(host, port));
+        assert_eq!(
+            pins_on_disk().get(&key),
+            Some(&vec![2]),
+            "the forget was written on the caller's thread"
+        );
+        drop(held);
+        pins_written();
+        assert!(!pins_on_disk().contains_key(&key));
+    }
+
     #[test]
     fn accept_key_matches_the_rfc_example() {
         // RFC 6455 §1.3
@@ -1512,6 +1741,72 @@ mod tests {
     /// The tunnel's two tasks against an in-memory server: routing by tag and
     /// packet type, masking by direction, voice ahead of control ahead of
     /// video, and either side closing showing on the other.
+    /// One `[u16 len]`-framed record.
+    fn record(payload: &[u8]) -> Vec<u8> {
+        let mut out = (payload.len() as u16).to_be_bytes().to_vec();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[tokio::test]
+    async fn a_frame_stream_is_read_beside_one_accepted_before_it() {
+        // cam-b review F4: the camera frame's stream comes first and its last byte late; the
+        // share frame's stream after it is whole, and its record comes out first
+        let (mut camera, camera_in) = tokio::io::duplex(64 * 1024);
+        let (mut share, share_in) = tokio::io::duplex(64 * 1024);
+        let mut streams = vec![share_in, camera_in];
+        let accept = move || {
+            let next = streams.pop();
+            async move {
+                match next {
+                    Some(s) => Some(s),
+                    // No more streams: the link stays up
+                    None => std::future::pending().await,
+                }
+            }
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let reader = tokio::spawn(read_side_by_side(accept, tx));
+        // Records as long as a video packet's header at least
+        let (camera_packet, share_packet) = ([0x17u8; 40], [0x13u8; 40]);
+        let camera_frame = record(&camera_packet);
+        camera
+            .write_all(&camera_frame[..camera_frame.len() - 1])
+            .await
+            .unwrap();
+        share.write_all(&record(&share_packet)).await.unwrap();
+        drop(share);
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the share's record waits for nothing")
+            .unwrap();
+        assert_eq!(first, vec![share_packet.to_vec()]);
+        camera
+            .write_all(&camera_frame[camera_frame.len() - 1..])
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, vec![camera_packet.to_vec()]);
+        reader.abort();
+    }
+
+    #[tokio::test]
+    async fn a_frame_stream_past_its_cap_or_not_made_of_records_is_dropped() {
+        let (mut bad, bad_in) = tokio::io::duplex(1024);
+        let (tx, mut rx) = mpsc::channel(8);
+        let reading = tokio::spawn(read_frame_stream(bad_in, tx));
+        // A record longer than any packet: broken, the stream is let go
+        bad.write_all(&[0xff, 0xff, 1, 2, 3]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), reading)
+            .await
+            .expect("a broken stream ends its reader")
+            .unwrap();
+        assert!(rx.recv().await.is_none(), "nothing handed on");
+    }
+
     #[tokio::test]
     async fn the_tunnel_routes_masks_orders_and_closes() {
         let (ours, mut server) = tokio::io::duplex(1 << 20);
@@ -1532,12 +1827,15 @@ mod tests {
         ws::encode_frame(&mut wire, ws::OP_BINARY, &[&[0x00], b"hello"], None);
         ws::encode_frame(&mut wire, ws::OP_BINARY, &[&[0x05, 1, 2]], None);
         ws::encode_frame(&mut wire, ws::OP_BINARY, &[&[0x13, 3]], None);
+        // A camera's fragment is video too (1.17), never a datagram
+        ws::encode_frame(&mut wire, ws::OP_BINARY, &[&[0x17, 4]], None);
         server.write_all(&wire).await.unwrap();
         let mut hello = [0u8; 5];
         control_recv.read_exact(&mut hello).await.unwrap();
         assert_eq!(&hello, b"hello");
         assert_eq!(&datagrams_in.recv().await.unwrap()[..], [0x05, 1, 2]);
         assert_eq!(video_in.recv().await.unwrap(), [0x13, 3]);
+        assert_eq!(video_in.recv().await.unwrap(), [0x17, 4]);
 
         // Client → server: all three queued before the writer runs, so the
         // order on the wire is its choice. Masked, or this decoder refuses.
@@ -1583,6 +1881,46 @@ mod tests {
         let mut rest = Vec::new();
         control_recv.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty());
+    }
+
+    /// Voice that waited in the tunnel's lane past TUNNEL_MEDIA_MAX_AGE (a
+    /// stalled socket) is not sent, so a stall does not end in a burst of
+    /// stale voice; a ping is sent however long it waited, it times the link.
+    #[tokio::test]
+    async fn the_tunnel_drops_voice_that_waited_too_long() {
+        let (ours, mut server) = tokio::io::duplex(1 << 20);
+        // The control sender held: dropping it would close the tunnel
+        let Link {
+            conn,
+            control_send: _control,
+            ..
+        } = start_tunnel(ours, Vec::new(), None);
+        let Conn::Tunnel(tunnel) = conn else {
+            unreachable!("start_tunnel builds a tunnel")
+        };
+        let stale = Instant::now() - TUNNEL_MEDIA_MAX_AGE - Duration::from_millis(1);
+        let lane = &tunnel.datagrams.0;
+        lane.try_send((stale, vec![0x05, 1])).unwrap(); // voice, too old
+        lane.try_send((stale, vec![0x03, 2])).unwrap(); // a ping, as old
+        lane.try_send((stale, vec![0x02, 3])).unwrap(); // an end of transmission, too old
+        tunnel.datagrams.try_send(vec![0x05, 4]).unwrap(); // voice, fresh
+        let mut decoder = Decoder::new(true, TUNNEL_MAX_MESSAGE);
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while got.len() < 2 {
+            let n = server.read(&mut chunk).await.unwrap();
+            decoder.feed(&chunk[..n]);
+            while let Some(message) = decoder.next().unwrap() {
+                got.push(message);
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                Message::Binary(vec![0x03, 2]),
+                Message::Binary(vec![0x05, 4])
+            ]
+        );
     }
 
     /// One server message on the tunnel, as a server writes it.

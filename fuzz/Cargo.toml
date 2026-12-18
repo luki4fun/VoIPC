@@ -19,9 +19,10 @@ libfuzzer-sys = "0.4"
 voipc-opus-wasm = { path = "../crates/voipc-opus-wasm" }
 voipc-protocol = { path = "../crates/voipc-protocol" }
 voipc-crypto = { path = "../crates/voipc-crypto" }
-voipc-audio = { path = "../crates/voipc-audio" }
+l4f-audio = { git = "https://github.com/luki4fun/l4f-audio.git", tag = "v0.1.1" }
+voipc-game = { path = "../crates/voipc-game" }
 voipc-web = { path = "../crates/voipc-web" }
-voipc-media = { path = "../crates/voipc-media" }
+l4f-media = { git = "https://github.com/luki4fun/l4f-media.git", tag = "v0.1.0" }
 voipc-import = { path = "../crates/voipc-import" }
 
 [[bin]]
@@ -156,3 +157,8 @@ path = "fuzz_targets/group.rs"
 test = false
 doc = false
 bench = false
+
+# The libopus every VoIPC build links, so the native decoder fuzzed here is
+# the shipped one (the workspace's Cargo.toml carries the same line).
+[patch.crates-io]
+audiopus_sys = { git = "https://github.com/luki4fun/l4f-audiopus-sys.git", tag = "v0.1.0" }

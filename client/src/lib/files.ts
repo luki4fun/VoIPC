@@ -8,7 +8,14 @@ import { get, writable } from "svelte/store";
 import { base64Chunks, loadKey, referencedHashes, refersTo } from "./file-rules";
 import type { FileBlob, FileConv } from "./types";
 import type { ChatPlace } from "./chat-rules";
-import { channelMessages, chatKey, chatUnlocked, dmConversations, dmKey, dmMessages } from "./stores/chat";
+import {
+  channelMessages,
+  chatKey,
+  chatUnlocked,
+  dmConversations,
+  dmKey,
+  dmMessages,
+} from "./stores/chat-state";
 import { channels } from "./stores/channels";
 import { chatHistoryDisabled } from "./stores/settings";
 import { users } from "./stores/users";
@@ -41,7 +48,7 @@ export const fileProgress = writable<Map<string, FileProgress>>(new Map());
  *  after the end brings no bar back. */
 const live = new Set<string>();
 
-/** `file-progress` in, from App.svelte. */
+/** `file-progress` in, from events/files.ts. */
 export function noteProgress(p: FileProgress): void {
   if (live.has(p.op)) fileProgress.update((m) => new Map(m).set(p.op, p));
 }

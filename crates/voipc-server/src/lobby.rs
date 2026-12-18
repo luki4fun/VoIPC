@@ -20,10 +20,10 @@ use voipc_protocol::codec::encode_server_msg;
 use voipc_protocol::messages::ServerMessage;
 use voipc_protocol::types::{ChannelId, LobbyCursor, UserId, UserInfo, MAX_LOOKUP};
 
-use crate::session::send_msg;
 use crate::state::{
     account_shown, list_is_public, masked_flags, row_bytes, ServerState, UserSession, PAGE_BYTES,
 };
+use voipc_relay_control::send_msg;
 
 /// The section of someone under no sectioned group: last.
 pub const REST: u16 = u16::MAX;
@@ -259,7 +259,7 @@ pub async fn send_counts(state: &ServerState, last: &mut HashMap<ChannelId, u32>
         .then(|| encode_server_msg(&ServerMessage::ChannelCounts { counts: open }).ok())
         .flatten()
         .map(Bytes::from);
-    let to: Vec<(crate::control::ControlTx, Vec<(ChannelId, u32)>)> = state
+    let to: Vec<(voipc_relay_control::ControlTx, Vec<(ChannelId, u32)>)> = state
         .sessions
         .iter()
         .map(|entry| {

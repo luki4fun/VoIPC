@@ -7,10 +7,10 @@ rustflags = ["-C", "link-arg=ucrtd.lib"]
 
 [env]
 # Point the `cmake` crate at xwin-msvc-toolchain.cmake, which chains to the
-# toolchain cargo-xwin generates and then turns off Opus' SSE4.1/AVX dispatch
-# paths (see that file for why). Only the Windows-MSVC target reads this name,
-# so a Linux or Android build never sees it, and outside a cargo-xwin build the
-# file does nothing.
+# toolchain cargo-xwin generates (until 1.15 it also turned off the old
+# libopus' SSE4.1/AVX dispatch paths; see that file). Only the Windows-MSVC
+# target reads this name, so a Linux or Android build never sees it, and
+# outside a cargo-xwin build the file does nothing.
 #
 # This lives here rather than in the environment the build task exports because
 # the name is not a valid shell identifier: `dash` drops such variables from the

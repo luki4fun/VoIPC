@@ -21,7 +21,7 @@
   import { openSharePicker, shareControlsShown, stopSharing } from "../stores/share-controls.js";
   import { isMobile } from "../stores/platform.js";
   import { displayChannel, displayChannelId, shownMessages } from "../stores/roster.js";
-  import { activeDmUserId, activeDmUsername } from "../stores/chat.js";
+  import { activeDmUserId, activeDmUsername } from "../stores/chat-state.js";
   import { serverAddress } from "../stores/connection.js";
   import { blocked, revealedRows } from "../stores/blocks.js";
   import { newestUnfolded } from "../block-rules.js";

@@ -7,12 +7,13 @@
     pickerSwitchMode,
     screenAudioEnabled,
     screenAudioSending,
-    senderFps,
-    senderBitrate,
+    shareFigures,
+    shareContent,
     shareResolution,
     previewShown,
     previewStage,
   } from "../stores/screenshare.js";
+  import { rateLabel } from "../share-stats.js";
   import { updateUiPrefs } from "../stores/ui-prefs.js";
   import { addNotification } from "../stores/notifications.js";
   import { isWeb } from "../stores/platform.js";
@@ -25,10 +26,14 @@
     $shareResolution === 480 ? "480p" : `${$shareResolution}p`
   );
 
-  let bitrateLabel = $derived(
-    $senderBitrate >= 1000
-      ? `${($senderBitrate / 1000).toFixed(1)} Mbps`
-      : `${$senderBitrate} kbps`
+  // What goes out, not what the dialog set (row 6.1): the size and level of the last frame
+  // that went out, the frames that did go out, and the sharer's Text/Video choice
+  const f = $derived($shareFigures);
+  const modeLabel = $derived($shareContent === "video" ? "Video" : "Text");
+  const levelTitle = $derived(
+    f?.level
+      ? `Quality level ${f.level}: lowered to fit the link (${f.levelFps} fps at most)`
+      : "Full quality for your setting",
   );
 
   let audioStatus = $derived(
@@ -106,13 +111,15 @@
         <span class="status-dot idle"></span>
       {/if}
     </button>
-    {#if $senderFps > 0}
-      <span class="stats-pill num">
-        <span class="stat">{resLabel}</span>
+    {#if f && f.level !== null}
+      <span class="stats-pill num" title={levelTitle}>
+        <span class="stat">{f.sentSize || resLabel}</span>
         <span class="stat-sep"></span>
-        <span class="stat">{$senderFps} fps</span>
+        <span class="stat">{f.sentFps} fps</span>
         <span class="stat-sep"></span>
-        <span class="stat">{bitrateLabel}</span>
+        <span class="stat">{rateLabel(f.sentKbps)}</span>
+        <span class="stat-sep"></span>
+        <span class="stat">{modeLabel}{f.level > 0 ? ` · L${f.level}` : ""}</span>
       </span>
     {/if}
   {:else}

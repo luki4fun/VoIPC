@@ -14,22 +14,24 @@ const {
   applyChannelEvent,
   applyDmEvent,
   applyStoredDmEvent,
-  channelMessages,
-  chatKey,
-  clearServerUnread,
-  dmConversations,
-  dmKey,
-  dmList,
-  dmMessages,
   ensureAwayDm,
   fileStoredChannelMessage,
   fileStoredDm,
   markNotSent,
   mergeChannelHistory,
-  populateFromArchive,
   quietBlockedDms,
   renameChannelChat,
 } = await import("./chat.ts");
+const {
+  channelMessages,
+  chatKey,
+  dmConversations,
+  dmKey,
+  dmList,
+  dmMessages,
+} = await import("./chat-state.ts");
+const { populateFromArchive } = await import("./chat-load.ts");
+const { clearServerUnread } = await import("./chat-unread.ts");
 const { blocked } = await import("./blocks.ts");
 const { serverAddress, userId } = await import("./connection.ts");
 

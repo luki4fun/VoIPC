@@ -132,12 +132,25 @@ fn touches_disk(source: &str) -> Option<String> {
     disk_words().into_iter().find(|word| source.contains(word))
 }
 
+/// Every `.rs` file under `dir`, its folders too (a module's `tests.rs` sits in one).
+fn rust_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(rust_files(&path));
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+    out
+}
+
 #[test]
 fn the_crate_touches_no_disk() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut read = 0;
-    for entry in fs::read_dir(&src).unwrap() {
-        let path = entry.unwrap().path();
+    for path in rust_files(&src) {
         // Read from the folder, so that a module added later cannot be forgotten here
         if path.file_name().is_some_and(|n| n == "fixture.rs") {
             continue;
@@ -160,8 +173,7 @@ fn the_crate_can_reach_no_network_but_its_transport() {
         assert!(!manifest.contains(client), "{client}");
     }
     assert!(manifest.contains("tokio = { version = \"1\", default-features = false"));
-    for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
-        let path = entry.unwrap().path();
+    for path in rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src")) {
         if path.file_name().is_some_and(|n| n == "fixture.rs") {
             continue;
         }

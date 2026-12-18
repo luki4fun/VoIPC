@@ -5,36 +5,23 @@
 // prebuilt Windows build because vcpkg cannot produce x64-windows off Windows.
 //
 // `setup:windows` installs the toolchain, `build:windows` builds the installer.
-import { createHash } from 'node:crypto';
 import {
-  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync,
-  symlinkSync,
+  copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, symlinkSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  CLIENT, IS_WINDOWS, ROOT, capture, checkFfmpegAbi, checkTrayLib, err, fail, head, info, npmInstall, ok, run,
+  CLIENT, ROOT, capture, checkTrayLib, err, fail, head, info, npmInstall, ok, run,
   syncVersion, which, writeTempConfig,
 } from '../lib.mjs';
+import { fetchFfmpeg, ffmpegDir as winFfmpegDir } from './ffmpeg.mjs';
 import { writeNotices } from './notices.mjs';
 
 const TARGET = 'x86_64-pc-windows-msvc';
 
-// A month-end autobuild, pinned by hash: BtbN rebuilds `latest` every day and
-// prunes the dailies, but keeps the month-end ones. These DLLs ship in the
-// installer and decode peers' bitstreams, so an unchecked download is out.
-// An n8.x "-shared" asset ships include/ and lib/*.lib, and the major has to be
-// the one ffmpeg-next expects — checkFfmpegAbi() in lib.mjs enforces it. The
-// release workflow's cache key is this file's hash, so a new pin is a new key.
-const FFMPEG_RELEASE = 'autobuild-2026-09-30-13-08';
-const DEFAULT_ASSET = 'ffmpeg-n8.1.3-9-g29e619e767-win64-gpl-shared-8.1.zip';
-const DEFAULT_SHA256 = 'dfe81c3aa0a546ee81980b1b824486dd0fe0a1d452f00cb55135379a74be7bcf';
-const FFMPEG_HINT = 'Set VOIPC_FFMPEG_ASSET (a release/asset path under BtbN/FFmpeg-Builds) and '
-  + 'VOIPC_FFMPEG_SHA256 to an n8.x or n9.x "-shared" build and run the task again.';
-
+// FFmpeg comes from the pin in ffmpeg.mjs, the same tree the native Windows
+// build and the release use.
+const ffmpegDir = () => winFfmpegDir('win64');
 const home = () => process.env.HOME ?? process.env.USERPROFILE ?? '';
-const ffmpegDir = () =>
-  process.env.VOIPC_FFMPEG_WIN64 || join(home(), '.local', 'share', 'voipc', 'ffmpeg-win64');
 const xwinCacheDir = () => process.env.XWIN_CACHE_DIR || join(home(), '.cache', 'cargo-xwin');
 const shimDir = () => join(home(), '.cache', 'voipc', 'bin');
 
@@ -49,12 +36,6 @@ const INSTALL_HINTS = [
   'Arch:   sudo pacman -S --needed clang lld llvm ninja cmake nasm protobuf unzip curl',
   'Debian: sudo apt install clang lld llvm ninja-build cmake nasm protobuf-compiler unzip curl',
 ];
-
-function haveFfmpeg(dir) {
-  return existsSync(join(dir, 'include', 'libavcodec', 'avcodec.h'))
-    && existsSync(join(dir, 'lib', 'avcodec.lib'))
-    && readdirSync(join(dir, 'bin')).some((f) => /^avcodec-\d+\.dll$/i.test(f));
-}
 
 function installNsis() {
   if (which('makensis')) {
@@ -76,60 +57,6 @@ function installNsis() {
   fail('NSIS (makensis) not found and no AUR helper or apt available.\n'
     + '     Arch:   paru -S nsis   (https://aur.archlinux.org/packages/nsis)\n'
     + '     Debian: sudo apt install nsis');
-}
-
-/** The pinned Windows FFmpeg, downloaded once. The native Windows build uses it too. */
-export function downloadFfmpeg() {
-  const dir = ffmpegDir();
-  if (haveFfmpeg(dir)) {
-    ok(`Windows FFmpeg already present at ${dir}`);
-    checkFfmpegAbi(dir, FFMPEG_HINT);
-    return dir;
-  }
-  // An override names its own release and must bring its own hash.
-  const override = process.env.VOIPC_FFMPEG_ASSET;
-  const sha256 = override ? process.env.VOIPC_FFMPEG_SHA256 : DEFAULT_SHA256;
-  if (override && !sha256) fail(`VOIPC_FFMPEG_ASSET needs VOIPC_FFMPEG_SHA256 too.\n     ${FFMPEG_HINT}`);
-  const asset = override || `${FFMPEG_RELEASE}/${DEFAULT_ASSET}`;
-  const url = `https://github.com/BtbN/FFmpeg-Builds/releases/download/${asset}`;
-
-  info(`downloading Windows FFmpeg (${asset}, ~86 MiB)...`);
-  const tmp = mkdtempSync(join(tmpdir(), 'voipc-ffmpeg-'));
-  try {
-    const zip = join(tmp, 'ffmpeg.zip');
-    if (run('curl', ['-fL', '--progress-bar', '-o', zip, url], { allowFailure: true }) !== 0) {
-      fail(`download failed: ${url}\n     ${FFMPEG_HINT}`);
-    }
-    const got = createHash('sha256').update(readFileSync(zip)).digest('hex');
-    if (got !== sha256.toLowerCase()) {
-      fail(`${asset} has SHA-256 ${got}, expected ${sha256} — not extracting it`);
-    }
-    ok('FFmpeg download matches its pinned SHA-256');
-    info('extracting...');
-    mkdirSync(join(tmp, 'x'));
-    // Windows has no unzip, but its tar (bsdtar) reads zip files.
-    if (IS_WINDOWS) run('tar', ['-xf', zip, '-C', join(tmp, 'x')]);
-    else run('unzip', ['-q', zip, '-d', join(tmp, 'x')]);
-
-    const inner = readdirSync(join(tmp, 'x'), { withFileTypes: true })
-      .filter((e) => e.isDirectory())
-      .map((e) => e.name);
-    if (inner.length !== 1) fail(`unexpected archive layout in ${asset}`);
-
-    rmSync(dir, { recursive: true, force: true });
-    mkdirSync(join(dir, '..'), { recursive: true });
-    renameSync(join(tmp, 'x', inner[0]), dir);
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-
-  if (!haveFfmpeg(dir)) {
-    fail('FFmpeg extracted but headers or import libraries are missing.\n'
-      + '     Use an asset whose name contains "shared" — those ship include/ and lib/*.lib.');
-  }
-  ok(`Windows FFmpeg installed to ${dir}`);
-  checkFfmpegAbi(dir, FFMPEG_HINT);
-  return dir;
 }
 
 function reportEncoders() {
@@ -168,7 +95,7 @@ function setup() {
     + '     https://go.microsoft.com/fwlink/?LinkId=2086102 — the SDK is NOT\n'
     + '     redistributable, so never commit or ship that cache directory.');
 
-  downloadFfmpeg();
+  fetchFfmpeg('win64');
   reportEncoders();
   npmInstall();
 
@@ -210,7 +137,8 @@ function requireOrHint(tools) {
 
 /**
  * .cargo/config.toml links ucrtd.lib for this target unconditionally — a
- * workaround for audiopus_sys' CMake picking the debug CRT in *debug* builds.
+ * workaround for the old audiopus_sys' CMake picking the debug CRT in *debug*
+ * builds (l4f-audiopus-sys builds Opus as Release in every profile).
  * Here CMake builds Opus with -MD, so no debug-CRT symbol is ever referenced,
  * but the flag still has to resolve, and cargo merges the config rustflags with
  * cargo-xwin's, so it cannot be dropped from the environment.
@@ -246,7 +174,11 @@ function stageDlls() {
   rmSync(staging, { recursive: true, force: true });
   mkdirSync(staging, { recursive: true });
 
-  const patterns = [/^av.*\.dll$/i, /^sw.*\.dll$/i, /^postproc.*\.dll$/i,
+  // The FFmpeg libraries the exe loads (l4f-video links codecs and scaling;
+  // the Windows linker keeps libavformat's import, which Linux's --as-needed
+  // drops), and x264/x265 and the Intel oneVPL dispatcher where a build
+  // ships them as DLLs. auditImports() fails a build that imports one not here.
+  const patterns = [/^(avcodec|avformat|avutil|swscale|swresample)-\d+\.dll$/i,
     /^(lib)?x26[45].*\.dll$/i, /^(lib)?vpl.*\.dll$/i];
   let staged = 0;
   for (const name of readdirSync(binDir)) {
@@ -260,8 +192,14 @@ function stageDlls() {
   return staging;
 }
 
-// DLLs that are part of Windows itself and are never bundled.
-const SYSTEM_DLLS = /^(api-ms-win-|kernel32|ntdll|user32|gdi32|ole32|oleaut32|shell32|shlwapi|psapi|ws2_32|bcrypt|bcryptprimitives|comctl32|d3d11|dwmapi|advapi32|dbghelp|version|crypt32|secur32|dxgi|winmm|userenv|ucrtbase|msvcrt|combase|propsys|imm32)/i;
+// DLLs that are part of Windows itself and are never bundled. avrt: the
+// multimedia scheduler (MMCSS, "Pro Audio") the voice mixer thread joins.
+// mf, mfplat, mfreadwrite: Media Foundation, the camera's capture (1.17). A
+// Windows N edition lacks them without its Media Feature Pack, so the exe
+// delay-loads them (client/src-tauri/build.rs) and they show here as delay
+// imports; the app starts there with no camera button. Whole names, so a
+// prefix such as mfc140.dll (Visual C++'s MFC, never part of Windows) is not.
+const SYSTEM_DLLS = /^(api-ms-win-|kernel32|ntdll|user32|gdi32|ole32|oleaut32|shell32|shlwapi|psapi|ws2_32|bcrypt|bcryptprimitives|comctl32|d3d11|dwmapi|advapi32|dbghelp|version|crypt32|secur32|dxgi|winmm|userenv|ucrtbase|msvcrt|combase|propsys|imm32|mmdevapi|avrt|(?:mf|mfplat|mfreadwrite)\.dll$)/i;
 
 function auditImports(exe, staging) {
   if (!which('llvm-readobj')) return;
@@ -297,15 +235,14 @@ function crossEnv() {
     CXXFLAGS: undefined,
 
     FFMPEG_DIR: ffmpegDir(),
-    // audiopus_sys decides static-vs-dynamic Opus from the *host* OS, so on
-    // Linux it would link dynamically and probe the host's pkg-config.
-    OPUS_STATIC: '1',
-    OPUS_NO_PKG: '1',
+    // Opus needs nothing here: l4f-audiopus-sys always builds the
+    // pinned libopus statically and never asks pkg-config.
     // The CMake crates (Opus, libjpeg-turbo) go through cargo-xwin's generated
     // toolchain file, which needs Ninja.
     CMAKE_GENERATOR: 'Ninja',
-    // CMake 4 removed compatibility with project files declaring < 3.5, which
-    // libopus does. Same workaround as the Android build.
+    // CMake 4 removed compatibility with project files declaring < 3.5, as
+    // CMake-built C libraries of crates may (the old vendored libopus did).
+    // Same workaround as the Android build.
     CMAKE_POLICY_VERSION_MINIMUM: '3.5',
     XWIN_ARCH: 'x86_64',
     XWIN_CACHE_DIR: xwinCacheDir(),
@@ -337,9 +274,7 @@ function build(args) {
   const noBundle = process.env.VOIPC_NO_BUNDLE;
   ensureClangCl();
   requireOrHint(noBundle ? BUILD_TOOLS : [...BUILD_TOOLS, 'makensis']);
-  if (!existsSync(join(ffmpegDir(), 'lib', 'avcodec.lib'))) {
-    fail(`Windows FFmpeg not found at ${ffmpegDir()} — run npm run setup:windows first`);
-  }
+  fetchFfmpeg('win64');
 
   const version = syncVersion();
   head(`Building VoIPC ${version} for ${TARGET}`);
@@ -398,7 +333,7 @@ function build(args) {
 function check() {
   ensureClangCl();
   requireOrHint([...BUILD_TOOLS, 'unzip', 'curl']);
-  downloadFfmpeg();
+  fetchFfmpeg('win64');
   syncVersion({ check: true });
   head(`Checking the client for ${TARGET}`);
   run('cargo', ['xwin', 'check', '--release', '--locked', '--target', TARGET, '-p', 'voipc-client'],

@@ -8,7 +8,7 @@ import { userId, voiceUserId } from "./connection.js";
 import { scoped } from "./scoped.js";
 import { withRows, type Held, type RestrictionRow } from "../restrict-rules.js";
 
-/** By this connection's user ids. A connection lost clears them (App.svelte): a
+/** By this connection's user ids. A connection lost clears them (events/connection.ts): a
  *  restarted relay numbers from 1 again, and an old row would hold back a stranger. */
 export const restrictions = scoped<ReadonlyMap<number, Held>>(() => new Map());
 

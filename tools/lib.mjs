@@ -261,18 +261,19 @@ export function writeTempConfig(config) {
 }
 
 // The newest FFmpeg the pinned ffmpeg-next knows: 9.1 (see Cargo.lock) tops out
-// at FFmpeg 9.x / libavcodec 63. Older trees down to 6.1 are fine — the crate
-// compiles its newer APIs out, which is how one build serves this machine, an
-// Ubuntu runner on 6.1 and the Windows prebuilt on 8.1 (4.x is not: the encoder
-// uses the VAAPI pixel format). A *newer* one is not either: its enums grow
-// variants the crate's exhaustive matches do not cover, and the error arrives
-// as a screenful of C minutes into a build, naming nothing that leads back to
-// here. That is not hypothetical — vcpkg tracks FFmpeg head, and Arch moved to
-// 9.0 in September 2026, which is what silently broke `npm run build` here and
-// the Windows CI job before that. This check reads the major only, and a minor
-// can break the build too: FFmpeg 9.1 (Arch, 2026-11-30) added CUDA types and enum
-// variants that ffmpeg-sys-next 9.0.1 and ffmpeg-next 9.0.0 did not know. The
-// fix then is the same: update both crates.
+// at FFmpeg 9.x / libavcodec 63. Every build compiles against the pinned BtbN
+// tree of tools/tasks/ffmpeg.mjs (9.1) unless FFMPEG_DIR names another; older
+// trees down to 6.1 still build — the crate compiles its newer APIs out (4.x
+// does not: the encoder uses the VAAPI pixel format). A *newer* one does not
+// either: its enums grow variants the crate's exhaustive matches do not cover,
+// and the error arrives as a screenful of C minutes into a build, naming
+// nothing that leads back to here. That is not hypothetical — vcpkg tracks
+// FFmpeg head, and Arch's 9.0 (September 2026) and 9.1 (2026-11-30) each broke
+// `npm run build` here while it still used the system's FFmpeg. This check
+// reads the major only, and a minor can break the build too (9.1 added CUDA
+// types and enum variants that ffmpeg-sys-next 9.0.1 and ffmpeg-next 9.0.0 did
+// not know): a new pin is checked with a build before it lands, and an
+// FFMPEG_DIR tree newer than the crates needs both crates updated.
 export const MAX_AVCODEC_MAJOR = '63';
 
 /** LIBAVCODEC_VERSION_MAJOR from an FFmpeg tree's headers, or null. */
@@ -294,15 +295,19 @@ export function checkFfmpegAbi(dir, hint) {
   const headerMajor = avcodecMajor(dir);
   if (!headerMajor) return; // no headers to judge; the build's own probe will complain
 
-  // The DLLs carry the major in their name, so a tree assembled from two
-  // downloads is caught here rather than at load time on a user's machine.
+  // The DLLs and .so files carry the major in their name, so a tree assembled
+  // from two downloads is caught here rather than at load time on a user's machine.
   const binDir = join(dir, 'bin');
+  const libDir = join(dir, 'lib');
   const dll = existsSync(binDir)
     ? readdirSync(binDir).find((f) => /^avcodec-\d+\.dll$/i.test(f))
     : null;
-  const dllMajor = dll ? dll.match(/(\d+)/)[1] : null;
-  if (dllMajor && dllMajor !== headerMajor) {
-    fail(`FFmpeg headers (${headerMajor}) and DLLs (${dllMajor}) disagree in ${dir} —`,
+  const so = !dll && existsSync(libDir)
+    ? readdirSync(libDir).find((f) => /^libavcodec\.so\.\d+$/.test(f))
+    : null;
+  const libMajor = (dll ?? so)?.match(/(\d+)(\.dll)?$/i)?.[1] ?? null;
+  if (libMajor && libMajor !== headerMajor) {
+    fail(`FFmpeg headers (${headerMajor}) and libraries (${libMajor}) disagree in ${dir} —`,
       'mixed downloads? Delete that directory and install FFmpeg again.');
   }
 

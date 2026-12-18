@@ -10,13 +10,18 @@ import android.content.res.Configuration
 import android.content.res.Resources
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
 import android.media.AudioRecordingConfiguration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.DocumentsContract
 import android.view.KeyEvent
 import android.view.View
@@ -27,6 +32,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -40,6 +46,14 @@ class MainActivity : TauriActivity() {
     companion object {
         private const val REQUEST_RECORD_AUDIO = 1001
         private const val REQUEST_POST_NOTIFICATIONS = 1002
+        private const val REQUEST_BLUETOOTH_CONNECT = 1003
+
+        /** Where the call's speaker/earpiece choice is kept between starts. */
+        private const val AUDIO_PREFS = "voipc_audio"
+        private const val PREF_SPEAKER = "speaker"
+
+        /** How often the audio mode is looked at while another app holds the focus. */
+        private const val CALL_WATCH_MS = 1000L
 
         /**
          * Each palette's page background (--bg-primary in theme.ts) and
@@ -117,20 +131,36 @@ class MainActivity : TauriActivity() {
     private var volumeKeyPttActive = false
     private var webViewRef: WebView? = null
     private var audioManager: AudioManager? = null
-    // The loudspeaker rather than the earpiece, the default for a VoIP app
-    private var speakerOn = true
+    // The loudspeaker rather than the earpiece, the default for a VoIP app.
+    // The user's own pick is kept in AUDIO_PREFS (the one place it lives; the
+    // page reads it through getSpeakerphone). A headset, when one is there,
+    // carries the call whatever this says.
+    @Volatile private var speakerOn = true
     // The channel the voice service is up for; null while not in a call
     private var voiceChannel: String? = null
     // What the window opened in (launchLook), for the WebView to keep showing
     // until the page paints
     private var launchBackground: Int? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    // Android 11 and older: a classic Bluetooth headset's voice link, started
+    // by us (applyLegacyRoute) and stopped when the call ends
+    private var scoStarted = false
+    private var scoReceiverRegistered = false
+    // The call's audio focus while in voice; null outside a call
+    private var callFocus: AudioFocusRequest? = null
+    // Looking for a phone call after another app took the focus (phoneCallCheck)
+    private var watchingForCall = false
+    // BLUETOOTH_CONNECT is asked for once per app run at most
+    private var bluetoothAsked = false
 
     // Android 12+ drops MODE_IN_COMMUNICATION again while the app that set it
     // has no call audio running — between talkers, with push-to-talk up. Set it
     // again the moment ours starts, so the echo canceller has its mode.
+    // Only from MODE_NORMAL: a phone call's own modes (ringing, in call) are
+    // never fought over.
     private fun reassertCallMode() {
         val am = audioManager ?: return
-        if (voiceChannel != null && am.mode != AudioManager.MODE_IN_COMMUNICATION) applyCallAudio()
+        if (voiceChannel != null && am.mode == AudioManager.MODE_NORMAL) applyCallAudio()
     }
     private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
@@ -141,6 +171,81 @@ class MainActivity : TauriActivity() {
         override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
             reassertCallMode()
         }
+    }
+
+    // A headset plugged in, unplugged, connected or gone: the call follows it.
+    // Registering also reports every device already there, which re-picks the
+    // same route and changes nothing.
+    private val deviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            rerouteCall()
+            // Earbuds switched on during the call: the permission they may need
+            if (voiceChannel != null && wantsBluetoothPermission()) {
+                bluetoothAsked = true
+                ActivityCompat.requestPermissions(
+                    this@MainActivity,
+                    arrayOf(Manifest.permission.BLUETOOTH_CONNECT),
+                    REQUEST_BLUETOOTH_CONNECT
+                )
+            }
+        }
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            rerouteCall()
+        }
+    }
+
+    // Android 11 and older: the Bluetooth voice link came up, so it gets the
+    // call (set again here: some versions want it after the link is up)
+    private val scoReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val state = intent?.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, AudioManager.SCO_AUDIO_STATE_ERROR)
+            if (state == AudioManager.SCO_AUDIO_STATE_CONNECTED && scoStarted) {
+                @Suppress("DEPRECATION")
+                audioManager?.isBluetoothScoOn = true
+            }
+        }
+    }
+
+    // The focus while in voice. Losing it is not muting: a navigation prompt,
+    // a video or a ringtone all take it. Only a phone call that is answered or
+    // dialled (MODE_IN_CALL) mutes, and only ever mutes: nothing here unmutes.
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> startPhoneCallWatch()
+            AudioManager.AUDIOFOCUS_GAIN -> stopPhoneCallWatch()
+        }
+    }
+
+    // Telecom takes the focus as the phone rings, and only sets MODE_IN_CALL
+    // once the call is answered (or right away when dialling out), so the mode
+    // is looked at again each second until then. Ringing alone does not mute:
+    // a declined call would leave the user muted for nothing.
+    private val phoneCallCheck = object : Runnable {
+        override fun run() {
+            val am = audioManager
+            if (!watchingForCall || am == null || voiceChannel == null) {
+                watchingForCall = false
+                return
+            }
+            if (am.mode == AudioManager.MODE_IN_CALL) {
+                watchingForCall = false
+                // Mute only (never a toggle, which could unmute)
+                evaluateJs("window.__voipc_mute_for_call && window.__voipc_mute_for_call()")
+                return
+            }
+            mainHandler.postDelayed(this, CALL_WATCH_MS)
+        }
+    }
+
+    private fun startPhoneCallWatch() {
+        if (watchingForCall || voiceChannel == null) return
+        watchingForCall = true
+        mainHandler.post(phoneCallCheck)
+    }
+
+    private fun stopPhoneCallWatch() {
+        watchingForCall = false
+        mainHandler.removeCallbacks(phoneCallCheck)
     }
 
     // A file the page asked to save (VoIPCBridge.saveFile): it waits in
@@ -237,13 +342,18 @@ class MainActivity : TauriActivity() {
             }
         }
 
+        /** The user's speaker (true) or earpiece pick, kept across starts. */
         @JavascriptInterface
         fun setSpeakerphone(enabled: Boolean) {
             this@MainActivity.runOnUiThread {
-                this@MainActivity.speakerOn = enabled
+                this@MainActivity.rememberSpeaker(enabled)
                 if (this@MainActivity.voiceChannel != null) this@MainActivity.applyCallAudio()
             }
         }
+
+        /** The remembered pick, for the page's speaker button at start. */
+        @JavascriptInterface
+        fun getSpeakerphone(): Boolean = this@MainActivity.speakerOn
     }
 
     // Listen for actions from VoiceService notification
@@ -280,6 +390,8 @@ class MainActivity : TauriActivity() {
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         launchColour?.let { window.setBackgroundDrawable(ColorDrawable(it)) }
         launchBackground = launchColour
+        // Before the WebView exists, so the page's first read finds it
+        speakerOn = getSharedPreferences(AUDIO_PREFS, Context.MODE_PRIVATE).getBoolean(PREF_SPEAKER, true)
         super.onCreate(savedInstanceState)
 
         // The splash Android draws before any of this runs comes from the theme
@@ -292,6 +404,7 @@ class MainActivity : TauriActivity() {
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         audioManager?.registerAudioPlaybackCallback(playbackCallback, null)
         audioManager?.registerAudioRecordingCallback(recordingCallback, null)
+        audioManager?.registerAudioDeviceCallback(deviceCallback, mainHandler)
 
         // The microphone is asked for on joining voice (startVoiceService),
         // not at every cold start: a "don't ask again" answered here, before
@@ -383,29 +496,154 @@ class MainActivity : TauriActivity() {
     private fun applyCallAudio() {
         val am = audioManager ?: return
         am.mode = AudioManager.MODE_IN_COMMUNICATION
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (speakerOn) {
-                am.availableCommunicationDevices
-                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                    ?.let { am.setCommunicationDevice(it) }
-            } else {
-                am.clearCommunicationDevice()
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            am.isSpeakerphoneOn = speakerOn
+        applyRoute(am)
+    }
+
+    /**
+     * Where the call is heard: a headset first (hearing aid, LE Audio or
+     * classic Bluetooth, then wired or USB), else the speaker or the earpiece
+     * as the user last chose. The page is told which, so the speaker button
+     * does not claim a route the call is not on.
+     */
+    private fun applyRoute(am: AudioManager) {
+        val route = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) applyCommunicationDevice(am)
+            else applyLegacyRoute(am)
+        evaluateJs("window.__voipc_audio_route && window.__voipc_audio_route('$route')")
+    }
+
+    private fun rerouteCall() {
+        val am = audioManager ?: return
+        if (voiceChannel != null) applyRoute(am)
+    }
+
+    /** Android 12+: the communication device, picked from what the system offers. */
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun applyCommunicationDevice(am: AudioManager): String {
+        val devices = am.availableCommunicationDevices
+        val headset = listOf(
+            setOf(
+                AudioDeviceInfo.TYPE_HEARING_AID,
+                AudioDeviceInfo.TYPE_BLE_HEADSET,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            ),
+            setOf(
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_USB_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            ),
+        ).firstNotNullOfOrNull { tier -> devices.firstOrNull { it.type in tier } }
+        val builtInType = if (speakerOn) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        val builtIn = devices.firstOrNull { it.type == builtInType }
+        // The headset, or the built-in pick when the system refuses it; the
+        // same device again is left alone, as setting it re-routes the streams
+        val chosen = listOfNotNull(headset, builtIn).firstOrNull { device ->
+            am.communicationDevice?.id == device.id ||
+                runCatching { am.setCommunicationDevice(device) }.getOrDefault(false)
         }
+        if (chosen == null) am.clearCommunicationDevice()
+        return when (chosen?.type) {
+            null -> builtInRoute()
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "earpiece"
+            else -> "headset"
+        }
+    }
+
+    /**
+     * Android 11 and older: a classic Bluetooth headset needs its voice link
+     * started; a wired one (or a hearing aid) takes the call by itself once
+     * the speakerphone is off.
+     */
+    @Suppress("DEPRECATION")
+    private fun applyLegacyRoute(am: AudioManager): String {
+        val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val bluetooth = outputs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO } &&
+            am.isBluetoothScoAvailableOffCall
+        val wired = outputs.any {
+            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_HEARING_AID
+        }
+        // Each set only when it changes something: a set re-routes the streams
+        if (bluetooth) {
+            if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
+            if (!scoStarted) {
+                scoStarted = true
+                if (!scoReceiverRegistered) {
+                    ContextCompat.registerReceiver(
+                        this, scoReceiver, IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED),
+                        ContextCompat.RECEIVER_EXPORTED
+                    )
+                    scoReceiverRegistered = true
+                }
+                runCatching { am.startBluetoothSco() }
+            }
+            if (!am.isBluetoothScoOn) am.isBluetoothScoOn = true
+            return "headset"
+        }
+        stopSco(am)
+        val speaker = !wired && speakerOn
+        if (am.isSpeakerphoneOn != speaker) am.isSpeakerphoneOn = speaker
+        return if (wired) "headset" else builtInRoute()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun stopSco(am: AudioManager) {
+        if (scoStarted) {
+            scoStarted = false
+            am.isBluetoothScoOn = false
+            runCatching { am.stopBluetoothSco() }
+        }
+        if (scoReceiverRegistered) {
+            scoReceiverRegistered = false
+            runCatching { unregisterReceiver(scoReceiver) }
+        }
+    }
+
+    private fun builtInRoute(): String = if (speakerOn) "speaker" else "earpiece"
+
+    /** The user's speaker/earpiece pick, kept for the next start. */
+    private fun rememberSpeaker(on: Boolean) {
+        speakerOn = on
+        getSharedPreferences(AUDIO_PREFS, Context.MODE_PRIVATE).edit().putBoolean(PREF_SPEAKER, on).apply()
+    }
+
+    /**
+     * Audio focus for the call, so other apps' music and videos get quieter
+     * (ducked) rather than paused, and a phone call is noticed (focusListener).
+     * Refused focus (a phone call already on) starts the same watch.
+     */
+    private fun requestCallFocus(am: AudioManager) {
+        val request = callFocus ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener(focusListener, mainHandler)
+            .build()
+        callFocus = request
+        if (am.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) startPhoneCallWatch()
     }
 
     private fun releaseCallAudio() {
         val am = audioManager ?: return
+        stopPhoneCallWatch()
+        callFocus?.let { am.abandonAudioFocusRequest(it) }
+        callFocus = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             am.clearCommunicationDevice()
         } else {
+            stopSco(am)
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = false
         }
         am.mode = AudioManager.MODE_NORMAL
+        // No headset has a call now; the button shows the user's own pick
+        evaluateJs("window.__voipc_audio_route && window.__voipc_audio_route('${builtInRoute()}')")
     }
 
     override fun onRequestPermissionsResult(
@@ -415,6 +653,14 @@ class MainActivity : TauriActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        // Bluetooth may come with the microphone (startVoiceService asks for
+        // both at once) or alone: with it, a Bluetooth headset can take the call
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val bt = permissions.indexOf(Manifest.permission.BLUETOOTH_CONNECT)
+            if (bt >= 0 && bt < grantResults.size && grantResults[bt] == PackageManager.PERMISSION_GRANTED) {
+                rerouteCall()
+            }
+        }
         when (requestCode) {
             REQUEST_RECORD_AUDIO -> {
                 if (granted) {
@@ -443,6 +689,12 @@ class MainActivity : TauriActivity() {
     override fun onDestroy() {
         audioManager?.unregisterAudioPlaybackCallback(playbackCallback)
         audioManager?.unregisterAudioRecordingCallback(recordingCallback)
+        audioManager?.unregisterAudioDeviceCallback(deviceCallback)
+        stopPhoneCallWatch()
+        if (scoReceiverRegistered) {
+            scoReceiverRegistered = false
+            runCatching { unregisterReceiver(scoReceiver) }
+        }
         unregisterReceiver(actionReceiver)
         super.onDestroy()
     }
@@ -492,18 +744,47 @@ class MainActivity : TauriActivity() {
         runOnUiThread {
             voiceChannel = channelName
             applyCallAudio()
+            audioManager?.let { requestCallFocus(it) }
             val intent = Intent(this, VoiceService::class.java).apply {
                 putExtra(VoiceService.EXTRA_CHANNEL_NAME, channelName)
             }
             startForegroundService(intent)
+            // The microphone first: onRequestPermissionsResult reads its answer
+            // at index 0. Bluetooth rides along only when a Bluetooth device is
+            // there, once per app run; the call never waits for either answer.
+            val wanted = mutableListOf<String>()
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(
-                    this,
-                    arrayOf(Manifest.permission.RECORD_AUDIO),
-                    REQUEST_RECORD_AUDIO
-                )
+                wanted.add(Manifest.permission.RECORD_AUDIO)
             }
+            if (wantsBluetoothPermission()) {
+                bluetoothAsked = true
+                wanted.add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (wanted.isNotEmpty()) {
+                val code = if (wanted[0] == Manifest.permission.RECORD_AUDIO) REQUEST_RECORD_AUDIO
+                    else REQUEST_BLUETOOTH_CONNECT
+                ActivityCompat.requestPermissions(this, wanted.toTypedArray(), code)
+            }
+        }
+    }
+
+    /**
+     * Android 12+ guards Bluetooth devices with BLUETOOTH_CONNECT; without it
+     * a Bluetooth headset may not be offered for the call. Asked for when one
+     * is connected (the output list names it without the permission), not on
+     * every phone, and once per app run.
+     */
+    private fun wantsBluetoothPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || bluetoothAsked) return false
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+            == PackageManager.PERMISSION_GRANTED) return false
+        val am = audioManager ?: return false
+        return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_HEARING_AID
         }
     }
 

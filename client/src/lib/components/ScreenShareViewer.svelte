@@ -11,11 +11,9 @@
     poppedOut,
     setPopoutWindow,
     getPopoutWindow,
-    receiverFps,
-    receiverBitrate,
-    receiverResolution,
-    receiverFramesDropped,
+    shareFigures,
     stopWatching,
+    shareSoundVolume,
   } from "../stores/screenshare.js";
   import { isMobile, isWeb } from "../stores/platform.js";
   import { addNotification } from "../stores/notifications.js";
@@ -26,6 +24,8 @@
   import { pushLayer } from "../stores/back-stack.js";
   import { zoomable } from "../actions/zoom.js";
   import { framePainted, latestFrame } from "../view-timing.js";
+  import { viewStats } from "../share-view-stats.js";
+  import ShareViewPill from "./ShareViewPill.svelte";
   import { canvasView, setNativeCanvas } from "../native-view.js";
   import { FIT, type View } from "../zoom-rules.js";
   import Icon from "./Icons.svelte";
@@ -35,12 +35,6 @@
     headerExtra?: Snippet;
   }
   let { headerExtra }: Props = $props();
-
-  let bitrateLabel = $derived(
-    $receiverBitrate >= 1000
-      ? `${($receiverBitrate / 1000).toFixed(1)} Mbps`
-      : `${$receiverBitrate} kbps`
-  );
 
   // activeScreenShares only hears of shares that start while we are in the
   // channel; one already running when we joined is known from the user list
@@ -99,6 +93,19 @@
     bridge?.setVideoCanvas(canvasEl);
     return () => bridge?.setVideoCanvas(null);
   });
+
+  /** The share sound's own volume (row 5.7): this device's choice, handed to the backend. */
+  function setShareVolume(volume: number) {
+    invoke("set_share_volume", { volume }).catch((e) => console.warn("set_share_volume failed:", e));
+  }
+  // The backend starts at 1: what this device chose applies from the first frame watched
+  setShareVolume($shareSoundVolume);
+
+  function onShareVolume(e: Event) {
+    const volume = Number((e.currentTarget as HTMLInputElement).value) / 100;
+    shareSoundVolume.set(volume);
+    setShareVolume(volume);
+  }
 
   /** Does this share's audio come from where the sharer stands, or centred? */
   async function toggleScreenAudioSpatial() {
@@ -217,22 +224,22 @@
         <span class="audio-label">No audio</span>
       {/if}
     </span>
+    <!-- Row 5.7: the share's sound has its own volume, not its sharer's voice volume -->
+    <input
+      class="share-volume"
+      type="range"
+      min="0"
+      max="200"
+      step="5"
+      value={Math.round($shareSoundVolume * 100)}
+      oninput={onShareVolume}
+      aria-label="Share sound volume"
+      title="This share's sound: {Math.round($shareSoundVolume * 100)} %"
+    />
     <!-- The stats change width every second; in a slot with no width of its
          own they can never rewrap the header and move Stop under a finger -->
     <span class="stats-slot">
-    {#if $receiverResolution}
-      <span class="stats-pill num">
-        <span class="stat">{$receiverResolution}</span>
-        <span class="stat-sep"></span>
-        <span class="stat">{$receiverFps} fps</span>
-        <span class="stat-sep"></span>
-        <span class="stat">{bitrateLabel}</span>
-        {#if $receiverFramesDropped > 0}
-          <span class="stat-sep"></span>
-          <span class="stat dropped">{$receiverFramesDropped} dropped</span>
-        {/if}
-      </span>
-    {/if}
+      {#if $shareFigures?.resolution}<ShareViewPill figures={$shareFigures} />{/if}
     </span>
     {#if $currentProximity !== "off" && $spatialAudio}
       <button
@@ -291,7 +298,7 @@
       {#if isWeb || $canvasView}
         <canvas class="frame" class:hidden={!displayFrame} bind:this={canvasEl} aria-hidden="true"></canvas>
       {:else if displayFrame}
-        <img src={displayFrame} alt="" class="frame" onload={() => framePainted(displaySeq)} />
+        <img src={displayFrame} alt="" class="frame" onload={() => { framePainted(displaySeq); viewStats.drawn(); }} />
       {/if}
     </div>
     {#if !displayFrame}
@@ -350,6 +357,11 @@
     min-width: 0;
   }
 
+  .share-volume {
+    width: 72px;
+    accent-color: var(--accent);
+  }
+
   .audio-status {
     display: flex;
     align-items: center;
@@ -404,34 +416,6 @@
       order: 1;
       flex: 1 1 100%;
     }
-  }
-
-  .stats-pill {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 2px 8px;
-    font-size: var(--fs-micro);
-    color: var(--text-secondary);
-    background: var(--bg-tertiary);
-    border-radius: 10px;
-    flex-shrink: 1;
-    min-width: 0;
-    overflow: hidden;
-  }
-
-  .stat {
-    white-space: nowrap;
-  }
-
-  .stat-sep {
-    width: 1px;
-    height: 10px;
-    background: var(--border);
-  }
-
-  .stat.dropped {
-    color: var(--warning);
   }
 
   .popout-btn {

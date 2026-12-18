@@ -69,6 +69,9 @@ export interface ChannelInfo {
   anonymous: boolean;
   /** Whether screen sharing is allowed here. */
   screen_share: boolean;
+  /** Whether cameras may be turned on here (protocol 28; false on an older server, which
+   *  carries none). */
+  cameras?: boolean;
   /** Non-admins see only whoever is speaking, not the member list. */
   hide_members: boolean;
   /**

@@ -1,0 +1,25 @@
+[package]
+name = "voipc-share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The screen share's frame path without Tauri, sockets or OS capture: pace, convert, encode, seal; assemble, decode, show"
+publish = false
+
+[dependencies]
+voipc-protocol = { workspace = true }
+voipc-crypto = { workspace = true }
+l4f-video = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+
+# The converted frame an encoder takes (`codec::ShareEncoder`): l4f-video's own FFmpeg, with its
+# features. The bench sets FFmpeg's log level through it too.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ffmpeg-next = { version = "9.1", default-features = false, features = ["format", "codec", "software-scaling"] }
+
+# The offline picture bench (examples/video_bench) only: the desktop viewer's JPEG
+# (client/src-tauri pins the same turbojpeg).
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
+turbojpeg = "1.3"

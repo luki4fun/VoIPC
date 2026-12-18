@@ -1,7 +1,7 @@
 // Dive 6, F6: after a relay restart the reconnect put the user back into whichever voice room
 // now carried the old room's name, password room or not, made by anybody: rooms people make
 // live in the relay's memory only, so a restart frees their names. Driven through connect.ts's
-// own loop, as App.svelte's `connection-lost` handler starts it; the rule is rejoin-rules.ts
+// own loop, as the `connection-lost` handler (events/connection.ts) starts it; the rule is rejoin-rules.ts
 // `rejoinsVoice` (its own tests are in rejoin-rules.test.ts).
 
 import { mock, test } from "node:test";
@@ -46,7 +46,7 @@ async function reconnect(host: string, runNow: string | null, list: any[]): Prom
   mock.timers.enable({ apis: ["setTimeout", "Date"] });
   mock.method(Math, "random", () => 0);
   try {
-    // What App.svelte's handler hands over, read before the stores go
+    // What the `connection-lost` handler hands over, read before the stores go
     const prevVoice = roomAtDrop(teamRoom, RUN);
     resetServer(server);
     void startReconnect(server, { voice: prevVoice, text: [] }, "lost");

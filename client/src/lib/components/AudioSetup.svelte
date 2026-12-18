@@ -50,6 +50,8 @@
   import {
     micTestError,
     micTestLevel,
+    micTestVoice,
+    micTestClip,
     micTesting,
     startMicTest as startTest,
     stopMicTest,
@@ -135,7 +137,9 @@
   const levelPercent = $derived(Math.max(0, Math.min(100, (($micTestLevel + 60) / 60) * 100)));
   $effect(() => {
     if ($micTestLevel >= HEARD_DB) heard = true;
-    if ($micTestLevel >= CLIPPING_DB) clipped = true;
+    // The desktop meter reads the processed level, which never clips: the
+    // backend says when the microphone itself did
+    if ($micTestLevel >= CLIPPING_DB || $micTestClip) clipped = true;
   });
   // Said here as well as in the toast: this is the step it is about
   $effect(() => {
@@ -466,9 +470,15 @@
             style="left: {Math.max(0, Math.min(100, (($vadThreshold + 60) / 60) * 100))}%"
           ></div>
         </div>
+        {#if $micTestVoice !== null}
+          <p class="hint gate" class:open={$micTestVoice}>
+            {$micTestVoice ? "Sending now" : "Not sending"}
+          </p>
+        {/if}
         <p class="hint">
-          Speak normally and drag the marker just below where the bar sits. Above the marker, you
-          are sending.
+          Speak normally and drag the marker just below where the bar sits while you talk. The bar
+          shows your voice after noise filtering, which is what the gate listens to; noise alone
+          does not open it, even above the marker.
         </p>
         <input
           type="range"
@@ -552,6 +562,14 @@
 
   .hint.warn {
     color: var(--warning);
+  }
+
+  .hint.gate {
+    font-weight: 600;
+  }
+
+  .hint.gate.open {
+    color: var(--success);
   }
 
   .error {

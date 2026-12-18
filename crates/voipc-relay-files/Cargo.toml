@@ -1,0 +1,25 @@
+[package]
+name = "voipc-relay-files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+voipc-protocol = { workspace = true }
+voipc-relay-rate = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+sha2 = "0.11"
+subtle = "2"
+tokio = { workspace = true }
+tracing = { workspace = true }
+rand = "0.10"
+
+[dev-dependencies]
+serde_json = "1"
+
+[features]
+# Helpers and serde's Serialize for the tests of crates that use this one
+test-support = []

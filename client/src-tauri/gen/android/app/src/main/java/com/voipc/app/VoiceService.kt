@@ -1,5 +1,6 @@
 package com.voipc.app
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -31,6 +32,7 @@ class VoiceService : Service() {
         createNotificationChannel()
     }
 
+    @SuppressLint("WakelockTimeout") // the call's own length; released in onDestroy
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_MUTE, ACTION_DEAFEN, ACTION_DISCONNECT -> {
@@ -76,13 +78,16 @@ class VoiceService : Service() {
         // Acquire partial wake lock to keep CPU running for voice processing.
         // Every start lands here (a channel switch, the permission upgrade),
         // so the previous one goes first rather than piling up.
+        // Held for the whole call, with no timeout: a 30-minute one ran out in
+        // the middle of long screen-off calls. Leaving voice stops this
+        // service, and onDestroy releases it.
         wakeLock?.let { if (it.isHeld) it.release() }
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "VoIPC::VoiceCall"
         ).apply {
-            acquire(30 * 60 * 1000L) // 30 min max
+            acquire()
         }
 
         // Not sticky: the call lives in the activity's process. A service

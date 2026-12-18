@@ -11,6 +11,7 @@ import { addCargoBinToPath, err, TaskError } from './lib.mjs';
 const TASKS = {
   dev: ['./tasks/desktop.mjs', 'Debug build of the desktop client, then run it'],
   build: ['./tasks/desktop.mjs', 'Release build of the desktop client for this OS'],
+  ffmpeg: ['./tasks/ffmpeg.mjs', 'Fetch the pinned FFmpeg (linux64 or win64) and print where it is'],
   'setup:windows': ['./tasks/windows-cross.mjs', 'One-time setup to cross-build Windows from Linux'],
   'build:windows': ['./tasks/windows-cross.mjs', 'Cross-build the Windows client and installer'],
   'check:windows': ['./tasks/windows-cross.mjs', 'cargo check of the Windows client, cross from Linux'],

@@ -19,7 +19,7 @@ export function mediaModule(): Promise<WebAssembly.Module> {
   return compiled;
 }
 
-/** How a moving chat picture is kept (voipc-media `Motion`): a server's
+/** How a moving chat picture is kept (l4f-media `Motion`): a server's
  *  `FileLimits.animation_side` and `animation_mb`. */
 export interface Motion {
   side: number;
@@ -73,7 +73,7 @@ export interface Sanitized {
   h: number;
   frames: number;
   trimmed: boolean;
-  /** Shown as its first frame alone, and why (voipc-media `Clean::stilled`). */
+  /** Shown as its first frame alone, and why (l4f-media `Clean::stilled`). */
   stilled: string | null;
 }
 
@@ -105,7 +105,7 @@ export function sanitizeIn(module: WebAssembly.Module, bytes: Uint8Array, profil
   };
 }
 
-/** `bytes` without their metadata (voipc-media `strip`), in a worker's
+/** `bytes` without their metadata (l4f-media `strip`), in a worker's
  *  instance; throws why not (a turned JPEG, a file not as its format says). */
 export function stripIn(module: WebAssembly.Module, bytes: Uint8Array): Uint8Array {
   const x = instance(module, bytes);

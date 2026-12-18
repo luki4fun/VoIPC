@@ -1,0 +1,79 @@
+use super::*;
+use crate::view_queue::Pushed;
+
+/// Whether a control frame is a keyframe request.
+fn is_ask(frame: &[u8]) -> bool {
+    matches!(
+        voipc_protocol::codec::decode_client_msg(&frame[4..]).unwrap(),
+        ClientMessage::RequestKeyframe { .. }
+    )
+}
+
+/// A WebView that gives a watched share back (`view_fallback`) hands the decode task a delta
+/// whose chain it never saw: a decoder still holding an earlier watch of the same sharer and
+/// codec decoded it against that watch's pictures and showed the mess until the next periodic
+/// key, and nobody asked for one (1.17 review F1). The frame now carries a gap, so the decode
+/// task holds the picture until a keyframe, and the receiver asks for one at once.
+#[test]
+fn the_first_frame_back_from_the_webview_breaks_the_decoders_chain_and_asks_for_a_key() {
+    let (stamp, received, dropped) = (AtomicU64::new(0), AtomicU32::new(0), AtomicU32::new(0));
+    let watching = AtomicU32::new(7);
+    let (decode_tx, mut decode_rx) = mpsc::channel(8);
+    let (tx, mut control) = mpsc::unbounded_channel();
+    let tcp_tx = ControlTx::new(tx, PROTOCOL_VERSION);
+    let now = std::time::Instant::now();
+    let mut watch = Watched {
+        last_good_frame_ms: &stamp,
+        video_decode_tx: &decode_tx,
+        frames_received: &received,
+        frames_dropped: &dropped,
+        tcp_tx: &tcp_tx,
+        watching_user_id: &watching,
+        last_keyframe_request: now - std::time::Duration::from_secs(10),
+        gap: false,
+        to_webview: false,
+        window_started: now,
+        window_dropped: 0,
+        window_received: 0,
+        budget: FrameBudget::new(now),
+        budget_log: None,
+        first_fragment: None,
+    };
+
+    // The watch's first frames go to the decode task as they come
+    watch.handed(Pushed::Native(vec![1]), true);
+    watch.handed(Pushed::Native(vec![2]), false);
+    assert_eq!(decode_rx.try_recv().unwrap(), (vec![1], true, false));
+    assert_eq!(decode_rx.try_recv().unwrap(), (vec![2], false, false));
+    // The WebView takes the share (a later watch), then gives it back
+    watch.handed(Pushed::Queued, true);
+    watch.handed(Pushed::Queued, false);
+    watch.handed(Pushed::Native(vec![5]), false);
+    assert_eq!(
+        decode_rx.try_recv().unwrap(),
+        (vec![5], false, true),
+        "the decoder never saw what came before it"
+    );
+    assert!(
+        std::iter::from_fn(|| control.try_recv().ok()).any(|f| is_ask(&f)),
+        "a keyframe asked for at once"
+    );
+    assert_eq!(
+        dropped.load(Ordering::Relaxed),
+        0,
+        "nothing was lost on the way"
+    );
+    // The frames after it follow it
+    watch.handed(Pushed::Native(vec![6]), false);
+    assert_eq!(decode_rx.try_recv().unwrap(), (vec![6], false, false));
+
+    // A keyframe back from the WebView starts the chain itself: no gap, no ask
+    watch.handed(Pushed::Queued, false);
+    watch.last_keyframe_request = now - std::time::Duration::from_secs(10);
+    watch.handed(Pushed::Native(vec![8]), true);
+    assert_eq!(decode_rx.try_recv().unwrap(), (vec![8], true, false));
+    assert!(
+        !std::iter::from_fn(|| control.try_recv().ok()).any(|f| is_ask(&f)),
+        "no key asked for on a key"
+    );
+}

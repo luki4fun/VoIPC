@@ -48,7 +48,7 @@ pub async fn takers_for(
             });
         }
     }
-    takers.shuffle(&mut rand::thread_rng());
+    takers.shuffle(&mut rand::rng());
     takers.truncate(MAX_REPORT_TAKERS);
 
     let room = MAX_REPORT_TAKERS - takers.len();
@@ -68,7 +68,7 @@ pub async fn takers_for(
     }
     match takers_away(state, relay, room).await {
         Ok(mut away) => {
-            away.shuffle(&mut rand::thread_rng());
+            away.shuffle(&mut rand::rng());
             away.truncate(room);
             takers.append(&mut away);
         }

@@ -339,7 +339,9 @@ pub(crate) struct Stats {
     /// Media queued for viewers (bytes): what the edge sends, give or take the frames the
     /// viewers' own queues drop.
     egress_bytes: AtomicU64,
-    /// Frames a viewer's queue dropped, each a keyframe asked for.
+    /// Frames dropped for its viewers (their pumps' admission: no room, their links, the
+    /// deltas until a keyframe); each drop asks for a keyframe. Frames, not asks: since W5 a
+    /// viewer on a link with room asks again while its drop lasts.
     frames_dropped: AtomicU64,
     /// Media packets dropped for a viewer whose queue was full.
     queue_full: AtomicU64,
@@ -795,13 +797,18 @@ impl Edge {
     }
 
     /// What a viewer's pump asks when its queue dropped a frame: a keyframe, through the
-    /// same merge as a viewer's join.
+    /// same merge as a viewer's join; and where it counts the frames it dropped.
     fn keyframe_hook(self: &Arc<Self>) -> KeyframeHook {
-        let edge = self.clone();
-        KeyframeHook::Edge(Arc::new(move |share| {
-            edge.stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
-            edge.keyframe_wanted(share, Instant::now());
-        }))
+        let (edge, counts) = (self.clone(), self.clone());
+        KeyframeHook::Edge {
+            ask: Arc::new(move |share| edge.keyframe_wanted(share, Instant::now())),
+            dropped: Arc::new(move |frames| {
+                counts
+                    .stats
+                    .frames_dropped
+                    .fetch_add(frames, Ordering::Relaxed);
+            }),
+        }
     }
 
     /// Each `TICK`: keyframe asks whose second is up go out, a share with viewers that is

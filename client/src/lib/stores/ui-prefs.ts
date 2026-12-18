@@ -151,26 +151,39 @@ export function updateActiveStreamChat(change: (chat: StreamChatPrefs) => void):
 const SAVE_DELAY_MS = 400;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
-function writeNow(): void {
+function writeNow(): Promise<void> {
   if (saveTimer !== null) {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
-  if (!hydrated) return;
+  if (!hydrated) return Promise.resolve();
   const current = get(uiPrefs);
   const text = serialize(current);
-  if (text === lastSaved) return;
+  if (text === lastSaved) return Promise.resolve();
   lastSaved = text;
-  invoke("set_ui_prefs", { prefs: { ...unknownKeys, ...current } }).catch((e: unknown) => {
-    // Let the next change try again rather than believing a failed write.
-    lastSaved = null;
-    console.warn("Could not save appearance settings:", e);
-  });
+  return invoke("set_ui_prefs", { prefs: { ...unknownKeys, ...current } }).then(
+    () => {},
+    (e: unknown) => {
+      // Let the next change try again rather than believing a failed write.
+      lastSaved = null;
+      console.warn("Could not save appearance settings:", e);
+    },
+  );
 }
 
 function scheduleSave(): void {
   if (saveTimer !== null) clearTimeout(saveTimer);
   saveTimer = setTimeout(writeNow, SAVE_DELAY_MS);
+}
+
+/**
+ * A pending save written now, for the app's quit (`quit-requested`): the desktop app's page
+ * dies with the app and never goes hidden first, which is what saves it in a browser, so a
+ * change in the last 400 ms before a quit was lost (the read marks `flushMarks` hands over
+ * on the way out among them).
+ */
+export function flushUiPrefs(): Promise<void> {
+  return saveTimer !== null ? writeNow() : Promise.resolve();
 }
 
 /**

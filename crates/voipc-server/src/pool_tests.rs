@@ -406,6 +406,7 @@ impl App {
     async fn watch(&mut self, sharer: UserId) -> (bool, Option<(u64, EdgeView)>) {
         self.send(&ClientMessage::WatchScreenShare {
             sharer_user_id: sharer,
+            decodes: 0,
         });
         let seen = self.drained().await;
         let watching = seen
@@ -448,6 +449,7 @@ async fn sharer(port: u16) -> (App, ChannelId) {
         source: "portal".into(),
         resolution: 1080,
         codec: VideoCodec::H264,
+        same_clock: false,
     });
     let seen = alice.drained().await;
     assert!(

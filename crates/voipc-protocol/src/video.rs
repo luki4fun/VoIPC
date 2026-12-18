@@ -1,6 +1,24 @@
+//! A screen share's media on the wire: its video and sound packets, how a frame is cut into
+//! them, and how a viewer puts them back together in frame order (`FrameAssembler`, a bounded
+//! reorder window on a local clock, which the desktop viewer and the browser's wasm both run;
+//! `voipc-share` holds the rest of the frame path but does not build for wasm).
+
 use crate::error::ProtocolError;
 
 /// Video packet types (0x10-0x1F range, separate from voice 0x01-0x05).
+///
+/// Each kind of stream has its own types, so its frames are their own nonce domain (the type
+/// byte is in the nonce and the AAD, `voipc_crypto::media_keys`) and never mix with another's:
+/// the share 0x13/0x14 (and its sound 0x15), the camera 0x16/0x17 (protocol 28).
+///
+/// **0x18-0x1B are reserved** (protocol 28) for droppable frames, one type per stream kind:
+/// frames no later frame refers to (a temporal layer), which a relay thinning a stream for a
+/// slow viewer may drop whole, by their type alone, without breaking the picture. Reserved
+/// means nothing else takes them; nothing sends them, a relay drops them as it drops every
+/// type it does not carry (`voipc-server` `media.rs`), and `from_byte` refuses them. The
+/// protocol that gives them meaning (the relay passing them on, a viewer reading them) is
+/// a bump of its own; the relay will then see which frames are droppable
+/// (`docs/THREAT-MODEL.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum VideoPacketType {
@@ -16,6 +34,11 @@ pub enum VideoPacketType {
     EncryptedVideoKeyframeFragment = 0x14,
     /// AES-256-GCM encrypted screen share audio.
     EncryptedScreenShareAudio = 0x15,
+    /// AES-256-GCM encrypted camera delta frame fragment (protocol 28): the share's 0x13
+    /// header and fragment rules, its own frame counter.
+    EncryptedCameraFragment = 0x16,
+    /// AES-256-GCM encrypted camera keyframe fragment (protocol 28), as 0x14.
+    EncryptedCameraKeyframeFragment = 0x17,
 }
 
 impl VideoPacketType {
@@ -27,6 +50,8 @@ impl VideoPacketType {
             0x13 => Ok(Self::EncryptedVideoFragment),
             0x14 => Ok(Self::EncryptedVideoKeyframeFragment),
             0x15 => Ok(Self::EncryptedScreenShareAudio),
+            0x16 => Ok(Self::EncryptedCameraFragment),
+            0x17 => Ok(Self::EncryptedCameraKeyframeFragment),
             other => Err(ProtocolError::UnknownPacketType(other)),
         }
     }
@@ -34,7 +59,9 @@ impl VideoPacketType {
     pub fn is_keyframe(self) -> bool {
         matches!(
             self,
-            Self::VideoKeyframeFragment | Self::EncryptedVideoKeyframeFragment
+            Self::VideoKeyframeFragment
+                | Self::EncryptedVideoKeyframeFragment
+                | Self::EncryptedCameraKeyframeFragment
         )
     }
 
@@ -44,6 +71,8 @@ impl VideoPacketType {
             Self::EncryptedVideoFragment
                 | Self::EncryptedVideoKeyframeFragment
                 | Self::EncryptedScreenShareAudio
+                | Self::EncryptedCameraFragment
+                | Self::EncryptedCameraKeyframeFragment
         )
     }
 }
@@ -285,26 +314,117 @@ pub fn fragment_frame(
         .collect()
 }
 
-/// Result of feeding a video fragment into the assembler.
-pub struct FragmentResult {
-    /// Assembled frame data and keyframe flag, if a complete frame was assembled.
-    pub frame: Option<(Vec<u8>, bool)>,
-    /// Whether an incomplete previous frame was discarded to start assembling a new one.
-    /// When true, the caller should request a keyframe to recover decoder state.
-    pub frame_dropped: bool,
+/// What a video frame belongs to besides its sender: one sender's frames of one kind are one
+/// sequence of frame ids. A camera has its own packet types and its own kind (protocol 28), so
+/// its frames never mix with the share's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamKind {
+    Screen,
+    Camera,
 }
 
-/// Reassembles video frame fragments back into complete encoded frames.
-pub struct FrameAssembler {
-    current_frame_id: Option<u32>,
+impl VideoPacketType {
+    /// The kind of frame a fragment type carries; `None` for share audio.
+    pub fn stream_kind(self) -> Option<StreamKind> {
+        match self {
+            Self::VideoFragment
+            | Self::VideoKeyframeFragment
+            | Self::EncryptedVideoFragment
+            | Self::EncryptedVideoKeyframeFragment => Some(StreamKind::Screen),
+            Self::EncryptedCameraFragment | Self::EncryptedCameraKeyframeFragment => {
+                Some(StreamKind::Camera)
+            }
+            Self::ScreenShareAudio | Self::EncryptedScreenShareAudio => None,
+        }
+    }
+}
+
+/// A whole frame out of the assembler, in frame id order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssembledFrame {
+    pub data: Vec<u8>,
+    pub is_keyframe: bool,
+    /// The sender's timestamp: a hint only, not authenticated (THREAT-MODEL).
+    pub timestamp: u32,
+    /// Frames before this one were given up (lost, or later than the reorder wait): the
+    /// decoder's reference chain is broken here unless this is a keyframe.
+    pub gap_before: bool,
+}
+
+/// How long a missing frame is waited for when a later one is whole, before it counts as
+/// lost: twice the longest lateness seen lately, within these bounds. QUIC delivers every
+/// frame stream, but not in order: a WebTransport endpoint hands streams over as their headers
+/// are read, and a stream whose first packet is lost comes after the ones behind it (one
+/// resend, about a round trip).
+pub const REORDER_WAIT_MIN_MS: u64 = 150;
+pub const REORDER_WAIT_MAX_MS: u64 = 400;
+/// Lateness samples the wait follows.
+const LATENESS_SAMPLES: usize = 16;
+/// Frames held at once, whole or in part (2 s at 30 fps), and their bytes. Past either, the
+/// oldest missing frame is given up at once.
+pub const MAX_HELD_FRAMES: usize = 64;
+pub const MAX_HELD_BYTES: usize = 4 << 20;
+/// A frame this far behind the next one expected, or less, is late or a replay: dropped.
+const LATE_WINDOW: u32 = 1000;
+
+/// A frame being put together, or whole and waiting for the ones before it.
+struct Held {
+    frame_id: u32,
     fragments: Vec<Option<Vec<u8>>>,
-    fragment_count: u8,
-    received_count: u8,
+    received: usize,
+    bytes: usize,
     is_keyframe: bool,
-    has_received_keyframe: bool,
-    /// Tracks the last successfully completed frame_id so we can detect gaps
-    /// where entire frames were lost (no fragments arrived at all).
-    last_completed_frame_id: Option<u32>,
+    timestamp: u32,
+    /// When its last fragment came (ms, the caller's clock).
+    last_at: u64,
+}
+
+impl Held {
+    fn whole(&self) -> bool {
+        self.received == self.fragments.len()
+    }
+
+    fn take(self, gap_before: bool) -> AssembledFrame {
+        let mut data = Vec::with_capacity(self.bytes);
+        for part in self.fragments.into_iter().flatten() {
+            data.extend_from_slice(&part);
+        }
+        AssembledFrame {
+            data,
+            is_keyframe: self.is_keyframe,
+            timestamp: self.timestamp,
+            gap_before,
+        }
+    }
+}
+
+/// Reassembles one sender's frames of one kind from their opened fragments, and gives them back
+/// whole and in frame id order. Fragments of several frames may arrive interleaved and frames
+/// out of order: a frame that is whole while one before it is missing waits for it, up to the
+/// reorder wait after the missing one last made progress; then the missing one is given up and
+/// the next frame carries `gap_before`. A keyframe never waits: the frames before it are not
+/// needed. Nothing is given back before the first keyframe. The assembler belongs to the sender
+/// and kind of the first fragment it takes; a fragment of another starts it over.
+///
+/// Feed it opened fragments only: their frame id is bound into the nonce, so only the sender
+/// can make a frame for the window. Anyone on the way can replay one, though: a frame up to
+/// `LATE_WINDOW` behind the next one is dropped, an older one counts as ahead, and an old
+/// keyframe is given back at once (THREAT-MODEL, the relay about shares). `fragment_count` and
+/// `timestamp` are not authenticated. What they make the assembler hold is bounded here
+/// (`MAX_HELD_FRAMES`, `MAX_HELD_BYTES`), but a lowered count makes the fragments that came
+/// first a whole frame, cut short (THREAT-MODEL).
+pub struct FrameAssembler {
+    sequence: Option<(u32, StreamKind)>,
+    /// The frame id expected next, once the first keyframe was given back.
+    next: Option<u32>,
+    held: Vec<Held>,
+    held_bytes: usize,
+    /// Since when a whole frame waits for a missing one before it.
+    waiting_since: Option<u64>,
+    /// A frame was given up with nothing whole behind it yet: the next one given back says so.
+    gap_pending: bool,
+    lateness: [u64; LATENESS_SAMPLES],
+    lateness_at: usize,
 }
 
 impl Default for FrameAssembler {
@@ -316,140 +436,221 @@ impl Default for FrameAssembler {
 impl FrameAssembler {
     pub fn new() -> Self {
         Self {
-            current_frame_id: None,
-            fragments: Vec::new(),
-            fragment_count: 0,
-            received_count: 0,
-            is_keyframe: false,
-            has_received_keyframe: false,
-            last_completed_frame_id: None,
+            sequence: None,
+            next: None,
+            held: Vec::new(),
+            held_bytes: 0,
+            waiting_since: None,
+            gap_pending: false,
+            lateness: [0; LATENESS_SAMPLES],
+            lateness_at: 0,
         }
     }
 
-    /// Feed a video packet into the assembler.
-    /// Returns a `FragmentResult` indicating whether a complete frame is ready
-    /// and whether an incomplete frame was discarded (signaling potential decoder corruption).
-    pub fn add_fragment(&mut self, packet: &VideoPacket) -> FragmentResult {
-        let frame_id = packet.frame_id;
-        let mut frame_dropped = false;
-
-        // Reject zero-fragment packets — they'd produce empty frames
+    /// One opened fragment, arrived at `now_ms` (any monotonic millisecond clock, the same for
+    /// every call). Gives back the frames it made whole and in order: usually none or one,
+    /// several when it filled a gap.
+    pub fn add_fragment(&mut self, packet: &VideoPacket, now_ms: u64) -> Vec<AssembledFrame> {
+        let Some(kind) = packet.packet_type.stream_kind() else {
+            return Vec::new();
+        };
+        // Reject zero-fragment packets: they'd produce empty frames
         if packet.fragment_count == 0 {
-            return FragmentResult {
-                frame: None,
-                frame_dropped: false,
-            };
+            return Vec::new();
         }
-
-        // New frame arrived — discard any incomplete previous frame
-        if self.current_frame_id != Some(frame_id) {
-            // A frame at or within 1000 behind the last one completed comes too late, or
-            // twice: from the relay and an edge across a switch between them, or replayed
-            // by an edge. Its id is the sharer's nonce counter, which never goes back, so
-            // nothing the sharer sends is lost here. `current_frame_id` alone would not
-            // catch it, being cleared once a frame completes.
-            if let Some(last) = self.last_completed_frame_id {
-                if last.wrapping_sub(frame_id) < 1000 {
-                    return FragmentResult {
-                        frame: None,
-                        frame_dropped: false,
-                    };
-                }
-            }
-            if let Some(cur) = self.current_frame_id {
-                // Wraparound-safe: treat frames within 1000 behind current as old
-                let behind = cur.wrapping_sub(frame_id);
-                if behind > 0 && behind < 1000 {
-                    // Old/out-of-order frame, ignore
-                    return FragmentResult {
-                        frame: None,
-                        frame_dropped: false,
-                    };
-                }
-                // We were assembling a frame that never completed — signal loss
-                if self.received_count > 0 && self.received_count < self.fragment_count {
-                    frame_dropped = true;
-                }
-            }
-            self.current_frame_id = Some(frame_id);
-            self.fragment_count = packet.fragment_count;
-            self.received_count = 0;
-            self.is_keyframe = packet.packet_type.is_keyframe();
-            self.fragments.clear();
-            self.fragments.resize(packet.fragment_count as usize, None);
+        if self.sequence != Some((packet.session_id, kind)) {
+            self.reset();
+            self.sequence = Some((packet.session_id, kind));
         }
-
+        let frame_id = packet.frame_id;
+        // A frame at or within 1000 behind the next one expected comes too late, or twice:
+        // from the relay and an edge across a switch between them, or replayed by an edge.
+        // Its id is the sharer's nonce counter, which never goes back, so nothing the sharer
+        // sends in order is lost here.
+        if let Some(next) = self.next {
+            if next.wrapping_sub(frame_id).wrapping_sub(1) < LATE_WINDOW {
+                return Vec::new();
+            }
+        }
+        let i = match self.held.iter().position(|h| h.frame_id == frame_id) {
+            Some(i) => i,
+            None => {
+                self.held.push(Held {
+                    frame_id,
+                    fragments: vec![None; packet.fragment_count as usize],
+                    received: 0,
+                    bytes: 0,
+                    is_keyframe: false,
+                    timestamp: packet.timestamp,
+                    last_at: now_ms,
+                });
+                self.held.len() - 1
+            }
+        };
+        let h = &mut self.held[i];
         let idx = packet.fragment_index as usize;
-        if idx >= self.fragments.len() {
-            return FragmentResult {
-                frame: None,
-                frame_dropped,
-            };
+        if idx >= h.fragments.len() || h.whole() {
+            return Vec::new();
         }
-
-        // Don't double-count
-        if self.fragments[idx].is_none() {
-            self.received_count += 1;
+        if h.fragments[idx].is_none() {
+            h.received += 1;
+            h.bytes += packet.payload.len();
+            self.held_bytes += packet.payload.len();
+            h.fragments[idx] = Some(packet.payload.clone());
         }
-        self.fragments[idx] = Some(packet.payload.clone());
-
-        // Mark keyframe if any fragment says so
-        if packet.packet_type.is_keyframe() {
-            self.is_keyframe = true;
-        }
-
-        // Check if frame is complete
-        if self.received_count == self.fragment_count {
-            let mut frame_data = Vec::new();
-            for data in self.fragments.iter().flatten() {
-                frame_data.extend_from_slice(data);
-            }
-            let is_keyframe = self.is_keyframe;
-            if is_keyframe {
-                self.has_received_keyframe = true;
-            }
-
-            // Free fragment payloads immediately to avoid holding ~50-100KB
-            self.fragments.clear();
-
-            // Only emit if we've seen at least one keyframe
-            if self.has_received_keyframe {
-                // Detect frame_id gaps: if we skipped one or more frame_ids entirely
-                // (no fragments arrived at all), those frames were lost in transit.
-                if let Some(prev) = self.last_completed_frame_id {
-                    if frame_id.wrapping_sub(prev) > 1 {
-                        frame_dropped = true;
-                    }
+        h.last_at = now_ms;
+        // A keyframe if any fragment says so
+        h.is_keyframe |= packet.packet_type.is_keyframe();
+        let mut out = Vec::new();
+        if self.held[i].whole() {
+            if self.held[i].is_keyframe {
+                // Nothing before a keyframe is needed: give it back now
+                self.skip_to(frame_id);
+            } else if self.next == Some(frame_id) {
+                if let Some(since) = self.waiting_since {
+                    // It came late, behind a whole frame: the wait follows such lateness
+                    self.lateness[self.lateness_at] = now_ms.saturating_sub(since);
+                    self.lateness_at = (self.lateness_at + 1) % LATENESS_SAMPLES;
                 }
-                self.last_completed_frame_id = Some(frame_id);
-                self.current_frame_id = None;
-                return FragmentResult {
-                    frame: Some((frame_data, is_keyframe)),
-                    frame_dropped,
-                };
             }
         }
+        self.release(now_ms, &mut out);
+        // Bounded: the oldest missing frame goes first
+        while self.held.len() > MAX_HELD_FRAMES || self.held_bytes > MAX_HELD_BYTES {
+            self.give_up();
+            self.release(now_ms, &mut out);
+        }
+        out
+    }
 
-        FragmentResult {
-            frame: None,
-            frame_dropped,
+    /// The frames whose missing predecessors waited past the reorder wait by `now_ms`, given
+    /// up. Call it at `deadline()`: no fragment may come to do it.
+    pub fn poll(&mut self, now_ms: u64) -> Vec<AssembledFrame> {
+        let mut out = Vec::new();
+        while self.deadline().is_some_and(|at| at <= now_ms) {
+            self.give_up();
+            self.release(now_ms, &mut out);
+        }
+        out
+    }
+
+    /// When a whole frame stops waiting for a missing one before it (`poll` then).
+    pub fn deadline(&self) -> Option<u64> {
+        let since = self.waiting_since?;
+        let next = self.next?;
+        let progress = self
+            .held
+            .iter()
+            .find(|h| h.frame_id == next)
+            .map_or(since, |h| h.last_at.max(since));
+        Some(progress + self.reorder_wait())
+    }
+
+    /// The reorder wait now: twice the longest lateness of the last few late frames.
+    pub fn reorder_wait(&self) -> u64 {
+        let longest = self.lateness.iter().copied().max().unwrap_or(0);
+        (2 * longest).clamp(REORDER_WAIT_MIN_MS, REORDER_WAIT_MAX_MS)
+    }
+
+    /// Whether a keyframe was given back since the start (no frame is before one).
+    pub fn has_keyframe(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// The sender whose frames these are, once a fragment came.
+    pub fn sender(&self) -> Option<u32> {
+        self.sequence.map(|(sender, _)| sender)
+    }
+
+    /// Start over (e.g., when switching what we're watching): wait for a keyframe again.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Give up every frame before `frame_id` (a keyframe that is whole), which is next now.
+    fn skip_to(&mut self, frame_id: u32) {
+        let Some(next) = self.next else {
+            // The first keyframe: what came before it is not shown, and nothing is lost yet
+            self.drop_before(frame_id);
+            self.next = Some(frame_id);
+            return;
+        };
+        if next != frame_id {
+            self.drop_before(frame_id);
+            self.next = Some(frame_id);
+            self.gap_pending = true;
         }
     }
 
-    /// Whether a keyframe has completed since the last reset (no frame is emitted before one).
-    pub fn has_keyframe(&self) -> bool {
-        self.has_received_keyframe
+    /// Frames before `frame_id`, relative to the next one expected (or the newest held, before
+    /// the first keyframe), dropped.
+    fn drop_before(&mut self, frame_id: u32) {
+        let base = self.next.unwrap_or(frame_id.wrapping_sub(LATE_WINDOW));
+        let ahead = frame_id.wrapping_sub(base);
+        let mut bytes = 0;
+        self.held.retain(|h| {
+            let keep = h.frame_id.wrapping_sub(base) >= ahead;
+            if !keep {
+                bytes += h.bytes;
+            }
+            keep
+        });
+        self.held_bytes -= bytes;
     }
 
-    /// Reset the assembler state (e.g., when switching what we're watching).
-    pub fn reset(&mut self) {
-        self.current_frame_id = None;
-        self.fragments.clear();
-        self.fragment_count = 0;
-        self.received_count = 0;
-        self.is_keyframe = false;
-        self.has_received_keyframe = false;
-        self.last_completed_frame_id = None;
+    /// Give back the next frame and every whole one after it, in order; note when a whole frame
+    /// is left waiting for a missing one.
+    fn release(&mut self, now_ms: u64, out: &mut Vec<AssembledFrame>) {
+        while let Some(next) = self.next {
+            let Some(i) = self
+                .held
+                .iter()
+                .position(|h| h.frame_id == next && h.whole())
+            else {
+                break;
+            };
+            let h = self.held.swap_remove(i);
+            self.held_bytes -= h.bytes;
+            out.push(h.take(std::mem::take(&mut self.gap_pending)));
+            self.next = Some(next.wrapping_add(1));
+            self.waiting_since = None;
+        }
+        let blocked = self.next.is_some() && self.held.iter().any(Held::whole);
+        if !blocked {
+            self.waiting_since = None;
+        } else if self.waiting_since.is_none() {
+            self.waiting_since = Some(now_ms);
+        }
+    }
+
+    /// The oldest missing frame is lost: the next one expected becomes the first frame held
+    /// after it (a whole one if any), and the frame given back next carries the gap.
+    fn give_up(&mut self) {
+        let Some(next) = self.next else {
+            // Before the first keyframe: the frame that made no progress longest goes
+            let stalest = (0..self.held.len()).min_by_key(|&i| self.held[i].last_at);
+            if let Some(i) = stalest {
+                let h = self.held.swap_remove(i);
+                self.held_bytes -= h.bytes;
+            }
+            return;
+        };
+        let after = |h: &Held| h.frame_id.wrapping_sub(next);
+        let target = self
+            .held
+            .iter()
+            .filter(|h| h.whole())
+            .map(after)
+            .min()
+            .or_else(|| {
+                // Nothing whole: the oldest held frame after the missing one, or past it
+                self.held.iter().map(after).filter(|&d| d > 0).min()
+            })
+            .unwrap_or(1);
+        self.drop_before(next.wrapping_add(target));
+        self.next = Some(next.wrapping_add(target));
+        self.gap_pending = true;
+        self.waiting_since = None;
     }
 }
 
@@ -712,659 +913,4 @@ impl ScreenShareAudioPacket {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip_video_packet() {
-        let original = VideoPacket::fragment(true, 42, 1, 0, 3, 1000, vec![1, 2, 3, 4, 5]);
-        let bytes = original.to_bytes();
-        assert_eq!(bytes.len(), VIDEO_HEADER_SIZE + 5);
-        let decoded = VideoPacket::from_bytes(&bytes).unwrap();
-
-        assert_eq!(decoded.packet_type, VideoPacketType::VideoKeyframeFragment);
-        assert_eq!(decoded.session_id, 42);
-        assert_eq!(decoded.frame_id, 1);
-        assert_eq!(decoded.fragment_index, 0);
-        assert_eq!(decoded.fragment_count, 3);
-        assert_eq!(decoded.timestamp, 1000);
-        assert_eq!(decoded.payload, vec![1, 2, 3, 4, 5]);
-    }
-
-    #[test]
-    fn roundtrip_encrypted_video_packet() {
-        let original =
-            VideoPacket::encrypted_fragment(false, 42, 9, 1, 2, 77, 5, 0xABCD_1234, vec![1, 2, 3]);
-        let bytes = original.to_bytes();
-        assert_eq!(bytes.len(), ENCRYPTED_VIDEO_HEADER_SIZE + 3);
-        let decoded = VideoPacket::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.packet_type, VideoPacketType::EncryptedVideoFragment);
-        assert_eq!(decoded.frame_id, 9);
-        assert_eq!(decoded.fragment_index, 1);
-        assert_eq!(decoded.fragment_count, 2);
-        assert_eq!(decoded.timestamp, 77);
-        assert_eq!(decoded.key_id, 5);
-        assert_eq!(decoded.stream_id, 0xABCD_1234);
-        assert_eq!(decoded.payload, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn packet_too_short() {
-        let result = VideoPacket::from_bytes(&[0x10, 0x00]);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn fragment_and_reassemble() {
-        // Create a frame larger than one fragment
-        let frame_data: Vec<u8> = (0..3000).map(|i| (i % 256) as u8).collect();
-        let packets = fragment_frame(&frame_data, true, 1, 0, 500, MAX_VIDEO_PAYLOAD_SIZE);
-
-        assert!(packets.len() > 1);
-        assert_eq!(packets[0].fragment_count, packets.len() as u8);
-
-        let mut assembler = FrameAssembler::new();
-        let mut result = FragmentResult {
-            frame: None,
-            frame_dropped: false,
-        };
-        for pkt in &packets {
-            result = assembler.add_fragment(pkt);
-        }
-
-        assert!(!result.frame_dropped);
-        let (reassembled, is_keyframe) = result.frame.expect("frame should be complete");
-        assert!(is_keyframe);
-        assert_eq!(reassembled, frame_data);
-    }
-
-    #[test]
-    fn assembler_discards_incomplete_on_new_frame() {
-        let mut assembler = FrameAssembler::new();
-
-        // First, send a complete keyframe so has_received_keyframe is set
-        let pkt = VideoPacket::fragment(true, 1, 0, 0, 1, 0, vec![10, 20]);
-        let result = assembler.add_fragment(&pkt);
-        assert!(result.frame.is_some()); // keyframe completes
-        assert!(!result.frame_dropped);
-
-        // Send only 1 of 2 fragments for frame 1 (incomplete delta)
-        let pkt = VideoPacket::fragment(false, 1, 1, 0, 2, 100, vec![1, 2, 3]);
-        let r = assembler.add_fragment(&pkt);
-        assert!(r.frame.is_none());
-        assert!(!r.frame_dropped);
-
-        // Now send a complete single-fragment frame 2 — should discard frame 1
-        let pkt = VideoPacket::fragment(false, 1, 2, 0, 1, 200, vec![4, 5, 6]);
-        let result = assembler.add_fragment(&pkt);
-        assert!(result.frame_dropped); // frame 1 was incomplete
-        let (data, is_kf) = result.frame.expect("frame 2 should complete");
-        assert!(!is_kf);
-        assert_eq!(data, vec![4, 5, 6]);
-    }
-
-    #[test]
-    fn assembler_waits_for_keyframe() {
-        let mut assembler = FrameAssembler::new();
-
-        // Send a delta frame first — should be silently dropped since no keyframe yet
-        let pkt = VideoPacket::fragment(false, 1, 0, 0, 1, 0, vec![1, 2, 3]);
-        let r = assembler.add_fragment(&pkt);
-        assert!(r.frame.is_none());
-
-        // Now send a keyframe
-        let pkt = VideoPacket::fragment(true, 1, 1, 0, 1, 100, vec![4, 5, 6]);
-        let result = assembler.add_fragment(&pkt);
-        assert!(result.frame.is_some());
-    }
-
-    #[test]
-    fn fragment_frame_single() {
-        let data = vec![1u8; 100]; // well under MAX_VIDEO_PAYLOAD_SIZE
-        let packets = fragment_frame(&data, false, 1, 0, 0, MAX_VIDEO_PAYLOAD_SIZE);
-        assert_eq!(packets.len(), 1);
-        assert_eq!(packets[0].fragment_index, 0);
-        assert_eq!(packets[0].fragment_count, 1);
-        assert_eq!(packets[0].payload, data);
-    }
-
-    #[test]
-    fn fragment_frame_exact_mtu() {
-        let data = vec![0u8; MAX_VIDEO_PAYLOAD_SIZE];
-        let packets = fragment_frame(&data, true, 1, 0, 0, MAX_VIDEO_PAYLOAD_SIZE);
-        assert_eq!(packets.len(), 1);
-        assert_eq!(packets[0].to_bytes().len(), MAX_VIDEO_PACKET_SIZE);
-    }
-
-    #[test]
-    fn fragment_frame_two() {
-        let data = vec![0u8; MAX_VIDEO_PAYLOAD_SIZE + 1];
-        let packets = fragment_frame(&data, false, 1, 0, 0, MAX_VIDEO_PAYLOAD_SIZE);
-        assert_eq!(packets.len(), 2);
-        assert_eq!(packets[0].fragment_index, 0);
-        assert_eq!(packets[1].fragment_index, 1);
-        assert_eq!(packets[0].fragment_count, 2);
-        assert_eq!(packets[1].fragment_count, 2);
-    }
-
-    #[test]
-    fn fragment_frame_consistent_count() {
-        let data = vec![0u8; MAX_VIDEO_PAYLOAD_SIZE * 5 + 100];
-        let packets = fragment_frame(&data, true, 1, 0, 0, MAX_VIDEO_PAYLOAD_SIZE);
-        let expected_count = packets.len() as u8;
-        for pkt in &packets {
-            assert_eq!(pkt.fragment_count, expected_count);
-        }
-    }
-
-    #[test]
-    fn assembler_out_of_order() {
-        let mut assembler = FrameAssembler::new();
-        // 3-fragment keyframe, arrive out of order: 2, 0, 1
-        let pkt2 = VideoPacket::fragment(true, 1, 0, 2, 3, 0, vec![30]);
-        let pkt0 = VideoPacket::fragment(true, 1, 0, 0, 3, 0, vec![10]);
-        let pkt1 = VideoPacket::fragment(true, 1, 0, 1, 3, 0, vec![20]);
-
-        assert!(assembler.add_fragment(&pkt2).frame.is_none());
-        assert!(assembler.add_fragment(&pkt0).frame.is_none());
-        let result = assembler.add_fragment(&pkt1);
-        let (data, is_kf) = result.frame.expect("should complete");
-        assert!(is_kf);
-        assert_eq!(data, vec![10, 20, 30]); // reassembled in index order
-    }
-
-    #[test]
-    fn assembler_duplicate_fragment() {
-        let mut assembler = FrameAssembler::new();
-        let pkt0 = VideoPacket::fragment(true, 1, 0, 0, 2, 0, vec![10]);
-        let pkt1 = VideoPacket::fragment(true, 1, 0, 1, 2, 0, vec![20]);
-
-        assert!(assembler.add_fragment(&pkt0).frame.is_none());
-        // Send pkt0 again — should not break received_count
-        assert!(assembler.add_fragment(&pkt0).frame.is_none());
-        let result = assembler.add_fragment(&pkt1);
-        assert!(result.frame.is_some()); // still completes with 2 unique fragments
-    }
-
-    #[test]
-    fn assembler_old_frame_ignored() {
-        let mut assembler = FrameAssembler::new();
-        // Complete keyframe 0 to set has_received_keyframe
-        let pkt = VideoPacket::fragment(true, 1, 0, 0, 1, 0, vec![10]);
-        assert!(assembler.add_fragment(&pkt).frame.is_some());
-
-        // Start assembling frame 5 (partial — 1 of 2 fragments)
-        let pkt = VideoPacket::fragment(false, 1, 5, 0, 2, 0, vec![50]);
-        assert!(assembler.add_fragment(&pkt).frame.is_none());
-
-        // Now try frame 3 (older than current_frame_id=5) — should be ignored
-        let pkt = VideoPacket::fragment(false, 1, 3, 0, 1, 0, vec![30]);
-        let r = assembler.add_fragment(&pkt);
-        assert!(r.frame.is_none());
-        assert!(!r.frame_dropped); // old frame ignored, not a drop
-    }
-
-    /// The floor: once frame 9 is shown, an older frame or 9 again (an edge's replay, or
-    /// the relay's copy across a switch) is not, and 10 is.
-    #[test]
-    fn a_frame_behind_the_last_completed_is_dropped() {
-        let mut assembler = FrameAssembler::new();
-        let frame =
-            |id: u32, key: bool| VideoPacket::fragment(key, 1, id, 0, 1, id * 100, vec![id as u8]);
-        assert!(assembler.add_fragment(&frame(9, true)).frame.is_some());
-
-        for late in [frame(7, false), frame(7, true), frame(9, true)] {
-            let r = assembler.add_fragment(&late);
-            assert!(r.frame.is_none(), "frame {}", late.frame_id);
-            assert!(!r.frame_dropped);
-        }
-        // Nor does an old frame of two fragments start being put together
-        let first = VideoPacket::fragment(false, 1, 8, 0, 2, 800, vec![1]);
-        let second = VideoPacket::fragment(false, 1, 8, 1, 2, 800, vec![2]);
-        assert!(assembler.add_fragment(&first).frame.is_none());
-        assert!(assembler.add_fragment(&second).frame.is_none());
-
-        let r = assembler.add_fragment(&frame(10, false));
-        assert_eq!(r.frame, Some((vec![10], false)));
-        assert!(!r.frame_dropped);
-        // The window is 1000 frames, as for `current_frame_id`: one further back passes,
-        // and shows stale content until the next keyframe (THREAT-MODEL, an edge's replay)
-        let mut assembler = FrameAssembler::new();
-        assert!(assembler.add_fragment(&frame(1500, true)).frame.is_some());
-        assert!(assembler.add_fragment(&frame(501, false)).frame.is_none());
-        assert!(assembler.add_fragment(&frame(500, false)).frame.is_some());
-    }
-
-    #[test]
-    fn assembler_reset() {
-        let mut assembler = FrameAssembler::new();
-        // Send partial frame
-        let pkt = VideoPacket::fragment(true, 1, 0, 0, 2, 0, vec![10]);
-        assembler.add_fragment(&pkt);
-        assembler.reset();
-
-        // After reset, needs keyframe again
-        let pkt = VideoPacket::fragment(false, 1, 1, 0, 1, 0, vec![20]);
-        assert!(assembler.add_fragment(&pkt).frame.is_none()); // no keyframe yet
-
-        let pkt = VideoPacket::fragment(true, 1, 2, 0, 1, 0, vec![30]);
-        assert!(assembler.add_fragment(&pkt).frame.is_some()); // keyframe works
-    }
-
-    #[test]
-    fn assembler_detects_frame_id_gap() {
-        let mut assembler = FrameAssembler::new();
-
-        // Complete keyframe frame 0
-        let pkt = VideoPacket::fragment(true, 1, 0, 0, 1, 0, vec![10]);
-        let r = assembler.add_fragment(&pkt);
-        assert!(r.frame.is_some());
-        assert!(!r.frame_dropped);
-
-        // Complete delta frame 1 (sequential — no gap)
-        let pkt = VideoPacket::fragment(false, 1, 1, 0, 1, 100, vec![20]);
-        let r = assembler.add_fragment(&pkt);
-        assert!(r.frame.is_some());
-        assert!(!r.frame_dropped); // frame 0→1, no gap
-
-        // Frame 2 is entirely lost (no fragments arrive at all)
-
-        // Complete delta frame 3 — should detect the gap (frame 2 missing)
-        let pkt = VideoPacket::fragment(false, 1, 3, 0, 1, 300, vec![40]);
-        let r = assembler.add_fragment(&pkt);
-        assert!(r.frame.is_some());
-        assert!(r.frame_dropped); // frame 1→3, gap detected
-    }
-
-    // ── FrameGrouper tests ──
-
-    fn grouper_fragment(frame_id: u32, index: u8, count: u8) -> Vec<u8> {
-        let mut packet = vec![0x13u8; 5]; // type + session_id
-        packet.extend_from_slice(&frame_id.to_be_bytes());
-        packet.push(index);
-        packet.push(count);
-        packet.extend_from_slice(&[0u8; 4]); // timestamp
-        packet.push(index); // payload marker
-        packet
-    }
-
-    /// Applies placements the way the stream writers do and returns the
-    /// records of every stream that was opened.
-    fn group(packets: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
-        let mut grouper = FrameGrouper::default();
-        let mut streams: Vec<Vec<Vec<u8>>> = Vec::new();
-        for packet in packets {
-            let place = grouper.place(packet).unwrap();
-            if place.new_frame {
-                streams.push(Vec::new());
-            }
-            streams.last_mut().unwrap().push(packet.clone());
-        }
-        streams
-    }
-
-    #[test]
-    fn grouper_matches_real_packets() {
-        // The grouper's hand-parsed offsets must agree with VideoPacket::to_bytes
-        let pkt = VideoPacket::encrypted_fragment(true, 7, 0x01020304, 0, 1, 9, 3, 1, vec![1]);
-        let mut grouper = FrameGrouper::default();
-        assert_eq!(
-            grouper.place(&pkt.to_bytes()),
-            Some(Placement {
-                new_frame: true,
-                last: true
-            })
-        );
-    }
-
-    #[test]
-    fn grouper_finishes_on_fragment_count() {
-        let mut grouper = FrameGrouper::default();
-        assert_eq!(
-            grouper.place(&grouper_fragment(1, 0, 2)),
-            Some(Placement {
-                new_frame: true,
-                last: false
-            })
-        );
-        assert_eq!(
-            grouper.place(&grouper_fragment(1, 1, 2)),
-            Some(Placement {
-                new_frame: false,
-                last: true
-            })
-        );
-        // The frame is closed: a late duplicate opens a new stream
-        assert_eq!(
-            grouper.place(&grouper_fragment(1, 1, 2)),
-            Some(Placement {
-                new_frame: true,
-                last: false
-            })
-        );
-    }
-
-    #[test]
-    fn grouper_interleaved_frames_become_two_streams() {
-        // Frame 7 is cut short by frame 8 arriving, frame 8 completes by count
-        let streams = group(&[
-            grouper_fragment(7, 0, 3),
-            grouper_fragment(7, 1, 3),
-            grouper_fragment(8, 0, 2),
-            grouper_fragment(8, 1, 2),
-        ]);
-        assert_eq!(
-            streams,
-            vec![
-                vec![grouper_fragment(7, 0, 3), grouper_fragment(7, 1, 3)],
-                vec![grouper_fragment(8, 0, 2), grouper_fragment(8, 1, 2)],
-            ]
-        );
-        // Frame 7's straggler starts a stream of its own
-        let mut grouper = FrameGrouper::default();
-        for packet in [grouper_fragment(7, 0, 3), grouper_fragment(8, 0, 1)] {
-            grouper.place(&packet);
-        }
-        assert_eq!(
-            grouper.place(&grouper_fragment(7, 2, 3)),
-            Some(Placement {
-                new_frame: true,
-                last: false
-            })
-        );
-    }
-
-    #[test]
-    fn grouper_short_packets_are_dropped() {
-        assert_eq!(
-            FrameGrouper::default().place(&[0x13; VIDEO_HEADER_SIZE - 1]),
-            None
-        );
-    }
-
-    /// A record payload of `MIN_STREAM_RECORD_SIZE + extra` bytes of `fill`.
-    fn payload(fill: u8, extra: usize) -> Vec<u8> {
-        vec![fill; MIN_STREAM_RECORD_SIZE + extra]
-    }
-
-    #[test]
-    fn stream_records_stop_at_truncation_or_oversize() {
-        let mut data = Vec::new();
-        data.extend_from_slice(&record(&payload(1, 3)));
-        data.extend_from_slice(&((MIN_STREAM_RECORD_SIZE + 5) as u16).to_be_bytes());
-        data.extend_from_slice(&[4, 5]); // truncated
-        assert_eq!(stream_records(&data), vec![&payload(1, 3)[..]]);
-
-        let mut oversized = Vec::new();
-        oversized.extend_from_slice(&((MAX_STREAM_RECORD_SIZE + 1) as u16).to_be_bytes());
-        oversized.extend_from_slice(&[0; 2000]);
-        assert!(stream_records(&oversized).is_empty());
-        assert!(stream_records(&[]).is_empty());
-    }
-
-    // ── RecordReader tests ──
-
-    fn record(payload: &[u8]) -> Vec<u8> {
-        let mut out = (payload.len() as u16).to_be_bytes().to_vec();
-        out.extend_from_slice(payload);
-        out
-    }
-
-    #[test]
-    fn record_reader_handles_splits_anywhere() {
-        // Length prefix split across two pushes
-        let mut reader = RecordReader::default();
-        let data = record(&payload(1, 3));
-        assert!(reader.push(&data[..1]).is_empty());
-        assert_eq!(reader.push(&data[1..]), vec![payload(1, 3)]);
-
-        // Record body split across pushes, second record arrives with the tail
-        let mut reader = RecordReader::default();
-        let mut data = record(&payload(4, 4));
-        data.extend_from_slice(&record(&payload(8, 0)));
-        assert!(reader.push(&data[..4]).is_empty());
-        assert_eq!(reader.push(&data[4..]), vec![payload(4, 4), payload(8, 0)]);
-
-        // Many records in one push, and a partial one left for the next
-        let mut reader = RecordReader::default();
-        let mut data = Vec::new();
-        for i in 0..5u8 {
-            data.extend_from_slice(&record(&payload(i, 3)));
-        }
-        let next = record(&payload(9, 1));
-        data.extend_from_slice(&next[..3]);
-        assert_eq!(reader.push(&data).len(), 5);
-        assert_eq!(reader.push(&next[3..]), vec![payload(9, 1)]);
-    }
-
-    #[test]
-    fn record_reader_stops_on_bad_length() {
-        // Oversized length: broken, and it stays broken
-        let mut reader = RecordReader::default();
-        let mut data = ((MAX_STREAM_RECORD_SIZE + 1) as u16).to_be_bytes().to_vec();
-        data.extend_from_slice(&[0; 2000]);
-        assert!(reader.push(&data).is_empty());
-        assert!(reader.is_broken());
-        assert!(reader.push(&record(&payload(1, 3))).is_empty());
-
-        // Zero length, after a good record
-        let mut reader = RecordReader::default();
-        let mut data = record(&payload(9, 0));
-        data.extend_from_slice(&0u16.to_be_bytes());
-        data.extend_from_slice(&record(&payload(10, 0)));
-        assert_eq!(reader.push(&data), vec![payload(9, 0)]);
-        assert!(reader.is_broken());
-    }
-
-    /// S-043: a record shorter than a video header is not a packet, and
-    /// breaks the stream like an empty one; both readers agree.
-    #[test]
-    fn a_record_shorter_than_a_header_breaks_the_stream() {
-        let mut data = record(&payload(1, 0));
-        data.extend_from_slice(&record(&[2; MIN_STREAM_RECORD_SIZE - 1]));
-        data.extend_from_slice(&record(&payload(3, 0)));
-        let mut reader = RecordReader::default();
-        assert_eq!(reader.push(&data), vec![payload(1, 0)]);
-        assert!(reader.is_broken());
-        assert_eq!(stream_records(&data), vec![&payload(1, 0)[..]]);
-    }
-
-    /// S-043: one read's records cost time in proportion to its bytes. The
-    /// reader drained its buffer once per record, which is quadratic: 8 MiB
-    /// (a frame stream's cap at the relay) of the smallest records took tens
-    /// of seconds.
-    #[test]
-    fn a_read_full_of_small_records_takes_linear_time() {
-        let one = record(&payload(7, 0));
-        let count = 8 * 1024 * 1024 / one.len();
-        let data = one.repeat(count);
-        let started = std::time::Instant::now();
-        let records = RecordReader::default().push(&data);
-        assert_eq!(records.len(), count);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn record_reader_matches_stream_records() {
-        let mut data = Vec::new();
-        for (fill, extra) in [(1, 3), (4, 0), (5, 2)] {
-            data.extend_from_slice(&record(&payload(fill, extra)));
-        }
-        // A truncated tail: neither emits it
-        data.extend_from_slice(&((MIN_STREAM_RECORD_SIZE + 9) as u16).to_be_bytes());
-        data.extend_from_slice(&[7, 8]);
-
-        let expected: Vec<Vec<u8>> = stream_records(&data)
-            .into_iter()
-            .map(|r| r.to_vec())
-            .collect();
-        assert_eq!(expected.len(), 3);
-        assert_eq!(RecordReader::default().push(&data), expected);
-    }
-
-    // ── ScreenShareAudioPacket tests ──
-
-    #[test]
-    fn roundtrip_screen_audio_packet() {
-        let original = ScreenShareAudioPacket::new(42, 100, 5000, vec![1, 2, 3, 4, 5]);
-        let bytes = original.to_bytes();
-        assert_eq!(bytes[0], 0x12);
-        assert_eq!(bytes.len(), SCREEN_AUDIO_HEADER_SIZE + 5);
-
-        let decoded = ScreenShareAudioPacket::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.session_id, 42);
-        assert_eq!(decoded.sequence, 100);
-        assert_eq!(decoded.timestamp, 5000);
-        assert_eq!(decoded.opus_data, vec![1, 2, 3, 4, 5]);
-    }
-
-    #[test]
-    fn roundtrip_encrypted_screen_audio_packet() {
-        let original =
-            ScreenShareAudioPacket::new_encrypted(42, 100, 5000, 9, 0xFEED_F00D, vec![1, 2]);
-        let bytes = original.to_bytes();
-        assert_eq!(bytes[0], 0x15);
-        assert_eq!(bytes.len(), ENCRYPTED_SCREEN_AUDIO_HEADER_SIZE + 2);
-        let decoded = ScreenShareAudioPacket::from_bytes(&bytes).unwrap();
-        assert!(decoded.encrypted);
-        assert_eq!(decoded.key_id, 9);
-        assert_eq!(decoded.sequence, 100);
-        assert_eq!(decoded.timestamp, 5000);
-        assert_eq!(decoded.opus_data, vec![1, 2]);
-    }
-
-    #[test]
-    fn screen_audio_packet_too_short() {
-        let result = ScreenShareAudioPacket::from_bytes(&[0x12, 0x00]);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn screen_audio_packet_type_0x12() {
-        assert_eq!(
-            VideoPacketType::from_byte(0x12).unwrap(),
-            VideoPacketType::ScreenShareAudio
-        );
-    }
-
-    #[test]
-    fn screen_audio_not_keyframe() {
-        assert!(!VideoPacketType::ScreenShareAudio.is_keyframe());
-    }
-
-    #[test]
-    fn screen_audio_packet_empty_data() {
-        let original = ScreenShareAudioPacket::new(1, 0, 0, vec![]);
-        let bytes = original.to_bytes();
-        let decoded = ScreenShareAudioPacket::from_bytes(&bytes).unwrap();
-        assert!(decoded.opus_data.is_empty());
-        assert_eq!(bytes.len(), SCREEN_AUDIO_HEADER_SIZE);
-    }
-
-    // ── Edge case tests (audit fixes) ──
-
-    #[test]
-    fn video_packet_rejects_invalid_fragment_index() {
-        // fragment_index=5 >= fragment_count=3 → InvalidFragmentIndex
-        let mut pkt = VideoPacket::fragment(false, 1, 0, 0, 3, 0, vec![1, 2]);
-        pkt.fragment_index = 5;
-        pkt.fragment_count = 3;
-        let bytes = pkt.to_bytes();
-        let err = VideoPacket::from_bytes(&bytes).unwrap_err();
-        assert!(matches!(
-            err,
-            ProtocolError::InvalidFragmentIndex { index: 5, count: 3 }
-        ));
-    }
-
-    #[test]
-    fn video_packet_allows_zero_fragment_count() {
-        // fragment_count=0 with fragment_index=0 passes from_bytes (assembler rejects it)
-        let mut pkt = VideoPacket::fragment(false, 1, 0, 0, 1, 0, vec![1]);
-        pkt.fragment_count = 0;
-        pkt.fragment_index = 0;
-        let bytes = pkt.to_bytes();
-        assert!(VideoPacket::from_bytes(&bytes).is_ok());
-    }
-
-    #[test]
-    fn assembler_rejects_zero_fragment_count() {
-        let mut assembler = FrameAssembler::new();
-        let mut pkt = VideoPacket::fragment(true, 1, 0, 0, 1, 0, vec![1]);
-        pkt.fragment_count = 0;
-        let r = assembler.add_fragment(&pkt);
-        assert!(r.frame.is_none());
-        assert!(!r.frame_dropped);
-    }
-
-    #[test]
-    fn assembler_frame_id_wraparound_gap_detection() {
-        let mut assembler = FrameAssembler::new();
-
-        // Complete keyframe at frame_id = u32::MAX - 1
-        let pkt = VideoPacket::fragment(true, 1, u32::MAX - 1, 0, 1, 0, vec![10]);
-        let r = assembler.add_fragment(&pkt);
-        assert!(r.frame.is_some());
-
-        // Complete frame at u32::MAX (sequential, no gap)
-        let pkt = VideoPacket::fragment(false, 1, u32::MAX, 0, 1, 100, vec![20]);
-        let r = assembler.add_fragment(&pkt);
-        assert!(r.frame.is_some());
-        assert!(!r.frame_dropped);
-
-        // Complete frame at 0 (wrapped, sequential, no gap)
-        let pkt = VideoPacket::fragment(false, 1, 0, 0, 1, 200, vec![30]);
-        let r = assembler.add_fragment(&pkt);
-        assert!(r.frame.is_some());
-        assert!(!r.frame_dropped);
-
-        // Complete frame at 2 (gap: frame 1 missing)
-        let pkt = VideoPacket::fragment(false, 1, 2, 0, 1, 400, vec![50]);
-        let r = assembler.add_fragment(&pkt);
-        assert!(r.frame.is_some());
-        assert!(r.frame_dropped);
-    }
-
-    #[test]
-    fn assembler_old_frame_wraparound() {
-        let mut assembler = FrameAssembler::new();
-
-        // Complete keyframe at frame_id 5
-        let pkt = VideoPacket::fragment(true, 1, 5, 0, 1, 0, vec![10]);
-        assert!(assembler.add_fragment(&pkt).frame.is_some());
-
-        // Start assembling frame 10
-        let pkt = VideoPacket::fragment(false, 1, 10, 0, 2, 100, vec![20]);
-        assert!(assembler.add_fragment(&pkt).frame.is_none());
-
-        // Frame u32::MAX arrives (behind by 11 in wrapping terms) — should be ignored as old
-        let pkt = VideoPacket::fragment(false, 1, u32::MAX, 0, 1, 50, vec![99]);
-        let r = assembler.add_fragment(&pkt);
-        assert!(r.frame.is_none());
-        assert!(!r.frame_dropped);
-    }
-
-    #[test]
-    fn screen_audio_rejects_wrong_packet_type() {
-        // Build a valid-length packet but with video fragment type (0x10)
-        let mut buf = vec![0u8; SCREEN_AUDIO_HEADER_SIZE + 5];
-        buf[0] = 0x10; // VideoFragment, not ScreenShareAudio
-        let err = ScreenShareAudioPacket::from_bytes(&buf).unwrap_err();
-        assert!(matches!(err, ProtocolError::UnknownPacketType(0x10)));
-    }
-
-    #[test]
-    fn screen_audio_accepts_both_types() {
-        let unenc = ScreenShareAudioPacket::new(1, 0, 0, vec![1, 2, 3]);
-        let bytes = unenc.to_bytes();
-        assert!(ScreenShareAudioPacket::from_bytes(&bytes).is_ok());
-
-        let enc = ScreenShareAudioPacket::new_encrypted(1, 0, 0, 42, 7, vec![1, 2, 3]);
-        let bytes = enc.to_bytes();
-        assert!(ScreenShareAudioPacket::from_bytes(&bytes).is_ok());
-    }
-}
+mod tests;

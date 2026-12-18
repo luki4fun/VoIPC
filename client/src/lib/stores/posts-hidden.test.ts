@@ -9,18 +9,14 @@ const { invoked } = await import("./node-stores.mjs");
 const {
   addChannelMessage,
   applyChannelEvent,
-  channelMessages,
-  chatKey,
-  clearedBefore,
-  clearServerUnread,
-  dmKey,
-  dmMessages,
   fileStoredChannelMessage,
   mergeChannelHistory,
-  onPostsHidden,
-  populateFromArchive,
-  purgeWritten,
 } = await import("./chat.ts");
+const { channelMessages, chatKey, clearedBefore, dmKey, dmMessages } = await import("./chat-state.ts");
+const { populateFromArchive } = await import("./chat-load.ts");
+const { onPostsHidden } = await import("./chat-hides.ts");
+const { clearServerUnread } = await import("./chat-unread.ts");
+const { purgeWritten } = await import("./chat-purge.ts");
 const { rowKey } = await import("../chat-rules.ts");
 const { adminAction, adminBanAccount, adminRemovePosts, confirmAdminAction, openAdminAction } = await import("./user-menu.ts");
 const { serverAddress } = await import("./connection.ts");

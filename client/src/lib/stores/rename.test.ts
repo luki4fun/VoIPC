@@ -6,7 +6,9 @@ import assert from "node:assert/strict";
 import { get } from "svelte/store";
 
 await import("./node-stores.mjs");
-const { channelLogNames, channelMessages, chatKey, clearedBefore, renameChannelChat } = await import("./chat.ts");
+const { renameChannelChat } = await import("./chat.ts");
+const { channelMessages, chatKey, clearedBefore } = await import("./chat-state.ts");
+const { channelLogNames } = await import("./chat-unread.ts");
 const { channelsListed } = await import("./channel-ui.ts");
 
 const S = "h.example:9987";

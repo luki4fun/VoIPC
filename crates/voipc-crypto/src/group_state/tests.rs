@@ -48,6 +48,17 @@ impl Device {
         Device::new(u, IdentityKeyPair::generate(&mut crate::rng()), None, None)
     }
 
+    /// A guest whose clock reads the relay's `relay_clock` (seconds) at its start.
+    fn guest_relay_at(u: u32, relay_clock: u64) -> Device {
+        Device::start_at(
+            u,
+            IdentityKeyPair::generate(&mut crate::rng()),
+            None,
+            None,
+            relay_clock,
+        )
+    }
+
     fn account(u: u32, a: [u8; 16], keys: SeatKeys) -> Device {
         Device::new(
             u,
@@ -63,11 +74,21 @@ impl Device {
         account: Option<[u8; 16]>,
         keys: Option<SeatKeys>,
     ) -> Device {
+        Device::start_at(u, ik, account, keys, T0)
+    }
+
+    fn start_at(
+        u: u32,
+        ik: IdentityKeyPair,
+        account: Option<[u8; 16]>,
+        keys: Option<SeatKeys>,
+        relay_clock: u64,
+    ) -> Device {
         let mut keying = GroupKeying::default();
         let _ = keying.start(GkStart {
             on: true,
             run: RUN,
-            relay_clock: T0,
+            relay_clock,
             platform: Platform::Desktop,
             help_hold_keys: false,
             user_id: u,
@@ -360,6 +381,47 @@ fn a_member_with_no_floor_walks_to_the_genesis_and_opens_the_epoch_key() {
         w.head.d()
     );
     assert!(d.keying.current_epoch(TEXT_ID).is_some());
+}
+
+/// Rule 7 refuses a header dated more than `CLOCK_SLACK` ahead of this device's clock. Where
+/// the device's clock is that far behind the relay's, the channel is told so (once a
+/// connection) when its header is refused: in a voice room nothing else ever says it, so a
+/// Windows app with its clock half an hour slow sat in "Voice connected" hearing nobody and
+/// told nothing (1.14.1 VM run). A device whose own clock is right is not told: there the
+/// writer's clock is the fast one.
+#[test]
+fn a_device_whose_clock_is_slow_is_told_so_when_a_header_is_refused_for_it() {
+    let slow_told = |d: &Device, out: &GkOut| {
+        out.events.iter().any(|e| {
+            matches!(e, GkEvent::Warning { channel_id, kind: Warn::ClockSlow, n }
+                if *channel_id == d.keying.groups[TEXT_ID].t.channel_id && *n >= 29)
+        })
+    };
+    let real_now = crate::time::now_millis() / 1000;
+    for (relay_clock, slow) in [(real_now + 30 * 60, true), (real_now, false)] {
+        let mut w = World::text(false, false);
+        let mut d = Device::guest_relay_at(20, relay_clock);
+        let out = d.track(TEXT_ID, GroupKind::Text, VaultFloor::None);
+        let j = d.joiner(&out, None);
+        let seat = j.seat;
+        let b = join(&mut w, vec![j]);
+        let genesis = w.kh.clone();
+        // The header is dated `w.now`; this device's clock reads half an hour before it
+        let out = d.take(piece(&w, &b, &seat, &[&genesis]), w.now - 30 * 60);
+        assert!(
+            d.keying.current_epoch(TEXT_ID).is_none(),
+            "rule 7 refused the header"
+        );
+        assert_eq!(
+            slow_told(&d, &out),
+            slow,
+            "slow: {slow}, events {:?}",
+            out.events
+        );
+        // Once a connection
+        let again = d.take(piece(&w, &b, &seat, &[&genesis]), w.now - 30 * 60);
+        assert!(!slow_told(&d, &again), "told twice: {:?}", again.events);
+    }
 }
 
 /// Rule 5: a seal that opens to a key the header's `confirm` does not name is not taken.

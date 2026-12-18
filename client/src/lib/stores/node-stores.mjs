@@ -4,7 +4,8 @@
 //
 // Relative imports written `.js` or without an extension find their `.ts`, the
 // Tauri API is a stand-in whose `invoke` writes down what it was asked (the test
-// reads `invoked()`) and answers nothing unless a test sets `globalThis.__answer`,
+// reads `invoked()`), as `emitTo` does what it sent to another window (`emitted()`),
+// and answers nothing unless a test sets `globalThis.__answer`,
 // and `__WEB__`, which Vite defines, is the desktop's.
 
 import { registerHooks } from "node:module";
@@ -14,14 +15,18 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 globalThis.__WEB__ = false;
 globalThis.__SELFTEST__ = false;
 globalThis.__invoked = [];
+globalThis.__emitted = [];
 
 /** Every `invoke` so far, as `[command, args]`. */
 export const invoked = () => globalThis.__invoked;
+/** Every `emitTo` so far, as `[window, event, payload]`. */
+export const emitted = () => globalThis.__emitted;
 
 const TAURI = `
   export const invoke = async (command, args) => { globalThis.__invoked.push([command, args]); return globalThis.__answer?.(command, args); };
   export const listen = async () => () => {};
   export const emit = async () => {};
+  export const emitTo = async (target, event, payload) => { globalThis.__emitted.push([target, event, payload]); };
   export const convertFileSrc = (path) => path;
   export const getCurrentWindow = () => ({});
   export const isPermissionGranted = async () => false;

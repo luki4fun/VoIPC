@@ -77,7 +77,7 @@ function assertLoadedRule(src: string): void {
 // Review of the first-run mic item: the backend's "the microphone … is not connected: … choose
 // another one in Settings" sent the user to a Settings box as blank as the audio setup's was.
 test("Settings lists a missing device and says it is not connected", () => {
-  const src = readFileSync(join(import.meta.dirname, "../components/SettingsPanel.svelte"), "utf8");
+  const src = readFileSync(join(import.meta.dirname, "../components/settings/VoiceTab.svelte"), "utf8");
   for (const [pick, change] of [["mic", "changeInputDevice"], ["speakers", "changeOutputDevice"]]) {
     const at = src.indexOf(`onchange={${change}}`);
     assert.ok(at > 0, change);

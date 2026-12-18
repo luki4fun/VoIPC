@@ -22,6 +22,7 @@
   import { micLane } from "../stores/mixer.js";
   import {
     audioLevel,
+    headsetRoute,
     leaveVoice,
     setVoiceMode,
     speakerMode,
@@ -36,6 +37,7 @@
   } from "../stores/voice.js";
   import type { VoiceMode } from "../stores/voice.js";
   import ScreenShareControls from "./ScreenShareControls.svelte";
+  import CameraButton from "./CameraButton.svelte";
   import { isMobile } from "../stores/platform.js";
   import { centreView, currentProximity } from "../stores/room.js";
   import Icon from "./Icons.svelte";
@@ -224,12 +226,13 @@
       </button>
 
       {#if $isMobile}
-        <button aria-label="Speaker" aria-pressed={$speakerMode}
+        <button aria-label="Speaker" aria-pressed={$speakerMode && !$headsetRoute}
           class="icon-btn"
-          class:on={$speakerMode}
-          class:ns-off={!$speakerMode}
+          class:on={$speakerMode && !$headsetRoute}
+          class:ns-off={!$speakerMode || $headsetRoute}
+          disabled={$headsetRoute}
           onclick={toggleSpeaker}
-          title={$speakerMode ? "Switch to earpiece" : "Switch to speaker"}
+          title={$headsetRoute ? "The headset has the call" : $speakerMode ? "Switch to earpiece" : "Switch to speaker"}
         >
           <Icon name="volume" size={18} />
         </button>
@@ -267,6 +270,10 @@
 
   {#if !$isMobile}
     <ScreenShareControls />
+  {/if}
+  <!-- A phone's browser can send a camera too; the button knows where it shows -->
+  {#if !voiceDisabled}
+    <CameraButton />
   {/if}
 
   <div class="divider"></div>

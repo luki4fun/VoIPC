@@ -1,17 +1,22 @@
 use std::cell::RefCell;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
+use voipc_share::codec::ShareEncoder;
+use voipc_share::ladder::{level_rate, Change, Plan, CLIMB_AFTER_MS};
+use voipc_share::pacing::run_encode_loop;
+use voipc_share::sender::FrameProcessor;
+use voipc_share::slot::{CapturedFrame, FrameSlot, PixFmt};
+
 use super::{
-    level_rate, run_encode_loop, AudioProcessor, CapturedFrame, Change, DisplayInfo,
-    FrameProcessor, FrameSlot, PixFmt, WindowInfo, SCREEN_AUDIO_BITRATE, SCREEN_AUDIO_FRAME_SIZE,
-    START_LEVEL,
+    AudioProcessor, DisplayInfo, SharePreview, VideoTx, WindowInfo, SCREEN_AUDIO_FRAME_SIZE,
 };
+use crate::app_state::ShareHandles;
 
 /// An active XDG Desktop Portal ScreenCast session.
 /// Dropping this signals the keep-alive task to call `Session::close()` on
@@ -141,14 +146,17 @@ async fn request_screencast_restoring(
     restore: Option<String>,
     parent: Option<u64>,
 ) -> Result<(CaptureSession, Option<String>), String> {
-    use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
-    use ashpd::desktop::PersistMode;
+    use ashpd::desktop::screencast::{
+        CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
+        StartCastOptions,
+    };
+    use ashpd::desktop::{CreateSessionOptions, PersistMode};
     use ashpd::WindowIdentifier;
 
     let portal_source_type = match source_type {
-        "display" => SourceType::Monitor.into(),
-        "window" => SourceType::Window.into(),
-        _ => SourceType::Monitor | SourceType::Window,
+        "display" => SourceType::MONITOR,
+        "window" => SourceType::WINDOW,
+        _ => SourceType::MONITOR | SourceType::WINDOW,
     };
 
     let (result_tx, result_rx) =
@@ -162,12 +170,12 @@ async fn request_screencast_restoring(
                 .map_err(|e| format!("Failed to create ScreenCast proxy: {e}"))?;
 
             let session = proxy
-                .create_session()
+                .create_session(CreateSessionOptions::default())
                 .await
                 .map_err(|e| format!("Failed to create session: {e}"))?;
 
             // Version 4 keeps a choice for a token; before it there is nothing to remember
-            let keeps = proxy.get_property::<u32>("version").await.unwrap_or(1) >= 4;
+            let keeps = proxy.version() >= 4;
             let persist = if keeps {
                 PersistMode::ExplicitlyRevoked
             } else {
@@ -177,20 +185,19 @@ async fn request_screencast_restoring(
             proxy
                 .select_sources(
                     &session,
-                    CursorMode::Embedded,
-                    portal_source_type,
-                    false,
-                    restore,
-                    persist,
+                    SelectSourcesOptions::default()
+                        .set_cursor_mode(CursorMode::EMBEDDED)
+                        .set_sources(portal_source_type)
+                        .set_multiple(false)
+                        .set_restore_token(restore)
+                        .set_persist_mode(persist),
                 )
                 .await
                 .map_err(|e| format!("Failed to select sources: {e}"))?;
 
-            let parent = parent
-                .map(|xid| WindowIdentifier::from_xid(xid as std::os::raw::c_ulong))
-                .unwrap_or_default();
+            let parent = parent.map(|xid| WindowIdentifier::from_xid(xid as std::os::raw::c_ulong));
             let response = proxy
-                .start(&session, &parent)
+                .start(&session, parent.as_ref(), StartCastOptions::default())
                 .await
                 .map_err(|e| format!("Portal start failed (user cancelled?): {e}"))?
                 .response()
@@ -204,7 +211,7 @@ async fn request_screencast_restoring(
             let token = response.restore_token().map(str::to_owned);
 
             let fd = proxy
-                .open_pipe_wire_remote(&session)
+                .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
                 .await
                 .map_err(|e| format!("Failed to open PipeWire remote: {e}"))?;
 
@@ -264,20 +271,13 @@ pub fn spawn_capture_task(
     bitrate: u32,
     codec: voipc_protocol::types::VideoCodec,
     session_id: u32,
-    active: Arc<AtomicBool>,
-    keyframe_requested: Arc<AtomicBool>,
-    loss_ms: Arc<AtomicU64>,
+    share: ShareHandles,
     video_tx: mpsc::Sender<Vec<u8>>,
     audio_tx: mpsc::Sender<Vec<u8>>,
-    audio_enabled: Arc<AtomicBool>,
-    audio_send_count: Arc<AtomicU32>,
     media_key: Arc<std::sync::Mutex<voipc_crypto::MediaKeyRing>>,
     channel_id: Arc<AtomicU32>,
-    frames_sent: Arc<AtomicU32>,
-    bytes_sent: Arc<AtomicU64>,
     app: tauri::AppHandle,
-    preview: Arc<AtomicBool>,
-    viewers: Arc<AtomicU32>,
+    plan: Plan,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let fd = session
         .pw_fd
@@ -295,20 +295,13 @@ pub fn spawn_capture_task(
             bitrate,
             codec,
             session_id,
-            active,
-            keyframe_requested,
-            loss_ms,
+            share,
             video_tx,
             audio_tx,
-            audio_enabled,
-            audio_send_count,
             media_key,
             channel_id,
-            frames_sent,
-            bytes_sent,
             app,
-            preview,
-            viewers,
+            plan,
         ) {
             error!("PipeWire capture error: {}", e);
         }
@@ -326,21 +319,31 @@ fn run_pipewire_capture(
     bitrate: u32,
     codec: voipc_protocol::types::VideoCodec,
     session_id: u32,
-    active: Arc<AtomicBool>,
-    keyframe_requested: Arc<AtomicBool>,
-    loss_ms: Arc<AtomicU64>,
+    share: ShareHandles,
     video_tx: mpsc::Sender<Vec<u8>>,
     audio_tx: mpsc::Sender<Vec<u8>>,
-    audio_enabled: Arc<AtomicBool>,
-    audio_send_count: Arc<AtomicU32>,
     media_key: Arc<std::sync::Mutex<voipc_crypto::MediaKeyRing>>,
     channel_id: Arc<AtomicU32>,
-    frames_sent: Arc<AtomicU32>,
-    bytes_sent: Arc<AtomicU64>,
     app: tauri::AppHandle,
-    preview: Arc<AtomicBool>,
-    viewers: Arc<AtomicU32>,
+    plan: Plan,
 ) -> Result<(), String> {
+    // Our share's handles (rule 7), by the names the capture uses
+    let ShareHandles {
+        active,
+        keyframe_requests,
+        loss_ms,
+        audio_enabled,
+        audio_send_count,
+        sound_loss_ms,
+        sound_channels,
+        video_frames_sent: frames_sent,
+        video_bytes_sent: bytes_sent,
+        video_going_out: going_out,
+        preview,
+        viewers,
+        video_in_flight,
+        ..
+    } = share;
     pipewire::init();
 
     let mainloop =
@@ -389,8 +392,10 @@ fn run_pipewire_capture(
 
     // ── Create encoder + processor upfront (like Windows) ────────────────
     // At the ladder's start level, which the first watched frame starts from
-    let (start_kbps, start_fps) = level_rate(bitrate, target_fps, START_LEVEL);
-    let encoder = voipc_video::encoder::Encoder::new(
+    let (start_kbps, start_fps) = level_rate(bitrate, target_fps, plan.start, plan.content);
+    // Through the frame path's own open (the chain: the forced encoder or the hardware ones in
+    // order, then software), as every rebuild opens one
+    let encoder = <l4f_video::encoder::Encoder as ShareEncoder>::open(
         codec,
         target_width,
         target_height,
@@ -400,38 +405,53 @@ fn run_pipewire_capture(
     .map_err(|e| format!("Failed to create the {codec:?} encoder: {e}"))?;
 
     let processor = FrameProcessor {
-        encoder,
+        encoder: Some(encoder),
         codec,
         i420_buf: Vec::new(),
         full_res_i420_buf: Vec::new(),
         converter: None,
-        frame_id: 0,
-        last_idr: None,
+        keys: Default::default(),
         start_time,
+        // The tier's box until the first watched frame tells the source's size (`follow_source`)
         target_width,
         target_height,
+        tier: (target_width, target_height),
+        content: plan.content,
+        start_level: plan.start,
+        source: (0, 0),
+        resize: None,
         active: active.clone(),
-        keyframe_requested,
+        keyframe_requests,
         loss_ms: loss_ms.clone(),
         base_bitrate_kbps: bitrate,
         base_fps: target_fps,
-        level: START_LEVEL,
+        level: plan.start,
         level_changed: Instant::now(),
         last_change: Change::Start,
+        climb_wait_ms: CLIMB_AFTER_MS,
         sent_since_start: false,
-        video_tx,
+        video_tx: VideoTx {
+            tx: video_tx,
+            in_flight: video_in_flight,
+        },
         session_id,
         media_key: media_key.clone(),
         channel_id: channel_id.clone(),
         frames_sent,
         bytes_sent,
+        going_out,
         viewers: viewers.clone(),
         watched: false,
+        clock: Instant::now,
+        times: Default::default(),
+    };
+    let preview = SharePreview {
         preview,
         app,
         preview_conv: None,
         preview_jpeg: None,
         preview_at: None,
+        tier: (target_width, target_height),
     };
 
     // ── Shared frame slot between PipeWire callback and encode thread ────
@@ -442,7 +462,7 @@ fn run_pipewire_capture(
     let encode_thread = std::thread::Builder::new()
         .name("pw-encode".into())
         .spawn(move || {
-            run_encode_loop(&encode_slot, processor);
+            run_encode_loop(&encode_slot, processor, preview);
             info!("PipeWire encode thread stopped");
         })
         .map_err(|e| format!("Failed to spawn encode thread: {e}"))?;
@@ -550,6 +570,7 @@ fn run_pipewire_capture(
                 height: state.negotiated_height as usize,
                 stride,
                 fmt: state.negotiated_format,
+                at: std::time::Instant::now(),
             };
 
             // Store latest frame; get back old buffer for reuse (zero-alloc steady state).
@@ -590,7 +611,8 @@ fn run_pipewire_capture(
 
     let audio_format_pod = build_audio_format_pod()?;
 
-    let audio_state = RefCell::new(AudioProcessor {
+    // Shared with the loop below, which ticks the sound's clock (row 5.2)
+    let audio_state = std::rc::Rc::new(RefCell::new(AudioProcessor {
         encoder: None,
         accumulator: Vec::with_capacity(SCREEN_AUDIO_FRAME_SIZE * 2),
         sequence: 0,
@@ -605,22 +627,30 @@ fn run_pipewire_capture(
         media_key: media_key.clone(),
         channel_id: channel_id.clone(),
         resampler: None,
-        mono_buf: Vec::new(),
+        side_buf: Default::default(),
+        out_channels: sound_channels,
+        silence: super::SilenceFill::new(start_time),
         viewers,
-    });
+        weights: Vec::new(),
+        sound_loss_ms,
+        last_sent: None,
+        filled_at: start_time,
+    }));
 
     let _audio_listener = audio_stream
-        .add_local_listener_with_user_data(audio_state)
+        .add_local_listener_with_user_data(audio_state.clone())
         .param_changed(|_stream, user_data, id, param| {
             let Some(param) = param else { return };
             if id != pipewire::spa::param::ParamType::Format.as_raw() {
                 return;
             }
-            if let Some((rate, channels)) = parse_audio_format(param) {
+            if let Some((rate, channels, layout)) = parse_audio_format(param) {
                 {
                     let mut state = user_data.borrow_mut();
                     state.sample_rate = rate;
                     state.channels = channels;
+                    // The sink's own order (an ALSA 5.1 sink: FL FR RL RR FC LFE)
+                    state.weights = super::downmix::side_weights(&layout);
                 }
 
                 if rate != 48_000 {
@@ -630,12 +660,15 @@ fn run_pipewire_capture(
                     );
                 }
 
-                match voipc_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE) {
+                let out = user_data.borrow().out_channels;
+                match super::sound_encoder(out) {
                     Ok(enc) => {
                         user_data.borrow_mut().encoder = Some(enc);
                         info!(
-                            "PipeWire audio negotiated: {}Hz {}ch -> Opus mono 48kHz",
-                            rate, channels
+                            "PipeWire audio negotiated: {}Hz {}ch -> Opus {} 48kHz",
+                            rate,
+                            channels,
+                            if out == 2 { "stereo" } else { "mono" }
                         );
                     }
                     Err(e) => error!("Failed to create screen audio Opus encoder: {}", e),
@@ -694,6 +727,11 @@ fn run_pipewire_capture(
         loop_.iterate(pipewire::loop_::Timeout::Finite(
             std::time::Duration::from_millis(5),
         ));
+        // The monitor runs through silence, so this owes nothing while it is linked; if
+        // its link goes, the share's sound keeps its clock (row 5.2)
+        if let Ok(mut state) = audio_state.try_borrow_mut() {
+            state.tick(Instant::now());
+        }
     }
     // Ended by the system only if nobody stopped it first: leaving voice drops the portal
     // session after clearing `active`, and that removal is ours
@@ -851,7 +889,10 @@ fn build_audio_format_pod() -> Result<Vec<u8>, String> {
     .into_inner())
 }
 
-fn parse_audio_format(param: &pipewire::spa::pod::Pod) -> Option<(u32, u32)> {
+/// The negotiated rate, channel count and the speaker each channel plays on.
+fn parse_audio_format(
+    param: &pipewire::spa::pod::Pod,
+) -> Option<(u32, u32, Vec<super::downmix::Speaker>)> {
     use pipewire::spa::param::audio::AudioInfoRaw;
     use pipewire::spa::param::format_utils;
 
@@ -872,8 +913,14 @@ fn parse_audio_format(param: &pipewire::spa::pod::Pod) -> Option<(u32, u32)> {
     if rate == 0 || channels == 0 {
         return None;
     }
+    let layout = audio_info
+        .position()
+        .iter()
+        .take(channels as usize)
+        .map(|&p| super::downmix::speaker_of_spa(p))
+        .collect();
 
-    Some((rate, channels))
+    Some((rate, channels, layout))
 }
 
 #[cfg(test)]

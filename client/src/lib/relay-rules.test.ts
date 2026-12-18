@@ -5,9 +5,14 @@ import { join } from "node:path";
 import { PROVE_FIRST, adminOps, chatEvents, emoteTokenHex, missing, moderation, moves, packMoves, newRecoveryKey, relayBanner } from "./relay-rules.ts";
 
 test("the words that bring up a setup's proof are the ones the relay says", () => {
-  const relay = readFileSync(join(import.meta.dirname, "../../../crates/voipc-server/src/accounts.rs"), "utf8");
-  const enable = relay.slice(relay.indexOf("AccountRequest::TotpEnable {"));
-  assert.ok(enable.includes(`"${PROVE_FIRST}"`), "or the prompt offers no way on");
+  // The handler of `AccountRequest::TotpEnable`
+  const relay = readFileSync(
+    join(import.meta.dirname, "../../../crates/voipc-server/src/accounts/requests/credentials.rs"),
+    "utf8",
+  );
+  const at = relay.indexOf("fn on_totp_enable(");
+  assert.ok(at >= 0, "the handler was found at all");
+  assert.ok(relay.slice(at).includes(`"${PROVE_FIRST}"`), "or the prompt offers no way on");
 });
 
 test("a relay of our own protocol holds nothing back", () => {

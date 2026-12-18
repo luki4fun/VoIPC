@@ -16,7 +16,8 @@ jobs:
   # Every trust-boundary parser, ten minutes each (fuzz/README.md). The corpus
   # carries over from night to night in the cache. A crash fails the job,
   # repeats its tail as an annotation and uploads the input; it becomes a file
-  # in fuzz/regressions/<target>/, which `cargo test` replays on stable, and a
+  # in fuzz/regressions/<target>/ (an l4f library's own fuzz/regressions/ for its
+  # targets), which `cargo test` replays on stable, and a
   # finding for whoever owns that code.
   fuzz:
     name: Fuzz ${{ matrix.target }}

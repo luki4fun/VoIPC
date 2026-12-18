@@ -90,10 +90,51 @@ function load(): AppConfig {
 }
 
 let config: AppConfig = load();
+// What this tab last loaded or wrote. A save writes only what this tab changed since then,
+// onto the stored copy, so another tab's choices survive: tabs of one origin share one
+// copy, and a background tab saves now and then (read marks) with its old view of the rest.
+let base: unknown = clone(config);
+
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function isPlain(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function same(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** Three-way merge of plain JSON: `ours` wins where it moved away from `base`, `theirs` elsewhere. */
+function merge(base: unknown, ours: unknown, theirs: unknown): unknown {
+  if (same(ours, base)) return theirs === undefined ? ours : theirs;
+  if (isPlain(ours) && isPlain(base) && isPlain(theirs)) {
+    const out: Record<string, unknown> = { ...theirs };
+    for (const key of new Set([...Object.keys(base), ...Object.keys(ours)])) {
+      const merged = merge(base[key], ours[key], theirs[key]);
+      if (merged === undefined) delete out[key];
+      else out[key] = merged;
+    }
+    return out;
+  }
+  return ours;
+}
 
 function save(): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+    let stored: unknown = null;
+    try {
+      stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null");
+    } catch {
+      // unreadable: this tab's copy replaces it, as before
+    }
+    const out = isPlain(stored) ? merge(base, config, stored) : config;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(out));
+    // The base follows this tab's own view, not the merged copy: what this tab never
+    // touched stays equal to it, so a stale value can never count as a change.
+    base = clone(config);
   } catch (e) {
     console.warn("Failed to save config:", e);
   }
@@ -130,6 +171,7 @@ function adoptStoredShare(): void {
   }
   if (typeof stored !== "boolean" || stored === config.share_channel_history) return;
   config.share_channel_history = stored;
+  if (isPlain(base)) base.share_channel_history = stored;
   shareMoved(stored);
 }
 
@@ -141,6 +183,7 @@ globalThis.addEventListener?.("storage", (e) => {
 /** Back to defaults; the stored copy is removed. */
 export function resetConfig(): void {
   config = defaultConfig();
+  base = clone(config);
   try {
     localStorage.removeItem(STORAGE_KEY);
   } catch {

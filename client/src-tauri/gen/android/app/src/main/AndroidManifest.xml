@@ -13,6 +13,14 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- A Bluetooth headset as the call's route. Android 12+ asks the user
+         (MainActivity, only when one is connected); Android 11 and older
+         grant BLUETOOTH at install, for the headset's voice link (SCO) -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <!-- Bluetooth is used when there, never required: without this line the
+         permissions above would hide the app from phones that have none -->
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
 
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />

@@ -33,7 +33,7 @@ postcard = { workspace = true }
 
 # The authenticator-app QR code, drawn here: an SVG the relay sent would be
 # markup a hostile relay wrote (account.rs `qr_svg`)
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 
 # Secret zeroization
 zeroize = { version = "1", features = ["derive", "serde"] }

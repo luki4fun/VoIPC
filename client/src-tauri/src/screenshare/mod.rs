@@ -1,9 +1,19 @@
+//! Our screen share on the desktop around its frame path (the `voipc-share` crate): capture
+//! (PipeWire, WGC), the sharer's preview and share sound, and a watched share's frame on screen.
 #[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+// What the page asks of our share (its Tauri commands)
+pub(crate) mod control;
+// The sharer's own preview
+#[cfg(not(target_os = "android"))]
+mod preview;
+// How a multichannel capture becomes the share's mono sound
+#[cfg(not(target_os = "android"))]
+pub(crate) mod downmix;
 #[cfg(not(target_os = "android"))]
 use std::sync::{Arc, PoisonError};
 #[cfg(not(target_os = "android"))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use base64::Engine;
 use tauri::{Emitter, Manager};
@@ -12,11 +22,89 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 #[cfg(not(target_os = "android"))]
-use tracing::info;
+use voipc_protocol::video::ScreenShareAudioPacket;
+
 #[cfg(not(target_os = "android"))]
-use voipc_protocol::video::{fragment_frame, ScreenShareAudioPacket};
+pub(crate) use preview::SharePreview;
+/// The wall clock in ms that loss signals, the ladder, pings and seat asks are kept on.
+pub use voipc_share::ladder::epoch_ms;
+
+/// The connection's video channel as the share's send sink: fragments go out without waiting.
 #[cfg(not(target_os = "android"))]
-use voipc_video::convert;
+pub(crate) struct VideoTx {
+    pub tx: mpsc::Sender<Vec<u8>>,
+    /// Our frames the connection took and has not delivered yet (`network::VideoInFlight`).
+    pub in_flight: Arc<crate::network::VideoInFlight>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl voipc_share::sender::VideoSink for VideoTx {
+    fn capacity(&self) -> usize {
+        self.tx.capacity()
+    }
+
+    fn try_send(&self, packet: Vec<u8>) -> Result<(), voipc_share::sender::Refused> {
+        use voipc_share::sender::Refused;
+        self.tx.try_send(packet).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(packet) => Refused::Full(packet),
+            mpsc::error::TrySendError::Closed(_) => Refused::Closed,
+        })
+    }
+
+    /// Fragments the video sender task (network/send.rs, which paces a key over two round
+    /// trips) has not taken yet, or a frame it wrote into the connection that is not delivered
+    /// a round trip and `WAITS_PAST_RTT` later: QUIC takes what its congestion window holds
+    /// back into its own buffer, so the channel alone shows nothing of a congested uplink.
+    fn waiting(&self) -> bool {
+        self.tx.capacity() < self.tx.max_capacity() || self.in_flight.waits(Instant::now())
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod video_tx_tests {
+    use super::*;
+    use std::time::Duration;
+    use voipc_share::sender::VideoSink;
+
+    /// Row 4.3: the video channel says fragments wait while the sender task has not taken
+    /// every one it was handed (what the bottom rung waits for).
+    #[test]
+    fn the_video_channel_says_when_fragments_wait_to_go_out() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let sink = VideoTx {
+            tx,
+            in_flight: Arc::default(),
+        };
+        assert!(!sink.waiting());
+        assert!(sink.try_send(vec![1]).is_ok());
+        assert!(sink.waiting());
+        assert_eq!(rx.try_recv().ok(), Some(vec![1]));
+        assert!(!sink.waiting());
+    }
+
+    /// W3f review R2: with the channel empty, a frame the connection took and has not delivered
+    /// a round trip and 50 ms after it was written waits for the link (QUIC buffered it behind
+    /// its congestion window, or it waits in a queue on the way), and the bottom rung waits too.
+    #[test]
+    fn a_frame_the_connection_has_not_delivered_a_round_trip_later_waits_for_the_link() {
+        let (tx, _rx) = mpsc::channel(4);
+        let sink = VideoTx {
+            tx,
+            in_flight: Arc::default(),
+        };
+        let ms = Duration::from_millis;
+        sink.in_flight.saw_rtt(ms(40));
+        // Written just now: on its way, not waiting
+        let fresh = sink.in_flight.written(Instant::now());
+        assert!(!sink.waiting());
+        sink.in_flight.delivered(fresh);
+        // Written a least round trip and 50 ms ago (and a bit), not yet delivered: waiting
+        let old = sink.in_flight.written(Instant::now() - ms(100));
+        assert!(sink.waiting());
+        sink.in_flight.delivered(old);
+        assert!(!sink.waiting());
+    }
+}
 
 // ── Platform-specific capture backends ───────────────────────────────────
 
@@ -30,6 +118,8 @@ pub use linux::{
 
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+mod windows_loopback;
 #[cfg(target_os = "windows")]
 mod windows_preview;
 #[cfg(target_os = "windows")]
@@ -74,194 +164,43 @@ pub struct WindowInfo {
     pub app_name: String,
 }
 
-// ── Shared types ─────────────────────────────────────────────────────────
-
-#[cfg(not(target_os = "android"))]
-#[derive(Debug, Clone, Copy, PartialEq)]
-// Windows capture only ever delivers BGRA; PipeWire delivers the rest
-#[cfg_attr(windows, allow(dead_code))]
-pub(crate) enum PixFmt {
-    Bgra,
-    Bgrx,
-    Rgba,
-    Rgbx,
-    Unknown,
-}
-
 #[cfg(not(target_os = "android"))]
 /// Opus parameters for screen share audio (desktop audio, not voice).
 pub(crate) const SCREEN_AUDIO_FRAME_SIZE: usize = 960; // 20ms at 48kHz
 #[cfg(not(target_os = "android"))]
 pub(crate) const SCREEN_AUDIO_BITRATE: i32 = 64_000; // 64 kbps
-
-// ── Capture → Encode decoupling ─────────────────────────────────────────
-
+/// The share's sound in stereo (row 5.3, the owner's default): 128 kbps, constant (320-byte
+/// packets), the browser sharer's `SHARE_SOUND_STEREO_BITRATE`.
 #[cfg(not(target_os = "android"))]
-/// Raw captured frame data passed from the capture thread to the encode thread.
-pub(crate) struct CapturedFrame {
-    pub pixels: Vec<u8>,
-    pub width: usize,
-    pub height: usize,
-    pub stride: usize,
-    pub fmt: PixFmt,
-}
+pub(crate) const SCREEN_AUDIO_STEREO_BITRATE: i32 = 128_000;
 
+/// The protocol whose relays serve only viewers that decode a share's sound in stereo.
 #[cfg(not(target_os = "android"))]
-/// Single-slot buffer for passing the latest captured frame to the encode thread.
-/// Older frames are silently overwritten — the encoder always processes the most
-/// recent frame. This prevents the capture thread from ever blocking on encoding.
-pub(crate) struct FrameSlot {
-    frame: std::sync::Mutex<Option<CapturedFrame>>,
-    notify: std::sync::Condvar,
-    active: Arc<AtomicBool>,
-    /// Consumed pixel buffers returned by the encode thread for reuse.
-    /// Without this, `put` only hands back a buffer when it displaces an
-    /// unconsumed frame — i.e. the keeping-up case allocates every frame.
-    spare: std::sync::Mutex<Vec<Vec<u8>>>,
-}
+const STEREO_SOUND_PROTOCOL: u32 = 28;
 
+/// How many channels our share's sound goes out in towards a relay on `relay_protocol` (row
+/// 5.3): stereo on protocol 28 and later, whose relays admit 1.16 apps and browsers only, all
+/// of which decode it in stereo; mono to an older relay, whose browser viewers decode a share's
+/// sound on a mono decoder and concealed every lost stereo frame 15-16 dB too quiet (skop F4).
+/// The browser sharer's rule is `shareSoundStereo` (share-sound-rules.ts).
 #[cfg(not(target_os = "android"))]
-impl FrameSlot {
-    pub fn new(active: Arc<AtomicBool>) -> Self {
-        Self {
-            frame: std::sync::Mutex::new(None),
-            notify: std::sync::Condvar::new(),
-            active,
-            spare: std::sync::Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Return a consumed frame's buffer to the capture thread (capped at 2).
-    pub fn recycle(&self, mut buf: Vec<u8>) {
-        buf.clear();
-        let mut spares = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
-        if spares.len() < 2 {
-            spares.push(buf);
-        }
-    }
-
-    /// Grab a recycled buffer, if one is available.
-    pub fn take_spare(&self) -> Option<Vec<u8>> {
-        self.spare
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop()
-    }
-
-    /// Store a new frame, returning the old one (if any) for buffer reuse.
-    pub fn put(&self, frame: CapturedFrame) -> Option<CapturedFrame> {
-        let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
-        let old = slot.replace(frame);
-        self.notify.notify_one();
-        old
-    }
-
-    /// Take the current frame, waiting up to `timeout` for one
-    /// (`Duration::ZERO` just looks). `None` on timeout or once active is
-    /// cleared.
-    pub fn take_timeout(&self, timeout: Duration) -> Option<CapturedFrame> {
-        let deadline = Instant::now() + timeout;
-        let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if !self.active.load(Ordering::Relaxed) {
-                return None;
-            }
-            if let Some(frame) = slot.take() {
-                return Some(frame);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            // Capped: teardown only clears `active`, it does not notify
-            let (guard, _) = self
-                .notify
-                .wait_timeout(slot, (deadline - now).min(Duration::from_millis(50)))
-                .unwrap_or_else(|p| p.into_inner());
-            slot = guard;
-        }
-    }
-}
-
-/// Longest the encode thread waits for a captured frame before it looks at
-/// the last one again. Damage-driven capture (PipeWire screencast, WGC)
-/// sends nothing while the screen is still, so neither a viewer's keyframe
-/// request nor the periodic IDR could be served from new frames, and a late
-/// joiner waited on a blank viewer until something moved.
-#[cfg(not(target_os = "android"))]
-const IDLE_TICK: Duration = Duration::from_millis(200);
-
-/// When to encode a frame that arrived at `now` while the next encode is
-/// `due`: at once if at most a quarter interval early (compositor jitter, or
-/// two buffers handed over in one loop pass), else at `due`, as whatever
-/// frame is newest by then, so the last one of a burst is never the one
-/// dropped.
-#[cfg(not(target_os = "android"))]
-fn encode_at(due: Instant, now: Instant, interval: Duration) -> Instant {
-    if now + interval / 4 >= due {
-        now
+pub(crate) fn sound_channels(relay_protocol: u32) -> usize {
+    if relay_protocol >= STEREO_SOUND_PROTOCOL {
+        2
     } else {
-        due
+        1
     }
 }
 
-/// Whether the periodic IDR is due. Timed, not counted, since a still screen
-/// has no frames to count.
+/// The encoder of a share's sound in `channels` (1 or 2, [`sound_channels`]).
 #[cfg(not(target_os = "android"))]
-fn idr_due(last_idr: Option<Instant>) -> bool {
-    last_idr.is_none_or(|t| {
-        t.elapsed() >= Duration::from_secs(voipc_video::KEYFRAME_INTERVAL_SECS as u64)
-    })
-}
-
-/// The encode side of both capture backends: paces the captured frames to
-/// the ladder's fps by time, and while nothing new arrives re-encodes the
-/// last one whenever a keyframe is owed or due.
-///
-/// The idle re-encode keeps the last `CapturedFrame` and re-runs `process()`,
-/// which survives converter rebuilds and the scalar fallback; the cost is one
-/// held capture buffer and one conversion per idle IDR.
-#[cfg(not(target_os = "android"))]
-pub(crate) fn run_encode_loop(slot: &FrameSlot, mut processor: FrameProcessor) {
-    let mut last: Option<CapturedFrame> = None;
-    let mut due = Instant::now();
-    while processor.active.load(Ordering::Relaxed) {
-        let Some(mut frame) = slot.take_timeout(IDLE_TICK) else {
-            if let Some(frame) = &last {
-                // A preview switched on over a still screen has nothing new
-                // coming; it gets the last frame once
-                if processor.preview_at.is_none() {
-                    processor.render_preview(frame);
-                }
-                if processor.keyframe_requested.load(Ordering::Relaxed)
-                    || idr_due(processor.last_idr)
-                {
-                    processor.process(frame);
-                }
-            }
-            continue;
-        };
-        let interval = processor.frame_interval();
-        let now = Instant::now();
-        let at = encode_at(due, now, interval);
-        if at > now {
-            std::thread::sleep(at - now);
-            if let Some(newer) = slot.take_timeout(Duration::ZERO) {
-                slot.recycle(std::mem::replace(&mut frame, newer).pixels);
-            }
-        }
-        due = (due + interval).max(at);
-        // Fresh frames only: the idle re-encode above repeats `last`, and a
-        // still screen does not need the same picture sent to the UI again.
-        processor.render_preview(&frame);
-        processor.process(&frame);
-        if let Some(old) = last.replace(frame) {
-            slot.recycle(old.pixels);
-        }
+pub(crate) fn sound_encoder(channels: usize) -> anyhow::Result<l4f_audio::encoder::Encoder> {
+    if channels == 2 {
+        l4f_audio::encoder::Encoder::new_screen_audio_stereo(SCREEN_AUDIO_STEREO_BITRATE)
+    } else {
+        l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE)
     }
 }
-
-// ── Shared frame processing pipeline ─────────────────────────────────────
 
 /// Video frame_id and screen-audio sequence feed the AES-GCM nonce
 /// (session_id ‖ counter ‖ type/fragment) under the channel media key, which
@@ -269,874 +208,14 @@ pub(crate) fn run_encode_loop(slot: &FrameSlot, mut processor: FrameProcessor) {
 /// process runs, or share #2 would reuse share #1's nonces. Process-wide
 /// monotonic, same reasoning as `voice_sequence` on the connection.
 #[cfg(not(target_os = "android"))]
-static SHARE_FRAME_ID: AtomicU32 = AtomicU32::new(0);
-#[cfg(not(target_os = "android"))]
 static SHARE_AUDIO_SEQ: AtomicU32 = AtomicU32::new(0);
-
-/// Milliseconds since the Unix epoch — the clock shared by loss signals
-/// (`ActiveConnection::share_loss_ms`) and the encoder's ladder.
-pub fn epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-// ── Congestion control ───────────────────────────────────────────────────
-//
-// Viewers report frame loss every 2 s (VideoLossReport, relayed by the
-// server) and the sender's own video queue reports backpressure; both land
-// in `loss_ms`. The encoder then steps down a ladder of (bitrate scale, fps
-// divisor) instead of re-sending ever more keyframes into a link that is
-// already too small, and climbs back once the loss stays away.
-
-/// Bitrate scale and fps divisor per level; level 0 is the configured quality.
-#[cfg(not(target_os = "android"))]
-const LEVELS: [(f32, u32); 4] = [(1.0, 1), (0.6, 1), (0.4, 2), (0.25, 2)];
-/// A loss signal younger than this counts as current.
-#[cfg(not(target_os = "android"))]
-const LOSS_RECENT_MS: u64 = 2_000;
-/// Minimum time between two step-downs, so one burst of reports is one step.
-#[cfg(not(target_os = "android"))]
-const STEP_DOWN_HOLD_MS: u64 = 3_000;
-/// Loss-free time (and time since the last change) before stepping back up.
-#[cfg(not(target_os = "android"))]
-const STEP_UP_AFTER_MS: u64 = 30_000;
-/// Where a share's video starts: one level below its configured quality.
-#[cfg(not(target_os = "android"))]
-pub(super) const START_LEVEL: u8 = 1;
-/// Loss-free time from the start of a share's video before its first climb.
-#[cfg(not(target_os = "android"))]
-const FIRST_CLIMB_MS: u64 = 5_000;
-
-/// The ladder's last change: the share's video starting, a climb, or a step down.
-#[cfg(not(target_os = "android"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Change {
-    Start,
-    Up,
-    Down,
-}
-
-/// Next ladder level given the age of the last loss signal, the time since the
-/// last level change (both in ms) and what that change was (share-rules.ts
-/// nextLevel, verbatim). A share's video starts at [`START_LEVEL`]: started at
-/// full quality, it overloaded a small uplink for the seconds before the first
-/// loss report came back, and voice lost frames meanwhile (capped-link lane,
-/// 2026-11-23). The first climb comes once the link has carried the start
-/// [`FIRST_CLIMB_MS`] with no loss at all (counted from the first frame out).
-/// Once a loss came after the start, climbs wait [`STEP_UP_AFTER_MS`] of quiet,
-/// as every later climb does. A climb that meets loss goes back at once,
-/// without the hold, so a link too small for the level above pays one loss
-/// report for trying it.
-#[cfg(not(target_os = "android"))]
-fn next_level(level: u8, loss_age_ms: u64, since_change_ms: u64, last: Change) -> u8 {
-    let max = (LEVELS.len() - 1) as u8;
-    if loss_age_ms < LOSS_RECENT_MS {
-        if level < max && (last == Change::Up || since_change_ms >= STEP_DOWN_HOLD_MS) {
-            level + 1
-        } else {
-            level
-        }
-    } else if level == 0 {
-        level
-    } else if last == Change::Start && loss_age_ms >= since_change_ms {
-        // No loss since the video started (any loss is older than the start)
-        if since_change_ms >= FIRST_CLIMB_MS {
-            level - 1
-        } else {
-            level
-        }
-    } else if loss_age_ms >= STEP_UP_AFTER_MS && since_change_ms >= STEP_UP_AFTER_MS {
-        level - 1
-    } else {
-        level
-    }
-}
-
-/// Bitrate (kbps) and frame rate of `level` for a share configured at `kbps` and `fps`.
-#[cfg(not(target_os = "android"))]
-pub(super) fn level_rate(kbps: u32, fps: u32, level: u8) -> (u32, u32) {
-    let (scale, divisor) = LEVELS[level as usize];
-    (((kbps as f32) * scale) as u32, (fps / divisor).max(1))
-}
-
-#[cfg(all(test, not(target_os = "android")))]
-mod ladder_tests {
-    use super::*;
-
-    #[test]
-    fn steps_down_on_recent_loss_with_hold_and_up_after_quiet() {
-        use Change::*;
-        // Fresh loss, long since the last change: one step down
-        assert_eq!(next_level(0, 100, 10_000, Down), 1);
-        // A burst of reports within the hold time is one step, not many
-        assert_eq!(next_level(1, 100, 500, Down), 1);
-        // Never past the last rung
-        assert_eq!(next_level(3, 100, 10_000, Down), 3);
-        // Loss just stopped: hold the level
-        assert_eq!(next_level(2, 5_000, 5_000, Down), 2);
-        // Quiet long enough (and not right after a change): climb one rung
-        assert_eq!(next_level(2, 31_000, 31_000, Down), 1);
-        assert_eq!(next_level(2, 31_000, 1_000, Down), 2);
-        // Level 0 with no loss ever (loss_ms = 0 → huge age) stays put
-        assert_eq!(next_level(0, u64::MAX, 60_000, Up), 0);
-        // Every rung keeps at least 1 fps and a positive bitrate
-        for (scale, divisor) in LEVELS {
-            assert!(scale > 0.0 && divisor >= 1);
-        }
-    }
-
-    /// share-rules.test.ts "a share starts one level low...", the same cases.
-    #[test]
-    fn a_share_starts_one_level_low_climbs_after_quiet_and_a_climb_meeting_loss_goes_back() {
-        use Change::*;
-        assert_eq!(START_LEVEL, 1);
-        assert_eq!(level_rate(3000, 30, START_LEVEL), (1800, 30));
-        let never = u64::MAX;
-        assert_eq!(
-            next_level(START_LEVEL, never, 4_999, Start),
-            1,
-            "not before 5 s"
-        );
-        assert_eq!(
-            next_level(START_LEVEL, never, 5_000, Start),
-            0,
-            "5 s without loss"
-        );
-        // A loss after the start, 3 s ago and over now: no quick climb on that link
-        assert_eq!(next_level(START_LEVEL, 3_000, 6_000, Start), 1);
-        // A loss from before this video started does not count
-        assert_eq!(next_level(START_LEVEL, 9_000, 6_000, Start), 0);
-        // Loss at the start level steps down with the hold, as any loss does
-        assert_eq!(next_level(START_LEVEL, 100, 1_000, Start), 1);
-        assert_eq!(next_level(START_LEVEL, 100, 3_000, Start), 2);
-        // The climb met loss: back at once, without the hold
-        assert_eq!(next_level(0, 100, 200, Up), 1);
-        assert_eq!(
-            next_level(1, 100, 200, Down),
-            1,
-            "the next step down holds again"
-        );
-        // After a climb back from loss, the next climb waits the long quiet
-        assert_eq!(next_level(1, 10_000, 10_000, Down), 1);
-        assert_eq!(next_level(1, 30_000, 30_000, Down), 0);
-        // A loss in the start's first second, none since: the long quiet, never stuck at 60 %
-        assert_eq!(next_level(START_LEVEL, 40_000, 41_000, Start), 0);
-        assert_eq!(next_level(START_LEVEL, 599_500, 600_000, Start), 0);
-        assert_eq!(next_level(START_LEVEL, 29_999, 30_500, Start), 1);
-        // A loss at the very moment the video started counts as before it
-        assert_eq!(next_level(START_LEVEL, 5_000, 5_000, Start), 0);
-        // Start at level 0 (a rebuild at the video's start failed): nothing to climb
-        assert_eq!(next_level(0, never, 60_000, Start), 0);
-        assert_eq!(next_level(0, 100, 3_000, Start), 1);
-        // After a successful climb above level 0, the next one waits the long quiet
-        assert_eq!(next_level(2, 10_000, 10_000, Up), 2);
-        assert_eq!(next_level(2, 30_000, 30_000, Up), 1);
-    }
-
-    /// The browser sharer's rule gives the same table (share-rules.test.ts, same grid and
-    /// order): a change to one sharer's rule alone fails here or there.
-    #[test]
-    fn next_level_gives_the_table_the_browser_sharer_is_held_to() {
-        const AGES: [u64; 9] = [
-            100,
-            1_999,
-            2_000,
-            3_000,
-            4_999,
-            5_000,
-            6_000,
-            30_000,
-            1_000_000_000_000,
-        ];
-        let mut got = String::new();
-        for level in 0..LEVELS.len() as u8 {
-            for age in AGES {
-                for since in AGES {
-                    for change in [Change::Start, Change::Up, Change::Down] {
-                        got.push(char::from(b'0' + next_level(level, age, since, change)));
-                    }
-                }
-            }
-        }
-        let want = include_str!("../../../src/lib/share-ladder-grid.txt").trim();
-        assert_eq!(got, want);
-    }
-
-    /// Indices of the arrivals `run_encode_loop` encodes, on a fake clock
-    /// (the loop's pacing with the sleeps taken out).
-    fn encoded(arrivals_us: &[u64], fps: u32) -> Vec<usize> {
-        let t0 = Instant::now();
-        let t = |us: u64| t0 + Duration::from_micros(us);
-        let interval = Duration::from_secs(1) / fps;
-        let (mut due, mut out, mut i) = (t0, Vec::new(), 0);
-        while i < arrivals_us.len() {
-            let at = encode_at(due, t(arrivals_us[i]), interval);
-            while i + 1 < arrivals_us.len() && t(arrivals_us[i + 1]) <= at {
-                i += 1;
-            }
-            out.push(i);
-            due = (due + interval).max(at);
-            i += 1;
-        }
-        out
-    }
-
-    #[test]
-    fn pacing_holds_the_rate_without_dropping_the_last_frame() {
-        // Paired buffers (two process callbacks in one loop pass) at 60 fps
-        let paired: Vec<u64> = (0..60)
-            .map(|k| (k / 2) * 33_333 + (k % 2) * 1_000)
-            .collect();
-        assert_eq!(encoded(&paired, 60).len(), 60);
-        // A 144 Hz compositor paced to 60 fps, ending on its last frame
-        let fast: Vec<u64> = (0..144).map(|k| k * 6_944).collect();
-        let out = encoded(&fast, 60);
-        assert!((59..=61).contains(&out.len()), "{} encoded", out.len());
-        assert_eq!(out.last(), Some(&143));
-    }
-
-    #[test]
-    fn periodic_idr_is_timed() {
-        assert!(idr_due(None));
-        assert!(!idr_due(Some(Instant::now())));
-    }
-}
-
-#[cfg(not(target_os = "android"))]
-/// State for the encode → fragment → encrypt → send video pipeline.
-/// Used by both Linux (PipeWire) and Windows (WGC) capture backends.
-pub(crate) struct FrameProcessor {
-    pub encoder: voipc_video::encoder::Encoder,
-    /// Codec of this share; the ladder rebuilds the encoder with it.
-    pub codec: voipc_protocol::types::VideoCodec,
-    pub i420_buf: Vec<u8>,
-    pub full_res_i420_buf: Vec<u8>,
-    /// SIMD-accelerated BGRA/RGBA → YUV420P converter (lazy-initialized on first frame).
-    pub converter: Option<convert::FrameConverter>,
-    /// Current frame's id — assigned from [`SHARE_FRAME_ID`] per frame, never
-    /// incremented locally (nonce uniqueness across share sessions).
-    pub frame_id: u32,
-    /// When a keyframe last went out whole; the periodic IDR is timed from it.
-    pub last_idr: Option<Instant>,
-    pub start_time: Instant,
-    pub target_width: u32,
-    pub target_height: u32,
-    pub active: Arc<AtomicBool>,
-    pub keyframe_requested: Arc<AtomicBool>,
-    /// Epoch ms of the last loss signal (viewer report or local
-    /// backpressure), 0 = none. See `next_level`.
-    pub loss_ms: Arc<AtomicU64>,
-    /// Configured quality; the ladder scales it.
-    pub base_bitrate_kbps: u32,
-    pub base_fps: u32,
-    /// Ladder level currently applied to the encoder.
-    pub level: u8,
-    pub level_changed: Instant,
-    /// What the last level change was (`next_level`).
-    pub last_change: Change,
-    /// A frame went out since the video started: until one does, the first
-    /// climb's quiet does not count.
-    pub sent_since_start: bool,
-    pub video_tx: mpsc::Sender<Vec<u8>>,
-    pub session_id: u32,
-    pub media_key: Arc<std::sync::Mutex<voipc_crypto::MediaKeyRing>>,
-    pub channel_id: Arc<AtomicU32>,
-    pub frames_sent: Arc<AtomicU32>,
-    pub bytes_sent: Arc<AtomicU64>,
-    /// People watching (`ActiveConnection::share_viewers`). Capture also runs
-    /// for the sharer's own preview with nobody watching; nothing is encoded
-    /// or sent then.
-    pub viewers: Arc<AtomicU32>,
-    /// Whether the last frame had anyone to go to: the first one that does
-    /// is a keyframe.
-    pub watched: bool,
-    /// The sharer's own preview is on screen (`set_share_preview`).
-    pub preview: Arc<AtomicBool>,
-    pub app: tauri::AppHandle,
-    /// Source → stream size in RGB, for the preview JPEG. Rebuilt like the
-    /// encoder's converter when the source changes.
-    pub preview_conv: Option<convert::FrameConverter>,
-    pub preview_jpeg: Option<turbojpeg::Compressor>,
-    /// Last preview rendered; None while it is off, or not drawn yet.
-    pub preview_at: Option<Instant>,
-}
-
-/// How often the sharer's own preview is redrawn. It is a check of what goes
-/// out, not the stream itself, and every frame of it is a JPEG over IPC.
-#[cfg(not(target_os = "android"))]
-const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
-
-#[cfg(not(target_os = "android"))]
-impl FrameProcessor {
-    /// Show the sharer what they send: the frame at the stream's own size and
-    /// scaling, as a JPEG data URL on `screenshare-preview`, at most every
-    /// `PREVIEW_INTERVAL`.
-    ///
-    /// bernd: a second scale/convert pass beside the encoder's, which on most
-    /// encoders already holds the same picture in YUV. Reuse that if this
-    /// ever shows in a profile.
-    pub fn render_preview(&mut self, frame: &CapturedFrame) {
-        if !self.preview.load(Ordering::Relaxed) {
-            // Shown again later, it starts from the last frame (run_encode_loop)
-            self.preview_at = None;
-            return;
-        }
-        if self
-            .preview_at
-            .is_some_and(|t| t.elapsed() < PREVIEW_INTERVAL)
-        {
-            return;
-        }
-        let fmt = match frame.fmt {
-            PixFmt::Bgra | PixFmt::Bgrx => convert::Pixel::BGRA,
-            PixFmt::Rgba | PixFmt::Rgbx => convert::Pixel::RGBA,
-            PixFmt::Unknown => return,
-        };
-        let (src_w, src_h) = (frame.width as u32, frame.height as u32);
-        if self
-            .preview_conv
-            .as_ref()
-            .is_some_and(|c| c.src_dims() != (src_w, src_h) || c.input_format() != fmt)
-        {
-            self.preview_conv = None;
-        }
-        let (tw, th) = (self.target_width, self.target_height);
-        let conv = match &mut self.preview_conv {
-            Some(c) => c,
-            None => {
-                match convert::FrameConverter::new(fmt, src_w, src_h, tw, th, convert::Pixel::RGB24)
-                {
-                    Ok(c) => self.preview_conv.insert(c),
-                    Err(e) => {
-                        warn!("preview converter: {e}");
-                        // Retried at the preview's rate, not on every frame
-                        self.preview_at = Some(Instant::now());
-                        return;
-                    }
-                }
-            }
-        };
-        self.preview_at = Some(Instant::now());
-        let rgb = match conv.convert_strided(&frame.pixels, frame.stride) {
-            Ok(f) => f,
-            Err(e) => {
-                warn!("preview convert: {e}");
-                self.preview_conv = None;
-                return;
-            }
-        };
-        if self.preview_jpeg.is_none() {
-            match FrameDecodeBuffers::new() {
-                Ok(b) => self.preview_jpeg = Some(b.compressor),
-                Err(e) => {
-                    warn!("preview JPEG: {e}");
-                    return;
-                }
-            }
-        }
-        let Some(jpeg) = self.preview_jpeg.as_mut() else {
-            return;
-        };
-        let image = turbojpeg::Image {
-            pixels: rgb.data(0),
-            width: tw as usize,
-            pitch: rgb.stride(0),
-            height: th as usize,
-            format: turbojpeg::PixelFormat::RGB,
-        };
-        match jpeg.compress_to_vec(image) {
-            Ok(data) => {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
-                let data_url = format!("data:image/jpeg;base64,{b64}");
-                // The main window's: the popout shows somebody else's share
-                let _ = self.app.emit_to("main", "screenshare-preview", &data_url);
-            }
-            Err(e) => warn!("preview JPEG encode: {e}"),
-        }
-    }
-
-    /// Step the quality ladder if the loss picture changed: rebuilds the
-    /// encoder at the new bitrate/fps (a fresh encoder starts with an IDR,
-    /// which the viewers need anyway). Keeps the old encoder if the rebuild
-    /// fails.
-    fn adapt(&mut self) {
-        let loss_age = epoch_ms().saturating_sub(self.loss_ms.load(Ordering::Relaxed));
-        // Nothing has crossed the link yet (no media key, a still screen): no quiet to count
-        let since_change = if self.last_change == Change::Start && !self.sent_since_start {
-            0
-        } else {
-            self.level_changed.elapsed().as_millis() as u64
-        };
-        let next = next_level(self.level, loss_age, since_change, self.last_change);
-        if next == self.level {
-            return;
-        }
-        let change = if next < self.level {
-            Change::Up
-        } else {
-            Change::Down
-        };
-        self.set_level(next, change);
-    }
-
-    /// Applies ladder level `next` to the encoder: in place where it can, else
-    /// a rebuild. Keeps the old encoder (and level) if the rebuild fails.
-    fn set_level(&mut self, next: u8, change: Change) {
-        let (kbps, fps) = level_rate(self.base_bitrate_kbps, self.base_fps, next);
-        // In place where the encoder can, without the IDR a rebuild forces
-        // into the congested link (H3-08)
-        if self.encoder.set_rate(kbps, fps) {
-            info!(
-                from = self.level,
-                to = next,
-                kbps,
-                fps,
-                "screen share quality level changed in place"
-            );
-            self.level = next;
-            self.last_change = change;
-            self.level_changed = Instant::now();
-            return;
-        }
-        match voipc_video::encoder::Encoder::new(
-            self.codec,
-            self.target_width,
-            self.target_height,
-            kbps,
-            fps,
-        ) {
-            Ok(encoder) => {
-                // The converter's output format follows the encoder (NV12 for QSV)
-                if encoder.pixel_format() != self.encoder.pixel_format() {
-                    self.converter = None;
-                }
-                self.encoder = encoder;
-                self.keyframe_requested.store(true, Ordering::Relaxed);
-                info!(
-                    from = self.level,
-                    to = next,
-                    kbps,
-                    fps,
-                    "screen share quality level changed"
-                );
-                self.level = next;
-                self.last_change = change;
-            }
-            Err(e) => {
-                warn!("could not rebuild the encoder for level {next}: {e}");
-                // Counted as tried, so a step back after a climb holds too
-                self.last_change = Change::Down;
-            }
-        }
-        // Also after a failure, so the rebuild is not retried every frame
-        self.level_changed = Instant::now();
-    }
-
-    /// Time between two encodes at the current ladder level.
-    fn frame_interval(&self) -> Duration {
-        Duration::from_secs(LEVELS[self.level as usize].1 as u64) / self.base_fps.max(1)
-    }
-
-    /// Process a single captured frame: convert → encode → fragment → encrypt → send.
-    pub fn process(&mut self, frame: &CapturedFrame) {
-        let CapturedFrame {
-            pixels: ref frame_bytes,
-            width: src_w,
-            height: src_h,
-            stride,
-            fmt,
-        } = *frame;
-
-        // Nobody watching: capture runs for the sharer's preview alone. Before
-        // the ladder, the media key and the keyframe swap, so an owed keyframe
-        // stays owed; and the first watched frame is one, since a viewer
-        // arriving within the IDR interval would otherwise start on deltas and
-        // the server's keyframe relay is rate-limited.
-        let watched = self.viewers.load(Ordering::Relaxed) > 0;
-        if watched && !self.watched {
-            self.keyframe_requested.store(true, Ordering::Relaxed);
-            // Its video starts one level low and climbs once the link carries
-            // it (`next_level`); a level the ladder stepped below that stays, and
-            // its quiet counts again from now: time with nobody watching tells
-            // nothing of the link.
-            if self.level <= START_LEVEL {
-                if self.level != START_LEVEL {
-                    self.set_level(START_LEVEL, Change::Start);
-                }
-                self.last_change = Change::Start;
-                self.sent_since_start = false;
-            }
-            self.level_changed = Instant::now();
-        }
-        self.watched = watched;
-        if !watched {
-            return;
-        }
-
-        // Congestion control first: a new level rebuilds the encoder and owes
-        // an IDR; its fps divisor is paced by time in `run_encode_loop`.
-        self.adapt();
-        // No media key yet: spend neither an encode nor a frame id, and an
-        // owed IDR stays owed
-        if self
-            .media_key
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .current()
-            .is_none()
-        {
-            return;
-        }
-
-        let tw = self.target_width;
-        let th = self.target_height;
-
-        let ffmpeg_fmt = match fmt {
-            PixFmt::Bgra | PixFmt::Bgrx => convert::Pixel::BGRA,
-            PixFmt::Rgba | PixFmt::Rgbx => convert::Pixel::RGBA,
-            PixFmt::Unknown => return,
-        };
-
-        // Rebuild the converter if the source changed size or pixel format
-        // (portal renegotiation, window resize) — a stale SwsContext would read
-        // with the old stride, or swap red and blue.
-        if self.converter.as_ref().is_some_and(|c| {
-            c.src_dims() != (src_w as u32, src_h as u32) || c.input_format() != ffmpeg_fmt
-        }) {
-            info!(
-                "source format changed to {}x{} {:?} — rebuilding converter",
-                src_w, src_h, fmt
-            );
-            self.converter = None;
-        }
-
-        // Lazy-init the SIMD converter on first frame (or if source dimensions change)
-        let converter = match &mut self.converter {
-            Some(c) => c,
-            None => {
-                // Output format must match what the encoder was opened with
-                // (NV12 for QSV, YUV420P otherwise).
-                let enc_pf = self.encoder.pixel_format();
-                match convert::FrameConverter::new(
-                    ffmpeg_fmt,
-                    src_w as u32,
-                    src_h as u32,
-                    tw,
-                    th,
-                    enc_pf,
-                ) {
-                    Ok(c) => {
-                        info!(
-                            "FrameConverter: initialized SwsContext ({}x{} {:?} → {}x{} {:?})",
-                            src_w, src_h, fmt, tw, th, enc_pf
-                        );
-                        self.converter = Some(c);
-                        self.converter.as_mut().unwrap()
-                    }
-                    Err(e) => {
-                        warn!("FrameConverter init failed: {} — falling back to scalar", e);
-                        self.process_scalar(frame_bytes, src_w, src_h, stride, fmt);
-                        return;
-                    }
-                }
-            }
-        };
-
-        // Convert BGRA/RGBA → YUV420P using FFmpeg's SIMD-optimized SwsContext.
-        // convert_strided handles stride padding natively — no separate strip needed.
-        let yuv_frame = match converter.convert_strided(frame_bytes, stride) {
-            Ok(f) => f,
-            Err(e) => {
-                warn!("FrameConverter error: {} — falling back to scalar", e);
-                self.converter = None;
-                self.process_scalar(frame_bytes, src_w, src_h, stride, fmt);
-                return;
-            }
-        };
-
-        self.frame_id = SHARE_FRAME_ID.fetch_add(1, Ordering::Relaxed);
-        let force_keyframe =
-            self.keyframe_requested.swap(false, Ordering::Relaxed) || idr_due(self.last_idr);
-
-        let timestamp = self.start_time.elapsed().as_millis() as u32;
-        let encoded = self.encoder.encode_video_frame(yuv_frame, force_keyframe);
-        self.send_or_owe(encoded, force_keyframe, timestamp);
-    }
-
-    /// Fallback: process using the naive scalar BGRA→I420 conversion.
-    /// Only used if FrameConverter initialization or conversion fails.
-    fn process_scalar(
-        &mut self,
-        frame_bytes: &[u8],
-        src_w: usize,
-        src_h: usize,
-        stride: usize,
-        fmt: PixFmt,
-    ) {
-        let tw = self.target_width as usize;
-        let th = self.target_height as usize;
-
-        let pixel_data: &[u8] = if stride == src_w * 4 && frame_bytes.len() >= src_w * src_h * 4 {
-            &frame_bytes[..src_w * src_h * 4]
-        } else {
-            &[]
-        };
-
-        let owned_pixels;
-        let pixel_data = if pixel_data.is_empty() {
-            owned_pixels = strip_stride_padding(frame_bytes, src_w, src_h, stride);
-            &owned_pixels
-        } else {
-            pixel_data
-        };
-
-        if pixel_data.len() < src_w * src_h * 4 {
-            return;
-        }
-
-        let needs_resize = src_w != tw || src_h != th;
-
-        if needs_resize {
-            match fmt {
-                PixFmt::Bgra | PixFmt::Bgrx => {
-                    convert::bgra_to_i420(pixel_data, src_w, src_h, &mut self.full_res_i420_buf);
-                }
-                PixFmt::Rgba | PixFmt::Rgbx => {
-                    convert::rgba_to_i420(pixel_data, src_w, src_h, &mut self.full_res_i420_buf);
-                }
-                PixFmt::Unknown => return,
-            }
-            convert::scale_i420_nearest(
-                &self.full_res_i420_buf,
-                src_w,
-                src_h,
-                &mut self.i420_buf,
-                tw,
-                th,
-            );
-        } else {
-            match fmt {
-                PixFmt::Bgra | PixFmt::Bgrx => {
-                    convert::bgra_to_i420(pixel_data, tw, th, &mut self.i420_buf);
-                }
-                PixFmt::Rgba | PixFmt::Rgbx => {
-                    convert::rgba_to_i420(pixel_data, tw, th, &mut self.i420_buf);
-                }
-                PixFmt::Unknown => return,
-            }
-        }
-
-        self.frame_id = SHARE_FRAME_ID.fetch_add(1, Ordering::Relaxed);
-        let force_keyframe =
-            self.keyframe_requested.swap(false, Ordering::Relaxed) || idr_due(self.last_idr);
-
-        let timestamp = self.start_time.elapsed().as_millis() as u32;
-        let encoded = self
-            .encoder
-            .encode(&self.i420_buf, self.frame_id as i64, force_keyframe);
-        self.send_or_owe(encoded, force_keyframe, timestamp);
-    }
-
-    /// Send what the encoder produced. A forced IDR that did not go out
-    /// whole is owed again; the next frame or the idle tick retries.
-    fn send_or_owe(
-        &mut self,
-        encoded: anyhow::Result<Vec<voipc_video::encoder::EncodedFrame>>,
-        force_keyframe: bool,
-        timestamp: u32,
-    ) {
-        let sent_key = match encoded {
-            Ok(frames) => self.send_encoded_frames(frames, timestamp),
-            Err(e) => {
-                warn!("{:?} encode error: {}", self.codec, e);
-                false
-            }
-        };
-        if force_keyframe && !sent_key {
-            self.keyframe_requested.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// Fragment → encrypt → send encoded frames over the video channel.
-    /// Shared by both the fast (SwsContext) and scalar fallback paths.
-    /// Returns whether a keyframe went out whole.
-    fn send_encoded_frames(
-        &mut self,
-        encoded_frames: Vec<voipc_video::encoder::EncodedFrame>,
-        timestamp: u32,
-    ) -> bool {
-        let mut total_bytes: u64 = 0;
-        let mut send_failed = false;
-        let mut sent_key = false;
-
-        // Clone the key (small: id + 32B) instead of holding the mutex across
-        // fragmenting/encrypting/sending — voice paths share this mutex.
-        let (key, stream_id) = {
-            let guard = self
-                .media_key
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            (guard.current().cloned(), guard.stream_id())
-        };
-        // Never send plaintext: no key means we are still waiting for the
-        // channel's media key (the viewer sees a gap).
-        let Some(key) = key else {
-            return false;
-        };
-
-        for ef in encoded_frames {
-            // The smaller fragment size accounts for the GCM tag (16B) +
-            // key_id header (2B) — keeps the total packet under
-            // MAX_VIDEO_PACKET_SIZE (VPN-safe).
-            let packets = fragment_frame(
-                &ef.data,
-                ef.is_keyframe,
-                self.session_id,
-                self.frame_id,
-                timestamp,
-                voipc_protocol::video::MAX_ENCRYPTED_VIDEO_PAYLOAD_SIZE,
-            );
-
-            // Pre-check: ensure channel has room for ALL fragments before
-            // sending any. This guarantees all-or-nothing delivery — no
-            // partial frames that would corrupt the viewer's decoder.
-            let fragment_count = packets.len();
-            let must_block = if self.video_tx.capacity() < fragment_count {
-                if ef.is_keyframe {
-                    true
-                } else {
-                    warn!(
-                        "video channel low ({} < {} fragments) — skipping delta frame {}",
-                        self.video_tx.capacity(),
-                        fragment_count,
-                        self.frame_id
-                    );
-                    self.keyframe_requested.store(true, Ordering::Relaxed);
-                    // Our own uplink is the bottleneck: counts as loss for the ladder
-                    self.loss_ms.store(epoch_ms(), Ordering::Relaxed);
-                    break;
-                }
-            } else {
-                false
-            };
-
-            let mut whole = true;
-            for pkt in packets {
-                let ch_id = self.channel_id.load(Ordering::Relaxed);
-                let pkt_type = if ef.is_keyframe { 0x14u8 } else { 0x13u8 };
-                let aad = voipc_crypto::media_keys::build_aad(ch_id, pkt_type, self.session_id);
-                let final_pkt = match voipc_crypto::media_encrypt(
-                    &key,
-                    stream_id,
-                    self.frame_id,
-                    pkt.fragment_index as u32,
-                    &aad,
-                    &pkt.payload,
-                ) {
-                    Ok(encrypted) => {
-                        use voipc_protocol::video::VideoPacket;
-                        VideoPacket::encrypted_fragment(
-                            ef.is_keyframe,
-                            self.session_id,
-                            self.frame_id,
-                            pkt.fragment_index,
-                            pkt.fragment_count,
-                            timestamp,
-                            key.key_id,
-                            stream_id,
-                            encrypted,
-                        )
-                    }
-                    Err(e) => {
-                        warn!("Video encryption failed: {}", e);
-                        whole = false;
-                        continue;
-                    }
-                };
-
-                let bytes = final_pkt.to_bytes();
-                let byte_len = bytes.len() as u64;
-
-                if must_block {
-                    // Wait for room rather than corrupt the frame, but stay
-                    // interruptible: teardown signals only through `active`,
-                    // and the stop/switch paths drop the task handle after a
-                    // short timeout, so a parked send would strand this
-                    // pipeline (and its encoder and capture session) alongside
-                    // the next one.
-                    let mut pending = bytes;
-                    loop {
-                        match self.video_tx.try_send(pending) {
-                            Ok(()) => {
-                                total_bytes += byte_len;
-                                break;
-                            }
-                            Err(mpsc::error::TrySendError::Full(returned)) => {
-                                if !self.active.load(Ordering::Relaxed) {
-                                    return false;
-                                }
-                                pending = returned;
-                                std::thread::sleep(Duration::from_millis(2));
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                self.active.store(false, Ordering::Relaxed);
-                                return false;
-                            }
-                        }
-                    }
-                } else {
-                    match self.video_tx.try_send(bytes) {
-                        Ok(()) => {
-                            total_bytes += byte_len;
-                        }
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            warn!(
-                                "unexpected channel full during frame {} send",
-                                self.frame_id
-                            );
-                            self.keyframe_requested.store(true, Ordering::Relaxed);
-                            // Our own uplink is the bottleneck: counts as loss for the ladder
-                            self.loss_ms.store(epoch_ms(), Ordering::Relaxed);
-                            send_failed = true;
-                            break;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            self.active.store(false, Ordering::Relaxed);
-                            return false;
-                        }
-                    }
-                }
-            }
-            if send_failed {
-                break;
-            }
-            if ef.is_keyframe && whole {
-                sent_key = true;
-                self.last_idr = Some(Instant::now());
-            }
-        }
-
-        // The first frame out since the video started: the first climb's quiet counts from here
-        if !self.sent_since_start {
-            self.sent_since_start = true;
-            if self.last_change == Change::Start {
-                self.level_changed = Instant::now();
-            }
-        }
-        self.frames_sent.fetch_add(1, Ordering::Relaxed);
-        self.bytes_sent.fetch_add(total_bytes, Ordering::Relaxed);
-        sent_key
-    }
-}
 
 // ── Shared audio processing pipeline ─────────────────────────────────────
 
 #[cfg(not(target_os = "android"))]
 /// State for screen share audio: accumulate → Opus encode → encrypt → send.
 pub(crate) struct AudioProcessor {
-    pub encoder: Option<voipc_audio::encoder::Encoder>,
+    pub encoder: Option<l4f_audio::encoder::Encoder>,
     pub accumulator: Vec<f32>,
     pub sequence: u32,
     pub session_id: u32,
@@ -1149,31 +228,137 @@ pub(crate) struct AudioProcessor {
     pub channels: u32,
     pub media_key: Arc<std::sync::Mutex<voipc_crypto::MediaKeyRing>>,
     pub channel_id: Arc<AtomicU32>,
-    /// Device-rate → 48kHz resampler, lazily built when `sample_rate` isn't
-    /// 48kHz (WASAPI loopback runs at the output device's rate). Keyed by the
-    /// rate it was built for so a renegotiation rebuilds it.
-    pub resampler: Option<(u32, voipc_audio::resample::Resampler)>,
-    /// Scratch for the downmixed mono chunk before resampling.
-    pub mono_buf: Vec<f32>,
+    /// Device-rate → 48kHz resamplers, one per channel sent, lazily built when `sample_rate`
+    /// isn't 48kHz (WASAPI loopback runs at the output device's rate). Keyed by the
+    /// rate they were built for so a renegotiation rebuilds them.
+    pub resampler: Option<(u32, Vec<l4f_audio::resample::Resampler>)>,
+    /// Scratch for each downmixed side (one for mono) before resampling.
+    pub side_buf: [Vec<f32>; 2],
+    /// Channels the sound is encoded and sent in (`sound_channels`): 2 towards a protocol-28
+    /// relay, the accumulator then holds interleaved pairs, left, right
+    pub out_channels: usize,
     /// People watching; with none, capture runs for the video preview only
     /// and no screen audio is sent.
     pub viewers: Arc<AtomicU32>,
+    /// Silence frames while the capture hands over nothing (`tick`)
+    pub silence: SilenceFill,
+    /// How much each captured channel counts on the left and the right of the sound
+    /// (`downmix::side_weights`; a mono sound takes their mean); another length than
+    /// `channels` is an equal average
+    pub weights: Vec<[f32; 2]>,
+    /// Epoch ms of the last viewer report of loss (`ShareHandles::sound_loss_ms`)
+    pub sound_loss_ms: Arc<AtomicU64>,
+    /// The packet sent last, repeated after the next while copies are on (`sound_copies`)
+    pub last_sent: Option<Vec<u8>>,
+    /// When the capture last handed over samples (or a tick owed silence): the frames still in
+    /// the accumulator then were captured just before it (`first_sample_at`)
+    pub filled_at: Instant,
+}
+
+/// When the first sample of a frame was captured (row 5.6): the capture handed over the
+/// samples up to `filled_at`, and `waiting` of them, this frame's first included, were not sent
+/// yet. The share's sound is stamped with it on the share's clock, which the picture's capture
+/// stamps are on, so a viewer can hold one to the other; it used to be stamped when encoded,
+/// up to a frame and a capture quantum late, every frame of one hand-over with the same stamp.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn first_sample_at(filled_at: Instant, waiting: usize) -> Instant {
+    let behind = std::time::Duration::from_micros(waiting as u64 * 1_000_000 / 48_000);
+    filled_at.checked_sub(behind).unwrap_or(filled_at)
+}
+
+/// How long after a viewer's loss report the share's sound goes out twice (row 5.4): long, as
+/// a viewer reports only the windows it dropped video frames in (share-sound-rules.ts).
+#[cfg(not(target_os = "android"))]
+pub(crate) const SOUND_COPIES_MS: u64 = 30_000;
+
+/// Whether each share-sound packet goes out a second time, one frame later (row 5.4, op F5):
+/// while a viewer reported loss in the last `SOUND_COPIES_MS`. Music runs in Opus's CELT mode,
+/// which has no in-band FEC, so a lost 20 ms frame was concealment; the copy, the same sealed
+/// bytes (the same nonce and plaintext: a retransmission, not a second encryption), repairs
+/// all but the frames whose copy is lost too. The relay sees each packet twice at a fixed
+/// 20 ms, switched by reports it carries, never by the sound.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn sound_copies(now_ms: u64, loss_ms: u64) -> bool {
+    loss_ms != 0 && now_ms.saturating_sub(loss_ms) < SOUND_COPIES_MS
+}
+
+/// How long the capture may say nothing before the share's sound goes on as silence
+#[cfg(not(target_os = "android"))]
+const SILENCE_AFTER: std::time::Duration = std::time::Duration::from_millis(60);
+#[cfg(not(target_os = "android"))]
+const SOUND_FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(20);
+/// At most this many silence frames at once (a stalled ticker skips the rest)
+#[cfg(not(target_os = "android"))]
+const SILENCE_BURST: u32 = 3;
+
+/// The share's sound keeps its 20 ms clock through a pause (row 5.2): WASAPI's loopback hands
+/// over no buffer while nothing plays, so a pause showed the relay as a gap in the packets, the
+/// one thing about the shared sound a constant bitrate (l4f-audio v0.1.1: a silence frame as
+/// long as any other) leaves visible. Once the capture has said nothing for
+/// `SILENCE_AFTER`, a ticker owes one silence frame per 20 ms until it speaks again. What stays
+/// visible is the pause's start: the packets stop for `SILENCE_AFTER`, then the owed frames
+/// catch up at once. Its length can show too: silence goes out when the capture thread's 20 ms
+/// wait times out (plus the scheduler's slack, so in ones and twos), sound on the device's own
+/// buffer clock, and a relay that times the packets can tell the two rhythms apart (P4c E5).
+/// Hiding the start would hold every frame `SILENCE_AFTER` before it is sent; hiding the length
+/// would send sound and silence off one clock, up to a frame later.
+#[cfg(not(target_os = "android"))]
+pub(crate) struct SilenceFill {
+    /// When the capture last handed over sound
+    heard: Instant,
+    /// How far sound or silence frames have covered
+    covered: Instant,
+}
+
+#[cfg(not(target_os = "android"))]
+impl SilenceFill {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            heard: now,
+            covered: now,
+        }
+    }
+
+    /// The capture handed over sound at `now`.
+    pub(crate) fn heard(&mut self, now: Instant) {
+        self.heard = now;
+        self.covered = now;
+    }
+
+    /// Silence frames owed at `now`: none while the capture flows, then one per 20 ms since
+    /// the last sound or the last frame owed (at most `SILENCE_BURST` at once).
+    pub(crate) fn owed(&mut self, now: Instant) -> u32 {
+        if now.saturating_duration_since(self.heard) < SILENCE_AFTER {
+            return 0;
+        }
+        let behind = now.saturating_duration_since(self.covered);
+        let due = (behind.as_micros() / SOUND_FRAME_TIME.as_micros()) as u32;
+        if due > SILENCE_BURST {
+            // A stalled ticker: no burst of old silence, the clock starts again from now
+            self.covered = now;
+            return 1;
+        }
+        self.covered += SOUND_FRAME_TIME * due;
+        due
+    }
 }
 
 #[cfg(not(target_os = "android"))]
 impl AudioProcessor {
-    /// Process raw f32 audio bytes: downmix to mono, accumulate, Opus-encode, send.
+    /// Process raw f32 audio bytes: downmix to stereo or mono, accumulate, Opus-encode, send.
     pub fn process(&mut self, raw_data: &[u8]) {
         if !self.audio_enabled.load(Ordering::Relaxed) || self.viewers.load(Ordering::Relaxed) == 0
         {
             self.accumulator.clear();
             return;
         }
+        let now = Instant::now();
+        self.silence.heard(now);
+        self.filled_at = now;
 
-        let encoder = match self.encoder.as_mut() {
-            Some(e) => e,
-            None => return,
-        };
+        if self.encoder.is_none() {
+            return;
+        }
 
         let channels = self.channels as usize;
         if channels == 0 {
@@ -1187,36 +372,100 @@ impl AudioProcessor {
             |i: usize| f32::from_ne_bytes(raw_data[i * 4..i * 4 + 4].try_into().expect("4 bytes"));
 
         let frame_count = sample_count / channels;
+        if self.weights.len() != channels {
+            self.weights = vec![[1.0 / channels as f32; 2]; channels];
+        }
+        let out = self.out_channels.clamp(1, 2);
+        // Mono: each channel's weight is the mean of its two sides (`downmix::mono_of`)
+        let weights: Vec<[f32; 2]> = if out == 2 {
+            self.weights.clone()
+        } else {
+            downmix::mono_of(&self.weights)
+                .into_iter()
+                .map(|m| [m, m])
+                .collect()
+        };
+        // A loud surround mix can sum past full scale; Opus would clip it harder
+        let side = |i: usize, s: usize| -> f32 {
+            let mut sum = 0.0f32;
+            for (ch, w) in weights.iter().enumerate() {
+                sum += w[s] * sample(i * channels + ch);
+            }
+            sum.clamp(-1.0, 1.0)
+        };
         let rate = self.sample_rate;
         if rate != 0 && rate != 48_000 {
             // Device delivers at its own rate (WASAPI loopback especially);
-            // Opus frames must be 48kHz — downmix, then resample into the
+            // Opus frames must be 48kHz — downmix, then resample each side into the
             // accumulator. Without this the audio plays pitch-shifted.
-            self.mono_buf.clear();
-            for i in 0..frame_count {
-                let mut sum = 0.0f32;
-                for ch in 0..channels {
-                    sum += sample(i * channels + ch);
+            for (s, buf) in self.side_buf.iter_mut().enumerate().take(out) {
+                buf.clear();
+                buf.extend((0..frame_count).map(|i| side(i, s)));
+            }
+            if self
+                .resampler
+                .as_ref()
+                .is_none_or(|(r, sides)| *r != rate || sides.len() != out)
+            {
+                let sides = (0..out)
+                    .map(|_| l4f_audio::resample::Resampler::new(rate, 48_000))
+                    .collect();
+                self.resampler = Some((rate, sides));
+            }
+            let (_, resamplers) = self.resampler.as_mut().expect("just set");
+            if out == 1 {
+                resamplers[0].process(&self.side_buf[0], &mut self.accumulator);
+            } else {
+                let (mut left, mut right) = (Vec::new(), Vec::new());
+                resamplers[0].process(&self.side_buf[0], &mut left);
+                resamplers[1].process(&self.side_buf[1], &mut right);
+                // One rate, one input length: both sides give the same count
+                for (l, r) in left.into_iter().zip(right) {
+                    self.accumulator.extend([l, r]);
                 }
-                self.mono_buf.push(sum / channels as f32);
             }
-            if self.resampler.as_ref().is_none_or(|(r, _)| *r != rate) {
-                self.resampler = Some((rate, voipc_audio::resample::Resampler::new(rate, 48_000)));
-            }
-            let (_, resampler) = self.resampler.as_mut().expect("just set");
-            resampler.process(&self.mono_buf, &mut self.accumulator);
         } else {
             for i in 0..frame_count {
-                let mut sum = 0.0f32;
-                for ch in 0..channels {
-                    sum += sample(i * channels + ch);
+                for s in 0..out {
+                    self.accumulator.push(side(i, s));
                 }
-                self.accumulator.push(sum / channels as f32);
             }
         }
 
-        while self.accumulator.len() >= SCREEN_AUDIO_FRAME_SIZE {
-            let frame: Vec<f32> = self.accumulator.drain(..SCREEN_AUDIO_FRAME_SIZE).collect();
+        self.send_ready_frames();
+    }
+
+    /// The capture's clock tick (every 20 ms): while it hands over nothing, silence frames go
+    /// out in its place (`SilenceFill`).
+    pub fn tick(&mut self, now: Instant) {
+        if !self.audio_enabled.load(Ordering::Relaxed)
+            || self.viewers.load(Ordering::Relaxed) == 0
+            || self.encoder.is_none()
+        {
+            self.silence.heard(now);
+            return;
+        }
+        let owed = self.silence.owed(now) as usize;
+        if owed == 0 {
+            return;
+        }
+        let len = self.accumulator.len() + owed * SCREEN_AUDIO_FRAME_SIZE * self.out_channels;
+        self.accumulator.resize(len, 0.0);
+        self.filled_at = now;
+        self.send_ready_frames();
+    }
+
+    /// Encode, seal and send every whole 20 ms frame the accumulator holds.
+    fn send_ready_frames(&mut self) {
+        let Some(encoder) = self.encoder.as_mut() else {
+            return;
+        };
+        let filled_at = self.filled_at;
+        let out = self.out_channels.max(1);
+        let frame_len = SCREEN_AUDIO_FRAME_SIZE * out;
+        while self.accumulator.len() >= frame_len {
+            let captured_at = first_sample_at(filled_at, self.accumulator.len() / out);
+            let frame: Vec<f32> = self.accumulator.drain(..frame_len).collect();
             // Assigned per frame, never incremented locally (nonce uniqueness
             // across share sessions — see SHARE_AUDIO_SEQ).
             self.sequence = SHARE_AUDIO_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1229,7 +478,9 @@ impl AudioProcessor {
                 }
             };
 
-            let timestamp = self.start_time.elapsed().as_millis() as u32;
+            let timestamp = captured_at
+                .saturating_duration_since(self.start_time)
+                .as_millis() as u32;
 
             // Clone instead of holding the shared mutex across encrypt+send.
             let (key_opt, stream_id) = {
@@ -1269,7 +520,9 @@ impl AudioProcessor {
                 continue;
             };
 
-            match self.audio_tx.try_send(packet.to_bytes()) {
+            let bytes = packet.to_bytes();
+            let copies = sound_copies(epoch_ms(), self.sound_loss_ms.load(Ordering::Relaxed));
+            match self.audio_tx.try_send(bytes.clone()) {
                 Ok(()) => {
                     self.packet_count.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1279,30 +532,13 @@ impl AudioProcessor {
                     return;
                 }
             }
+            // The previous packet again, one frame late, while a viewer reports loss
+            if let Some(previous) = self.last_sent.take().filter(|_| copies) {
+                let _ = self.audio_tx.try_send(previous);
+            }
+            self.last_sent = copies.then_some(bytes);
         }
     }
-}
-
-// ── Shared helper functions ──────────────────────────────────────────────
-
-#[cfg(not(target_os = "android"))]
-/// Strip row padding from capture buffer (when stride > width * 4).
-pub(crate) fn strip_stride_padding(
-    data: &[u8],
-    width: usize,
-    height: usize,
-    stride: usize,
-) -> Vec<u8> {
-    let row_bytes = width * 4;
-    let mut tight = Vec::with_capacity(width * height * 4);
-    for row in 0..height {
-        let start = row * stride;
-        let end = start + row_bytes;
-        if end <= data.len() {
-            tight.extend_from_slice(&data[start..end]);
-        }
-    }
-    tight
 }
 
 // ── Frame decoding (viewer side — cross-platform) ────────────────────────
@@ -1330,14 +566,18 @@ impl FrameDecodeBuffers {
 }
 
 /// Render a decoded frame to the frontend as a base64 JPEG, in JPEG's own
-/// YCbCr: only the frame shown pays for that conversion.
+/// YCbCr: only the frame shown pays for that conversion. `came_ms`: when the first frame since
+/// the last one shown reached the decoder (wall clock), and `gap`: frames went missing since, for
+/// the page's freeze count.
 pub fn render_frame(
-    frame: &mut voipc_video::decoder::DecodedFrame,
+    frame: &mut l4f_video::decoder::DecodedFrame,
     app_handle: &tauri::AppHandle,
     buffers: &mut FrameDecodeBuffers,
+    came_ms: u64,
+    gap: bool,
 ) {
     let started = std::time::Instant::now();
-    voipc_video::to_jpeg_ycbcr(
+    l4f_video::to_jpeg_ycbcr(
         &mut frame.i420_data,
         frame.width as usize,
         frame.height as usize,
@@ -1377,7 +617,13 @@ pub fn render_frame(
     let _ = app_handle.emit_to(
         target,
         "screenshare-frame",
-        &SharedFrame { url, seq, at_ms },
+        &SharedFrame {
+            url,
+            seq,
+            at_ms,
+            came_ms,
+            gap,
+        },
     );
     crate::view_timing::rendered(
         converted - started,
@@ -1387,12 +633,17 @@ pub fn render_frame(
 }
 
 /// A shown frame as the WebView gets it: the picture, its number, and the wall-clock ms
-/// it went out at, for `report_view_timing`.
+/// it went out at, for `report_view_timing`; and when the first frame since the last one shown
+/// reached the decoder and whether frames went missing since, for the share's stats
+/// (`share-view-stats.ts`: frames decoded while the picture waited for a keyframe never reach
+/// the page, and frames the relay dropped never reach the app).
 #[derive(serde::Serialize)]
 struct SharedFrame {
     url: String,
     seq: u64,
     at_ms: u64,
+    came_ms: u64,
+    gap: bool,
 }
 
 // ── Share picker pictures (Windows; pure, so they test anywhere) ───────────
@@ -1563,6 +814,397 @@ mod picker_tests {
 }
 
 #[cfg(all(test, not(target_os = "android")))]
+mod sound_tests {
+    use super::*;
+    use crate::network::tests::{voice_keys, Epoch, ROOM};
+    use std::time::Duration;
+    use voipc_crypto::MediaKeyRing;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// Row 5.2: nothing is owed while the capture flows; once it has said nothing for 60 ms,
+    /// one silence frame per 20 ms, and a stalled ticker restarts the clock instead of a burst.
+    #[test]
+    fn silence_frames_are_owed_on_the_shares_clock_only_while_the_capture_says_nothing() {
+        let t0 = Instant::now();
+        let mut fill = SilenceFill::new(t0);
+        assert_eq!(fill.owed(t0 + 20 * MS), 0);
+        assert_eq!(
+            fill.owed(t0 + 59 * MS),
+            0,
+            "a capture 59 ms late is not a pause"
+        );
+        assert_eq!(fill.owed(t0 + 60 * MS), 3, "the pause's first 60 ms");
+        assert_eq!(fill.owed(t0 + 70 * MS), 0);
+        assert_eq!(fill.owed(t0 + 80 * MS), 1);
+        assert_eq!(fill.owed(t0 + 140 * MS), 3);
+        // Sound again: nothing owed until the next pause
+        fill.heard(t0 + 150 * MS);
+        assert_eq!(fill.owed(t0 + 200 * MS), 0);
+        assert_eq!(fill.owed(t0 + 210 * MS), 3);
+        // A ticker that stalled a second owes one frame, not fifty
+        assert_eq!(fill.owed(t0 + 1_210 * MS), 1);
+        assert_eq!(fill.owed(t0 + 1_230 * MS), 1);
+    }
+
+    /// Row 5.3 (op F9): a 5.1 capture is downmixed by its speakers' weights, the centre's
+    /// dialogue at -3 dB rather than a sixth of itself.
+    #[test]
+    fn a_surround_capture_is_downmixed_by_its_speakers() {
+        let (audio_tx, _audio_rx) = mpsc::channel(8);
+        let mut share = AudioProcessor {
+            encoder: Some(
+                l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE).unwrap(),
+            ),
+            accumulator: Vec::new(),
+            sequence: 0,
+            session_id: 1,
+            start_time: Instant::now(),
+            audio_tx,
+            active: Arc::new(AtomicBool::new(true)),
+            audio_enabled: Arc::new(AtomicBool::new(true)),
+            packet_count: Arc::default(),
+            sample_rate: 48_000,
+            channels: 6,
+            media_key: Arc::default(),
+            channel_id: Arc::new(AtomicU32::new(ROOM)),
+            resampler: None,
+            side_buf: Default::default(),
+            out_channels: 1,
+            viewers: Arc::new(AtomicU32::new(1)),
+            silence: SilenceFill::new(Instant::now()),
+            weights: downmix::side_weights(&downmix::windows_layout(6)),
+            sound_loss_ms: Arc::default(),
+            last_sent: None,
+            filled_at: Instant::now(),
+        };
+        // 100 frames (under one Opus frame, so they stay in the accumulator): dialogue at 0.5
+        let frames: Vec<u8> = (0..100)
+            .flat_map(|_| [0.0f32, 0.0, 0.5, 0.9, 0.0, 0.0])
+            .flat_map(f32::to_ne_bytes)
+            .collect();
+        share.process(&frames);
+        assert_eq!(share.accumulator.len(), 100);
+        let want = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(share.accumulator.iter().all(|s| (s - want).abs() < 1e-6));
+    }
+
+    /// Row 5.3: towards a protocol-28 relay the share's sound goes out in stereo, 128 kbps
+    /// constant (every packet one length), and a viewer's stereo decoder hears each side where
+    /// it was: a 5.1 output's front left on the left, its centre on both at -3 dB. Towards an
+    /// older relay, mono as before.
+    #[test]
+    fn towards_a_protocol_28_relay_the_shares_sound_is_stereo_and_keeps_its_sides() {
+        assert_eq!(sound_channels(27), 1);
+        assert_eq!(sound_channels(28), 2);
+        let e1: Epoch = (1, rand::random(), rand::random());
+        let ring: Arc<std::sync::Mutex<MediaKeyRing>> = Arc::default();
+        assert!(ring
+            .lock()
+            .unwrap()
+            .install_gk(&voice_keys(1, &[e1], &[1, 2]), ROOM));
+        let (audio_tx, mut audio_rx) = mpsc::channel(256);
+        let mut share = AudioProcessor {
+            encoder: Some(sound_encoder(sound_channels(28)).unwrap()),
+            accumulator: Vec::new(),
+            sequence: 0,
+            session_id: 1,
+            start_time: Instant::now(),
+            audio_tx,
+            active: Arc::new(AtomicBool::new(true)),
+            audio_enabled: Arc::new(AtomicBool::new(true)),
+            packet_count: Arc::default(),
+            sample_rate: 48_000,
+            channels: 6,
+            media_key: ring.clone(),
+            channel_id: Arc::new(AtomicU32::new(ROOM)),
+            resampler: None,
+            side_buf: Default::default(),
+            out_channels: sound_channels(28),
+            viewers: Arc::new(AtomicU32::new(1)),
+            silence: SilenceFill::new(Instant::now()),
+            weights: downmix::side_weights(&downmix::windows_layout(6)),
+            sound_loss_ms: Arc::default(),
+            last_sent: None,
+            filled_at: Instant::now(),
+        };
+        // 5.1 (FL FR FC LFE BL BR): a tone on the front left for 20 frames, then on the centre
+        let tone = |n: usize, at: usize| -> Vec<u8> {
+            (0..SCREEN_AUDIO_FRAME_SIZE)
+                .flat_map(|i| {
+                    let s = 0.3 * ((n * SCREEN_AUDIO_FRAME_SIZE + i) as f32 * 0.05).sin();
+                    let mut frame = [0.0f32; 6];
+                    frame[at] = s;
+                    frame
+                })
+                .flat_map(f32::to_ne_bytes)
+                .collect()
+        };
+        let mut dec = l4f_audio::decoder::Decoder::new_stereo().unwrap();
+        let mut lengths = std::collections::BTreeSet::new();
+        let mut heard =
+            |share: &mut AudioProcessor, rx: &mut mpsc::Receiver<Vec<u8>>, at: usize| {
+                let (mut l, mut r) = (0.0f64, 0.0f64);
+                for n in 0..20 {
+                    share.process(&tone(n, at));
+                    while let Ok(bytes) = rx.try_recv() {
+                        let p = ScreenShareAudioPacket::from_bytes(&bytes).unwrap();
+                        let opus = crate::network::open_media(
+                            &mut ring.lock().unwrap(),
+                            ROOM,
+                            0x15,
+                            p.session_id,
+                            p.stream_id,
+                            p.key_id,
+                            (p.sequence, 0),
+                            &p.opus_data,
+                        )
+                        .unwrap()
+                        .unwrap();
+                        lengths.insert(opus.len());
+                        let pcm = dec.decode(&opus).unwrap();
+                        assert_eq!(pcm.len(), 2 * SCREEN_AUDIO_FRAME_SIZE);
+                        if n >= 4 {
+                            for pair in pcm.as_chunks::<2>().0 {
+                                l += (pair[0] as f64).powi(2);
+                                r += (pair[1] as f64).powi(2);
+                            }
+                        }
+                    }
+                }
+                (l, r)
+            };
+        let (l, r) = heard(&mut share, &mut audio_rx, 0);
+        assert!(
+            l > 1.0 && 10.0 * (l / r.max(1e-12)).log10() > 30.0,
+            "front left: {l} / {r}"
+        );
+        let (l, r) = heard(&mut share, &mut audio_rx, 2);
+        assert!(
+            l > 1.0 && (10.0 * (l / r).log10()).abs() < 0.5,
+            "centre: {l} / {r}"
+        );
+        assert_eq!(
+            lengths.into_iter().collect::<Vec<_>>(),
+            vec![SCREEN_AUDIO_STEREO_BITRATE as usize * 20 / 1000 / 8],
+            "one length: 320 bytes"
+        );
+    }
+
+    /// Row 5.4: while a viewer reported loss lately (`SOUND_COPIES_MS`), each packet is followed by the
+    /// previous one again, byte for byte (the same nonce and plaintext: a retransmission);
+    /// once the report is older, one packet a frame as before.
+    #[test]
+    fn while_a_viewer_reports_loss_each_sound_packet_goes_out_again_one_frame_later() {
+        assert!(!sound_copies(10_000, 0), "no report ever");
+        assert!(sound_copies(10_000, 6_000));
+        assert!(sound_copies(6_000 + SOUND_COPIES_MS - 1, 6_000));
+        assert!(
+            !sound_copies(6_000 + SOUND_COPIES_MS, 6_000),
+            "the hold over"
+        );
+
+        let e1: Epoch = (1, rand::random(), rand::random());
+        let ring: Arc<std::sync::Mutex<MediaKeyRing>> = Arc::default();
+        assert!(ring
+            .lock()
+            .unwrap()
+            .install_gk(&voice_keys(1, &[e1], &[1, 2]), ROOM));
+        let (audio_tx, mut audio_rx) = mpsc::channel(64);
+        let sound_loss_ms = Arc::new(AtomicU64::new(epoch_ms()));
+        let mut share = AudioProcessor {
+            encoder: Some(
+                l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE).unwrap(),
+            ),
+            accumulator: Vec::new(),
+            sequence: 0,
+            session_id: 1,
+            start_time: Instant::now(),
+            audio_tx,
+            active: Arc::new(AtomicBool::new(true)),
+            audio_enabled: Arc::new(AtomicBool::new(true)),
+            packet_count: Arc::default(),
+            sample_rate: 48_000,
+            channels: 1,
+            media_key: ring,
+            channel_id: Arc::new(AtomicU32::new(ROOM)),
+            resampler: None,
+            side_buf: Default::default(),
+            out_channels: 1,
+            viewers: Arc::new(AtomicU32::new(1)),
+            silence: SilenceFill::new(Instant::now()),
+            weights: Vec::new(),
+            sound_loss_ms: sound_loss_ms.clone(),
+            last_sent: None,
+            filled_at: Instant::now(),
+        };
+        let tone: Vec<u8> = (0..SCREEN_AUDIO_FRAME_SIZE)
+            .flat_map(|i| ((i as f32 / 8.0).sin() * 0.25).to_ne_bytes())
+            .collect();
+        let drain = |rx: &mut mpsc::Receiver<Vec<u8>>| {
+            let mut out = Vec::new();
+            while let Ok(p) = rx.try_recv() {
+                out.push(p);
+            }
+            out
+        };
+        share.process(&tone);
+        let first = drain(&mut audio_rx);
+        assert_eq!(first.len(), 1, "nothing to repeat yet");
+        share.process(&tone);
+        let second = drain(&mut audio_rx);
+        assert_eq!(second.len(), 2);
+        assert_eq!(
+            second[1], first[0],
+            "the copy is the previous packet, byte for byte"
+        );
+        share.process(&tone);
+        let third = drain(&mut audio_rx);
+        assert_eq!(third.len(), 2);
+        assert_eq!(third[1], second[0]);
+        // The report ages past the hold: single packets again
+        sound_loss_ms.store(epoch_ms() - SOUND_COPIES_MS - 1, Ordering::Relaxed);
+        share.process(&tone);
+        assert_eq!(drain(&mut audio_rx).len(), 1);
+        share.process(&tone);
+        assert_eq!(drain(&mut audio_rx).len(), 1);
+    }
+
+    /// Row 5.6: each sound frame is stamped at its first sample's capture on the share's clock:
+    /// two frames handed over at once are 20 ms apart, the later one stamped before the hand-over.
+    #[test]
+    fn sound_frames_are_stamped_at_their_capture_on_the_shares_clock() {
+        let t = Instant::now() + std::time::Duration::from_secs(1);
+        let frame = std::time::Duration::from_millis(20);
+        assert_eq!(first_sample_at(t, 960), t - frame);
+        assert_eq!(first_sample_at(t, 1920), t - 2 * frame);
+
+        let e1: Epoch = (1, rand::random(), rand::random());
+        let ring: Arc<std::sync::Mutex<MediaKeyRing>> = Arc::default();
+        assert!(ring
+            .lock()
+            .unwrap()
+            .install_gk(&voice_keys(1, &[e1], &[1, 2]), ROOM));
+        let (audio_tx, mut audio_rx) = mpsc::channel(8);
+        let start_time = Instant::now() - std::time::Duration::from_secs(5);
+        let mut share = AudioProcessor {
+            encoder: Some(
+                l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE).unwrap(),
+            ),
+            accumulator: Vec::new(),
+            sequence: 0,
+            session_id: 1,
+            start_time,
+            audio_tx,
+            active: Arc::new(AtomicBool::new(true)),
+            audio_enabled: Arc::new(AtomicBool::new(true)),
+            packet_count: Arc::default(),
+            sample_rate: 48_000,
+            channels: 1,
+            media_key: ring,
+            channel_id: Arc::new(AtomicU32::new(ROOM)),
+            resampler: None,
+            side_buf: Default::default(),
+            out_channels: 1,
+            viewers: Arc::new(AtomicU32::new(1)),
+            silence: SilenceFill::new(Instant::now()),
+            weights: Vec::new(),
+            sound_loss_ms: Arc::default(),
+            last_sent: None,
+            filled_at: start_time,
+        };
+        // Two frames in one hand-over (a WASAPI or PipeWire quantum can carry that much)
+        let two: Vec<u8> = (0..2 * SCREEN_AUDIO_FRAME_SIZE)
+            .flat_map(|i| ((i as f32 / 8.0).sin() * 0.25).to_ne_bytes())
+            .collect();
+        share.process(&two);
+        let handed = start_time.elapsed().as_millis() as i64;
+        let stamps: Vec<i64> = std::iter::from_fn(|| audio_rx.try_recv().ok())
+            .map(|p| ScreenShareAudioPacket::from_bytes(&p).unwrap().timestamp as i64)
+            .collect();
+        assert_eq!(stamps.len(), 2);
+        assert!((19..=21).contains(&(stamps[1] - stamps[0])), "{stamps:?}");
+        assert!(
+            (handed - 41..=handed - 19).contains(&stamps[1]),
+            "the second frame's first sample was captured 20 ms before the hand-over: {stamps:?}, {handed}"
+        );
+    }
+
+    /// Row 5.2: a pause in the captured sound goes out as sealed silence frames, one per 20 ms,
+    /// the sequence going on; with no viewer, nothing.
+    #[test]
+    fn a_pause_in_the_capture_goes_out_as_silence_frames() {
+        let e1: Epoch = (1, rand::random(), rand::random());
+        let ring: Arc<std::sync::Mutex<MediaKeyRing>> = Arc::default();
+        assert!(ring
+            .lock()
+            .unwrap()
+            .install_gk(&voice_keys(1, &[e1], &[1, 2]), ROOM));
+        let (audio_tx, mut audio_rx) = mpsc::channel(64);
+        let viewers = Arc::new(AtomicU32::new(1));
+        let mut share = AudioProcessor {
+            encoder: Some(
+                l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE).unwrap(),
+            ),
+            accumulator: Vec::new(),
+            sequence: 0,
+            session_id: 1,
+            start_time: Instant::now(),
+            audio_tx,
+            active: Arc::new(AtomicBool::new(true)),
+            audio_enabled: Arc::new(AtomicBool::new(true)),
+            packet_count: Arc::default(),
+            sample_rate: 48_000,
+            channels: 1,
+            media_key: ring,
+            channel_id: Arc::new(AtomicU32::new(ROOM)),
+            resampler: None,
+            side_buf: Default::default(),
+            out_channels: 1,
+            viewers: viewers.clone(),
+            silence: SilenceFill::new(Instant::now()),
+            weights: Vec::new(),
+            sound_loss_ms: Arc::default(),
+            last_sent: None,
+            filled_at: Instant::now(),
+        };
+        let tone: Vec<u8> = (0..SCREEN_AUDIO_FRAME_SIZE)
+            .flat_map(|i| ((i as f32 / 8.0).sin() * 0.25).to_ne_bytes())
+            .collect();
+        let sent = |rx: &mut mpsc::Receiver<Vec<u8>>| {
+            let mut seqs = Vec::new();
+            while let Ok(p) = rx.try_recv() {
+                let p = ScreenShareAudioPacket::from_bytes(&p).unwrap();
+                assert!(p.encrypted);
+                seqs.push(p.sequence);
+            }
+            seqs
+        };
+
+        share.process(&tone);
+        let t0 = Instant::now();
+        let first = sent(&mut audio_rx);
+        assert_eq!(first.len(), 1);
+        share.tick(t0 + 20 * MS);
+        assert!(
+            sent(&mut audio_rx).is_empty(),
+            "the capture is not late yet"
+        );
+        share.tick(t0 + 60 * MS);
+        let pause = sent(&mut audio_rx);
+        assert_eq!(pause.len(), 3, "60 ms of pause, three silence frames");
+        // The sequence goes on (a process-wide counter, so other shares' frames may sit between)
+        assert!(pause.windows(2).all(|w| w[1] > w[0]) && pause[0] > first[0]);
+        share.tick(t0 + 80 * MS);
+        assert_eq!(sent(&mut audio_rx).len(), 1);
+        // Nobody watching: no silence either
+        viewers.store(0, Ordering::Relaxed);
+        share.tick(t0 + 200 * MS);
+        assert!(sent(&mut audio_rx).is_empty());
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
 mod group_key_tests {
     use super::*;
     use crate::network::tests::{voice_keys, Epoch, ROOM};
@@ -1606,7 +1248,7 @@ mod group_key_tests {
         let (audio_tx, mut audio_rx) = mpsc::channel(8);
         let mut share = AudioProcessor {
             encoder: Some(
-                voipc_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE).unwrap(),
+                l4f_audio::encoder::Encoder::new_screen_audio(SCREEN_AUDIO_BITRATE).unwrap(),
             ),
             accumulator: Vec::new(),
             sequence: 0,
@@ -1621,8 +1263,14 @@ mod group_key_tests {
             media_key: rings[0].clone(),
             channel_id: Arc::new(AtomicU32::new(ROOM)),
             resampler: None,
-            mono_buf: Vec::new(),
+            side_buf: Default::default(),
+            out_channels: 1,
             viewers: Arc::new(AtomicU32::new(2)),
+            silence: SilenceFill::new(Instant::now()),
+            weights: Vec::new(),
+            sound_loss_ms: Arc::default(),
+            last_sent: None,
+            filled_at: Instant::now(),
         };
         let tone: Vec<u8> = (0..SCREEN_AUDIO_FRAME_SIZE)
             .flat_map(|i| ((i as f32 / 8.0).sin() * 0.25).to_ne_bytes())

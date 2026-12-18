@@ -640,7 +640,7 @@ async function lane() {
   // On, without the privilege: nothing changes, and the switch says why
   await cat.evaluate(`window.__voipc_said.splice(0); 0`);
   await openShare(cat);
-  // The tab asks by itself (SettingsPanel `askMine`): once that is out, past her barrier its
+  // The tab asks by itself (PrivacyTab `askMine`): once that is out, past her barrier its
   // answer is in
   await waitFor(cat, `window.__voipc_said.some((m) => m?.Account?.ArchiveMine)`);
   check("past cathy's barrier", await barrier(SERVER, cat));

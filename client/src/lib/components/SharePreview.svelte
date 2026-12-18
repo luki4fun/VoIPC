@@ -6,7 +6,7 @@
   // to encode — the stream's own size and scaling, ten a second, as
   // `screenshare-preview` — and the browser plays the MediaStream it captures
   // from. Capture for this runs before anybody watches; encoding and sending
-  // wait for a viewer (screenshare/mod.rs, FrameProcessor::process).
+  // wait for a viewer (voipc-share sender.rs, FrameProcessor::process).
   //
   // Two shapes: the floating card, mounted once in App.svelte for both
   // layouts, and `stage`, which fills the stream view where a watched share

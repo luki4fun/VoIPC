@@ -10,6 +10,12 @@ export interface SharedFrame {
   seq: number;
   /** Wall-clock ms at emit, by the same device's clock as `Date.now()` here. */
   at_ms: number;
+  /** Wall-clock ms the first frame since the last one shown reached the app's decoder (the
+   *  share's stats, share-view-stats.ts); absent from an app before 1.16. */
+  came_ms?: number;
+  /** Frames went missing since the last one shown (lost on the way or dropped by the relay):
+   *  the picture stood from its draw (share-view-stats.ts); absent from an app before 1.16. */
+  gap?: boolean;
 }
 
 /** What `report_view_timing` takes (view_timing.rs `ViewReport`). */
@@ -21,7 +27,12 @@ export interface ViewReport {
   paint_ms: number[];
   /** `(width << 16) | height` of a canvas the WebView decodes to; 0 for the <img>. */
   resolution?: number;
+  /** The path that drew them, for the line's word. */
+  drawn_by?: DrawnBy;
 }
+
+/** How a WebView drew a share: its own decoder (WebCodecs), or the native decoder's JPEG. */
+export type DrawnBy = "decoder" | "jpeg";
 
 /** Paint times kept between two reports: 2 s at 60 fps is 120. */
 const MOST_PAINTS = 512;

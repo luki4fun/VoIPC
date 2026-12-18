@@ -16,8 +16,8 @@ use tracing::warn;
 use voipc_protocol::messages::ServerMessage;
 use voipc_protocol::types::{ChannelGate, ChannelId, SessionId, UserId};
 
-use crate::session::send_msg;
 use crate::state::{ServerState, UserSession};
+use voipc_relay_control::send_msg;
 
 /// Groups one gate list names at most.
 pub const MAX_GROUPS: usize = 16;
@@ -311,7 +311,7 @@ pub async fn standing_changed(state: &Arc<ServerState>, session_id: SessionId) {
 }
 
 /// Whether `uid` may speak in `channel_id` now; told when that changed, and
-/// a share they run there stops when they may not.
+/// a share or a camera they run there stops when they may not.
 async fn speech(state: &Arc<ServerState>, uid: UserId, channel_id: ChannelId) {
     let speakers = state
         .channels
@@ -341,6 +341,10 @@ async fn speech(state: &Arc<ServerState>, uid: UserId, channel_id: ChannelId) {
             on: listen,
         },
     );
+    // Their camera too (a camera is for who may speak), and what they watch goes on
+    if listen && state.camera_channel(uid) == Some(channel_id) {
+        crate::session::end_camera(state, uid, crate::state::CAMERA_NOW_LISTEN_ONLY).await;
+    }
     if listen && sharing {
         // Their share only: what they watch goes on, since they may still listen
         let _ = crate::session::handle_stop_screen_share(state, uid, uid, &tx).await;

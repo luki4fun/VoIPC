@@ -333,6 +333,22 @@ fn feed_and_key(cfg: &UpdateConfig) -> (String, String) {
     (feed.into(), PUBKEY.into())
 }
 
+/// A newer release, staged and in place: the version to restart into, on the receiver, which
+/// never gets one while updates are off.
+pub fn watch(
+    cfg: &UpdateConfig,
+    paths: Option<&Paths>,
+    state: &Arc<ServerState>,
+) -> mpsc::Receiver<String> {
+    let (update_tx, update_rx) = tokio::sync::mpsc::channel::<String>(1);
+    if let Some(paths) = paths {
+        spawn(cfg.clone(), paths.clone(), state.clone(), update_tx);
+    } else {
+        drop(update_tx);
+    }
+    update_rx
+}
+
 /// Checks the feed every few minutes; once an update has waited its delay,
 /// stages it and sends its version to the main loop, which restarts into it.
 pub fn spawn(

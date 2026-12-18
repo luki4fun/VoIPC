@@ -1,0 +1,43 @@
+# The form VoIPC's "Performance check…" opens (Settings > About). The app fills in the title,
+# `version`, `system` and `summary` from the address; the full result is a file the person
+# attaches, never part of the address.
+name: Performance check result
+description: Send the result of VoIPC's performance check (Settings > About > Performance check…).
+labels: ["help wanted"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for running the check: it measures what we cannot test without your hardware.
+        Save the result in the app and drop the file below. It holds figures only: no names and
+        no addresses.
+  - type: input
+    id: version
+    attributes:
+      label: VoIPC version
+      description: The app fills this in.
+      placeholder: 1.17.0
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: The system, graphics and WebView or browser. The app fills this in.
+  - type: input
+    id: summary
+    attributes:
+      label: Result in one line
+      description: The app fills this in.
+      placeholder: PASS
+  - type: textarea
+    id: result
+    attributes:
+      label: The result
+      description: Drop the result file here (voipc-perf-check-….txt).
+      placeholder: Drop the result file here
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Optional. Anything you noticed while it ran (other programs open, a laptop on battery, …).
