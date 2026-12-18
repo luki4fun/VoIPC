@@ -2,11 +2,14 @@
 
 All notable changes to VoIPC are documented here.
 
-## [1.17.0] - release candidate
+## [1.17.0] - 2026-12-18
 
-Protocol 28, as 1.16: a 1.17 relay admits only 1.16 and 1.17 apps, so update the apps first. A 1.17 app still talks
-to older relays, down to 1.0. The camera's messages and packet types were on the wire already in 1.16, so 1.16 and
-1.17 apps and relays mix (a 1.16 relay refuses a camera start in words, and the app hides its camera button there).
+Protocol 28: a 1.17 relay admits only 1.16 and 1.17 apps, so update the apps first. A 1.17 app still talks to
+older relays, down to 1.0. 1.15.0 (protocol 27) and 1.16.0 (protocol 28) were never released: their changes come
+with 1.17.0, listed at the end of this section, so from 1.14.0 this release brings better voice (1.15), a better
+screen share (1.16) and cameras. The camera's messages and packet types were on the wire already in 1.16, so 1.16
+release candidates and 1.17 mix (a 1.16 relay refuses a camera start in words, and the app hides its camera
+button there).
 
 **Help wanted: a Windows PC with a graphics card.** Cameras and the screen share were measured on Linux and on a
 Windows test machine without a graphics card, never on a Windows PC with one. If you have one, please run Settings,
@@ -194,15 +197,15 @@ and who watches whose, never the picture. A camera yields first, so voice and th
   server's pin inside the 5 s the relay gives the first message, 3 s of them on a busy Windows PC. Now the keys are
   made before dialing and the pin file is written aside. Since 0.2.
 
-## [1.16.0] - release candidate
+### From 1.16.0, never released on its own
 
-Protocol 28: a 1.16 relay admits only 1.16 apps, so update the apps first. A 1.16 app still talks to older relays, down
-to 1.0.
+Written for 1.16.0 (protocol 28), which was never released: these changes come with 1.17.0.
+
 
 Screen share quality: a share should look good, sound good and never stutter or lag, all inside the end-to-end
 encryption (picture and sound are still plaintext only on the sharing and the watching device).
 
-### Changed
+#### Changed
 - **Text at the screen's own size is sharp again.** A share sent at its source's size went through a converter
   that still resampled it by up to 0.6 px, softening one-pixel strokes at the right of the picture; it now goes to
   the encoder 1:1 (bench: code-scroll 1080p VMAF 91.4 -> 96.5, colour chart 82.8 -> 96.1, same bitrate).
@@ -372,11 +375,11 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   frames it dropped for its viewers, no longer the keyframes it asked for. Counts only, from the frames' cleartext
   headers.
 
-### Fixed
+#### Fixed
 - **The desktop app on Windows no longer crashes as a share starts.** Any share, a window or a whole screen, closed
   the app in its first second: starting the share's sound freed the process loopback's parameters twice (heap
   corruption). Since 1.16.0-rc.1.
-- **Voice no longer comes late while a browser share starts on a small upload** (rc.1, rc.2). Since rc.1 the browser
+- **Voice no longer comes late while a browser share starts on a small upload** (1.16.0-rc.1, rc.2). Since 1.16.0-rc.1 the browser
   sharer spread every keyframe over two of its link's round trips, and Chromium's encoder makes keyframes on its
   own: 4-8 as a share starts, and runs of 8-9 the size of an ordinary frame on a busy picture. Held two round trips
   each, they piled up to a third of a second of the share and then left together, and the sharer found its upload
@@ -443,7 +446,7 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   never connected), and a file download over the browser's connection could break off the same way. The relay now
   closes the connection and reads until the browser closes too (5 s at most). Since 0.11.0.
 
-### Testing
+#### Testing
 - CI runs a picture gate on every change: four small rows of the share's offline picture bench (code scrolling, a
   16:10 chart that keeps its shape, slides at the lowest rung, motion) through the desktop sharer's frame path on
   libx264, scored with VMAF, PSNR and SSIM against a baseline in the repository
@@ -461,15 +464,15 @@ encryption (picture and sound are still plaintext only on the sharing and the wa
   it: every frame must be shown, in order, with no false gap. It fails on a window that never waits, on one that
   waits 50 ms, and on one that never gives a lost frame up.
 
-## [1.15.0] - release candidate
+### From 1.15.0, never released on its own
 
-Protocol 27: a 1.15 relay admits only 1.15 apps, so update the apps first. A 1.15 app still talks to older relays, down
-to 1.0.
+Written for 1.15.0 (protocol 27), which was never released: these changes come with 1.17.0.
+
 
 Voice quality: calls should sound good, never crack, filter noise well and keep voices clear, all inside the end-to-end
 encryption (audio is still plaintext only on the talking and the listening device).
 
-### Added
+#### Added
 - **Voice rides out bursts of packet loss.** When the server reports that your voice, or a listener's connection, is
   losing packets, the desktop and Android apps add deep redundancy (DRED) to your voice, and a listener on the desktop
   or Android app rebuilds up to a fifth of a second of lost speech from the next packet instead of guessing it. On the
@@ -490,7 +493,7 @@ encryption (audio is still plaintext only on the talking and the listening devic
 - **Call statistics**: click the ping in the voice panel to see this call's jitter-buffer depth, how much lost voice
   was rebuilt (FEC, DRED) or concealed, playback gaps and, from a 1.15 server, your own voice's uplink loss and how many
   listeners have a lossy line. Everything is counted on your device; nothing new is sent.
-### Changed
+#### Changed
 - **Every desktop and Android build carries the same Opus library: libopus 1.6.1, pinned and built in.** Before, the
   releases compiled a 2019-2020 copy bundled with the Rust bindings, and a Linux developer build used whatever the
   system had. The source is xiph's release tarball, checked against its SHA-256 before anything in it is built
@@ -543,7 +546,7 @@ encryption (audio is still plaintext only on the talking and the listening devic
   high setting no longer clips (+0.54 PESQ-WB at four times the gain), and moving it while talking no longer clicks; the
   browser's input gain and volume move without clicks too. Pauses between phrases are turned down gently after noise
   suppression. The microphone test shows the level the voice gate judges and whether you would be sending.
-### Fixed
+#### Fixed
 - **Voices no longer click where they stop or start** (desktop and Android, as the browser already did): a voice cut
   mid-word fades out over 2 ms and fades back in; the speaker output fades into and out of a playback hole, fades its
   first sound in when it opens, and fades out on an output-device switch. A hole on a 10 ms device is now reported in
@@ -563,11 +566,11 @@ encryption (audio is still plaintext only on the talking and the listening devic
 - **Android**: a microphone that opens at another sample rate (a Bluetooth headset) is converted instead of playing at
   the wrong pitch, and muting for a phone call can no longer be undone by a tap at the same moment.
 
-### Testing
+#### Testing
 - CI runs the voice bench's synthetic rows (virtual time, no downloads) and fails on any new underrun, concealment,
   jitter-depth or packet-size regression the bench counts. It does not count clicks or clipped word starts yet.
 
-### From 1.14.1, never released on its own
+#### From 1.14.1, never released on its own
 
 Written for 1.14.1 (protocol 26), which never had a final release: these changes come with 1.15.0.
 
