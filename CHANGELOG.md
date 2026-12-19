@@ -2,7 +2,7 @@
 
 All notable changes to VoIPC are documented here.
 
-## [Unreleased]
+## [1.18.0] - release candidate
 
 No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
 
