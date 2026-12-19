@@ -1,7 +1,9 @@
 // What the page shows of cameras (1.17), pure: whether the camera button is there and why it is
-// off, whose camera a tile shows, which people a share's camera strip holds, a camera's trouble in
-// plain words. The stores and components (stores/camera.ts, CameraButton, SpeakerTile, the shells)
-// read them; the sender's and viewer's own rules are camera-rules.ts.
+// off, what its device menu lists, whose camera a tile shows, which tiles a page asks to watch, a
+// camera's trouble in plain words. The stores and components (stores/camera.ts, CameraButton,
+// SpeakerTile, the call view) read them; the sender's and viewer's own rules are camera-rules.ts.
+
+import { camerasToWatch } from "./camera-rules.ts";
 
 /** What a host can do with a camera (`camera_support`): the browser both, the desktop app views
  *  until its own capture (C3b), the Android app neither until it views in its WebView (C4). */
@@ -100,34 +102,48 @@ export function camerasMarked(on: ReadonlySet<number>, own: number, ownOn: boole
   return out;
 }
 
-/**
- * The people beside a share: those whose tile shows a camera go to the camera strip, the rest stay
- * in the row of small tiles, each once and in the call's order.
- */
-export function splitByCamera<T extends { user_id: number }>(
-  members: readonly T[],
-  shown: ReadonlySet<number>,
-): { cameras: T[]; rest: T[] } {
-  const cameras: T[] = [];
-  const rest: T[] = [];
-  for (const m of members) (shown.has(m.user_id) ? cameras : rest).push(m);
-  return { cameras, rest };
+/** The tile shown big in the call view (call-view-rules.ts), and what decides whether the cap on
+ *  watched cameras would leave its person out. */
+export interface BigTile {
+  user: number | null;
+  /** Whose camera is on in the call. */
+  on: ReadonlySet<number>;
+  /** Our own user id there. */
+  own: number;
 }
 
 /** The people a tile list asks for (`watch_cameras`): the tiles on screen, in their order, each
  *  once; none while incoming cameras are off, and none while the page is on no screen (the phone
  *  app in the background, a tab not shown, the desktop window minimized or in the tray:
  *  stores/page-shown.ts; its tiles are on no screen, and a camera has no sound to keep playing).
- *  The backend keeps those whose camera is on, nine at most (camera-rules.ts camerasToWatch). */
-export function tilesToWatch(onScreen: readonly number[], incoming: boolean, canView: boolean, pageShown: boolean): number[] {
+ *  The backend keeps those whose camera is on, nine at most (camera-rules.ts camerasToWatch). The
+ *  person whose tile is big goes first only when that cap would leave them out: otherwise the
+ *  order is the page's, and the relay, which sees it, learns nothing of which tile is big. */
+export function tilesToWatch(
+  onScreen: readonly number[],
+  incoming: boolean,
+  canView: boolean,
+  pageShown: boolean,
+  big: BigTile | null = null,
+): number[] {
   if (!incoming || !canView || !pageShown) return [];
-  return [...new Set(onScreen)];
+  const ordered = [...new Set(onScreen)];
+  const user = big?.user ?? null;
+  if (big === null || user === null || !ordered.includes(user) || !big.on.has(user)) return ordered;
+  if (camerasToWatch(ordered, big.on, big.own).includes(user)) return ordered;
+  return [user, ...ordered.filter((id) => id !== user)];
 }
 
-/** Why a camera did not open or turn on, in plain words: the browser's own refusals (which reach
- *  the page as their message only), anything else (the backend's and the relay's words) as it is. */
-export function cameraErrorWords(e: unknown): string {
+/** Why a camera did not open or turn on, in plain words: in the `browser`, its own refusals
+ *  (which reach the page as their message only) in words about the page; anything else as it is,
+ *  the relay's words and every word of the desktop app's own backend, which says its own reasons
+ *  (the system's privacy settings, a portal's answer) and has no page to allow anything on. */
+export function cameraErrorWords(e: unknown, browser: boolean): string {
   const s = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+  const own = e instanceof Error ? e.message : s;
+  // A browser error without a message crosses the bridge as nothing (web/backend/commands.ts)
+  if (!own.trim()) return "The camera did not open, and no reason was given.";
+  if (!browser) return own;
   if (/NotAllowedError|SecurityError|Permission (denied|dismissed)|not allowed/i.test(s)) {
     return "The camera was not allowed. Allow it for this page and try again.";
   }
@@ -135,5 +151,39 @@ export function cameraErrorWords(e: unknown): string {
   if (/NotReadableError|Could not start video source|in use/i.test(s)) {
     return "The camera is busy: another app may be using it.";
   }
-  return e instanceof Error ? e.message : s;
+  return own;
+}
+
+/** The words both backends give for a camera picked that is not there (unplugged since it was
+ *  picked): the desktop app's camera_capture.rs GONE, and the browser's (web/backend/camera.ts,
+ *  for its refusal of an `exact` device id, whose error has no message). */
+export const CAMERA_GONE = "That camera is not there any more.";
+
+/** Whether a camera's open failed because the camera picked is not there: the button then opens
+ *  the system's choice instead. */
+export function cameraDeviceGone(e: unknown): boolean {
+  return (e instanceof Error ? e.message : String(e)).includes(CAMERA_GONE);
+}
+
+/** One entry of the camera button's device menu: a camera (null: the system's choice). */
+export interface CameraMenuItem {
+  id: string | null;
+  label: string;
+  checked: boolean;
+}
+
+/** The device menu: the system's choice first, then each camera the backend named, the one
+ *  picked on this device checked (the system's choice when none was, or when the one picked is not
+ *  listed: the button would open the system's then). A camera the browser has not named yet (no
+ *  permission yet) is numbered. */
+export function cameraMenuItems(
+  devices: readonly { deviceId: string; label: string }[],
+  picked: string | null,
+): CameraMenuItem[] {
+  const listed = devices.filter((d) => d.deviceId !== "");
+  const pickedListed = picked !== null && listed.some((d) => d.deviceId === picked);
+  return [
+    { id: null, label: "Default camera", checked: !pickedListed },
+    ...listed.map((d, i) => ({ id: d.deviceId, label: d.label || `Camera ${i + 1}`, checked: d.deviceId === picked })),
+  ];
 }

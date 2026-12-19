@@ -291,7 +291,9 @@ export class PerfCheckRunner {
         restarts: 0,
         skipped: decodes
           ? "this window does not decode H.264 itself"
-          : "this window does not decode video itself: start VoIPC with WEBKIT_DISABLE_DMABUF_RENDERER=0 to measure drawing here",
+          : // Never "turn WebKit's DMA-BUF renderer on": lib.rs turns it off because it crashes
+            // on NVIDIA under Wayland, and the window it gives paints nothing on the test rig
+            "the app decodes video itself on this system, and this step times this window's own decoder",
       };
     }
     this.undo.push(countDraws(this.canvases.share, () => this.shareDraws++));

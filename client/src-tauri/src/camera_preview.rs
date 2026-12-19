@@ -1,0 +1,127 @@
+//! Our own camera's preview on the desktop app (1.17): the device's picture at the size it goes
+//! out at the top rung, as a JPEG for our own main window (our tile, the camera test), at
+//! most every [`PREVIEW_INTERVAL`]. A picture it cannot make is said once, not every tick. The
+//! browser shows its stream instead.
+
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use l4f_video::convert::Pixel;
+use tracing::warn;
+use voipc_share::camera;
+use voipc_share::camera_send::{CameraConverter, CameraFrame, CameraPixels};
+
+/// Our preview at most this often: a check of the picture, every frame a JPEG over IPC.
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(66);
+
+/// Our own preview: the picture at the size it goes out at the top rung, as a JPEG, at most
+/// every [`PREVIEW_INTERVAL`].
+#[derive(Default)]
+pub(crate) struct OwnPreview {
+    converter: Option<CameraConverter>,
+    jpeg: Option<turbojpeg::Compressor>,
+    at: Option<Instant>,
+    /// The picture no converter could be built for: not tried again until the picture changes.
+    unconvertible: Option<Shape>,
+    /// A picture failed to convert or compress, said once.
+    warned: bool,
+}
+
+/// What a converter is built for: the device's layout, range and size, and the size out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shape {
+    pixels: CameraPixels,
+    full_range: bool,
+    from: (u32, u32),
+    to: (u32, u32),
+}
+
+impl OwnPreview {
+    pub(crate) fn show(&mut self, frame: &CameraFrame) -> Option<String> {
+        if self.at.is_some_and(|t| t.elapsed() < PREVIEW_INTERVAL) {
+            return None;
+        }
+        self.at = Some(Instant::now());
+        let size = camera::size((frame.width, frame.height), 0);
+        if !self
+            .converter
+            .as_ref()
+            .is_some_and(|c| c.fits(frame, size, Pixel::RGB24))
+        {
+            let shape = Shape {
+                pixels: frame.pixels,
+                full_range: frame.full_range,
+                from: (frame.width, frame.height),
+                to: size,
+            };
+            if self.unconvertible == Some(shape) {
+                return None;
+            }
+            self.converter = match CameraConverter::new(
+                shape.pixels,
+                shape.full_range,
+                shape.from,
+                shape.to,
+                Pixel::RGB24,
+            ) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    warn!(?shape, "camera preview converter: {e}");
+                    self.unconvertible = Some(shape);
+                    return None;
+                }
+            };
+        }
+        let rgb = match self.converter.as_mut()?.convert(frame) {
+            Ok(rgb) => rgb,
+            Err(e) => {
+                warn_once(
+                    &mut self.warned,
+                    format_args!("camera preview: a picture did not convert: {e}"),
+                );
+                return None;
+            }
+        };
+        if self.jpeg.is_none() {
+            let mut c = turbojpeg::Compressor::new()
+                .map_err(|e| {
+                    warn_once(
+                        &mut self.warned,
+                        format_args!("camera preview: no JPEG: {e}"),
+                    )
+                })
+                .ok()?;
+            let _ = c.set_quality(80);
+            self.jpeg = Some(c);
+        }
+        let image = turbojpeg::Image {
+            pixels: rgb.data(0),
+            width: size.0 as usize,
+            pitch: rgb.stride(0),
+            height: size.1 as usize,
+            format: turbojpeg::PixelFormat::RGB,
+        };
+        let data = match self.jpeg.as_mut()?.compress_to_vec(image) {
+            Ok(data) => data,
+            Err(e) => {
+                warn_once(
+                    &mut self.warned,
+                    format_args!("camera preview: a JPEG failed: {e}"),
+                );
+                return None;
+            }
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+        Some(format!("data:image/jpeg;base64,{b64}"))
+    }
+}
+
+/// Says `what` unless `warned` says it was said.
+fn warn_once(warned: &mut bool, what: std::fmt::Arguments) {
+    if !std::mem::replace(warned, true) {
+        warn!("{what} (said once)");
+    }
+}
+
+#[cfg(test)]
+mod tests;

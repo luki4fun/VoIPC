@@ -60,6 +60,7 @@ export async function problemReportFacts(): Promise<BackendFacts> {
     host_decodes: true,
     camera_support: Camera.support(),
     media_foundation: null,
+    linux_camera: null,
   };
 }
 

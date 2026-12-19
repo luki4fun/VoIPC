@@ -1,12 +1,15 @@
 <script lang="ts">
-  // The stream view: a share we watch, or the preview of our own, with the
-  // chat docked beside it or under it.
+  // The stream view: the call view (CallView.svelte, 1.18) with the chat
+  // docked beside it or under it while a share is on the stage — one we watch,
+  // big or in the grid, or the preview of our own shown big. The chat's
+  // toggles are on that share's bar while it is big, and on a bar over the
+  // grid while it is not, so the chat is never out of reach.
   //
-  // Shared by all three layouts — Modern shows it full-window
-  // (ActivityOverlay), Classic in its centre column, Stage on the stage — and remembered
-  // per layout in `ui_prefs.stream_chat`: whether the chat is open, where, and
-  // how big. Under 600 px of its own width the chat always goes below, since
-  // a phone has no room beside anything; the side width is kept for later.
+  // Shared by the layouts — Modern shows it in its centre pane (CallPane),
+  // Stage on the stage — and remembered per layout in `ui_prefs.stream_chat`:
+  // whether the chat is open, where, and how big. Under 600 px of its own
+  // width the chat always goes below, since a phone has no room beside
+  // anything; the side width is kept for later.
 
   import { resizeHandle } from "../actions/resizable.js";
   import {
@@ -25,9 +28,9 @@
   import { serverAddress } from "../stores/connection.js";
   import { blocked, revealedRows } from "../stores/blocks.js";
   import { newestUnfolded } from "../block-rules.js";
+  import { callArrangement } from "../stores/call-view.js";
   import ChatPanel from "./ChatPanel.svelte";
-  import ScreenShareViewer from "./ScreenShareViewer.svelte";
-  import SharePreview from "./SharePreview.svelte";
+  import CallView from "./CallView.svelte";
   import Icon from "./Icons.svelte";
 
   interface Props {
@@ -41,6 +44,12 @@
   let width = $state(0);
 
   const prefs = $derived($activeStreamChat);
+  /** A share is on the stage: the chat docks beside the call view when asked for. */
+  const staged = $derived($streamStage !== null);
+  /** That share is big: the chat's toggles are on its bar. Otherwise on a bar over the grid. */
+  const streamBig = $derived(staged && $callArrangement.focused?.kind === "share");
+  const gridBar = $derived(dockChat && staged && !streamBig);
+  const docked = $derived(dockChat && prefs.open && staged);
   const narrow = $derived(width > 0 && width < 600);
   const split = $derived(narrow ? "below" : prefs.split);
   const size = $derived(split === "side" ? prefs.width : prefs.height);
@@ -49,7 +58,7 @@
   // ── The unread dot ──
   //
   // While the chat is hidden, the toggle says when the conversation it would
-  // show has moved on. "Seen" is the newest message while the chat was open,
+  // show has moved on. "Seen" is the newest message while the chat was docked,
   // or when the conversation itself changed — opening another channel is not
   // news from this one. Newer, not just different: a message expiring under
   // its timer is no news either, nor is one from someone blocked.
@@ -62,13 +71,14 @@
   );
   let seen = $state(0);
   let seenIn = "";
+  // Seen only while the chat is on screen: open, and docked beside the call view
   $effect(() => {
-    if (prefs.open || conversation !== seenIn) {
+    if (docked || conversation !== seenIn) {
       seen = newest;
       seenIn = conversation;
     }
   });
-  const unread = $derived(!prefs.open && newest > seen);
+  const unread = $derived(!docked && newest > seen);
 
   function toggleChat() {
     updateActiveStreamChat((c) => (c.open = !c.open));
@@ -81,21 +91,18 @@
 
 <div
   class="stream-stage"
-  class:side={dockChat && prefs.open && split === "side"}
-  class:below={dockChat && prefs.open && split === "below"}
+  class:side={docked && split === "side"}
+  class:below={docked && split === "below"}
   bind:this={root}
   bind:clientWidth={width}
   style="--stream-chat-size: {size}px;"
 >
   <div class="stream">
-    {#if $streamStage === "watch"}
-      <ScreenShareViewer headerExtra={dockChat ? controls : undefined} />
-    {:else}
-      <SharePreview stage headerExtra={dockChat ? controls : undefined} />
-    {/if}
+    {#if gridBar}<div class="grid-bar">{@render controls()}</div>{/if}
+    <CallView controls={dockChat ? controls : undefined} />
   </div>
 
-  {#if dockChat && prefs.open}
+  {#if docked}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <div
       class="split-handle"
@@ -177,14 +184,23 @@
   .stream {
     flex: 1;
     display: flex;
+    flex-direction: column;
     min-width: 0;
     min-height: 0;
   }
 
-  .stream > :global(*) {
+  .stream > :global(.call-view) {
     flex: 1;
     min-width: 0;
     min-height: 0;
+  }
+
+  /* The chat's toggles while no share is big: over the grid, at its end */
+  .grid-bar {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+    padding: var(--sp-2) var(--sp-3) 0;
   }
 
   /* Capped as a share of the view as well, so a size remembered from a big

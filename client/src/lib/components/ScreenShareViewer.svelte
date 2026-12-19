@@ -33,8 +33,12 @@
   interface Props {
     /** The stream view's own controls (the chat toggles), before Stop. */
     headerExtra?: Snippet;
+    /** A small tile of the call view (stage/ShareTile.svelte): the picture only, fitted, and the
+     *  input the tile's (a click shows it big). The same viewer, so going big or small never
+     *  hands its canvas over again. */
+    compact?: boolean;
   }
-  let { headerExtra }: Props = $props();
+  let { headerExtra, compact = false }: Props = $props();
 
   // activeScreenShares only hears of shares that start while we are in the
   // channel; one already running when we joined is known from the user list
@@ -212,7 +216,8 @@
 <svelte:window {onkeydown} />
 <svelte:document onfullscreenchange={syncFullscreen} />
 
-<div class="viewer" class:immersive bind:this={viewerEl}>
+<div class="viewer" class:immersive class:compact bind:this={viewerEl}>
+  {#if !compact}
   <div class="viewer-header">
     <span class="sharer-name">{sharerName}'s screen</span>
     <span class="audio-status" class:active={$screenAudioReceiving} role="status">
@@ -276,19 +281,20 @@
     {#if headerExtra}{@render headerExtra()}{/if}
     <button class="stop-btn" onclick={stopWatching}>Stop watching</button>
   </div>
+  {/if}
   <!-- Focusable so + − 0 and the arrows can zoom and pan it (actions/zoom.ts);
        data-no-swipe keeps the phone's drawer swipe off it -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
     class="viewer-content"
-    data-no-swipe
-    tabindex="0"
+    data-no-swipe={compact ? undefined : true}
+    tabindex={compact ? undefined : 0}
     role="img"
-    aria-label="{sharerName}'s screen. Plus and minus zoom, arrows move, 0 fits."
-    use:zoomable={{ key: $watchingUserId, onchange: (v) => (view = v) }}
+    aria-label={compact ? `${sharerName}'s screen` : `${sharerName}'s screen. Plus and minus zoom, arrows move, 0 fits.`}
+    use:zoomable={{ key: $watchingUserId, onchange: (v) => (view = v), off: compact }}
     onpointerdown={(e) => (lastPointer = e.pointerType)}
     ondblclick={() => {
-      if (lastPointer === "mouse") toggleFullscreen();
+      if (lastPointer === "mouse" && !compact) toggleFullscreen();
     }}
   >
     <div
@@ -468,6 +474,11 @@
 
   .viewer-content:focus-visible {
     outline-offset: -2px;
+  }
+
+  /* Small, a finger on it scrolls the call view as anywhere else there */
+  .compact .viewer-content {
+    touch-action: auto;
   }
 
   /* The size of the box; the transform zooms and pans it from its corner */

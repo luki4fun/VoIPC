@@ -251,3 +251,92 @@ fn a_device_is_asked_for_the_smallest_fluid_mode_that_holds_the_top_rung() {
     assert_eq!(pick_mode(&modes), Some(1));
     assert_eq!(pick_mode(&[]), None);
 }
+
+/// A device that opens and never sends a picture (the v4l2 link whose buffers were refused).
+fn silent(slot: Arc<PictureSlot>) -> (Capture, Arc<AtomicBool>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
+    let thread = std::thread::spawn({
+        let (stop, closed) = (stop.clone(), closed.clone());
+        move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            closed.store(true, Ordering::Relaxed);
+        }
+    });
+    (Capture::new(stop, thread, slot), closed)
+}
+
+#[test]
+fn an_open_answers_once_the_first_picture_came_and_leaves_it_for_the_camera() {
+    let slot = PictureSlot::new();
+    let (capture, _) = stand_in(slot.clone());
+    let capture = tauri::async_runtime::block_on(first_picture(capture, Duration::from_secs(2)))
+        .expect("it sends");
+    assert!(capture.alive());
+    assert!(
+        slot.take(Duration::ZERO).is_some(),
+        "the picture was not taken"
+    );
+}
+
+#[test]
+fn a_camera_that_sends_nothing_fails_in_words_and_closes() {
+    let slot = PictureSlot::new();
+    let (capture, closed) = silent(slot.clone());
+    let started = Instant::now();
+    let err = tauri::async_runtime::block_on(first_picture(capture, Duration::from_millis(100)))
+        .err()
+        .expect("no picture: no camera");
+    assert_eq!(err, NO_PICTURE);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(came_within(Duration::from_secs(2), || closed.load(Ordering::Relaxed)));
+}
+
+#[test]
+fn a_capture_that_ended_says_its_first_reason_at_once() {
+    let slot = PictureSlot::new();
+    let (capture, _) = silent(slot.clone());
+    slot.end("The camera could not start: no buffers".into());
+    slot.end("a later reason".into());
+    assert!(!slot.is_open());
+    assert!(!capture.alive());
+    assert_eq!(
+        capture.why_ended().as_deref(),
+        Some("The camera could not start: no buffers")
+    );
+    let started = Instant::now();
+    let err = tauri::async_runtime::block_on(first_picture(capture, Duration::from_secs(5)))
+        .err()
+        .expect("ended");
+    assert_eq!(err, "The camera could not start: no buffers");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "not the whole wait"
+    );
+}
+
+#[test]
+fn a_camera_whose_pictures_stop_is_not_alive_and_says_so() {
+    let Some(born) = Instant::now().checked_sub(STALL * 2) else {
+        return;
+    };
+    // A slot made long ago whose one picture came at its start
+    let slot = Arc::new(PictureSlot {
+        picture: Mutex::new(None),
+        came: Condvar::new(),
+        open: AtomicBool::new(true),
+        born,
+        last: AtomicU64::new(1),
+        ended: Mutex::new(None),
+    });
+    assert!(slot.since_last().unwrap() > STALL);
+    let (capture, _) = silent(slot);
+    assert!(!capture.alive());
+    assert_eq!(capture.why_ended().as_deref(), Some(STALLED));
+    // A fresh one: no picture yet is the first-picture wait's to judge, not a stall
+    let (fresh, _) = silent(PictureSlot::new());
+    assert!(fresh.alive());
+    assert_eq!(fresh.why_ended(), None);
+}

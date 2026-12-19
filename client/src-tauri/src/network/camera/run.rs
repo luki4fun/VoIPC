@@ -12,8 +12,8 @@ use voipc_share::camera::PAUSED;
 use voipc_share::camera_send::{CameraCounts, CameraSender, CameraSignals};
 
 use super::lane::CameraLane;
-use super::preview::OwnPreview;
 use crate::camera_capture::{Capture, PictureSlot};
+use crate::camera_preview::OwnPreview;
 
 /// How long the thread waits for a picture before it looks at its flags again.
 const WAIT: Duration = Duration::from_millis(250);
@@ -62,6 +62,11 @@ impl Device {
     /// Whether the device still delivers.
     pub(crate) fn alive(&self) -> bool {
         self.capture.as_ref().is_some_and(Capture::alive)
+    }
+
+    /// Why the device stopped delivering, in the person's words, when its capture said.
+    pub(crate) fn why_ended(&self) -> Option<String> {
+        self.capture.as_ref().and_then(Capture::why_ended)
     }
 
     /// Ends the camera's thread, which takes no new picture once its slot closed: at most the

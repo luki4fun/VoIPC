@@ -6,6 +6,7 @@ import {
   rule6,
   rule6Words,
   webcamFine,
+  webcamWords,
   type DrawWindow,
 } from "./perf-check-rules.ts";
 
@@ -114,4 +115,12 @@ test("a webcam is fine from 24 fps", () => {
   assert.equal(webcamFine(24), true);
   assert.equal(webcamFine(29.9), true);
   assert.equal(webcamFine(23.9), false);
+});
+
+test("a slow webcam is said to be the camera's own rate, with what usually helps", () => {
+  assert.equal(webcamWords(30), "fine");
+  const slow = webcamWords(20.1);
+  assert.match(slow, /^fewer frames than a fluid picture needs/);
+  assert.match(slow, /camera itself sent no more/);
+  assert.match(slow, /more light/);
 });

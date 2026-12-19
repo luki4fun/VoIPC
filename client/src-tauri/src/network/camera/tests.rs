@@ -179,7 +179,8 @@ fn the_refusal_words_of_a_relay_without_cameras_are_the_pages() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_camera_is_on_only_after_the_preview_and_turn_on() {
-    // Privacy rules 1-2: no device, no start; the preview opens the device and tells nobody
+    // Privacy rule 1: no device, no start; opening the device (the camera button's one click
+    // opens it, then turns it on) tells nobody
     let mut s = scene();
     assert_eq!(
         s.camera.turn_on(),
@@ -451,13 +452,33 @@ async fn an_unplugged_camera_turns_off_and_says_so() {
     s.camera.adopt(gen, capture, slot.clone()).unwrap();
     s.camera.turn_on().unwrap();
     assert!(!s.camera.device_dead());
-    // The device goes away under us: its slot closes
-    slot.close();
+    // The device goes away under us: its capture says why, and the page is told that
+    slot.end("The camera went away.".into());
     assert!(s.camera.device_dead());
     s.camera.device_died();
     assert!(s.closes(&closed));
     assert_eq!(s.own()["on"], false);
-    assert!(s.last_event("camera-error").is_some());
+    assert_eq!(
+        s.last_event("camera-error").unwrap()["reason"],
+        "The camera went away."
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_that_died_without_a_word_is_said_in_ours() {
+    let s = scene();
+    let slot = PictureSlot::new();
+    let (capture, closed) = stand_in(slot.clone());
+    let gen = {
+        let mut inner = s.camera.inner();
+        inner.gen += 1;
+        inner.gen
+    };
+    s.camera.adopt(gen, capture, slot.clone()).unwrap();
+    slot.close();
+    s.camera.device_died();
+    assert!(s.closes(&closed));
+    assert_eq!(s.last_event("camera-error").unwrap()["reason"], DIED);
 }
 
 #[test]

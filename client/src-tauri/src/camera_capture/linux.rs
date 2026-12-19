@@ -1,45 +1,48 @@
-//! The camera on Linux: the xdg camera portal asks the person, hands over a PipeWire remote with
-//! the cameras it allows, and one camera node's pictures are read from it. A lane's test build
-//! (cargo feature `test-camera`) reaches a named node of the session's own PipeWire instead, so
-//! a stand-in source can be used without the portal; a release build has no such path.
+//! The camera on Linux: a camera node of PipeWire opened as a stream on a thread of its own, its
+//! pictures into the slot. Where the nodes come from is `access`, which node and mode `nodes`,
+//! the pods `pods`, a buffer into a picture `buffer`. Every failure after the open ends the
+//! capture with its words (the stream's state, a node that goes), so nothing fails in silence.
 
 use std::cell::{Cell, RefCell};
-use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pipewire::spa;
+use pipewire::spa::utils::result::AsyncSeq;
+use pipewire::stream::StreamState;
 use tracing::{info, warn};
-use voipc_share::camera_send::{CameraFrame, CameraPixels};
+use voipc_share::camera_send::CameraFrame;
 
-use super::{choose, pack_rows, remember_devices, CameraDevice, Capture, PictureSlot};
-use super::{WANT_FPS, WANT_HEIGHT, WANT_WIDTH};
+use super::{remember_devices, CameraDevice, Capture, PictureSlot};
 
-/// Where the camera nodes are.
-enum Remote {
-    /// The portal's PipeWire remote: only the cameras the person allowed.
-    Portal(OwnedFd),
-    /// The session's own PipeWire, one node by name (`VOIPC_TEST_CAMERA_NODE`, test builds).
-    #[cfg_attr(not(feature = "test-camera"), allow(dead_code))]
-    Session(String),
-}
+mod access;
+mod buffer;
+mod nodes;
+mod pods;
+mod survey;
 
-/// How long the node list may take to come.
+#[cfg(test)]
+mod tests;
+
+use access::Remote;
+use nodes::Camera;
+pub(super) use survey::line as survey;
+
+/// How long the camera nodes may take to show: the portal's remote shows its nodes only once
+/// the session manager granted them, which may come after the first round trip.
 const LIST_WAIT: Duration = Duration::from_secs(3);
+
+/// The words for a camera node that went while open.
+const WENT_AWAY: &str =
+    "The camera went away (it was unplugged, or its permission was taken back).";
 
 pub(super) async fn open(
     device: Option<String>,
     slot: Arc<PictureSlot>,
 ) -> Result<Capture, String> {
-    let remote = match test_node() {
-        Some(node) => {
-            warn!(node, "camera: the test build's node, not the portal");
-            Remote::Session(node)
-        }
-        None => Remote::Portal(portal().await?),
-    };
+    let remote = access::remote().await?;
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let thread = std::thread::Builder::new()
@@ -50,8 +53,12 @@ pub(super) async fn open(
                 let mut ready = Some(ready_tx);
                 if let Err(e) = run(remote, device, &slot, &stop, &mut ready) {
                     warn!("camera capture: {e}");
-                    if let Some(tx) = ready.take() {
-                        let _ = tx.send(Err(e));
+                    match ready.take() {
+                        Some(tx) => {
+                            let _ = tx.send(Err(e));
+                        }
+                        // After the open: the camera's thread and the open's wait read why
+                        None => slot.end(e),
                     }
                 }
                 // However it ended, no picture comes any more
@@ -71,64 +78,9 @@ pub(super) async fn open(
     }
 }
 
-/// The test build's node, when it is asked for one.
-fn test_node() -> Option<String> {
-    #[cfg(feature = "test-camera")]
-    {
-        std::env::var("VOIPC_TEST_CAMERA_NODE")
-            .ok()
-            .filter(|n| !n.is_empty())
-    }
-    #[cfg(not(feature = "test-camera"))]
-    {
-        None
-    }
-}
-
-/// The portal's grant: it asks the person (once; the desktop remembers the answer) and hands
-/// over the PipeWire remote with the cameras allowed.
-async fn portal() -> Result<OwnedFd, String> {
-    use ashpd::desktop::camera::Camera;
-    let camera = Camera::new()
-        .await
-        .map_err(|e| format!("This desktop offers no camera portal ({e})."))?;
-    if !camera
-        .is_present()
-        .await
-        .map_err(|e| format!("The camera portal did not answer ({e})."))?
-    {
-        return Err("No camera was found.".into());
-    }
-    camera
-        .request_access(Default::default())
-        .await
-        .and_then(|r| r.response())
-        .map_err(|_| "The camera was not allowed.".to_string())?;
-    camera
-        .open_pipe_wire_remote(Default::default())
-        .await
-        .map_err(|e| format!("The camera could not be opened ({e})."))
-}
-
-/// A camera node: its id on this remote, its name (the page's device id) and what it is called.
-struct Node {
-    id: u32,
-    name: String,
-    label: String,
-}
-
-/// What the stream negotiated.
-#[derive(Clone, Copy, Default)]
-struct Format {
-    width: u32,
-    height: u32,
-    pixels: Option<CameraPixels>,
-    full_range: bool,
-}
-
-/// The capture thread: the camera nodes listed, one connected, its pictures into `slot` until
-/// `stop` (or the node goes). `ready` is answered once the stream is connected, or with the
-/// error that kept it from it.
+/// The capture thread: the camera nodes listed with what they send, one chosen and connected at
+/// its mode, its pictures into `slot` until `stop`, an error, or the node goes. `ready` is
+/// answered once the stream is connected, or with the error that kept it from it.
 fn run(
     remote: Remote,
     wanted: Option<String>,
@@ -141,40 +93,93 @@ fn run(
         pipewire::main_loop::MainLoopRc::new(None).map_err(|e| format!("PipeWire: {e}"))?;
     let context =
         pipewire::context::ContextRc::new(&mainloop, None).map_err(|e| format!("PipeWire: {e}"))?;
+    // The portal's remote shows a camera once the session manager granted it, which may come
+    // after our first look; the session's shows every node at once
+    let granted_late = matches!(remote, Remote::Portal(_));
     let (core, only) = match remote {
         Remote::Portal(fd) => (context.connect_fd_rc(fd, None), None),
-        Remote::Session(name) => (context.connect_rc(None), Some(name)),
+        Remote::Session => (context.connect_rc(None), None),
+        Remote::Named(name) => (context.connect_rc(None), Some(name)),
     };
     let core = core.map_err(|e| format!("The camera's PipeWire did not connect ({e})."))?;
+    let pick = only.or(wanted);
 
-    // The camera nodes the remote shows, and when one goes (unplugged)
-    let nodes: Rc<RefCell<Vec<Node>>> = Rc::default();
+    // The camera nodes the remote shows, each bound to read what it lists, and the ones that go
+    let cameras: Rc<RefCell<Vec<Camera>>> = Rc::default();
+    let bound: Rc<RefCell<Vec<(pipewire::node::Node, pipewire::node::NodeListener)>>> =
+        Rc::default();
     let gone: Rc<RefCell<Vec<u32>>> = Rc::default();
+    // Cleared once the list is read: a camera plugged in later is not bound for nothing
+    let listing = Rc::new(Cell::new(true));
     let registry = core
         .get_registry_rc()
         .map_err(|e| format!("PipeWire registry: {e}"))?;
     let _registry_listener = registry
         .add_listener_local()
         .global({
-            let nodes = nodes.clone();
+            let (cameras, bound, registry) = (cameras.clone(), bound.clone(), registry.clone());
+            let (named, listing) = (pick.clone(), listing.clone());
             move |global| {
-                let Some(props) = &global.props else { return };
-                let class = props.get("media.class").unwrap_or_default();
-                let role = props.get("media.role").unwrap_or_default();
-                if class != "Video/Source" && role != "Camera" {
+                if !listing.get() {
                     return;
                 }
+                let Some(props) = &global.props else { return };
                 let name = props.get("node.name").unwrap_or_default().to_string();
-                let label = props
-                    .get("node.description")
-                    .or_else(|| props.get("node.nick"))
-                    .unwrap_or(&name)
-                    .to_string();
-                nodes.borrow_mut().push(Node {
-                    id: global.id,
-                    name,
-                    label,
-                });
+                let class = props.get("media.class").unwrap_or_default();
+                let role = props.get("media.role").unwrap_or_default();
+                // A test build's named stand-in counts whatever its role
+                let stand_in =
+                    only_named(&named, &name) && global.type_ == pipewire::types::ObjectType::Node;
+                if !nodes::is_camera(&global.type_, class, role) && !stand_in {
+                    return;
+                }
+                let index = {
+                    let mut cameras = cameras.borrow_mut();
+                    cameras.push(Camera {
+                        id: global.id,
+                        label: nodes::label(
+                            props.get("node.description"),
+                            props.get("node.nick"),
+                            &name,
+                        ),
+                        name,
+                        serial: props.get("object.serial").map(str::to_string),
+                        priority: props
+                            .get("priority.session")
+                            .and_then(|p| p.parse().ok())
+                            .unwrap_or(0),
+                        ..Camera::default()
+                    });
+                    cameras.len() - 1
+                };
+                match registry.bind::<pipewire::node::Node, _>(global) {
+                    Ok(node) => {
+                        let listener = node
+                            .add_listener_local()
+                            .param({
+                                let cameras = cameras.clone();
+                                move |_seq, id, _index, _next, param| {
+                                    if id != spa::param::ParamType::EnumFormat {
+                                        return;
+                                    }
+                                    let Some(param) = param else { return };
+                                    if let Some(camera) = cameras.borrow_mut().get_mut(index) {
+                                        camera.add(pods::listed(param));
+                                    }
+                                }
+                            })
+                            .register();
+                        node.enum_params(0, Some(spa::param::ParamType::EnumFormat), 0, u32::MAX);
+                        bound.borrow_mut().push((node, listener));
+                    }
+                    Err(e) => {
+                        // Its list cannot be read: a range is asked of it instead
+                        warn!(node = global.id, "camera: could not read its formats ({e})");
+                        if let Some(camera) = cameras.borrow_mut().get_mut(index) {
+                            camera.unparsed = true;
+                        }
+                    }
+                }
             }
         })
         .global_remove({
@@ -182,88 +187,223 @@ fn run(
             move |id| gone.borrow_mut().push(id)
         })
         .register();
-    let listed = Rc::new(Cell::new(false));
-    let pending = core.sync(0).map_err(|e| format!("PipeWire: {e}"))?;
+
+    // Wait for a camera (or the one asked for), then one more round trip: every node's list (and
+    // on the portal's remote the rest of the same grant) comes before its answer. On the
+    // session's remote the first answer has every node: none there is none at all
+    let pending: Rc<Cell<Option<AsyncSeq>>> = Rc::default();
+    let synced: Rc<Cell<Option<AsyncSeq>>> = Rc::default();
     let _core_listener = core
         .add_listener_local()
         .done({
-            let listed = listed.clone();
+            let (pending, synced) = (pending.clone(), synced.clone());
             move |id, seq| {
-                if id == pipewire::core::PW_ID_CORE && seq == pending {
-                    listed.set(true);
+                if id == pipewire::core::PW_ID_CORE && pending.get() == Some(seq) {
+                    synced.set(Some(seq));
                 }
             }
         })
         .register();
+    pending.set(Some(core.sync(0).map_err(|e| format!("PipeWire: {e}"))?));
+    let found = |cameras: &[Camera]| match pick.as_deref() {
+        Some(name) => cameras.iter().any(|c| c.name == name),
+        None => !cameras.is_empty(),
+    };
     let loop_ = mainloop.loop_();
     let started = Instant::now();
-    while !listed.get() && started.elapsed() < LIST_WAIT && !stop.load(Ordering::Relaxed) {
+    let (mut answered, mut last_trip) = (false, false);
+    while started.elapsed() < LIST_WAIT && !stop.load(Ordering::Relaxed) {
         loop_.iterate(pipewire::loop_::Timeout::Finite(Duration::from_millis(20)));
+        if synced.get().is_none() || synced.get() != pending.get() {
+            continue;
+        }
+        answered = true;
+        if last_trip {
+            break;
+        }
+        if found(&cameras.borrow()) {
+            last_trip = true;
+            pending.set(Some(core.sync(0).map_err(|e| format!("PipeWire: {e}"))?));
+        } else if !granted_late {
+            break;
+        }
     }
-    let devices: Vec<CameraDevice> = nodes
-        .borrow()
-        .iter()
-        .map(|n| CameraDevice {
-            id: n.name.clone(),
-            label: n.label.clone(),
-        })
-        .collect();
-    let node = {
-        let nodes = nodes.borrow();
-        let pick = only.as_deref().or(wanted.as_deref());
-        nodes[choose(nodes.iter().map(|n| n.name.as_str()), pick)?].id
-    };
+    listing.set(false);
+    let cameras = cameras.borrow().clone();
+    info!(
+        cameras = cameras.len(),
+        answered,
+        ms = started.elapsed().as_millis() as u64,
+        "camera: nodes listed"
+    );
+    for c in &cameras {
+        info!(
+            node = c.id,
+            name = %c.name,
+            modes = c.modes.len(),
+            mjpeg = c.mjpeg,
+            unparsed = c.unparsed,
+            priority = c.priority,
+            "camera: node"
+        );
+    }
+    if !answered {
+        return Err("PipeWire did not list the cameras in time.".into());
+    }
+    let devices = nodes::devices(&cameras);
+    let choice = nodes::choose(&cameras, pick.as_deref())?;
+    let camera = &cameras[choice.index];
+    let node = camera.id;
+    // Its lists are read: the proxies go
+    bound.borrow_mut().clear();
 
+    let target = camera.serial.clone().unwrap_or_else(|| camera.name.clone());
     let props = pipewire::properties::properties! {
         *pipewire::keys::MEDIA_TYPE => "Video",
         *pipewire::keys::MEDIA_CATEGORY => "Capture",
         *pipewire::keys::MEDIA_ROLE => "Camera",
+        // This camera or none: never another one opened in its place
+        "target.object" => target.as_str(),
+        "node.dont-fallback" => "true",
+        "node.dont-reconnect" => "true",
     };
     let stream = pipewire::stream::StreamRc::new(core.clone(), "voipc-camera", props)
         .map_err(|e| format!("PipeWire stream: {e}"))?;
-    let format: Rc<Cell<Format>> = Rc::default();
+    let format: Rc<Cell<pods::Format>> = Rc::default();
+    let failed: Rc<RefCell<Option<String>>> = Rc::default();
+    let streaming = Rc::new(Cell::new(false));
+    let drops: Rc<Cell<buffer::Drops>> = Rc::default();
+    let first_buffer = Rc::new(Cell::new(true));
+    let buffers = pods::buffers()?;
     let _listener = stream
         .add_local_listener_with_user_data(slot.clone())
+        .state_changed({
+            let (failed, streaming) = (failed.clone(), streaming.clone());
+            move |_, _, old, new| {
+                info!(?old, ?new, "camera stream");
+                match new {
+                    StreamState::Streaming => streaming.set(true),
+                    StreamState::Error(why) => {
+                        failed.borrow_mut().get_or_insert(why);
+                    }
+                    // Unlinked under us (its node destroyed): no picture comes again
+                    StreamState::Unconnected if old != StreamState::Connecting => {
+                        failed.borrow_mut().get_or_insert(WENT_AWAY.into());
+                    }
+                    _ => {}
+                }
+            }
+        })
         .param_changed({
             let format = format.clone();
-            move |_, _, id, param| {
+            move |stream, _, id, param| {
                 let Some(param) = param else { return };
                 if id != spa::param::ParamType::Format.as_raw() {
                     return;
                 }
-                if let Some(f) = parse_format(param) {
-                    info!(
-                        width = f.width,
-                        height = f.height,
-                        pixels = ?f.pixels,
-                        full_range = f.full_range,
-                        "camera format"
-                    );
-                    format.set(f);
+                match pods::negotiated(param) {
+                    Some(f) => {
+                        info!(
+                            width = f.width,
+                            height = f.height,
+                            pixels = ?f.pixels,
+                            full_range = f.full_range,
+                            "camera format"
+                        );
+                        format.set(f);
+                    }
+                    None => warn!("camera: a format we do not read was negotiated"),
+                }
+                // Memory our process can map: without it the link fails (`pods::buffers`)
+                let Some(pod) = spa::pod::Pod::from_bytes(&buffers) else {
+                    return;
+                };
+                if let Err(e) = stream.update_params(&mut [pod]) {
+                    warn!("camera: the buffers param was refused ({e})");
                 }
             }
         })
         .process({
-            let format = format.clone();
+            let (format, drops, first_buffer) =
+                (format.clone(), drops.clone(), first_buffer.clone());
             move |stream, slot| {
                 let Some(mut buf) = stream.dequeue_buffer() else {
                     return;
                 };
                 let f = format.get();
                 let Some(pixels) = f.pixels else { return };
-                if let Some(frame) = picture(buf.datas_mut(), f, pixels) {
-                    slot.put(frame);
+                let datas = buf.datas_mut();
+                if first_buffer.replace(false) {
+                    if let Some(d) = datas.first() {
+                        info!(
+                            data_type = ?d.type_(),
+                            blocks = datas.len(),
+                            "camera: first buffer"
+                        );
+                    }
+                }
+                let blocks: Vec<buffer::Block> = datas
+                    .iter_mut()
+                    .map(|d| {
+                        let chunk = d.chunk();
+                        let (offset, stride, size) = (
+                            chunk.offset() as usize,
+                            chunk.stride().max(0) as usize,
+                            chunk.size() as usize,
+                        );
+                        let corrupted = chunk.flags().contains(spa::buffer::ChunkFlags::CORRUPTED);
+                        buffer::Block {
+                            data: d.data().map(|d| &*d),
+                            offset,
+                            stride,
+                            size,
+                            corrupted,
+                        }
+                    })
+                    .collect();
+                match buffer::pack(&blocks, pixels, f.width, f.height) {
+                    Ok(data) => slot.put(CameraFrame {
+                        data,
+                        width: f.width,
+                        height: f.height,
+                        pixels,
+                        full_range: f.full_range,
+                        at: Instant::now(),
+                    }),
+                    Err(why) => {
+                        let mut d = drops.get();
+                        if d.count(why) {
+                            warn!(?why, "camera: a buffer was dropped (said once per reason)");
+                        }
+                        drops.set(d);
+                    }
                 }
             }
         })
         .register()
         .map_err(|e| format!("PipeWire stream listener: {e}"))?;
-    let pod = format_pod()?;
-    let pod = spa::pod::Pod::from_bytes(&pod).ok_or("PipeWire format")?;
+    let format_pod = match choice.mode {
+        Some(mode) => {
+            info!(
+                node,
+                width = mode.width,
+                height = mode.height,
+                fps = mode.fps(),
+                format = ?mode.format,
+                "camera: mode chosen"
+            );
+            pods::exact_format(mode)?
+        }
+        None => {
+            info!(node, "camera: its modes could not be read, asking a range");
+            pods::range_format()?
+        }
+    };
+    let pod = spa::pod::Pod::from_bytes(&format_pod).ok_or("PipeWire format")?;
     stream
         .connect(
             spa::utils::Direction::Input,
-            Some(node),
+            None,
             pipewire::stream::StreamFlags::AUTOCONNECT | pipewire::stream::StreamFlags::MAP_BUFFERS,
             &mut [pod],
         )
@@ -272,167 +412,39 @@ fn run(
     if let Some(tx) = ready.take() {
         let _ = tx.send(Ok(devices));
     }
+    let mut ended = Ok(());
     while !stop.load(Ordering::Relaxed) {
         loop_.iterate(pipewire::loop_::Timeout::Finite(Duration::from_millis(20)));
         if gone.borrow().contains(&node) {
-            warn!(node, "the camera went away");
+            ended = Err(WENT_AWAY.to_string());
+            break;
+        }
+        if let Some(why) = failed.borrow_mut().take() {
+            ended = Err(if why == WENT_AWAY {
+                why
+            } else if streaming.get() {
+                format!("The camera stopped: {why}")
+            } else {
+                format!("The camera could not start: {why}")
+            });
             break;
         }
     }
     let _ = stream.disconnect();
+    let d = drops.get();
+    if d.any() {
+        warn!(
+            unmapped = d.unmapped,
+            corrupted = d.corrupted,
+            short = d.short,
+            "camera: buffers dropped while open"
+        );
+    }
     info!(node, "camera closed");
-    Ok(())
+    ended
 }
 
-/// One buffer as a tight picture; None when it is not whole.
-fn picture(
-    datas: &mut [pipewire::spa::buffer::Data],
-    f: Format,
-    pixels: CameraPixels,
-) -> Option<CameraFrame> {
-    let (w, h) = (f.width as usize, f.height as usize);
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    // Each plane: its row bytes and rows
-    let planes: &[(usize, usize)] = &match pixels {
-        CameraPixels::Yuyv => [(4 * cw, h), (0, 0), (0, 0)],
-        CameraPixels::Bgrx | CameraPixels::Rgbx => [(4 * w, h), (0, 0), (0, 0)],
-        CameraPixels::Nv12 => [(w, h), (2 * cw, ch), (0, 0)],
-        CameraPixels::I420 => [(w, h), (cw, ch), (cw, ch)],
-    };
-    let count = planes.iter().filter(|p| p.0 > 0).count();
-    let mut out = Vec::with_capacity(pixels.len(f.width, f.height));
-    if datas.len() >= count {
-        // One data block per plane
-        for (data, &(row, rows)) in datas.iter_mut().zip(&planes[..count]) {
-            let chunk = data.chunk();
-            let (offset, stride) = (chunk.offset() as usize, chunk.stride().max(0) as usize);
-            let raw = data.data()?;
-            if !pack_rows(&mut out, raw, offset, stride, row, rows) {
-                return None;
-            }
-        }
-    } else {
-        // The planes one after another in the first block, chroma at its share of the stride
-        let data = datas.first_mut()?;
-        let chunk = data.chunk();
-        let (mut offset, stride) = (chunk.offset() as usize, chunk.stride().max(0) as usize);
-        let stride = if stride == 0 { planes[0].0 } else { stride };
-        let raw = data.data()?;
-        for (n, &(row, rows)) in planes[..count].iter().enumerate() {
-            let s = if n > 0 && pixels == CameraPixels::I420 {
-                stride / 2
-            } else {
-                stride
-            };
-            if !pack_rows(&mut out, raw, offset, s, row, rows) {
-                return None;
-            }
-            offset += s * rows;
-        }
-    }
-    Some(CameraFrame {
-        data: out,
-        width: f.width,
-        height: f.height,
-        pixels,
-        full_range: f.full_range,
-        at: Instant::now(),
-    })
-}
-
-/// The formats asked for: a camera's raw YUV (and 32-bit RGB, which some virtual cameras give),
-/// at the top rung's size and rate by preference. A camera giving only MJPEG is not taken (not
-/// decoded here yet).
-fn format_pod() -> Result<Vec<u8>, String> {
-    use spa::param::video::VideoFormat;
-    use spa::pod::serialize::PodSerializer;
-    let obj = spa::pod::object!(
-        spa::utils::SpaTypes::ObjectParamFormat,
-        spa::param::ParamType::EnumFormat,
-        spa::pod::property!(
-            spa::param::format::FormatProperties::MediaType,
-            Id,
-            spa::param::format::MediaType::Video
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::MediaSubtype,
-            Id,
-            spa::param::format::MediaSubtype::Raw
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            VideoFormat::YUY2,
-            VideoFormat::YUY2,
-            VideoFormat::NV12,
-            VideoFormat::I420,
-            VideoFormat::BGRx,
-            VideoFormat::RGBx
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoSize,
-            Choice,
-            Range,
-            Rectangle,
-            spa::utils::Rectangle {
-                width: WANT_WIDTH,
-                height: WANT_HEIGHT
-            },
-            spa::utils::Rectangle {
-                width: 2,
-                height: 2
-            },
-            spa::utils::Rectangle {
-                width: 1920,
-                height: 1080
-            }
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoFramerate,
-            Choice,
-            Range,
-            Fraction,
-            spa::utils::Fraction {
-                num: WANT_FPS,
-                denom: 1
-            },
-            spa::utils::Fraction { num: 0, denom: 1 },
-            spa::utils::Fraction { num: 60, denom: 1 }
-        ),
-    );
-    Ok(PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(obj),
-    )
-    .map_err(|e| format!("PipeWire format: {e:?}"))?
-    .0
-    .into_inner())
-}
-
-fn parse_format(param: &spa::pod::Pod) -> Option<Format> {
-    use spa::param::format::{MediaSubtype, MediaType};
-    use spa::param::video::{VideoFormat, VideoInfoRaw};
-    let (media_type, media_subtype) = spa::param::format_utils::parse_format(param).ok()?;
-    if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
-        return None;
-    }
-    let mut info = VideoInfoRaw::new();
-    info.parse(param).ok()?;
-    let size = info.size();
-    let pixels = match info.format() {
-        VideoFormat::YUY2 => CameraPixels::Yuyv,
-        VideoFormat::NV12 => CameraPixels::Nv12,
-        VideoFormat::I420 => CameraPixels::I420,
-        VideoFormat::BGRx => CameraPixels::Bgrx,
-        VideoFormat::RGBx => CameraPixels::Rgbx,
-        _ => return None,
-    };
-    Some(Format {
-        width: size.width,
-        height: size.height,
-        pixels: Some(pixels),
-        full_range: info.color_range() == spa::sys::SPA_VIDEO_COLOR_RANGE_0_255,
-    })
+/// Whether `name` is the one node a test build asked for.
+fn only_named(named: &Option<String>, name: &str) -> bool {
+    cfg!(feature = "test-camera") && named.as_deref() == Some(name)
 }

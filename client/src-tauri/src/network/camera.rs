@@ -8,8 +8,6 @@
 
 #[cfg(not(target_os = "android"))]
 mod lane;
-#[cfg(not(target_os = "android"))]
-mod preview;
 // The datagram receiver hands it the pongs on every host; only the desktop sends a camera
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) mod probe;
@@ -473,25 +471,34 @@ impl OwnCamera {
         }
     }
 
-    /// Whether the open device died under us (unplugged, taken by the OS).
+    /// Whether a device is open for the call (opening, or on).
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn holds_device(&self) -> bool {
+        self.inner().device.is_some()
+    }
+
+    /// Whether the open device died under us (unplugged, taken by the OS, stalled).
     #[cfg(not(target_os = "android"))]
     pub(crate) fn device_dead(&self) -> bool {
-        self.inner().device.as_ref().is_some_and(|d| !d.alive())
+        self.death().is_some()
+    }
+
+    /// Why the open device died under us, when it did: its capture's words, or [`DIED`].
+    #[cfg(not(target_os = "android"))]
+    fn death(&self) -> Option<String> {
+        let inner = self.inner();
+        let device = inner.device.as_ref()?;
+        (!device.alive()).then(|| device.why_ended().unwrap_or_else(|| DIED.into()))
     }
 
     /// The device died: closed and said, as the browser's track `ended`.
     #[cfg(not(target_os = "android"))]
     pub(crate) fn device_died(&self) {
-        if !self.device_dead() {
+        let Some(reason) = self.death() else {
             return;
-        }
+        };
         self.stop(true);
-        (self.emit)(
-            "camera-error",
-            serde_json::json!({
-                "reason": "The camera stopped (it was unplugged or taken by another app)",
-            }),
-        );
+        (self.emit)("camera-error", serde_json::json!({ "reason": reason }));
     }
 
     /// Ours and its counts, as the page's `Camera.getStats`.
@@ -516,6 +523,10 @@ impl OwnCamera {
         out
     }
 }
+
+/// The words for a device that died without saying why (its capture gave no reason).
+#[cfg(not(target_os = "android"))]
+const DIED: &str = "The camera stopped (it was unplugged or taken by another app).";
 
 /// How often a connection looks whether its open camera died under it.
 #[cfg(not(target_os = "android"))]
@@ -604,7 +615,7 @@ pub(super) fn on_camera_refused(cx: &ConnCtx, reason: String) {
 // ── the page's commands ──
 
 /// A device id from the list `camera_devices` gave, or None for the system's choice.
-fn device_id(id: Option<String>) -> Result<Option<String>, String> {
+pub(crate) fn device_id(id: Option<String>) -> Result<Option<String>, String> {
     match id {
         None => Ok(None),
         Some(id) if id.is_empty() => Ok(None),
@@ -641,14 +652,29 @@ pub async fn camera_devices() -> Vec<serde_json::Value> {
     }
 }
 
-/// The preview: the device opens, nothing goes out (privacy rule 2).
+/// The device opens for our own tile (or switches while on): nothing goes out until
+/// `start_camera`, which the camera button asks for at once. A camera test in Settings gives the
+/// device up first.
 #[tauri::command]
 pub async fn open_camera_preview(
     state: State<'_, AppState>,
+    test: State<'_, crate::camera_test::CameraTest>,
     device_id: Option<String>,
 ) -> Result<(), String> {
     let device = self::device_id(device_id)?;
-    own(&state).await?.open_preview(device).await
+    let camera = own(&state).await?;
+    test.close().await;
+    camera.open_preview(device).await
+}
+
+/// Whether the call's camera holds a device now (opening, or on): the camera test is refused
+/// then.
+#[cfg(not(target_os = "android"))]
+pub(crate) async fn call_holds_device(state: &AppState) -> bool {
+    let conns = state.connections.read().await;
+    voice(state, &conns)
+        .ok()
+        .is_some_and(|c| c.camera.holds_device())
 }
 
 /// The preview closed without "Turn on": the device closes.

@@ -12,7 +12,7 @@
   import { datedFileName, issueUrl, systemLine } from "../../problem-report-rules.js";
   import { CheckStopped, PerfCheckRunner, hostName, type CheckProgress, type StepName } from "../../perf-check.js";
   import { keepPerfCheck, perfCheckSummary, perfCheckText, type PerfCheckRun } from "../../perf-check-report.js";
-  import { encoderKeeps60, rule6, rule6Words, webcamFine } from "../../perf-check-rules.js";
+  import { encoderKeeps60, rule6, rule6Words, webcamWords } from "../../perf-check-rules.js";
   import { voice } from "../../stores/channels.js";
   import { cameraSupport } from "../../stores/camera.js";
   import { isWeb } from "../../stores/platform.js";
@@ -214,7 +214,7 @@
         {#if result.webcam && !("error" in result.webcam)}
           <p>
             Camera{webcamLabel ? ` (${webcamLabel})` : ""}: {result.webcam.fps.toFixed(1)} fps,
-            {webcamFine(result.webcam.fps) ? "fine" : "fewer frames than a fluid picture needs"}
+            {webcamWords(result.webcam.fps)}
           </p>
         {:else if result.webcam && "error" in result.webcam}
           <p class="error">Camera: {result.webcam.error}</p>

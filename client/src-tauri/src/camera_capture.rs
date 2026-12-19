@@ -1,11 +1,12 @@
 //! The camera device on the desktop (1.17): a device opened, its pictures handed to the camera's
 //! thread through a one-picture slot, and the device closed when its [`Capture`] drops, on a
-//! thread of its own so a slow device holds nobody ([`close_apart`]). Each OS
-//! opens it its own way: Linux through the xdg camera portal to a PipeWire node
-//! (`camera_capture/linux.rs`), Windows through Media Foundation (`camera_capture/windows.rs`).
-//! Nothing here decides when a camera opens: `network/camera.rs` does, on a click only.
+//! thread of its own so a slow device holds nobody ([`close_apart`]). An open answers once the
+//! first picture came, and a capture that ends or stalls says why. Each OS opens it its own way:
+//! Linux as a camera node of PipeWire (`camera_capture/linux.rs`), Windows through Media
+//! Foundation (`camera_capture/windows.rs`). Nothing here decides when a camera opens:
+//! `network/camera.rs` does, on a click only.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -48,12 +49,28 @@ pub(crate) fn remember_devices(devices: Vec<CameraDevice>) {
 }
 
 /// The newest picture from the device, which a newer one overwrites: the capture thread never
-/// waits for the camera's thread.
+/// waits for the camera's thread. It also keeps when a picture came first and last, so an open
+/// can wait for the first one and a camera that stalls is seen, and why the capture ended.
 pub(crate) struct PictureSlot {
     picture: Mutex<Option<CameraFrame>>,
     came: Condvar,
     /// Cleared when the device closes: a waiting take returns at once.
     open: AtomicBool,
+    /// When the slot was made; `last` counts from here.
+    born: Instant,
+    /// Milliseconds after `born` the newest picture came, plus one; 0 before the first.
+    last: AtomicU64,
+    /// Why the capture ended, in the words the person reads; the first reason given stays.
+    ended: Mutex<Option<String>>,
+}
+
+/// What the first picture was, for the log: its size, layout and range.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FirstPicture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: voipc_share::camera_send::CameraPixels,
+    pub full_range: bool,
 }
 
 impl PictureSlot {
@@ -62,13 +79,19 @@ impl PictureSlot {
             picture: Mutex::new(None),
             came: Condvar::new(),
             open: AtomicBool::new(true),
+            born: Instant::now(),
+            last: AtomicU64::new(0),
+            ended: Mutex::new(None),
         })
     }
 
     /// A new picture from the device.
     pub(crate) fn put(&self, frame: CameraFrame) {
+        let at = u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
         *self.picture.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
-        self.came.notify_one();
+        self.last.store(at + 1, Ordering::Relaxed);
+        // An open waiting for its first picture and the camera's thread may both wait
+        self.came.notify_all();
     }
 
     /// The newest picture, waiting up to `timeout` for one; None on a timeout or once closed.
@@ -94,16 +117,109 @@ impl PictureSlot {
         }
     }
 
+    /// Waits up to `timeout` for the device's first picture, without taking it: what it was, or
+    /// None on a timeout or once closed.
+    pub(crate) fn wait_first(&self, timeout: Duration) -> Option<FirstPicture> {
+        let deadline = Instant::now() + timeout;
+        let mut slot = self.picture.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if self.last.load(Ordering::Relaxed) > 0 {
+                return Some(slot.as_ref().map_or(
+                    FirstPicture {
+                        width: 0,
+                        height: 0,
+                        pixels: voipc_share::camera_send::CameraPixels::Yuyv,
+                        full_range: false,
+                    },
+                    |f| FirstPicture {
+                        width: f.width,
+                        height: f.height,
+                        pixels: f.pixels,
+                        full_range: f.full_range,
+                    },
+                ));
+            }
+            if !self.open.load(Ordering::Relaxed) {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            slot = self
+                .came
+                .wait_timeout(slot, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// How long ago the newest picture came; None before the first.
+    pub(crate) fn since_last(&self) -> Option<Duration> {
+        match self.last.load(Ordering::Relaxed) {
+            0 => None,
+            at => Some(
+                self.born
+                    .elapsed()
+                    .saturating_sub(Duration::from_millis(at - 1)),
+            ),
+        }
+    }
+
     /// The device closed: no picture comes any more.
     pub(crate) fn close(&self) {
+        // Under the picture's lock, so a waiter between its check and its wait cannot miss it
+        let _held = self.picture.lock().unwrap_or_else(PoisonError::into_inner);
         self.open.store(false, Ordering::Relaxed);
         self.came.notify_all();
+    }
+
+    /// The capture ended for `why` (the person's words): kept, then closed. A reason given
+    /// before stays: it is the first cause, the later ones follow from it.
+    pub(crate) fn end(&self, why: String) {
+        self.ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(why);
+        self.close();
+    }
+
+    /// Why the capture ended, when it said.
+    pub(crate) fn why_ended(&self) -> Option<String> {
+        self.ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn is_open(&self) -> bool {
         self.open.load(Ordering::Relaxed)
     }
+
+    /// A picture came once, and none for [`STALL`] since: the device stopped delivering.
+    pub(crate) fn stalled(&self) -> bool {
+        self.since_last().is_some_and(|gap| gap > STALL)
+    }
+
+    /// Why the device stopped delivering, in the person's words, when it is known: the
+    /// capture's own reason, or a stall.
+    pub(crate) fn why_stopped(&self) -> Option<String> {
+        self.why_ended()
+            .or_else(|| self.stalled().then(|| STALLED.to_string()))
+    }
 }
+
+/// How long a camera may take to send its first picture once it opened.
+pub(crate) const FIRST_PICTURE: Duration = Duration::from_secs(5);
+
+/// How long an open camera may send no picture before it counts as stopped.
+pub(crate) const STALL: Duration = Duration::from_secs(5);
+
+/// The words for a camera that opened and sent nothing.
+pub(crate) const NO_PICTURE: &str = "The camera opened but sent no picture.";
+
+/// The words for a camera whose pictures stopped while it was open.
+pub(crate) const STALLED: &str = "The camera stopped sending pictures.";
 
 /// An open camera device. Dropping it closes the device: its thread is told to stop and is
 /// waited for, so the OS's camera light goes out before the drop returns (privacy rule 3). The
@@ -138,9 +254,18 @@ impl Capture {
         self
     }
 
-    /// Whether the device still delivers (it was not unplugged or taken by the OS).
+    /// Whether the device still delivers: its thread runs, its slot is open, and once a picture
+    /// came, another came within [`STALL`] (it was not unplugged, taken by the OS, or stalled).
     pub(crate) fn alive(&self) -> bool {
-        self.slot.is_open() && self.thread.as_ref().is_some_and(|t| !t.is_finished())
+        self.slot.is_open()
+            && self.thread.as_ref().is_some_and(|t| !t.is_finished())
+            && !self.slot.stalled()
+    }
+
+    /// Why the device stopped delivering, in the person's words, when it is known: the
+    /// capture's own reason, or a stall.
+    pub(crate) fn why_ended(&self) -> Option<String> {
+        self.slot.why_stopped()
     }
 }
 
@@ -197,9 +322,10 @@ pub(crate) fn close_apart(
     }
 }
 
-/// Opens the camera `device` (None: the system's choice) for `slot`: on Linux the portal asks
-/// the person first. Err with the words the preview shows, also on a machine that lacks what
-/// the camera needs ([`ready`]).
+/// Opens the camera `device` (None: the system's choice) for `slot`, and answers once its first
+/// picture came ([`FIRST_PICTURE`]): a camera that opens but sends nothing is an error with
+/// words, never a picture that stays black. Err with the words the person reads, also on a
+/// machine that lacks what the camera needs ([`ready`]).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) async fn open(
     device: Option<String>,
@@ -207,12 +333,44 @@ pub(crate) async fn open(
 ) -> Result<Capture, String> {
     ready()?;
     #[cfg(target_os = "linux")]
-    {
-        linux::open(device, slot).await
-    }
+    let capture = linux::open(device, slot).await;
     #[cfg(target_os = "windows")]
-    {
-        windows::open(device, slot).await
+    let capture = windows::open(device, slot).await;
+    let capture = capture.inspect_err(|e| tracing::warn!("camera: did not open: {e}"))?;
+    first_picture(capture, FIRST_PICTURE).await
+}
+
+/// `capture` once its first picture came within `within`; else it closes apart and the error
+/// says why (the capture's own reason, or [`NO_PICTURE`]).
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(crate) async fn first_picture(capture: Capture, within: Duration) -> Result<Capture, String> {
+    let started = Instant::now();
+    let slot = capture.slot.clone();
+    let first = tauri::async_runtime::spawn_blocking(move || slot.wait_first(within))
+        .await
+        .ok()
+        .flatten();
+    match first {
+        Some(p) => {
+            tracing::info!(
+                width = p.width,
+                height = p.height,
+                pixels = ?p.pixels,
+                full_range = p.full_range,
+                after_ms = started.elapsed().as_millis() as u64,
+                "camera: first picture"
+            );
+            Ok(capture)
+        }
+        None => {
+            let why = capture
+                .slot
+                .why_ended()
+                .unwrap_or_else(|| NO_PICTURE.to_string());
+            tracing::warn!("camera: {why}");
+            close_apart(capture, CLOSE_WITHIN, |_| {});
+            Err(why)
+        }
     }
 }
 
@@ -242,6 +400,13 @@ pub(crate) fn ready() -> Result<(), &'static str> {
     {
         Err("This device cannot send a camera.")
     }
+}
+
+/// What this Linux shows of its cameras, in one line for a problem report, without opening one
+/// (`camera_capture/linux/survey.rs`). Blocking, up to a second.
+#[cfg(target_os = "linux")]
+pub(crate) fn survey() -> String {
+    linux::survey()
 }
 
 /// The Media Foundation libraries the Windows camera calls into. Windows N editions ship
@@ -274,7 +439,9 @@ pub(crate) fn libraries_ready(
 /// Which of the cameras found (their ids, in the OS's order) to open: the one `wanted`, or the
 /// first for the system's choice. A chosen camera that is gone is an error, never another one
 /// opened in its place without a word (cam-b review F7): the preview then falls back to the
-/// system's choice in view, as the browser's does on its `exact` device id.
+/// system's choice in view, as the browser's does on its `exact` device id. Linux chooses among
+/// its nodes by what they send (`camera_capture/linux/nodes.rs`), under the same rule.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn choose<'a>(
     ids: impl IntoIterator<Item = &'a str>,
     wanted: Option<&str>,
@@ -295,7 +462,6 @@ pub(crate) fn choose<'a>(
 pub(crate) const GONE: &str = "That camera is not there any more.";
 
 /// One of a device's own picture modes: its size and frame rate.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Mode {
     pub width: u32,
@@ -303,11 +469,10 @@ pub(crate) struct Mode {
     pub fps: f64,
 }
 
-/// The mode to ask a device for (Media Foundation lists them; PipeWire negotiates the same
-/// wish itself): at least 25 frames a second where there is one, then the smallest that holds
-/// the top rung's 640x360 (a larger picture is scaled down, never one scaled up), else the
+/// The mode to ask a device for, from the modes it lists (Media Foundation's, or a PipeWire
+/// node's `EnumFormat`): at least 25 frames a second where there is one, then the smallest that
+/// holds the top rung's 640x360 (a larger picture is scaled down, never one scaled up), else the
 /// largest smaller one. None for an empty list.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn pick_mode(modes: &[Mode]) -> Option<usize> {
     let fluid = |m: &Mode| m.fps >= 25.0;
     let holds = |m: &Mode| m.width >= WANT_WIDTH && m.height >= WANT_HEIGHT;

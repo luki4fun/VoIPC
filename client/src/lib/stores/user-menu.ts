@@ -14,7 +14,7 @@ import { serverAddress, userId } from "./connection.js";
 import { addNotification } from "./notifications.js";
 import { confirmAction } from "./confirm.js";
 import { displayChannelId } from "./roster.js";
-import { currentFrame, previewStage, watchingUserId } from "./screenshare.js";
+import { currentFrame, showOwnShareBig, watchingUserId } from "./screenshare.js";
 import type { UserInfo } from "../types.js";
 
 export interface UserMenu {
@@ -124,10 +124,10 @@ export async function watchUser(targetUserId: number): Promise<void> {
   }
 }
 
-/** One click on a LIVE marker: watch that share — or, on our own, open the
- *  preview of what we send. */
+/** One click on a LIVE marker: watch that share, which the call view then shows big
+ *  (stores/call-view.ts) — or, on our own, show the preview of what we send big. */
 export function openShare(sharerUserId: number): void {
-  if (sharerUserId === get(userId)) previewStage.set(true);
+  if (sharerUserId === get(userId)) showOwnShareBig();
   else void watchUser(sharerUserId);
 }
 

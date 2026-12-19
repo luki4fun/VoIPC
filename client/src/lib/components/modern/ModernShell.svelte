@@ -13,6 +13,11 @@
   //
   // Panel widths are set on *this* element rather than on :root, which is what
   // makes a width dragged here independent of the one the stage layout uses.
+  //
+  // The call (1.18) is the centre pane's other view, as Discord's: its Call
+  // button puts the call view (CallPane) where the chat is, the lists staying
+  // beside it, and a staged share (watched, or ours big) keeps it there. The
+  // chat stays mounted under it, hidden, so a half-written message waits.
 
   import { backdrop, dialog } from "../../actions/dialog.js";
   import { resizeHandle } from "../../actions/resizable.js";
@@ -24,7 +29,7 @@
   import { streamStage } from "../../stores/screenshare.js";
   import { micLane } from "../../stores/mixer.js";
   import { viewingVoice, voice } from "../../stores/channels.js";
-  import { camerasOn, ownCamera } from "../../stores/camera.js";
+  import { ownCamera } from "../../stores/camera.js";
   import { showConnectDialog } from "../../connect.js";
   import { pushLayer } from "../../stores/back-stack.js";
   import { shellContextMenu } from "../../context-menu.js";
@@ -45,6 +50,7 @@
   import UserPanel from "./UserPanel.svelte";
   import MemberList from "./MemberList.svelte";
   import ActivityOverlay from "./ActivityOverlay.svelte";
+  import CallPane from "./CallPane.svelte";
 
   // An older relay's banner, closed until that server connects again (each
   // connect brings a new `olderRelay` value)
@@ -90,7 +96,10 @@
 
   // An activity covers the whole window, so the drawers must not also be
   // draggable underneath it.
-  const activityOpen = $derived($centreView !== "chat" || $streamStage !== null);
+  const activityOpen = $derived(($centreView === "room" && $currentProximity !== "off") || $centreView === "mixer");
+
+  /** The call view in the centre pane: asked for here, or a share staged (it never plays hidden). */
+  const callPaneShown = $derived(($centreView === "call" && $viewingVoice) || $streamStage !== null);
 
   /** The shell's content box — what the container query below measures. Not
    *  `clientWidth`: that includes the safe-area padding, so in landscape on a
@@ -148,18 +157,16 @@
   // open, and the space it takes goes back to the chat.
   const showPtt = $derived($isMobile && $voice !== null);
 
-  // This layout has no stage of tiles: the call's cameras are a view of their
-  // own, its button there while a camera is on. Turning ours on opens it, so
-  // our own tile shows what goes out (privacy rule 3)
-  const camerasHere = $derived($viewingVoice && $camerasOn.size > 0);
+  // Turning our camera on shows the call, so our own tile shows what goes out
+  // (privacy rule 3: visible while on)
   let ownWasOn = false;
   $effect(() => {
     const on = $ownCamera.on;
-    if (on && !ownWasOn && $viewingVoice) centreView.set("cameras");
+    if (on && !ownWasOn && $viewingVoice) centreView.set("call");
     ownWasOn = on;
   });
   $effect(() => {
-    if ($centreView === "cameras" && !$viewingVoice) centreView.set("chat");
+    if ($centreView === "call" && !$viewingVoice) centreView.set("chat");
   });
 </script>
 
@@ -228,7 +235,11 @@
 
   <div class="pane pane-main">
   <main class="content" inert={narrow && pane !== 1}>
-    <ChatPanel headerExtra={headerControls} />
+    <!-- The shell's buttons are on whichever pane shows, never twice -->
+    <div class="centre-chat" class:away={callPaneShown}>
+      <ChatPanel headerExtra={callPaneShown ? undefined : headerControls} />
+    </div>
+    {#if callPaneShown}<CallPane headerExtra={headerControls} />{/if}
     <ReconnectOverlay />
   </main>
   {#if pane !== 1}
@@ -306,17 +317,25 @@
       <Icon name="room" size={18} />
     </button>
   {/if}
-  {#if camerasHere}
+  {#if $viewingVoice}
+    <!-- A staged share keeps the call in view: Stop watching leaves it -->
     <button
       class="header-btn"
-      class:on={$centreView === "cameras"}
-      onclick={() => centreView.set($centreView === "cameras" ? "chat" : "cameras")}
-      title={$centreView === "cameras" ? "Close the cameras" : "Show the cameras"}
-      aria-label="Cameras"
-      aria-pressed={$centreView === "cameras"}
-      data-cameras-view
+      class:on={callPaneShown}
+      onclick={() => {
+        if ($streamStage === null) centreView.set($centreView === "call" ? "chat" : "call");
+      }}
+      title={$streamStage !== null
+        ? "The call stays in view while a share is shown"
+        : callPaneShown
+          ? "Back to the chat"
+          : "Show the call"}
+      aria-label="Call"
+      aria-pressed={callPaneShown}
+      aria-disabled={$streamStage !== null}
+      data-call-view
     >
-      <Icon name="camera" size={18} />
+      <Icon name="volume" size={18} />
     </button>
   {/if}
   <button
@@ -425,10 +444,20 @@
     background: var(--bg-primary);
   }
 
-  .content > :global(.chat-panel) {
+  .content > :global(.chat-panel),
+  .centre-chat > :global(.chat-panel) {
     flex: 1;
     min-height: 0;
     width: auto;
+  }
+
+  /* No box of its own: the chat lays out as the content's child, as before */
+  .centre-chat {
+    display: contents;
+  }
+
+  .centre-chat.away {
+    display: none;
   }
 
   /* The channel sidebar and member list carry their own widths; here they fill
