@@ -23,6 +23,9 @@ export interface ZoomOptions {
   /** The picture's own size, where it is drawn fitted inside the box
    *  (`object-fit: contain`): panning stops at its edges, not the box's. */
   content?: () => { w: number; h: number } | null;
+  /** The box shows the picture small (a tile of the call view): it fits, and its input is the
+   *  page's (a click on the tile, the grid's scroll). */
+  off?: boolean;
 }
 
 export interface ZoomControls {
@@ -56,6 +59,7 @@ export function zoomable(node: HTMLElement, opts: ZoomOptions) {
   };
 
   function down(e: PointerEvent) {
+    if (options.off) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     try {
       node.setPointerCapture(e.pointerId);
@@ -108,6 +112,7 @@ export function zoomable(node: HTMLElement, opts: ZoomOptions) {
   }
 
   function wheel(e: WheelEvent) {
+    if (options.off) return;
     e.preventDefault();
     const r = rect();
     set(zoomAt(view, Math.exp(-e.deltaY * 0.0015), e.clientX - r.left, e.clientY - r.top, r.width, r.height, inside(r)));
@@ -120,6 +125,7 @@ export function zoomable(node: HTMLElement, opts: ZoomOptions) {
   opts.controls?.({ zoom: zoomMiddle, fit: () => set(FIT) });
 
   function keydown(e: KeyboardEvent) {
+    if (options.off) return;
     const r = rect();
     const cx = r.width / 2;
     const cy = r.height / 2;
@@ -158,8 +164,11 @@ export function zoomable(node: HTMLElement, opts: ZoomOptions) {
 
   return {
     update(next: ZoomOptions) {
+      // Made small: back to fit, and a gesture under way is let go
+      const turnedOff = next.off === true && options.off !== true;
       options = next;
-      if (next.key !== key) {
+      if (turnedOff) pointers.clear();
+      if (next.key !== key || turnedOff) {
         key = next.key;
         set(FIT);
       }

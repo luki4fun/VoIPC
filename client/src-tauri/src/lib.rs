@@ -19,6 +19,9 @@ mod app_log;
 mod app_state;
 #[cfg(not(target_os = "android"))]
 mod camera_capture;
+#[cfg(not(target_os = "android"))]
+mod camera_preview;
+mod camera_test;
 mod chat_history;
 mod commands;
 mod config;
@@ -126,6 +129,7 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     builder
         .manage(AppState::new())
+        .manage(camera_test::CameraTest::default())
         .setup(|app| {
             // On Android, dirs::config_dir() returns None (no $HOME env var).
             // Use Tauri's app_data_dir() which resolves to the app's private files dir.
@@ -264,8 +268,10 @@ pub fn run() {
                     if let Some(window) = app.get_webview_window("main") {
                         if window.is_visible().unwrap_or(false) {
                             let _ = window.hide();
-                            // Gone to the tray: our camera goes off (privacy rule 3)
+                            // Gone to the tray: our camera goes off (privacy rule 3), and a
+                            // camera test ends
                             network::camera::main_window_hidden(app);
+                            camera_test::window_hidden(app);
                         } else {
                             let _ = window.show();
                             let _ = window.set_focus();
@@ -349,8 +355,10 @@ pub fn run() {
                 {
                     api.prevent_close();
                     let _ = window.hide();
-                    // Closed to the tray: our camera goes off, the call keeps running
+                    // Closed to the tray: our camera goes off, the call keeps running; a
+                    // camera test ends
                     network::camera::main_window_hidden(window.app_handle());
+                    camera_test::window_hidden(window.app_handle());
                     main_window::changed(window.app_handle());
                 } else if window.label() == "main" {
                     // Closing the window is quitting: let the chat save first
@@ -520,6 +528,8 @@ pub fn run() {
             network::camera::camera_devices,
             network::camera::open_camera_preview,
             network::camera::close_camera_preview,
+            camera_test::open_camera_test,
+            camera_test::close_camera_test,
             network::camera::start_camera,
             network::camera::stop_camera,
             network::camera::get_camera_stats,

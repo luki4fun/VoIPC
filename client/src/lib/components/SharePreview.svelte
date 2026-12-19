@@ -8,29 +8,26 @@
   // from. Capture for this runs before anybody watches; encoding and sending
   // wait for a viewer (voipc-share sender.rs, FrameProcessor::process).
   //
-  // Two shapes: the floating card, mounted once in App.svelte for both
-  // layouts, and `stage`, which fills the stream view where a watched share
-  // goes, chat and all (StreamStage.svelte).
+  // Three shapes: the floating card, mounted once in App.svelte for both
+  // layouts where no call view is on screen; `tile`, the bare picture in our
+  // share's tile in the call view (stage/ShareTile.svelte); and `stage`, that
+  // tile shown big, chat and all (StreamStage.svelte).
 
   import type { Snippet } from "svelte";
   import { isWeb } from "../stores/platform.js";
-  import {
-    isSharingScreen,
-    previewFrame,
-    previewStage,
-    streamStage,
-    viewerCount,
-  } from "../stores/screenshare.js";
-  import { updateUiPrefs } from "../stores/ui-prefs.js";
+  import { isSharingScreen, previewFrame, setOwnPreview, showOwnShareBig, viewerCount } from "../stores/screenshare.js";
+  import { unfocus } from "../stores/call-focus.js";
   import Icon from "./Icons.svelte";
 
   interface Props {
     /** Fill the stream view instead of floating. */
     stage?: boolean;
+    /** The picture only, filling a tile of the call view. */
+    tile?: boolean;
     /** The stream view's own controls (the chat toggles). */
     headerExtra?: Snippet;
   }
-  let { stage = false, headerExtra }: Props = $props();
+  let { stage = false, tile = false, headerExtra }: Props = $props();
 
   let videoEl = $state<HTMLVideoElement | null>(null);
 
@@ -48,42 +45,35 @@
     $viewerCount === 0 ? "Nobody watching yet" : `${$viewerCount} watching`,
   );
 
-  function enlarge() {
-    previewStage.set(true);
-  }
-
-  /** Back to the card — which also brings the card back if it was hidden. */
+  /** Back to everyone, the picture kept in our share's tile. */
   function shrink() {
-    previewStage.set(false);
-    updateUiPrefs((p) => (p.share_preview = true));
-  }
-
-  function hide() {
-    previewStage.set(false);
-    updateUiPrefs((p) => (p.share_preview = false));
+    unfocus();
+    setOwnPreview(true);
   }
 </script>
 
-<div class="share-preview" class:stage>
+<div class="share-preview" class:stage class:tile>
+  {#if !tile}
   <div class="bar">
     <span class="live-dot"></span>
     <span class="title">{stage ? "Your screen — preview" : "Your screen"}</span>
     <span class="audience">{audience}</span>
     {#if headerExtra}{@render headerExtra()}{/if}
     {#if stage}
-      <button aria-label="Back to the small preview" class="bar-btn" onclick={shrink} title="Back to the small preview">
+      <button aria-label="Back to everyone" class="bar-btn" onclick={shrink} title="Back to everyone">
         <Icon name="minimize" size={14} />
       </button>
-    {:else if $streamStage !== "watch"}
-      <!-- While somebody else's share fills the view, ours stays small -->
-      <button aria-label="Enlarge the preview" class="bar-btn" onclick={enlarge} title="Enlarge the preview">
+    {:else}
+      <!-- The card is up only where no call view is: this opens one, ours big -->
+      <button aria-label="Enlarge the preview" class="bar-btn" onclick={showOwnShareBig} title="Enlarge the preview">
         <Icon name="maximize" size={14} />
       </button>
     {/if}
-    <button aria-label="Hide the preview (the eye by Stop brings it back)" class="bar-btn" onclick={hide} title="Hide the preview (the eye by Stop brings it back)">
+    <button aria-label="Hide the preview (the eye by Stop brings it back)" class="bar-btn" onclick={() => setOwnPreview(false)} title="Hide the preview (the eye by Stop brings it back)">
       <Icon name="close" size={14} />
     </button>
   </div>
+  {/if}
   <div class="media">
     {#if isWeb}
       <video bind:this={videoEl} muted autoplay playsinline></video>
@@ -113,7 +103,8 @@
     z-index: var(--z-floating);
   }
 
-  .share-preview.stage {
+  .share-preview.stage,
+  .share-preview.tile {
     position: static;
     width: auto;
     height: 100%;
@@ -191,7 +182,8 @@
     overflow: hidden;
   }
 
-  .stage .media {
+  .stage .media,
+  .tile .media {
     flex: 1;
     min-height: 0;
     aspect-ratio: auto;

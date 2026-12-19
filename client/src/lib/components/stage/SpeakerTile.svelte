@@ -1,18 +1,21 @@
 <script lang="ts">
-  // One person in the call, as the Stage layout draws them: a large avatar
-  // with the mint ring while they talk, their name, and what they are doing
-  // to their own audio. A click opens the same member menu as every list
+  // One person in the call view (CallView.svelte), in both layouts: a large
+  // avatar with the mint ring while they talk, their name, and what they are
+  // doing to their own audio. A click opens the same member menu as every list
   // (actions/member-menu.ts) — volume, poke, direct message — so nothing a
-  // person can do to somebody here is new code.
-  //
-  // The menu's trigger is the person (`.who`), stretched over the whole tile,
-  // and Watch is a button beside it, not inside it: the children of a button
-  // are not there for a screen reader, so Watch could not be reached (R5-06).
+  // person can do to somebody here is new code. The menu's trigger is the
+  // person (`.who`), stretched over the whole tile. A share they make is a
+  // tile of its own (ShareTile.svelte).
   //
   // A camera replaces the avatar (1.17): ours shows our own preview while it
   // is on, someone else's is drawn by the backend on this tile's canvas once
   // its first picture came (the avatar until then). Which tiles show one:
   // stores/camera.ts; a tile on screen asks for its camera (camera-watch.ts).
+  //
+  // A tile with a picture is shown big by a click (1.18), as Discord's, and
+  // the grid comes back by another: its member menu is then on a right click,
+  // a long press and the keys, and its "Show big" button is the keyboard's
+  // way to the same.
 
   import { untrack } from "svelte";
   import { avatarStyle } from "../../avatar.js";
@@ -24,8 +27,6 @@
   import { audibleIds } from "../../stores/room.js";
   import { isCulled } from "../../stores/roster.js";
   import { shownMarks } from "../../roster-rules.js";
-  import { openShare } from "../../stores/user-menu.js";
-  import { watchingUserId } from "../../stores/screenshare.js";
   import { memberMenu } from "../../actions/member-menu.js";
   import Icon from "../Icons.svelte";
   import MemberName from "../MemberName.svelte";
@@ -38,6 +39,7 @@
     ownCamera,
     ownCameraPicture,
     ownCameraStream,
+    dropCameraCanvas,
     setCameraCanvas,
   } from "../../stores/camera.js";
   import { cameraTile } from "../../stores/camera-watch.js";
@@ -45,17 +47,18 @@
 
   interface Props {
     user: UserInfo;
-    /** The filmstrip under a share: one row of small tiles. */
-    small?: boolean;
+    /** The big tile of the call view. */
+    focused?: boolean;
+    /** Shows this tile big, or the grid again. */
+    ontogglefocus: () => void;
   }
-  let { user, small = false }: Props = $props();
+  let { user, focused = false, ontogglefocus }: Props = $props();
 
   const self = $derived(user.user_id === $userId);
   // The own tile's marks are this device's, not the relay's word (dive 6 F11)
   const marks = $derived(shownMarks(user, $userId, $isMuted, $isDeafened));
   const talking = $derived($speakingUsers.has(user.user_id));
   const culled = $derived(isCulled(user.user_id, $audibleIds, $userId, false));
-  const watched = $derived($watchingUserId === user.user_id);
 
   const camera = $derived($camerasShownNow.has(user.user_id));
   // Ours: the preview's stream, read again whenever the device opens or closes
@@ -75,7 +78,7 @@
     if (!canvas) return;
     framesBefore = untrack(() => $cameraFrames.get(id) ?? 0);
     setCameraCanvas(id, canvas);
-    return () => setCameraCanvas(id, null);
+    return () => dropCameraCanvas(id, canvas);
   });
   const picture = $derived(
     camera &&
@@ -83,6 +86,9 @@
         ? ownStream !== null || ownPicture !== null
         : canvasEl !== null && ($cameraFrames.get(user.user_id) ?? 0) > framesBefore),
   );
+
+  // A picture is worth showing big; one shown big can always be put back
+  const focusable = $derived(picture || focused);
 
   const doing = $derived(
     [
@@ -101,11 +107,11 @@
 
 <div
   class="tile"
-  class:small
   class:talking
   class:culled
   class:camera
   class:picture
+  class:focused
   data-stage-tile={user.user_id}
   use:cameraTile={user.user_id}
 >
@@ -120,11 +126,12 @@
       {/if}
     </div>
   {/if}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
   <div
     class="who"
     aria-label="{shortName(user.username)}{self ? ' (you)' : ''}{doing ? `, ${doing}` : ''}"
-    use:memberMenu={{ user, idle: false, self }}
+    use:memberMenu={{ user, idle: false, self, click: !focusable }}
+    onclick={focusable ? ontogglefocus : undefined}
   >
     <span class="avatar" style={avatarStyle(user.username)} aria-hidden="true"
       >{user.username.charAt(0).toUpperCase()}<AvatarPicture account={user.account} /></span
@@ -133,23 +140,25 @@
       <MemberName username={user.username} account={user.account} />{#if self}<span class="you">(you)</span>{/if}
     </span>
     <span class="marks" aria-hidden="true">
-      {#if marks.muted}<span class="mark" title="Muted"><Icon name="mic-off" size={small ? 12 : 14} /></span>{/if}
-      {#if $restrictions.has(user.user_id)}{@const held = markTitle($restrictions.get(user.user_id)!, Date.now())}<span class="mark restricted-mark" role="img" title={held} aria-label={held}><Icon name="hourglass" size={small ? 12 : 14} /></span>{/if}
-      {#if marks.deafened}<span class="mark" title="Deafened"><Icon name="headphones-off" size={small ? 12 : 14} /></span>{/if}
-      {#if $camerasMarkedNow.has(user.user_id) && !picture}<span class="mark camera-mark" title="Camera on"><Icon name="camera" size={small ? 12 : 14} /></span>{/if}
+      {#if marks.muted}<span class="mark" title="Muted"><Icon name="mic-off" size={14} /></span>{/if}
+      {#if $restrictions.has(user.user_id)}{@const held = markTitle($restrictions.get(user.user_id)!, Date.now())}<span class="mark restricted-mark" role="img" title={held} aria-label={held}><Icon name="hourglass" size={14} /></span>{/if}
+      {#if marks.deafened}<span class="mark" title="Deafened"><Icon name="headphones-off" size={14} /></span>{/if}
+      {#if $camerasMarkedNow.has(user.user_id) && !picture}<span class="mark camera-mark" title="Camera on"><Icon name="camera" size={14} /></span>{/if}
     </span>
   </div>
-  {#if user.is_screen_sharing && !watched}
+  {#if focusable}
+    <!-- The keyboard's way to what a click on the picture does -->
     <button
-      class="live"
+      class="focus-btn"
       onclick={(e) => {
         e.stopPropagation();
-        openShare(user.user_id);
+        ontogglefocus();
       }}
-      title={self ? "Show what you are sharing" : "Watch the stream"}
+      aria-label={focused ? "Show everyone" : `Show ${shortName(user.username)} big`}
+      title={focused ? "Show everyone" : "Show big"}
+      data-tile-focus
     >
-      <span class="live-dot" aria-hidden="true"></span>
-      {self ? "Your share" : "Watch"}
+      <Icon name={focused ? "minimize" : "maximize"} size={16} />
     </button>
   {/if}
 </div>
@@ -207,14 +216,15 @@
     outline-offset: 2px;
   }
 
+  /* The call view sizes it to its tile (`--avatar`) */
   .avatar {
     position: relative;
     display: grid;
     place-items: center;
-    width: 72px;
-    height: 72px;
+    width: var(--avatar, 72px);
+    height: var(--avatar, 72px);
     border-radius: 50%;
-    font-size: var(--fs-2xl);
+    font-size: calc(var(--avatar, 72px) * 0.28);
     font-weight: 700;
     /* The ring is drawn by the box-shadow, so talking never moves a pixel */
     box-shadow: 0 0 0 0 transparent;
@@ -270,26 +280,6 @@
 
   .tile.culled .avatar {
     opacity: 0.5;
-  }
-
-  .live {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 28px;
-    padding: 2px 10px;
-    border-radius: var(--r-pill);
-    background: var(--accent);
-    color: var(--on-accent);
-    font-size: var(--fs-sm);
-    font-weight: 600;
-  }
-
-  .live-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: currentColor;
   }
 
   /* A camera (1.17): the picture fills the tile under the name and the
@@ -351,6 +341,11 @@
     background: color-mix(in srgb, var(--bg-primary) 75%, transparent);
   }
 
+  /* No marks, no pill: an empty one was a dark dash on the picture's corner */
+  .tile.picture .marks:not(:has(.mark)) {
+    display: none;
+  }
+
   /* The ring moves to the tile's edge: the face is the picture now */
   .tile.picture.talking {
     border-color: var(--speaking);
@@ -358,52 +353,48 @@
     outline-offset: -2px;
   }
 
-  .tile.picture .live {
+  /* Shown big, the whole picture shows, as the sender framed it */
+  .tile.focused .picture-layer video,
+  .tile.focused .picture-layer img,
+  .tile.focused .picture-layer canvas {
+    object-fit: contain;
+  }
+
+  /* Show big / show everyone: on the picture's corner while the pointer or
+     the keyboard is on the tile, always where there is no pointer to hover */
+  .focus-btn {
     position: absolute;
-    top: var(--sp-2);
-    left: var(--sp-2);
-  }
-
-  /* The filmstrip under a share */
-  .tile.small {
-    flex-direction: row;
-    justify-content: flex-start;
-    min-height: 0;
-    min-width: 140px;
-    padding: var(--sp-2) var(--sp-3);
-    border-radius: var(--r-md);
-  }
-
-  .tile.small .who {
-    flex-direction: row;
-  }
-
-  .tile.small .avatar {
+    right: var(--sp-2);
+    bottom: var(--sp-2);
+    display: inline-grid;
+    place-items: center;
     width: 32px;
     height: 32px;
-    font-size: var(--fs-md);
+    padding: 0;
+    border-radius: var(--r-sm);
+    background: color-mix(in srgb, var(--bg-primary) 75%, transparent);
+    color: var(--text-primary);
+    opacity: 0;
+    transition: opacity var(--dur-fast);
   }
 
-  .tile.small.talking .avatar {
-    box-shadow:
-      0 0 0 2px var(--bg-secondary),
-      0 0 0 4px var(--speaking);
+  .tile:hover .focus-btn,
+  .tile:focus-within .focus-btn,
+  .tile.focused .focus-btn {
+    opacity: 1;
   }
 
-  .tile.small .marks {
-    position: static;
+  @media (hover: none) {
+    .focus-btn {
+      opacity: 1;
+    }
   }
 
-  .tile.small .live {
-    min-height: 24px;
-  }
-
-  /* A finger's size on a phone, the filmstrip's poster too (it is the
-     button for switching to another share while watching one) */
+  /* A finger's size on a phone */
   @media (pointer: coarse) {
-    .live,
-    .tile.small .live {
-      min-height: var(--hit);
+    .focus-btn {
+      width: var(--hit);
+      height: var(--hit);
     }
   }
 </style>

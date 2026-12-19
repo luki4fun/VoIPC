@@ -1,7 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { derived, get, writable } from "svelte/store";
 import { addNotification } from "./notifications.js";
-import { uiPrefs } from "./ui-prefs.js";
+import { uiPrefs, updateUiPrefs } from "./ui-prefs.js";
+import { userId } from "./connection.js";
+import { callFocus } from "./call-focus.js";
+import { shareKey } from "../call-view-rules.js";
 import type { ShareFigures } from "../share-stats.js";
 
 export interface ScreenShareInfo {
@@ -39,29 +42,43 @@ export const currentFrame = writable<string | null>(null);
  *  The browser shows its MediaStream instead and never sets this. */
 export const previewFrame = writable<string | null>(null);
 
-/** Our preview enlarged into the stream view, where a watched share goes. */
-export const previewStage = writable(false);
+/** Our own share is the call view's big tile (stores/call-focus.ts). */
+const ownShareBig = derived(
+  [isSharingScreen, callFocus, userId],
+  ([$sharing, $focus, $own]) => $sharing && $focus === shareKey($own),
+);
 
 /**
- * What the stream view shows: a share we watch, our own preview, or nothing.
+ * What the stream view shows: a share we watch, our own preview shown big, or nothing.
  *
- * The one answer every layout reads — the modern overlay, its swipe guard and
- * the classic centre column — so none of them can disagree about whether the
- * view is open. Watching wins: there is one view, and while somebody else's
- * share is in it our own preview stays the floating card.
+ * The one answer every layout reads — the modern overlay, its swipe guard, the stage's back
+ * layer — so none of them can disagree about whether the view is open. Watching wins: one share
+ * is watched at a time, and it stays in the call view (stores/call-view.ts) whichever tile is big.
  */
 export const streamStage = derived(
-  [watchingUserId, poppedOut, previewStage, isSharingScreen],
-  ([$watching, $popped, $stage, $sharing]): "watch" | "preview" | null =>
-    $watching !== null && !$popped ? "watch" : $stage && $sharing ? "preview" : null,
+  [watchingUserId, poppedOut, ownShareBig],
+  ([$watching, $popped, $ownBig]): "watch" | "preview" | null =>
+    $watching !== null && !$popped ? "watch" : $ownBig ? "preview" : null,
 );
 
-/** Is our own preview on screen anywhere — the floating card or the stream
- *  view? Native capture runs for it and renders it only then. */
+/** Is our own preview on screen anywhere — the floating card, our share's tile, or that tile
+ *  big? Native capture runs for it and renders it only then. */
 export const previewShown = derived(
-  [isSharingScreen, streamStage, uiPrefs],
-  ([$sharing, $stage, $prefs]) => $sharing && ($stage === "preview" || $prefs.share_preview),
+  [isSharingScreen, ownShareBig, uiPrefs],
+  ([$sharing, $ownBig, $prefs]) => $sharing && ($ownBig || $prefs.share_preview),
 );
+
+/** Our own share's tile, big in the call view: what we send, as large as it goes. */
+export function showOwnShareBig(): void {
+  callFocus.set(shareKey(get(userId)));
+}
+
+/** Our own preview on or off (the eye by Stop, the card's buttons): off also takes our share's
+ *  tile out of big, which shows the picture. */
+export function setOwnPreview(show: boolean): void {
+  if (!show && get(ownShareBig)) callFocus.set(null);
+  updateUiPrefs((p) => (p.share_preview = show));
+}
 
 /** The last picture of our last share in this run, for the Linux picker's "Share again"
  *  tile. Memory only: never written anywhere. */
@@ -72,7 +89,6 @@ isSharingScreen.subscribe((sharing) => {
   if (!sharing) {
     const last = get(previewFrame);
     if (last) lastShareFrame.set(last);
-    previewStage.set(false);
     previewFrame.set(null);
   }
 });
@@ -167,7 +183,6 @@ export function resetScreenShareState() {
   viewerCount.set(0);
   currentFrame.set(null);
   previewFrame.set(null);
-  previewStage.set(false);
   shareResolution.set(DEFAULT_SHARE_RESOLUTION);
   shareFps.set(30);
   showSourcePicker.set(false);

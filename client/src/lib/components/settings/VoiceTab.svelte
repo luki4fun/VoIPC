@@ -14,7 +14,7 @@
     audioSetupRequested,
   } from "../../stores/settings.js";
   import { voiceMode, setVoiceMode, type VoiceMode } from "../../stores/voice.js";
-  import { cameraSupport, incomingCameras } from "../../stores/camera.js";
+  import CameraSection from "./CameraSection.svelte";
   import { isDeafened } from "../../stores/connection.js";
   import { addNotification } from "../../stores/notifications.js";
   import { isMobile, isWeb, volumeKeyPtt } from "../../stores/platform.js";
@@ -403,19 +403,7 @@
 </div>
 {/if}
 
-{#if $cameraSupport.view}
-<div class="section">
-  <h4>Cameras</h4>
-  <label class="toggle-row">
-    <input type="checkbox" checked={!$incomingCameras} onchange={(e) => incomingCameras.set(!(e.target as HTMLInputElement).checked)} data-camera-saver />
-    <span class="toggle-label">Don't show other people's cameras</span>
-    <span class="toggle-hint">
-      Saves data on this device: their tiles show their avatar instead, and none of their cameras is sent to you.
-      Your own camera is not affected.
-    </span>
-  </label>
-</div>
-{/if}
+<CameraSection />
 
 <div class="section">
   <h4>Spatial audio</h4>

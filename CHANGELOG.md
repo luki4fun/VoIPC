@@ -2,6 +2,48 @@
 
 All notable changes to VoIPC are documented here.
 
+## [1.18.0] - release candidate
+
+No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
+
+### Changed
+- **One click turns the camera on**, as in Discord. The preview dialog that covered the app is gone: your own tile
+  shows your picture. The arrow beside the camera button picks the camera, which is remembered, and leads to the
+  camera settings; a camera unplugged since gives way to the system's choice. A camera still opens only on that
+  click, and its device still closes when it goes off.
+- **Settings, Voice & video, Cameras:** the camera to use, a test picture in or out of a call (only on this
+  screen), and the data saver for other people's cameras.
+- **Screen shares and cameras in one call view**, as in Discord. Shares and people are tiles in one grid that
+  fits the room. A click on a camera or a share shows it big, with the rest in a strip under it ("Show big" for
+  the keyboard; Escape, Back or the same click brings the grid back). A share you start to watch shows big at once,
+  and "Show everyone" keeps it playing small in the grid. The Stage layout's stage is this view. The Modern layout
+  shows it in the centre pane through its new Call button, with the channel list and member list still beside it,
+  and a watched share no longer covers the whole window. Your own share's floating preview appears only where no
+  call view is on screen.
+
+### Fixed
+- **The desktop camera works on Linux.** In 1.17.0 it never did, for three reasons. It looked for the camera once,
+  before the desktop portal had let it be seen ("No camera was found."). The camera's pictures came in a kind of
+  buffer that PipeWire does not hand between programs, so the camera opened but sent no picture. And every portal
+  refusal read as the browser's "The camera was not allowed. Allow it for this page", with no dialog ever shown.
+  Now an installed app outside a sandbox (.deb, AppImage) opens the camera through the session's PipeWire, with no
+  portal (Flatpak and Snap keep the portal), and still keeps GNOME's camera privacy switch: when it is off, the
+  button says so. The app picks the camera's size and rate as on Windows, and asks for buffers it can read. An open
+  answers once the first picture came, within 5 s, and a camera that stops sending for 5 s is turned off with the
+  reason. Each failure has its own words (the privacy switch, a camera gone, a camera that sends only MJPEG, which
+  Linux cannot read yet), and the problem report gains a "Linux camera" line: the PipeWire and WirePlumber versions
+  and the cameras seen. Run for real on CachyOS (KDE, PipeWire 1.6) with a USB camera: 20 opens of 20, the first
+  picture after about 340 ms; in the release app, one click on, a camera picked while on, off (its device closed),
+  the Settings test, and a browser in the same call drew it (1015 of 1017 pictures). Ubuntu 24.04 and Windows: not
+  run yet.
+- The desktop app's own reasons reach the page as they are, no longer turned into the browser's.
+- A camera tile with no marks no longer shows an empty dark pill on its corner.
+- In the Stage layout, a toast no longer covers the voice bar. At the bottom right it sat on the camera button and
+  the volume, and a click there hit the toast instead.
+- The performance check no longer tells a Linux user to start VoIPC with WebKit's DMA-BUF renderer on, which
+  crashes on NVIDIA under Wayland. It says that the app decodes video itself there. A webcam under 24 fps is
+  now said to be the camera's own rate, which most cameras lower in dim light.
+
 ## [1.17.0] - 2026-12-18
 
 Protocol 28: a 1.17 relay admits only 1.16 and 1.17 apps, so update the apps first. A 1.17 app still talks to

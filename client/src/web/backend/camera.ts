@@ -33,6 +33,8 @@ import {
   stopStream,
 } from "./video-encode";
 import type { VideoCodec } from "./types";
+import { CAMERA_GONE } from "../../lib/camera-stage-rules";
+import { closeCameraTest } from "./camera-test";
 
 /** Encoder errors in a row, with no chunk in between, before the camera is turned off. */
 const MAX_ENCODER_FAILURES = 3;
@@ -137,16 +139,25 @@ export class Camera {
     const s = this.s;
     if (!navigator.mediaDevices?.getUserMedia) throw new Error("This browser cannot open a camera");
     if (!s.carriesVoice() || s.channelId === 0) throw new Error("Join a voice channel first");
+    // A test in Settings gives the device to the call's camera
+    closeCameraTest();
     const gen = ++this.gen;
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-        width: { ideal: 640 },
-        height: { ideal: 360 },
-        frameRate: { ideal: 30 },
-      },
-    });
+    const stream = await navigator.mediaDevices
+      .getUserMedia({
+        audio: false,
+        video: {
+          ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+          width: { ideal: 640 },
+          height: { ideal: 360 },
+          frameRate: { ideal: 30 },
+        },
+      })
+      .catch((e: unknown) => {
+        // The camera picked is not there: said as the desktop app says it, for the page's one
+        // rule (camera-stage-rules.ts cameraDeviceGone); the browser's error has no message
+        if (deviceId && e instanceof Error && e.name === "OverconstrainedError") throw new Error(CAMERA_GONE);
+        throw e;
+      });
     // Stopped, or opened again, while the browser asked: this one is not wanted
     if (gen !== this.gen || !s.carriesVoice() || s.ended) {
       stopStream(stream);

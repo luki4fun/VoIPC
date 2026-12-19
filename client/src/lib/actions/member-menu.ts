@@ -1,5 +1,5 @@
-// A member row opens the member menu: right click, left click, or Enter/Space
-// once it has focus.
+// A member row opens the member menu: right click, left click (unless the row's own click is
+// something else, `click: false`), or Enter/Space once it has focus.
 //
 // One action for every list that shows people — the modern member list, the
 // members nested under voice channels and the classic list — so they cannot
@@ -15,6 +15,9 @@ export interface MemberMenuOptions {
   idle?: boolean;
   /** Our own row. */
   self: boolean;
+  /** False: a left click is the row's own (a camera tile's click shows it big); right click, a
+   *  long press and the keys still open the menu. */
+  click?: boolean;
 }
 
 export function memberMenu(node: HTMLElement, options: MemberMenuOptions) {
@@ -30,7 +33,7 @@ export function memberMenu(node: HTMLElement, options: MemberMenuOptions) {
     // A button in the row (⋮, watch) is its own click. Svelte 5 delegates
     // `onclick` to the document root, so this listener runs first, and
     // stopping the event here would swallow that button's handler whole.
-    if (opts.self || (e.target as Element).closest("button") !== null) return;
+    if (opts.self || opts.click === false || (e.target as Element).closest("button") !== null) return;
     open(e, e.clientX, e.clientY);
   }
 

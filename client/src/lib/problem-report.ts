@@ -57,6 +57,8 @@ export interface BackendFacts {
   host_decodes: boolean | null;
   camera_support: { send: boolean; view: boolean } | null;
   media_foundation: string | null;
+  /** Linux: where the camera opens, PipeWire's version, the camera nodes. */
+  linux_camera?: string | null;
 }
 
 /** `problem_report_log`: the app's kept log (none in the browser) and Windows' crash events. */
@@ -264,6 +266,7 @@ export async function gatherReport(): Promise<GatheredReport> {
         `The WebView decodes video itself: ${yesNo(facts.host_decodes)}`,
         `Camera: ${facts.camera_support ? `can send ${yesNo(facts.camera_support.send)}, can view ${yesNo(facts.camera_support.view)}` : "unknown"}` +
           (facts.media_foundation ? `; Media Foundation: ${facts.media_foundation}` : ""),
+        ...(facts.linux_camera ? [`Linux camera: ${facts.linux_camera}`] : []),
       ]
     : ["The backend did not answer with this machine's facts."];
   system.push(...page.lines);

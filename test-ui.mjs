@@ -903,9 +903,28 @@ check(
     await alice.evaluate(`(${stopBtn})?.click()`);
     await waitFor(alice, `!(${stopBtn})`);
   }
+  // The camera test (1.18), outside any call: its picture on this page only, closed by its
+  // Stop and by leaving Settings. Chromium's fake device stands in for a camera.
+  const testLive = `(() => { const s = window.__voipc_web?.cameraTestStream?.(); return !!s && s.getVideoTracks().some((t) => t.readyState === "live"); })()`;
+  check("Settings has a camera test", await seen(alice, `!!document.querySelector("[data-camera-settings] [data-camera-test]")`));
+  await realClick(alice, "[data-camera-test]");
+  check("the camera test shows the camera outside a call", await seen(alice,
+    `${testLive} && !!document.querySelector("[data-camera-test-picture] video") && !!document.querySelector("[data-camera-test-stop]")`,
+  ));
+  await alice.evaluate(`window.__testTrack = window.__voipc_web.cameraTestStream().getVideoTracks()[0]`);
+  await realClick(alice, "[data-camera-test-stop]");
+  check("its Stop closes the device", await seen(alice,
+    `window.__testTrack?.readyState === "ended" && !window.__voipc_web.cameraTestStream() && !!document.querySelector("[data-camera-test]")`,
+  ));
+  await realClick(alice, "[data-camera-test]");
+  await waitFor(alice, testLive);
+  await alice.evaluate(`window.__testTrack = window.__voipc_web.cameraTestStream().getVideoTracks()[0]`);
   const close = `document.querySelector(".close-btn")?.click()`;
   await alice.evaluate(close);
   await waitFor(alice, `!document.querySelector(".panel")`);
+  check("closing Settings ends the camera test", await seen(alice,
+    `window.__testTrack?.readyState === "ended" && !window.__voipc_web.cameraTestStream()`,
+  ));
 }
 
 // 9b. Keyboard (H5-04). Every overlay shares one modal behaviour
@@ -1307,6 +1326,22 @@ check(
     check("Escape closes the activity", await seen(alice, `!document.querySelector(".activity")`));
   }
 
+  // The call view in the centre pane (1.18), as Discord's: the Call button puts the call where
+  // the chat is, the channel list staying beside it and the chat kept (hidden) under it; the same
+  // button gives the chat back
+  check("the header has a Call button in a call", await seen(alice, `!!document.querySelector(".modern-shell [data-call-view]")`));
+  await realClick(alice, ".modern-shell [data-call-view]");
+  check("it shows the call in the centre, the channel list beside it", await seen(alice,
+    `!!document.querySelector(".modern-shell .content .call-pane [data-stage-grid] [data-stage-tile]")
+      && !!document.querySelector(".modern-shell .sidebar") && !document.querySelector(".activity")
+      && getComputedStyle(document.querySelector(".modern-shell .centre-chat")).display === "none"`,
+  ));
+  await realClick(alice, ".modern-shell .call-pane [data-call-view]");
+  check("the same button gives the chat back", await seen(alice,
+    `!document.querySelector(".call-pane") && !!document.querySelector(".modern-shell .content .chat-panel")
+      && getComputedStyle(document.querySelector(".modern-shell .centre-chat")).display === "contents"`,
+  ));
+
   // Dragging a sidebar edge, with real pointer events and real pointer capture.
   const sidebarWidth = `document.querySelector(".modern-shell .sidebar").getBoundingClientRect().width`;
   const widthBefore = await alice.evaluate(sidebarWidth);
@@ -1343,38 +1378,92 @@ check(
     `document.querySelectorAll("[data-stage-grid] [data-stage-tile]").length >= 1`,
   ));
   check("the voice bar is the dock under it", await seen(alice, `!!document.querySelector(".dock .voice-controls")`));
-  // Cameras (1.17, camera brief C5): the button opens a preview and nothing is on before "Turn
-  // on"; then the button is lit and our own tile shows our camera; the button turns it off and the
-  // device is closed (privacy rules 2 and 3). Chromium's fake device stands in for a camera.
+  // A toast at the bottom right sat on the dock's camera button and took its click (CI's fonts
+  // put the button's middle under one): the stack keeps above the dock
+  check("toasts keep above the dock", await seen(alice, `(() => {
+    const bar = document.querySelector(".dock .voice-controls").getBoundingClientRect();
+    return document.querySelector(".toast-container").getBoundingClientRect().bottom <= bar.top; })()`));
+  // Cameras (1.18): one click turns the camera on, as Discord's, with no dialog in the way;
+  // the button is lit and our own tile shows our camera; its caret lists the cameras and a pick
+  // keeps it on; the button turns it off and the device is closed (privacy rules 1 and 3). A
+  // camera picked here that is gone gives way to the browser's choice and stays picked; a
+  // refused permission is said in the browser's words. Chromium's fake device stands in.
   const cameraLive = `(() => { const s = window.__voipc_web?.cameraStream?.(); return !!s && s.getVideoTracks().some((t) => t.readyState === "live"); })()`;
   const cameraPressed = (v) => `document.querySelector(".dock [data-camera-button]")?.getAttribute("aria-pressed") === "${v}"`;
+  const cameraClosed = `window.__cameraTrack?.readyState === "ended" && !window.__voipc_web.cameraStream() && ${cameraPressed("false")}`;
+  const keepTrack = () => alice.evaluate(`window.__cameraTrack = window.__voipc_web.cameraStream()?.getVideoTracks()[0]`);
   check("the voice bar has a camera button", await seen(alice, `!!document.querySelector(".dock [data-camera-button]")`));
   await realClick(alice, ".dock [data-camera-button]");
-  check("the camera button opens its preview, with the camera's picture", await seen(alice,
-    `!!document.querySelector("[data-camera-preview] video") && ${cameraLive}`,
-  ));
-  check("nothing is on before Turn on", await alice.evaluate(
-    `${cameraPressed("false")} && !document.querySelector("[data-stage-tile].picture")`,
-  ));
-  await realClick(alice, "[data-camera-turn-on]");
-  check("Turn on closes the preview and lights the button", await seen(alice,
-    `!document.querySelector("[data-camera-preview]") && ${cameraPressed("true")}`,
+  check("one click turns the camera on: the button is lit, its device live, no dialog", await seen(alice,
+    `${cameraPressed("true")} && ${cameraLive} && !document.querySelector(".overlay, [role=dialog]")`,
   ));
   check("our own tile shows our camera while it is on", await seen(alice,
     `!!document.querySelector("[data-stage-grid] [data-stage-tile].picture video.own")`,
   ));
-  await alice.evaluate(`window.__cameraTrack = window.__voipc_web.cameraStream().getVideoTracks()[0]`);
+  // The call view (1.18): a click on a camera shows it big, as Discord's, and it is the same
+  // tile (no new one, its picture goes on); Escape gives the grid back, and the tile's Show big
+  // button is the keyboard's way to the same
+  await alice.evaluate(`window.__ownTile = document.querySelector("[data-stage-grid] [data-stage-tile].picture")`);
+  await realClick(alice, "[data-stage-grid] [data-stage-tile].picture");
+  check("a click on a camera tile shows it big: the same tile, its picture going on", await seen(alice,
+    `window.__ownTile.isConnected && window.__ownTile.classList.contains("focused")
+      && !!document.querySelector("[data-stage-grid].focus .slot.big [data-stage-tile].focused video.own") && ${cameraLive}`,
+  ));
+  check("the big tile takes the stage's width", await alice.evaluate(`(() => {
+    const t = window.__ownTile.getBoundingClientRect(), v = document.querySelector("[data-stage-grid]").getBoundingClientRect();
+    return t.width > v.width * 0.8; })()`));
+  await realKey(alice, "Escape");
+  check("Escape gives the grid back", await seen(alice,
+    `!document.querySelector("[data-stage-grid].focus") && window.__ownTile.isConnected && !window.__ownTile.classList.contains("focused")`,
+  ));
+  await alice.evaluate(`window.__ownTile.querySelector("[data-tile-focus]").click()`);
+  check("the tile's Show big button does what the click does", await seen(alice, `window.__ownTile.classList.contains("focused")`));
+  await alice.evaluate(`window.__ownTile.querySelector("[data-tile-focus]").click()`);
+  check("and on the big tile it gives the grid back", await seen(alice, `!window.__ownTile.classList.contains("focused")`));
+  await realClick(alice, ".dock [data-camera-caret]");
+  check("the caret lists the system's choice and the camera", await seen(alice,
+    `(() => { const items = [...document.querySelectorAll("[data-camera-menu] [role=menuitemradio]")];
+      return items.length >= 2 && items[0].textContent.includes("Default camera") && items[0].getAttribute("aria-checked") === "true"; })()`,
+  ));
+  await keepTrack();
+  await alice.evaluate(`document.querySelectorAll("[data-camera-menu] [role=menuitemradio]")[1].click()`);
+  check("a camera picked while on keeps it on, on that camera, and is remembered", await seen(alice,
+    `!document.querySelector("[data-camera-menu]") && ${cameraPressed("true")} && ${cameraLive}
+      && window.__cameraTrack?.readyState === "ended" && !!localStorage.getItem("voipc.cameraDevice")`,
+  ));
+  await keepTrack();
   await realClick(alice, ".dock [data-camera-button]");
   check("the button turns it off: the device is closed and the tile shows the avatar again", await seen(alice,
-    `window.__cameraTrack?.readyState === "ended" && !window.__voipc_web.cameraStream() && ${cameraPressed("false")} && !document.querySelector("[data-stage-tile].picture")`,
+    `${cameraClosed} && !document.querySelector("[data-stage-tile].picture")`,
   ));
+  // A camera picked here that was unplugged since: the browser's choice opens, the pick stays
+  await alice.evaluate(`localStorage.setItem("voipc.cameraDevice", "voipc-gone-camera")`);
   await realClick(alice, ".dock [data-camera-button]");
-  await waitFor(alice, cameraLive).catch(() => {});
-  await alice.evaluate(`window.__cameraTrack = window.__voipc_web.cameraStream()?.getVideoTracks()[0]`);
-  await realClick(alice, ".camera-preview .btn-secondary");
-  check("a preview closed without Turn on closes the device", await seen(alice,
-    `!document.querySelector("[data-camera-preview]") && window.__cameraTrack?.readyState === "ended" && !window.__voipc_web.cameraStream() && ${cameraPressed("false")}`,
+  check("a picked camera that is gone gives way to the browser's choice and stays picked", await seen(alice,
+    `${cameraPressed("true")} && ${cameraLive} && localStorage.getItem("voipc.cameraDevice") === "voipc-gone-camera"`,
   ));
+  await keepTrack();
+  await realClick(alice, ".dock [data-camera-button]");
+  await waitFor(alice, cameraClosed);
+  await alice.evaluate(`localStorage.removeItem("voipc.cameraDevice")`);
+  // The browser refuses its permission: said in its words, and nothing is on
+  await alice.evaluate(`window.__gum = navigator.mediaDevices.getUserMedia;
+    navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException("Permission denied", "NotAllowedError"))`);
+  await realClick(alice, ".dock [data-camera-button]");
+  check("a refused permission is said in the browser's words and nothing goes on", await seen(alice,
+    `window.__toasts.some((t) => t.includes("Allow it for this page")) && ${cameraPressed("false")}
+      && !window.__voipc_web.cameraStream() && document.querySelector(".dock [data-camera-button]")?.getAttribute("aria-busy") !== "true"`,
+  ));
+  await alice.evaluate(`navigator.mediaDevices.getUserMedia = window.__gum`);
+  await realClick(alice, ".dock [data-camera-caret]");
+  await waitFor(alice, `document.querySelector("[data-camera-menu] [data-camera-settings-open]")`);
+  await alice.evaluate(`document.querySelector("[data-camera-menu] [data-camera-settings-open]").click()`);
+  check("the menu's Camera settings opens Settings at the cameras", await seen(alice,
+    `(() => { const el = document.querySelector(".panel [data-camera-settings]"); if (!el) return false;
+      const r = el.getBoundingClientRect(); return r.top >= 0 && r.top < innerHeight; })()`,
+  ));
+  await alice.evaluate(`document.querySelector(".close-btn")?.click()`);
+  await waitFor(alice, `!document.querySelector(".panel")`);
   // StageShell: the chat is open only from the stored panels or a new request, both read at mount
   check("the chat starts closed", await alice.evaluate(`!document.querySelector("[data-stage-chat]")`));
   await realClick(alice, "[data-stage-chat-toggle]");
@@ -1745,7 +1834,7 @@ check(
   await realClick(guest, ".channel-list.modern button.live-tag.watch");
   let watching = false;
   try {
-    await waitFor(guest, `document.querySelector(".activity .stream-stage .viewer")`, 8_000);
+    await waitFor(guest, `document.querySelector(".call-pane .stream-stage .viewer")`, 8_000);
     watching = true;
   } catch {
     // reported below
@@ -1760,6 +1849,24 @@ check(
     "and the sharer's preview counts the viewer",
     /1 watching/.test(await host.evaluate(`document.querySelector(".share-preview .audience")?.textContent ?? ""`)),
   );
+  // The call view (1.18), in the centre pane: the watched share is big with the people in a strip
+  // under it; Show everyone keeps it playing, small in the grid, the same viewer; a click on it
+  // shows it big again
+  check("the share is big in the call view, the people in a strip under it", await seen(guest,
+    `!!document.querySelector(".call-pane [data-stage-grid].focus .slot.big [data-share-tile] .viewer:not(.compact)")
+      && document.querySelectorAll(".call-pane [data-stage-grid] .slot:not(.big) [data-stage-tile]").length >= 2`,
+  ));
+  await guest.evaluate(`window.__viewer = document.querySelector(".call-pane [data-share-tile] .viewer")`);
+  await realClick(guest, ".call-pane [data-share-tile] .viewer-header [data-tile-focus]");
+  check("Show everyone keeps it playing, small in the grid: the same viewer", await seen(guest,
+    `!document.querySelector(".call-pane [data-stage-grid].focus") && window.__viewer.isConnected && window.__viewer.classList.contains("compact")`,
+  ));
+  check("in the grid the chat's toggle stays on screen, over the call view",
+    await guest.evaluate(`!!document.querySelector(".call-pane .stream-stage .grid-bar .chat-toggle")`));
+  await realClick(guest, ".call-pane [data-share-tile] .cover");
+  check("and a click on it shows it big again", await seen(guest,
+    `!!document.querySelector(".call-pane [data-stage-grid].focus .slot.big [data-share-tile]") && window.__viewer.isConnected && !window.__viewer.classList.contains("compact")`,
+  ));
   check(
     "the stream view starts without the chat here",
     !(await guest.evaluate(`!!document.querySelector(".stream-stage .stream-chat")`)),
@@ -1772,9 +1879,11 @@ check(
   const chatSize = (dim) =>
     guest.evaluate(`document.querySelector(".stream-stage .stream-chat")?.getBoundingClientRect().${dim} ?? 0`);
   const wideBefore = await chatSize("width");
-  await realDragX(guest, ".stream-stage .split-handle", -80);
+  // The stream view is the centre pane (1.18), between the lists: the chat's cap (60 % of the
+  // view) leaves this much room to grow
+  await realDragX(guest, ".stream-stage .split-handle", -30);
   const wideAfter = await chatSize("width");
-  check("the chat can be dragged wider", wideAfter > wideBefore + 40, `${wideBefore} -> ${wideAfter}`);
+  check("the chat can be dragged wider", wideAfter > wideBefore + 20, `${wideBefore} -> ${wideAfter}`);
   check(
     "and the width is remembered",
     Math.abs((await storedSoon(guest, "stream_chat?.modern?.width", wideAfter)) - wideAfter) < 4,
@@ -1814,17 +1923,23 @@ check(
   );
   await realClick(guest, ".stream-stage .chat-toggle");
   check("opening the chat clears it", !(await guest.evaluate(`!!document.querySelector(".chat-toggle .unread-dot")`)));
+  // Show everyone keeps the chat: it docks beside the call view, not only beside a big share
+  await realClick(guest, ".call-pane [data-share-tile] .viewer-header [data-tile-focus]");
+  check("Show everyone keeps the chat docked beside the call view", await seen(guest,
+    `!document.querySelector(".call-pane [data-stage-grid].focus") && !!document.querySelector(".stream-stage .stream-chat .chat-panel")`,
+  ));
+  await realClick(guest, ".call-pane [data-share-tile] .cover");
 
   // ── The sharer's preview, big ──
   await realClick(host, '.share-preview .bar-btn[title^="Enlarge"]');
   check(
     "the preview enlarges into the stream view",
-    await host.evaluate(`!!document.querySelector(".activity .share-preview.stage") && !document.querySelector(".share-preview:not(.stage)")`),
+    await host.evaluate(`!!document.querySelector(".call-pane .share-preview.stage") && !document.querySelector(".share-preview:not(.stage)")`),
   );
   await escape(host);
   check(
     "Escape puts it back in its corner",
-    await host.evaluate(`!document.querySelector(".activity") && !!document.querySelector(".share-preview:not(.stage)")`),
+    await host.evaluate(`!document.querySelector(".call-pane") && !!document.querySelector(".share-preview:not(.stage)")`),
   );
 
   await realClick(host, ".voice-panel .share-btn.active");

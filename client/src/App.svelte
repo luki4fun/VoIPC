@@ -18,7 +18,6 @@
   import StageShell from "./lib/components/stage/StageShell.svelte";
   import UserContextMenu from "./lib/components/UserContextMenu.svelte";
   import SharePreview from "./lib/components/SharePreview.svelte";
-  import CameraPreview from "./lib/components/CameraPreview.svelte";
   import ChannelDialogs from "./lib/components/ChannelDialogs.svelte";
   import AccountPrompts from "./lib/components/AccountPrompts.svelte";
   import AdminDialogs from "./lib/components/AdminDialogs.svelte";
@@ -146,8 +145,8 @@
     getPopoutWindow,
     setPopoutWindow,
     previewShown,
-    streamStage,
   } from "./lib/stores/screenshare.js";
+  import { callViewShown } from "./lib/stores/call-view.js";
   import { clearShareStats, sampleShareStats } from "./lib/stores/share-stats.js";
   import { offerWebViewDecoding } from "./lib/native-view.js";
   import { setWindowFocused } from "./lib/desktop-notify.js";
@@ -760,12 +759,10 @@
 <!-- The member menu and the channel dialogs, shared by every list there is. -->
 <UserContextMenu />
 
-<!-- Our own share, small; the stream view shows it big instead -->
-{#if $isSharingScreen && $uiPrefs.share_preview && $streamStage !== "preview" && !showSettings}
+<!-- Our own share, small, where no call view is on screen: one shows it as a tile -->
+{#if $isSharingScreen && $uiPrefs.share_preview && !$callViewShown && !showSettings}
   <SharePreview />
 {/if}
-<!-- Our camera's preview before it goes live (privacy rule 2) -->
-<CameraPreview />
 <ChannelDialogs />
 <AccountPrompts />
 <AdminDialogs />
