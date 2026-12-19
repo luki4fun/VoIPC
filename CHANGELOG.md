@@ -38,6 +38,8 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   run yet.
 - The desktop app's own reasons reach the page as they are, no longer turned into the browser's.
 - A camera tile with no marks no longer shows an empty dark pill on its corner.
+- In the Stage layout, a toast no longer covers the voice bar. At the bottom right it sat on the camera button and
+  the volume, and a click there hit the toast instead.
 - The performance check no longer tells a Linux user to start VoIPC with WebKit's DMA-BUF renderer on, which
   crashes on NVIDIA under Wayland. It says that the app decodes video itself there. A webcam under 24 fps is
   now said to be the camera's own rate, which most cameras lower in dim light.

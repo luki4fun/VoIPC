@@ -151,6 +151,16 @@
   const chatSheet = $derived(narrow && sheet === "chat");
   const talkOverSheet = $derived(chatSheet && showPtt && $voiceMode === "ptt");
   let dockHeight = $state(0);
+
+  // The toasts keep above the dock (Toast.svelte reads `--dock-room`): at their fixed place at
+  // the bottom right they covered the dock's camera button and volume, and a click there hit
+  // the toast (CI's fonts set the button's middle under one)
+  $effect(() => {
+    if ($voice === null || dockHeight <= 0) return;
+    const root = document.documentElement;
+    root.style.setProperty("--dock-room", `${dockHeight}px`);
+    return () => root.style.removeProperty("--dock-room");
+  });
 </script>
 
 <svelte:window {onkeydown} />

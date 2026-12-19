@@ -46,9 +46,11 @@
 </div>
 
 <style>
+  /* Above the Stage layout's dock while it shows (`--dock-room`, StageShell.svelte): over it, a
+     toast covered the camera button and the volume, and took their clicks */
   .toast-container {
     position: fixed;
-    bottom: 48px;
+    bottom: max(48px, calc(var(--dock-room, 0px) + 8px));
     right: 16px;
     display: flex;
     flex-direction: column-reverse;

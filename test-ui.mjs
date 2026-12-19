@@ -1378,6 +1378,11 @@ check(
     `document.querySelectorAll("[data-stage-grid] [data-stage-tile]").length >= 1`,
   ));
   check("the voice bar is the dock under it", await seen(alice, `!!document.querySelector(".dock .voice-controls")`));
+  // A toast at the bottom right sat on the dock's camera button and took its click (CI's fonts
+  // put the button's middle under one): the stack keeps above the dock
+  check("toasts keep above the dock", await seen(alice, `(() => {
+    const bar = document.querySelector(".dock .voice-controls").getBoundingClientRect();
+    return document.querySelector(".toast-container").getBoundingClientRect().bottom <= bar.top; })()`));
   // Cameras (1.18): one click turns the camera on, as Discord's, with no dialog in the way;
   // the button is lit and our own tile shows our camera; its caret lists the cameras and a pick
   // keeps it on; the button turns it off and the device is closed (privacy rules 1 and 3). A
