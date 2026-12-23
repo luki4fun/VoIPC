@@ -22,6 +22,10 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   call view is on screen.
 
 ### Fixed
+- **Linux AppImage: sound, screen share and cameras work outside Ubuntu and Debian.** It carried Ubuntu's ALSA and
+  PipeWire libraries, which look for their plugins in Ubuntu's folders. On Arch or Fedora with PipeWire's default setup
+  nothing was heard, the microphone did not open, and no screen or camera could be captured. It now uses the system's
+  own. The `.deb` never had this.
 - **The desktop camera works on Linux.** In 1.17.0 it never did, for three reasons. It looked for the camera once,
   before the desktop portal had let it be seen ("No camera was found."). The camera's pictures came in a kind of
   buffer that PipeWire does not hand between programs, so the camera opened but sent no picture. And every portal

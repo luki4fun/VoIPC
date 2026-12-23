@@ -222,7 +222,9 @@ day it arrived while CI, on Ubuntu's 6.1, stayed green.
 On Linux the binary finds the libraries through a relative rpath,
 `$ORIGIN/../lib/voipc`: `/usr/lib/voipc` in the .deb, and `target/lib/voipc` (a link
 the build task makes) when `target/release/voipc-client` runs straight from the tree.
-The AppImage carries them in its own `usr/lib`. BtbN's build needs nothing but glibc
+The AppImage carries them in its own `usr/lib`. It leaves ALSA's `libasound` and
+`libpipewire` to the host: both open plugins from their own distribution's folder, so
+Ubuntu's gave no sound, share or camera on Arch or Fedora. BtbN's build needs nothing but glibc
 2.28 and opens the host's libva at runtime, so VAAPI finds the distribution's
 drivers. A plain `cargo build` or `cargo test`, outside the build tasks, still uses
 the system FFmpeg through pkg-config unless `FFMPEG_DIR` is set; this gives it the

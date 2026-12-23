@@ -30,11 +30,12 @@ const EXCLUDE = new RegExp([
   'libxcb\\.so', 'libX11\\.so', 'libX11-xcb\\.so',
   'libwayland-client\\.so', 'libwayland-server\\.so', 'libwayland-cursor\\.so',
   'libdbus-1\\.so',
+  // Sound, screen capture and cameras. Both open plugins from their build distribution's path:
+  // Ubuntu's, bundled until 1.18.0-rc.3, found none on Arch or Fedora, and the AppImage had no
+  // sound, no share and no camera there. The host's also match its own PipeWire.
+  'libasound\\.so', 'libpipewire-0\\.3\\.so',
   'libz\\.so', 'libexpat\\.so', 'libuuid\\.so',
 ].join('|'));
-
-// Needed at runtime but skipped by linuxdeploy's own exclude list.
-const FORCE_LIBS = ['libpipewire-0.3.so', 'libasound.so'];
 
 /** Direct shared-library dependencies of a binary, as resolved paths. */
 function lddDeps(file) {
@@ -46,17 +47,6 @@ function lddDeps(file) {
       return m && m[1] !== 'not' ? m[1] : null;
     })
     .filter((p) => p && existsSync(p));
-}
-
-/** Resolve a force-included library through the linker cache. */
-function findInLdCache(pattern) {
-  const out = capture('ldconfig', ['-p']);
-  for (const line of out.split('\n')) {
-    if (!line.includes(pattern)) continue;
-    const path = line.trim().split(/\s+/).pop();
-    if (path && existsSync(path)) return path;
-  }
-  return null;
 }
 
 export default function bundleLibs() {
@@ -82,11 +72,6 @@ export default function bundleLibs() {
   info(`tracing library dependencies for ${binary}`);
 
   const queue = [...lddDeps(binary)];
-  for (const pattern of FORCE_LIBS) {
-    const found = findInLdCache(pattern);
-    if (found) queue.push(found);
-    else info(`force-included library '${pattern}' not found on this system`);
-  }
 
   const seen = new Set();
   const bundle = new Set();

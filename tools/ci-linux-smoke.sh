@@ -8,8 +8,9 @@ set -euo pipefail
 appimage=$(realpath "$1"/*.AppImage)
 deb=$(realpath "$2"/*.deb)
 
-# A desktop has these; the AppImage leaves them to it (tools/tasks/bundle-libs.mjs, HOST_LIBS)
-bash "$(dirname "$0")/ci-apt.sh" xvfb dbus-daemon libegl1 libgl1 libgles2 libgbm1 libva2 libasound2t64 fonts-dejavu-core
+# A desktop has these; the AppImage leaves them to it (tools/tasks/bundle-libs.mjs, EXCLUDE)
+bash "$(dirname "$0")/ci-apt.sh" xvfb dbus-daemon libegl1 libgl1 libgles2 libgbm1 libva2 libasound2t64 \
+  libpipewire-0.3-0t64 fonts-dejavu-core
 
 # stays_up <name> <command>: `timeout` ends it after 20 s and answers 124; any other answer is
 # an app that ended by itself. A WebView that dies leaves the app running with a blank window.
@@ -31,6 +32,15 @@ stays_up() {
 }
 
 chmod +x "$appimage"
+# Ubuntu's sound and PipeWire libraries find their plugins on Ubuntu only, so it runs well here
+# with them and has no sound, share or camera on Arch or Fedora (until 1.18.0-rc.3)
+inside=$(mktemp -d)
+(cd "$inside" && for lib in libasound libpipewire-0.3; do "$appimage" --appimage-extract "usr/lib/$lib.so*" > /dev/null; done)
+if [ -n "$(find "$inside" -name '*.so*')" ]; then
+  find "$inside" -name '*.so*'
+  echo "the AppImage carries libraries that have to be the host's"
+  exit 1
+fi
 stays_up "the AppImage" env APPIMAGE_EXTRACT_AND_RUN=1 "$appimage"
 
 sudo apt-get install -y -q "$deb" < /dev/null
