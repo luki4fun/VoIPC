@@ -314,7 +314,8 @@ impl GroupState {
     }
 
     /// The member to promote, if the room wants one: fewer than 2 entries online, and the
-    /// lowest seated member that is no entry, if it is among the 4 lowest of the roster.
+    /// lowest seated member that is no entry, if it is among the 4 lowest of the roster. One
+    /// back in the room whose seat still goes first (`rejoin`) has no keys to hold yet.
     pub fn room_candidate(&self) -> Option<Volunteer> {
         let set = &self.holders.set;
         if set.is_empty()
@@ -327,7 +328,7 @@ impl GroupState {
             self.members
                 .get(&v.sid)
                 .and_then(|m| m.seat)
-                .is_some_and(|s| self.seats.contains_key(&s))
+                .is_some_and(|s| self.seats.contains_key(&s) && !self.exits.has(&s))
         };
         let lowest = self.room_roster();
         self.vols

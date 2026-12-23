@@ -29,7 +29,7 @@ use crate::settings::ServerSettings;
 use crate::state::ServerState;
 
 /// The one voice room.
-const ROOM: ChannelId = 1;
+pub(crate) const ROOM: ChannelId = 1;
 
 /// How long a scenario may take to settle before a test calls it failed.
 const SETTLE_MS: u64 = 30_000;
@@ -42,7 +42,7 @@ fn wall_ms() -> u64 {
 }
 
 /// A relay with the group key `on`, no accounts, and voice room `ROOM`.
-fn room_state(on: bool, anonymous: bool) -> Arc<ServerState> {
+pub(crate) fn room_state(on: bool, anonymous: bool) -> Arc<ServerState> {
     let room = ChannelEntry {
         name: "room".into(),
         anonymous,
@@ -62,14 +62,14 @@ fn room_state(on: bool, anonymous: bool) -> Arc<ServerState> {
 // ── A member's app ───────────────────────────────────────────────────────
 
 /// One app in the room: its connection, its group keying and its media ring.
-struct Device {
-    conn: Conn,
-    sid: UserId,
+pub(crate) struct Device {
+    pub conn: Conn,
+    pub sid: UserId,
     keying: GroupKeying,
     st: SignalStores,
     pins: MemoryPins,
-    ring: MediaKeyRing,
-    group: String,
+    pub ring: MediaKeyRing,
+    pub group: String,
     anonymous: bool,
     /// Every frame the relay sent it, in order.
     log: Vec<ServerMessage>,
@@ -80,7 +80,7 @@ struct Device {
 impl Device {
     /// Connects, signed in to `account` where given (its session as session.rs sets it at
     /// sign-in, its seat keys made), as a `platform` app with "Help hold keys" `help`.
-    async fn open(
+    pub async fn open(
         state: &Arc<ServerState>,
         account: Option<[u8; 16]>,
         platform: Platform,
@@ -94,17 +94,18 @@ impl Device {
         if let Some(a) = account {
             state.sessions.get_mut(&sid).unwrap().account = Some(account_session(a));
         }
+        let now = state.gk.now();
         let mut keying = GroupKeying::default();
         let out = keying.start(GkStart {
             on: conn.on,
             run: conn.run,
-            relay_clock: wall_ms() / 1000,
+            relay_clock: now / 1000,
             platform,
             help_hold_keys: help,
             user_id: sid,
             identity: ik,
             account,
-            seat_keys: account.map(|_| SeatKeys::generate(1, wall_ms() / 1000)),
+            seat_keys: account.map(|_| SeatKeys::generate(1, now / 1000)),
             local: None,
             visible: true,
         });
@@ -122,7 +123,7 @@ impl Device {
             posts: vec![],
             ticked: 0,
         };
-        let send = d.took(out, wall_ms());
+        let send = d.took(out, now);
         d.send_all(send).await;
         d
     }
@@ -157,14 +158,14 @@ impl Device {
         send
     }
 
-    async fn send_all(&mut self, send: Vec<ClientMessage>) {
+    pub async fn send_all(&mut self, send: Vec<ClientMessage>) {
         for m in send {
             self.conn.send(&m).await;
         }
     }
 
     /// The room is confirmed (its roster came): the app tracks the room's group.
-    fn track(&mut self, now: u64) -> Vec<ClientMessage> {
+    pub fn track(&mut self, now: u64) -> Vec<ClientMessage> {
         let out = self.keying.track(
             GkTrack {
                 channel_id: ROOM,
@@ -180,28 +181,45 @@ impl Device {
         self.took(out, now)
     }
 
+    /// The app is out of the room: it tracks the room's group no more.
+    pub fn untrack(&mut self, now: u64) -> Vec<ClientMessage> {
+        let out = self.keying.untrack(ROOM);
+        self.took(out, now)
+    }
+
     /// Takes what the relay sent, ticks, sends what it answers.
     async fn step(&mut self, now: u64) {
         let mut send = vec![];
         for f in self.conn.drain().await {
-            let c = GkCtx {
-                pins: &mut self.pins,
-                now,
-            };
-            let out = self.keying.frame(&mut self.st, &f, c);
-            self.log.push(f);
-            send.extend(self.took(out, now));
+            send.extend(self.frame(f, now));
         }
-        if now >= self.ticked + 200 {
-            self.ticked = now;
-            let c = GkCtx {
-                pins: &mut self.pins,
-                now,
-            };
-            let out = self.keying.tick(&mut self.st, c);
-            send.extend(self.took(out, now));
-        }
+        send.extend(self.tick(now));
         self.send_all(send).await;
+    }
+
+    /// Takes one frame of the relay's; what goes now.
+    pub fn frame(&mut self, f: ServerMessage, now: u64) -> Vec<ClientMessage> {
+        let c = GkCtx {
+            pins: &mut self.pins,
+            now,
+        };
+        let out = self.keying.frame(&mut self.st, &f, c);
+        self.log.push(f);
+        self.took(out, now)
+    }
+
+    /// The keying's clock, five times a second; what goes now.
+    pub fn tick(&mut self, now: u64) -> Vec<ClientMessage> {
+        if now < self.ticked + 200 {
+            return vec![];
+        }
+        self.ticked = now;
+        let c = GkCtx {
+            pins: &mut self.pins,
+            now,
+        };
+        let out = self.keying.tick(&mut self.st, c);
+        self.took(out, now)
     }
 
     /// Media came that this app holds no key for: what its keying asks (`voice_unreadable`).
@@ -215,7 +233,7 @@ impl Device {
     }
 
     /// The head epoch this app holds the key of: generation and epoch.
-    fn epoch(&self) -> Option<([u8; 16], u32)> {
+    pub fn epoch(&self) -> Option<([u8; 16], u32)> {
         self.keying
             .current_epoch(&self.group)
             .map(|e| (e.gen, e.epoch))
@@ -243,7 +261,7 @@ impl Device {
                 continue;
             };
             let links = piece.walk.iter().chain(&piece.head).map(|l| &l.header);
-            for h in piece.chain.iter().chain(links) {
+            for h in piece.chain.iter().chain(&piece.kh).chain(links) {
                 if let Ok(sh) = SignedHeader::decode(&h.body, &h.sig, GroupKind::Voice, &self.group)
                 {
                     hs.push(sh.header().clone());
@@ -404,7 +422,19 @@ impl World {
                 && g.seats == who.len() as u32
         });
         let e = self.devices[who[0]].epoch();
-        rest && e.is_some()
+        // The relay counts a promoted keyholder as it commits; the apps hear of it a moment
+        // later, and until then still agree on the epoch before. A Join or an exit's opening
+        // names no keyholders: the newest header that sets them says (not the last one sent, a
+        // joiner's lead back from its head)
+        let told = who.iter().all(|&i| {
+            let newest = self.devices[i].headers().into_iter();
+            newest
+                .filter(|h| h.kind.sets_keyholders() && Some(h.gen) == e.map(|e| e.0))
+                .max_by_key(|h| h.epoch)
+                .is_some_and(|h| h.keyholders.len() == 2)
+        });
+        rest && told
+            && e.is_some()
             && who.iter().all(|&i| self.devices[i].epoch() == e)
             && self.all_hear(who)
     }
@@ -419,7 +449,7 @@ impl World {
     }
 }
 
-fn pair_mut(v: &mut [Device], a: usize, b: usize) -> (&mut Device, &mut Device) {
+pub(crate) fn pair_mut<T>(v: &mut [T], a: usize, b: usize) -> (&mut T, &mut T) {
     assert_ne!(a, b);
     if a < b {
         let (x, y) = v.split_at_mut(b);
@@ -963,7 +993,16 @@ async fn a_join_of_its_own_room_changes_nothing(who: usize) {
         });
         assert!(!moved, "app {i} was told {sid} left or came");
     }
-    assert_eq!(w.devices[who].epoch(), before, "no opening was asked");
+    let opened: Vec<_> = w.devices[who]
+        .headers_from(mark)
+        .iter()
+        .map(|h| (h.epoch, h.kind, h.seats, h.keyholders.len()))
+        .collect();
+    assert_eq!(
+        w.devices[who].epoch(),
+        before,
+        "no opening was asked: {opened:?}"
+    );
     assert!(
         w.settled(&[0, 1, 2]),
         "three seats, and every member hears every other"

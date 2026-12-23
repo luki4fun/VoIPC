@@ -2,6 +2,7 @@
 //! changed, and our own seat; and the page's commands about channels, the lobby, profiles and
 //! invites (the browser's commands/channels.ts).
 
+use super::share::leave_shares;
 use super::*;
 use crate::app_state::{conn, AppState};
 use crate::network;
@@ -92,8 +93,6 @@ pub(super) async fn on_user_list(cx: &ConnCtx, channel_id: ChannelId, users: Vec
     let channel_id_store = &cx.channel_id;
     let signal = &cx.signal;
     let tcp_tx = &cx.tcp_tx;
-    let screen_share_active = &cx.screen.active;
-    let watching_user_id_shared = &cx.screen.watching_user_id;
     let spatial = &cx.spatial;
     let channels_snapshot = &cx.channels;
     let is_voice = &cx.is_voice;
@@ -282,16 +281,21 @@ pub(super) async fn on_user_list(cx: &ConnCtx, channel_id: ChannelId, users: Vec
         info!(old_ch, channel_id, "channel changed via UserList");
         crate::gk_net::room_changed(gk, old_ch, channel_id).await;
 
-        // Stop screen share and watching on channel change
-        if screen_share_active.swap(false, Ordering::Relaxed) {
-            // Was sharing — tell server to stop
-            let _ = send_tcp_message(tcp_tx, &ClientMessage::StopScreenShare).await;
+        // Our share and what we watched belonged to the room we left
+        let left = match app_handle
+            .state::<AppState>()
+            .connections
+            .write()
+            .await
+            .get_mut(server)
+            .filter(|c| Arc::ptr_eq(&c.is_voice, is_voice))
+        {
+            Some(c) => leave_shares(c).await,
+            None => false,
+        };
+        if left {
             emit_server(app_handle, server, "screen-share-force-stopped", ());
             info!("screen share force-stopped due to channel change");
-        }
-        if watching_user_id_shared.swap(0, Ordering::Relaxed) != 0 {
-            let _ = send_tcp_message(tcp_tx, &ClientMessage::StopWatchingScreenShare).await;
-            emit_server(app_handle, server, "screen-share-force-stopped", ());
         }
         // So did the cameras we watched: the new room's come with its own `CameraStarted`
         cx.cameras.forget();

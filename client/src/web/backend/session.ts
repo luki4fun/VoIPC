@@ -39,6 +39,14 @@ import { LivePath } from "./live-path";
 export const AUTH_TIMEOUT_MS = 10_000;
 /** Datagram keepalive period: measures RTT (a dead QUIC path closes the transport). */
 const KEEPALIVE_MS = 10_000;
+/**
+ * A few a second apart first. The one at the connect is answered to a page still starting up,
+ * 40-55 ms late (measured): alone for ten seconds, it was the latency shown and the least round
+ * trip a share's uplink is judged by, so a share started then queued unseen for 20-31 s, our
+ * voice behind it.
+ */
+const FIRST_PINGS = 5;
+const FIRST_PINGS_MS = 1_000;
 /** voipc_protocol::voice::VOICE_HEADER_SIZE */
 const VOICE_HEADER_SIZE = 9;
 
@@ -406,7 +414,13 @@ export class Session implements SessionContext, AccountHost {
 
     // RTT probe only: media and control share one QUIC connection, so a dead
     // path surfaces as connection-lost instead of a separate watchdog.
-    this.keepalive = setInterval(() => this.sendPing(), KEEPALIVE_MS);
+    let first = FIRST_PINGS;
+    this.keepalive = setInterval(() => {
+      this.sendPing();
+      if (--first > 0) return;
+      clearInterval(this.keepalive);
+      this.keepalive = setInterval(() => this.sendPing(), KEEPALIVE_MS);
+    }, FIRST_PINGS_MS);
   }
 
   /** Ping datagram whose sequence carries the send time (echoed in the Pong). */
@@ -726,25 +740,11 @@ export class Session implements SessionContext, AccountHost {
     this.emit("connection-lost", { reason: `Server shutdown: ${b.reason}` });
   }
 
-  // The share and the viewer below are the voice session's; anything
-  // another server says about them is late news for a share it no longer has.
-  handleScreenShareStarted(b: Body): void {
-    // Our own share was accepted; anyone else's is news for the UI
-    if (b.user_id === this.userId && this.carriesVoice()) share.onStarted();
-    this.emit("screenshare-started", { user_id: b.user_id, username: b.username, resolution: b.resolution });
-  }
-
-  /** How many watch our share: the UI's number, and what the ladder counts reports against. */
+  /** How many watch our share: the UI's number, and what the ladder counts reports against. The
+   *  share is the voice session's: what another server says of one is late news. */
   handleViewerCountChanged(b: Body): void {
     if (this.carriesVoice()) share.onViewerCount(b.viewer_count);
     this.emit("viewer-count-changed", { viewer_count: b.viewer_count });
-  }
-
-  handleScreenShareError(b: Body): void {
-    // A refused StartScreenShare (already sharing, not in voice) must also
-    // tear down the capture the browser already granted us.
-    if (this.carriesVoice()) share.onServerError();
-    this.emit("screenshare-error", { reason: b.reason });
   }
 
   // The live path's frames: `ChannelKeying` says what each comes to. During a key job

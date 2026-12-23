@@ -284,6 +284,7 @@ pub fn spawn_capture_task(
         .try_clone()
         .map_err(|e| format!("Failed to dup PipeWire FD: {e}"))?;
     let node_id = session.node_id;
+    let (events, active) = (app.clone(), share.active.clone());
 
     Ok(tokio::task::spawn_blocking(move || {
         if let Err(e) = run_pipewire_capture(
@@ -304,6 +305,7 @@ pub fn spawn_capture_task(
             plan,
         ) {
             error!("PipeWire capture error: {}", e);
+            super::capture_ended(&events, &active, Some(&e));
         }
     }))
 }
@@ -369,18 +371,44 @@ fn run_pipewire_capture(
 
     // The portal's node goes when the compositor ends the cast (the shared window closed,
     // or the desktop's own "stop sharing"). Nothing else says so: a stream whose source is
-    // gone just stops getting buffers, and the share stood frozen, still "live" (1.13).
-    let source_gone = std::rc::Rc::new(std::cell::Cell::new(false));
+    // gone just stops getting buffers, and the share stood frozen, still "live" (1.13). It may
+    // be gone before this capture opens, which it does only once somebody watches: the
+    // registry lists every node there is before it answers the sync. PipeWire gives a freed
+    // id out again, so only a node with the id is the source.
+    let source = std::rc::Rc::new(std::cell::Cell::new(Source::Unseen));
     let registry = core
         .get_registry_rc()
         .map_err(|e| format!("PipeWire registry: {e}"))?;
     let _registry_listener = registry
         .add_listener_local()
+        .global({
+            let source = source.clone();
+            move |global| {
+                if global.id == node_id && global.type_ == pipewire::types::ObjectType::Node {
+                    source.set(Source::There);
+                }
+            }
+        })
         .global_remove({
-            let gone = source_gone.clone();
+            let source = source.clone();
             move |id| {
                 if id == node_id {
-                    gone.set(true);
+                    source.set(Source::Gone);
+                }
+            }
+        })
+        .register();
+    let listed = core.sync(0).map_err(|e| format!("PipeWire: {e}"))?;
+    let _core_listener = core
+        .add_listener_local()
+        .done({
+            let source = source.clone();
+            move |id, seq| {
+                if id == pipewire::core::PW_ID_CORE
+                    && seq == listed
+                    && source.get() == Source::Unseen
+                {
+                    source.set(Source::Gone);
                 }
             }
         })
@@ -726,7 +754,7 @@ fn run_pipewire_capture(
     info!("PipeWire audio stream started (default sink monitor)");
 
     let loop_ = mainloop.loop_();
-    while active.load(Ordering::Relaxed) && !source_gone.get() {
+    while active.load(Ordering::Relaxed) && source.get() != Source::Gone {
         loop_.iterate(pipewire::loop_::Timeout::Finite(
             std::time::Duration::from_millis(5),
         ));
@@ -736,24 +764,28 @@ fn run_pipewire_capture(
             state.tick(Instant::now());
         }
     }
-    // Ended by the system only if nobody stopped it first: leaving voice drops the portal
-    // session after clearing `active`, and that removal is ours
-    let ended = source_gone.get() && active.swap(false, Ordering::Relaxed);
+    if source.get() == Source::Gone {
+        info!("the screen share's source went away");
+        // Not said when it was stopped first: leaving voice drops the portal session after
+        // clearing `active`, and that removal is ours
+        super::capture_ended(&events, &active, None);
+    }
 
     // Wait for encode thread to finish (it will exit when active becomes false)
     let _ = encode_thread.join();
-    if ended {
-        warn!("the screen share's source went away: the system ended the capture");
-        // The page ends the share as a Stop would (relay, portal) and says why
-        use tauri::Emitter;
-        let _ = events.emit("screenshare-source-ended", ());
-        return Err("the system ended the screen capture".into());
-    }
     info!("PipeWire capture stopped");
     Ok(())
 }
 
 // ── Internal PipeWire state ──────────────────────────────────────────────
+
+/// The portal's node, as the capture's registry shows it.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Unseen,
+    There,
+    Gone,
+}
 
 /// Lightweight video callback state for the PipeWire process callback.
 /// Only stores format info and the FrameSlot — encoding happens on a

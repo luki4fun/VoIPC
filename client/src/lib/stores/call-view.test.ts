@@ -2,17 +2,18 @@
 // person in the call; a click puts one big and the same again gives the grid back; a share we
 // start to watch is big and stopping gives the grid back; our own share big is the stream view's
 // preview and shows the preview; a focus lapses when its tile leaves, waits while another server
-// is on screen, and starts over when our seat changes.
+// is on screen, and starts over when our seat changes; Back over a watched share gives the grid
+// back first, and only then stops it.
 
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 
-await import("./node-stores.mjs");
+const { invoked } = await import("./node-stores.mjs");
 const { serverAddress, userId } = await import("./connection.ts");
 const { voice, currentChannelId } = await import("./channels.ts");
 const { users } = await import("./users.ts");
 const { callFocus, toggleFocus, unfocus } = await import("./call-focus.ts");
-const { callArrangement, callTiles, callViewOnScreen, callViewShown } = await import("./call-view.ts");
+const { backFromWatch, callArrangement, callTiles, callViewOnScreen, callViewShown } = await import("./call-view.ts");
 const s = await import("./screenshare.ts");
 const { tileKey } = await import("../call-view-rules.ts");
 const { get } = await import("svelte/store");
@@ -86,6 +87,20 @@ test("a share we start to watch is big at once, and stopping gives the grid back
   toggleFocus("person:9");
   s.watchingUserId.set(null);
   assert.equal(big(), "person:9");
+});
+
+test("Back over a share that started big gives the grid back, and only the next one stops it", async () => {
+  users.of(SERVER).set([person(4), { ...person(7), is_screen_sharing: true }]);
+  s.watchingUserId.set(7);
+  const before = invoked().length;
+  backFromWatch();
+  assert.equal(big(), null);
+  assert.equal(get(s.watchingUserId), 7);
+  assert.equal(invoked().length, before, "still watched");
+  backFromWatch();
+  await new Promise((done) => setTimeout(done));
+  assert.deepEqual(invoked().slice(before).map(([command]) => command), ["stop_watching_screen_share"]);
+  assert.equal(get(s.watchingUserId), null);
 });
 
 test("our own share big is the stream view's preview, and shows the preview", () => {

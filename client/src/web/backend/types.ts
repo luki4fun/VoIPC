@@ -327,12 +327,9 @@ export interface ShareApi {
    * itself waits for the first viewer (startEncoding).
    */
   start(resolution: number, fps: number): Promise<void>;
-  /** stop_screen_share, the browser's own "Stop sharing", or a channel change. */
-  stop(): void;
-  /** ScreenShareStarted for our own user: the server accepted the share. */
-  onStarted(): void;
-  /** ScreenShareError: a refused share must release the capture we already hold. */
-  onServerError(): void;
+  /** stop_screen_share, the browser's own "Stop sharing", or a channel change. `tell` (default
+   *  yes): the relay is told, unless it ended the share itself. */
+  stop(tell?: boolean): void;
   /** start_screen_capture / stop_screen_capture: viewers arrived or all left. */
   startEncoding(resolution: number, fps: number, content?: "text" | "video"): void;
   stopEncoding(): void;

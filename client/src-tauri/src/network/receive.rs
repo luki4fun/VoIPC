@@ -428,7 +428,7 @@ pub(super) async fn video_stream_receiver_task(
     mut input: VideoIn,
     mut edge: edge_view::EdgeIn<Vec<Vec<u8>>>,
     last_good_frame_ms: Arc<AtomicU64>,
-    video_decode_tx: mpsc::Sender<(Vec<u8>, bool, bool)>,
+    video_decode_tx: mpsc::Sender<ToDecode>,
     media_key: Arc<std::sync::Mutex<MediaKeyRing>>,
     channel_id: Arc<AtomicU32>,
     screen_video_frames_received: Arc<AtomicU32>,
@@ -436,6 +436,7 @@ pub(super) async fn video_stream_receiver_task(
     screen_video_bytes_received: Arc<AtomicU64>,
     tcp_tx: ControlTx,
     watching_user_id: Arc<AtomicU32>,
+    watches_ended: Arc<AtomicU32>,
     needs_keyframe: Arc<AtomicBool>,
     cameras: Arc<super::camera_view::CameraView>,
     key_health: Arc<super::key_health::KeyHealth>,
@@ -449,6 +450,8 @@ pub(super) async fn video_stream_receiver_task(
         frames_dropped: &screen_video_frames_dropped,
         tcp_tx: &tcp_tx,
         watching_user_id: &watching_user_id,
+        watches_ended: &watches_ended,
+        ended_seen: 0,
         key_health: &key_health,
         last_keyframe_request: std::time::Instant::now() - std::time::Duration::from_secs(10),
         gap: false,
@@ -492,6 +495,9 @@ pub(super) async fn video_stream_receiver_task(
             Some(at) => match tokio::time::timeout_at(at, next).await {
                 Ok(records) => records,
                 Err(_) => {
+                    if watch.ended() {
+                        video_assembler = Assembly::default();
+                    }
                     // A missing frame waited out its time: what came after it goes on
                     let sender = video_assembler.sender();
                     for frame in video_assembler.poll(now_ms()) {
@@ -506,6 +512,9 @@ pub(super) async fn video_stream_receiver_task(
             },
         };
         let Some(records) = records else { break };
+        if watch.ended() {
+            video_assembler = Assembly::default();
+        }
         for packet_bytes in records {
             let n = packet_bytes.len();
             if n < VIDEO_HEADER_SIZE {
@@ -584,14 +593,29 @@ pub(super) async fn video_stream_receiver_task(
     }
 }
 
+/// A whole frame on its way to the decode task.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ToDecode {
+    /// Whose share it is of. The frame says so itself: a watch's first keyframe can come before
+    /// the relay's confirmation, which is when `watching_user_id` changes.
+    pub(super) sharer: u32,
+    data: Vec<u8>,
+    pub(super) key: bool,
+    /// Something was lost before it.
+    pub(super) gap: bool,
+}
+
 /// What the video receiver keeps between frames, and the handles it reports through.
 struct Watched<'a> {
     last_good_frame_ms: &'a AtomicU64,
-    video_decode_tx: &'a mpsc::Sender<(Vec<u8>, bool, bool)>,
+    video_decode_tx: &'a mpsc::Sender<ToDecode>,
     frames_received: &'a AtomicU32,
     frames_dropped: &'a AtomicU32,
     tcp_tx: &'a ControlTx,
     watching_user_id: &'a AtomicU32,
+    /// Our watches that ended (`ShareHandles::watches_ended`), and how many of them were seen
+    watches_ended: &'a AtomicU32,
+    ended_seen: u32,
     /// The sharer's frames do not open here (`key_health.rs`): no keyframe is asked meanwhile
     key_health: &'a super::key_health::KeyHealth,
     last_keyframe_request: std::time::Instant,
@@ -609,6 +633,21 @@ struct Watched<'a> {
 }
 
 impl Watched<'_> {
+    /// Whether a watch ended since the last look: what comes now is of the next one, which
+    /// starts on a keyframe. A late frame of the one that ended opened a decoder again, and the
+    /// frames between two watches of one share counted as lost and were reported to its sharer.
+    fn ended(&mut self) -> bool {
+        let ended = self.watches_ended.load(Ordering::SeqCst);
+        if std::mem::replace(&mut self.ended_seen, ended) == ended {
+            return false;
+        }
+        self.gap = false;
+        self.window_dropped = 0;
+        self.window_received = 0;
+        self.first_fragment = None;
+        true
+    }
+
     /// At most once a second, which is also all the server relays: a request
     /// that went unanswered (rate-limited, or its keyframe lost) is made again.
     fn request_keyframe(&mut self) {
@@ -681,12 +720,12 @@ impl Watched<'_> {
             // The share's own frames are all drawn
             hide: false,
         });
-        self.handed(pushed, is_keyframe);
+        self.handed(pushed, is_keyframe, sender.unwrap_or_default());
     }
 
     /// Where `view_queue::push` put a whole frame: the WebView took it, dropped it as too large,
     /// or handed it back for the decode task.
-    fn handed(&mut self, pushed: crate::view_queue::Pushed, is_keyframe: bool) {
+    fn handed(&mut self, pushed: crate::view_queue::Pushed, is_keyframe: bool, sharer: u32) {
         match pushed {
             crate::view_queue::Pushed::Queued => {
                 self.gap = false;
@@ -711,10 +750,13 @@ impl Watched<'_> {
                     self.gap = true;
                     self.request_keyframe();
                 }
-                match self
-                    .video_decode_tx
-                    .try_send((frame_data, is_keyframe, self.gap))
-                {
+                let frame = ToDecode {
+                    sharer,
+                    data: frame_data,
+                    key: is_keyframe,
+                    gap: self.gap,
+                };
+                match self.video_decode_tx.try_send(frame) {
                     Ok(()) => self.gap = false,
                     Err(_) => {
                         self.lost();
@@ -763,9 +805,8 @@ impl Watched<'_> {
 /// `needs_keyframe` is set and the stream receiver keeps asking for a keyframe.
 /// The viewer sees the last good frame (frozen) instead of gray corruption.
 pub(super) fn video_decode_render_task(
-    mut decode_rx: mpsc::Receiver<(Vec<u8>, bool, bool)>,
+    mut decode_rx: mpsc::Receiver<ToDecode>,
     app_handle: tauri::AppHandle,
-    watching_user_id: Arc<AtomicU32>,
     watching_codec: Arc<AtomicU8>,
     screen_video_resolution: Arc<AtomicU32>,
     needs_keyframe: Arc<AtomicBool>,
@@ -782,12 +823,14 @@ pub(super) fn video_decode_render_task(
     let mut reported_missing_decoder: Option<voipc_protocol::types::VideoCodec> = None;
     let mut unshown = Unshown::default();
 
-    while let Some(first) = decode_rx.blocking_recv() {
+    // The first frame of another sharer's share, taken from the queue with the last batch
+    let mut other: Option<ToDecode> = None;
+    while let Some(first) = other.take().or_else(|| decode_rx.blocking_recv()) {
         unshown.came(screenshare::epoch_ms());
         let want_codec =
             voipc_protocol::types::VideoCodec::from_u8(watching_codec.load(Ordering::Relaxed));
-        let want_sharer = watching_user_id.load(Ordering::Relaxed);
-        if let Err(e) = view.open(want_sharer, want_codec) {
+        let sharer = first.sharer;
+        if let Err(e) = view.open(sharer, want_codec) {
             warn!("{want_codec:?} decoder creation failed: {e} — skipping frame");
             needs_keyframe.store(true, Ordering::Release);
             // Tell the user once per codec instead of logging per frame
@@ -815,10 +858,10 @@ pub(super) fn video_decode_render_task(
         let mut latest_decoded = Vec::new();
         let mut next = Some(first);
         let mut batch = 0;
-        while let Some((frame_data, is_keyframe, gap_before)) = next {
+        while let Some(frame) = next {
             batch += 1;
             let started = std::time::Instant::now();
-            let decoded = view.decode(&frame_data);
+            let decoded = view.decode(&frame.data);
             #[cfg(target_os = "android")]
             let copy = Some(view.take_copy_time());
             #[cfg(not(target_os = "android"))]
@@ -827,8 +870,8 @@ pub(super) fn video_decode_render_task(
             if let Err(e) = &decoded {
                 warn!("{want_codec:?} decode error: {}", e);
             }
-            view.judge(gap_before, is_keyframe, decoded.is_ok());
-            unshown.took(gap_before);
+            view.judge(frame.gap, frame.key, decoded.is_ok());
+            unshown.took(frame.gap);
             if let Ok(d) = decoded {
                 latest_decoded = d;
             }
@@ -840,6 +883,10 @@ pub(super) fn video_decode_render_task(
             } else {
                 None
             };
+            // Another share's frame needs its own decoder (`Decode::open`)
+            if next.as_ref().is_some_and(|n| n.sharer != sharer) {
+                other = next.take();
+            }
         }
         needs_keyframe.store(view.suppressed(), Ordering::Release);
 

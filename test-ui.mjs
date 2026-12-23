@@ -266,8 +266,13 @@ const ownProximityTag = `(() => { const row = [...document.querySelectorAll(".ch
   .find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(CHANNEL)});
   return row?.querySelector(".proximity-tag")?.textContent?.trim() ?? ""; })()`;
 
-async function connect(name, tag = "") {
+/** `phone`: a phone's screen and finger, there before the page loads (stores/platform.ts asks once). */
+async function connect(name, tag = "", { phone = false } = {}) {
   const tab = await newTab();
+  if (phone) {
+    await tab.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await tab.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+  }
   await tab.send("Page.navigate", { url: URL });
   await waitFor(tab, `document.querySelector(".skip-link") || document.querySelector(".connect-btn")`);
   // First run offers the encrypted chat vault; the test keeps chat in memory
@@ -1856,6 +1861,16 @@ check(
     `!!document.querySelector(".call-pane [data-stage-grid].focus .slot.big [data-share-tile] .viewer:not(.compact)")
       && document.querySelectorAll(".call-pane [data-stage-grid] .slot:not(.big) [data-stage-tile]").length >= 2`,
   ));
+  // Back (Android's; a test build's page has it too) on a share that started big gives the grid
+  // back first, and only then stops the share: its two layers come up in one go
+  await guest.evaluate(`window.__voipc_back()`);
+  check("Back on a share that started big gives the grid back, the share playing on", await seen(guest,
+    `!document.querySelector(".call-pane [data-stage-grid].focus") && !!document.querySelector(".call-pane [data-share-tile] .viewer.compact")`,
+  ));
+  await guest.evaluate(`window.__voipc_back()`);
+  check("and Back again stops it", await seen(guest, `!document.querySelector(".viewer")`));
+  await realClick(guest, ".channel-list.modern button.live-tag.watch");
+  await waitFor(guest, `document.querySelector(".call-pane [data-share-tile] .viewer:not(.compact)")`);
   await guest.evaluate(`window.__viewer = document.querySelector(".call-pane [data-share-tile] .viewer")`);
   await realClick(guest, ".call-pane [data-share-tile] .viewer-header [data-tile-focus]");
   check("Show everyone keeps it playing, small in the grid: the same viewer", await seen(guest,
@@ -1867,6 +1882,23 @@ check(
   check("and a click on it shows it big again", await seen(guest,
     `!!document.querySelector(".call-pane [data-stage-grid].focus .slot.big [data-share-tile]") && window.__viewer.isConnected && !window.__viewer.classList.contains("compact")`,
   ));
+  // Enter on either button takes it off the page: the focus goes to the one that took its place
+  const focusedIs = (sel) => `document.activeElement === document.querySelector(${JSON.stringify(sel)})`;
+  const BIG_BUTTON = ".call-pane [data-share-tile] .viewer-header [data-tile-focus]";
+  const SMALL_BUTTON = ".call-pane [data-share-tile] .cover";
+  await guest.evaluate(`document.querySelector(${JSON.stringify(BIG_BUTTON)}).focus()`);
+  await realKey(guest, "Enter");
+  check("Enter on Show everyone leaves the keyboard on the tile", await seen(guest, focusedIs(SMALL_BUTTON)));
+  await guest.evaluate(`document.querySelector(${JSON.stringify(SMALL_BUTTON)})?.focus()`);
+  await realKey(guest, "Enter");
+  check("and Enter on the tile puts it on Show everyone", await seen(guest, focusedIs(BIG_BUTTON)));
+  // In fullscreen the bar goes with Show everyone, and the way out with the bar
+  await realClick(guest, ".call-pane .fullscreen-btn");
+  await waitFor(guest, `document.fullscreenElement?.classList.contains("viewer")`);
+  await realClick(guest, BIG_BUTTON);
+  check("Show everyone leaves fullscreen", await seen(guest, `!document.fullscreenElement && !!document.querySelector(".call-pane .viewer.compact")`));
+  await realClick(guest, SMALL_BUTTON);
+  await waitFor(guest, `document.querySelector(".call-pane [data-share-tile] .viewer:not(.compact)")`);
   check(
     "the stream view starts without the chat here",
     !(await guest.evaluate(`!!document.querySelector(".stream-stage .stream-chat")`)),
@@ -1903,12 +1935,16 @@ check(
   );
 
   // ── News while the chat is hidden ──
+  /** The row of the voice room we stand in, and what arrived there unread. */
+  const OWN_ROOM = ".channel-list.modern .channels.voice .channel.active";
+  const unreadHere = `document.querySelector("${OWN_ROOM} .channel-unread")?.textContent`;
+  const say = (tab, text) => tab.evaluate(`(() => { const input = document.querySelector(".input-bar .chat-input"); if (!input) return false;
+    input.value = ${JSON.stringify(text)}; input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.closest("form").requestSubmit(); return true; })()`);
   await realClick(guest, ".stream-stage .chat-toggle");
   check("the toggle hides it again", !(await guest.evaluate(`!!document.querySelector(".stream-stage .stream-chat")`)));
   check("with nothing new to point at", !(await guest.evaluate(`!!document.querySelector(".chat-toggle .unread-dot")`)));
-  await host.evaluate(`(() => { const input = document.querySelector(".input-bar .chat-input"); if (!input) return false;
-    input.value = "look at this"; input.dispatchEvent(new Event("input", { bubbles: true }));
-    input.closest("form").requestSubmit(); return true; })()`);
+  await say(host, "look at this");
   let dot = false;
   try {
     await waitFor(guest, `document.querySelector(".chat-toggle .unread-dot")`, 10_000);
@@ -1923,12 +1959,171 @@ check(
   );
   await realClick(guest, ".stream-stage .chat-toggle");
   check("opening the chat clears it", !(await guest.evaluate(`!!document.querySelector(".chat-toggle .unread-dot")`)));
+  // A channel picked in the list asks for its chat, which the share keeps beside it
+  await realClick(guest, ".stream-stage .chat-toggle");
+  await waitFor(guest, `!document.querySelector(".stream-stage .stream-chat")`);
+  await realClick(guest, OWN_ROOM);
+  check("a click on a channel while a share is watched docks its chat beside it", await seen(guest,
+    `!!document.querySelector(".stream-stage .stream-chat .chat-panel") && !!document.querySelector(".call-pane .viewer:not(.compact)")`,
+  ));
   // Show everyone keeps the chat: it docks beside the call view, not only beside a big share
   await realClick(guest, ".call-pane [data-share-tile] .viewer-header [data-tile-focus]");
   check("Show everyone keeps the chat docked beside the call view", await seen(guest,
     `!document.querySelector(".call-pane [data-stage-grid].focus") && !!document.querySelector(".stream-stage .stream-chat .chat-panel")`,
   ));
   await realClick(guest, ".call-pane [data-share-tile] .cover");
+  // The desktop app's own window: the chat under the share left its picture a few pixels
+  await guest.send("Emulation.setDeviceMetricsOverride", { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
+  const pictureHeight = `(document.querySelector(".stream-stage.below .viewer:not(.compact) .viewer-content")?.getBoundingClientRect().height ?? 0)`;
+  check("at 800x600 the docked chat leaves the share a picture", await seen(guest, `${pictureHeight} >= 80`), `${await guest.evaluate(pictureHeight)} px`);
+  await guest.send("Emulation.clearDeviceMetricsOverride");
+  // In fullscreen the share covers that chat too: what arrives in it then was not seen
+  await realClick(guest, ".call-pane .fullscreen-btn");
+  await waitFor(guest, `document.fullscreenElement?.classList.contains("viewer")`);
+  await say(host, "under your share");
+  check("a message behind a share in fullscreen counts as unread", await seen(guest, `${unreadHere} === "1"`));
+  await guest.evaluate(`document.exitFullscreen()`);
+  check("and is read once the chat is back", await seen(guest,
+    `!document.fullscreenElement && !!document.querySelector(".stream-stage .stream-chat .chat-panel") && !${unreadHere}`));
+
+  // ── A watch the relay refuses ──
+  // Someone else's share ends while the viewer's click on it is on its way: the page, held busy
+  // for that long, has not heard of the end. The share watched before goes on, under its name.
+  const late = await connect(`ui-late-${n}`);
+  await waitFor(late, `(${channelNames}).includes(${JSON.stringify(SHOW)})`);
+  await late.evaluate(
+    `[...document.querySelectorAll(".channel")].find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(SHOW)})
+       .dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))`,
+  );
+  await probe(late, `document.querySelector(".voice-panel .share-btn")`, 20_000);
+  await late.evaluate(`(() => { const canvas = document.createElement("canvas"); canvas.width = 320; canvas.height = 180;
+    canvas.getContext("2d").fillRect(0, 0, 320, 180);
+    navigator.mediaDevices.getDisplayMedia = async () => canvas.captureStream(15); return true; })()`);
+  await realClick(late, ".voice-panel .share-btn");
+  await probe(late, `document.querySelector(".start-btn")`, 8_000);
+  // At the bottom right two toasts lay over Start sharing at this window size (a device run)
+  await late.send("Emulation.setDeviceMetricsOverride", { width: 1264, height: 760, deviceScaleFactor: 1, mobile: false });
+  check("toasts go to the top while a dialog is open, off its buttons", await seen(late, `innerHeight === 760
+    && document.querySelector(".toast-container").getBoundingClientRect().top < 20`));
+  await realClick(late, ".start-btn");
+  // Only now: a size on its way moves the button from under the click
+  await late.send("Emulation.clearDeviceMetricsOverride");
+  const lateWatch = `.users .user:has(.name[title^="ui-late-${n}"]) button.watch-btn`;
+  await waitFor(guest, `document.querySelector(${JSON.stringify(lateWatch)})`);
+  await guest.toFront();
+  // Its tile in the strip under the big one: whose it is, and the button whole
+  const poster = `document.querySelector(".call-pane .slot:not(.big) [data-share-tile] .poster")`;
+  check("a share's small tile says whose it is, its button whole", await seen(guest, `(() => {
+    const at = ${poster}?.getBoundingClientRect(); if (!at) return false;
+    return [...${poster}.querySelectorAll(".poster-title, .watch")].every((e) => { const r = e.getBoundingClientRect();
+      return r.height >= 12 && r.top >= at.top - 1 && r.bottom <= at.bottom + 1 && e.scrollHeight <= e.clientHeight + 1; }); })()`),
+    await guest.evaluate(`${poster}?.closest(".slot").getBoundingClientRect().height + " px high"`));
+  await guest.evaluate(`window.__viewer = document.querySelector(".call-pane .viewer:not(.compact)")`);
+  const busy = guest.evaluate(`(() => { const watch = document.querySelector(${JSON.stringify(lateWatch)});
+    const until = performance.now() + 3000; while (performance.now() < until); watch.click(); return true; })()`);
+  await sleep(500);
+  await late.evaluate(click(".voice-panel .share-btn.active"));
+  await busy;
+  const refused = await seen(guest, `window.__toasts.some((t) => /not screen sharing/.test(t))`);
+  const picture = () => guest.evaluate(`window.__viewer.querySelector("canvas.frame:not(.hidden)")?.toDataURL() ?? ""`);
+  const before = await picture();
+  let moves = false;
+  for (let i = 0; i < 20 && !moves; i++) {
+    await sleep(250);
+    const now = await picture();
+    moves = before !== "" && now !== "" && now !== before;
+  }
+  const title = await guest.evaluate(`document.querySelector(".call-pane .viewer:not(.compact) .sharer-name")?.textContent ?? "no viewer"`);
+  check("a watch the relay refuses leaves the share watched before playing, under its own name",
+    refused && moves && title.startsWith(`ui-host-${n}`) && (await guest.evaluate(`window.__viewer.isConnected`)),
+    `refused ${refused}, plays ${moves}, shown as ${title}`);
+
+  // ── On a phone ──
+  // Its browser gives an element no fullscreen here: the viewer covers the window instead, and
+  // with Show everyone its bar goes, so it has to give the window back
+  const phone = await connect(`ui-phone-${n}`, "", { phone: true });
+  await waitFor(phone, `(${channelNames}).includes(${JSON.stringify(SHOW)})`);
+  await phone.evaluate(
+    `[...document.querySelectorAll(".channel")].find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(SHOW)})
+       .dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))`,
+  );
+  const drawerAt = (side) => `document.querySelector(".track").getAnimations().length === 0
+    && document.querySelector(".pane-left").getBoundingClientRect().${side}`;
+  const drawerOut = `${drawerAt("left")} >= 0`;
+  const drawerIn = `${drawerAt("right")} <= 8`;
+  await waitFor(phone, `document.querySelector(".channel-list.modern button.live-tag.watch")`);
+  // Joining closed it, or it never was open: out it comes, and LIVE is pressed in it
+  await waitFor(phone, drawerIn);
+  await phone.evaluate(click(".pane-main .drawer-btn"));
+  await waitFor(phone, drawerOut);
+  await phone.evaluate(click(".channel-list.modern button.live-tag.watch"));
+  await waitFor(phone, `document.querySelector(".call-pane .viewer .fullscreen-btn")`);
+  check("on a phone, LIVE pressed in the channel drawer shows the share, the drawer shut", await seen(phone, drawerIn));
+  // Another's share, watched while the first is on the stage: shown at once too
+  await late.toFront();
+  await realClick(late, ".voice-panel .share-btn");
+  await probe(late, `document.querySelector(".start-btn")`, 8_000);
+  await realClick(late, ".start-btn");
+  const lateLive = `.channel-list.modern .nested-member:has(.nested-name[title^="ui-late-${n}"]) button.live-tag.watch`;
+  await waitFor(phone, `document.querySelector(${JSON.stringify(lateLive)})`);
+  await phone.toFront();
+  await phone.evaluate(click(".pane-main .drawer-btn"));
+  await waitFor(phone, drawerOut);
+  await phone.evaluate(click(lateLive));
+  check("and so does LIVE on another's share, pressed while that one is watched", await seen(phone, `${drawerIn}
+    && document.querySelector(".call-pane .viewer:not(.compact) .sharer-name")?.textContent.startsWith("ui-late-${n}")`));
+  await phone.evaluate(click(".pane-main .drawer-btn"));
+  await waitFor(phone, drawerOut);
+  await phone.evaluate(click(lateLive));
+  check("and pressed again on the share that is watched already", await seen(phone, drawerIn));
+  // (Not realClick, here and below: it scrolls the panes sideways to centre what it clicks)
+  await phone.evaluate(click(".call-pane .viewer .fullscreen-btn"));
+  check("a phone's Fullscreen covers the window, all of its bar in it", await seen(phone, `(() => {
+    const viewer = document.querySelector(".viewer.immersive"); if (!viewer) return false;
+    const r = viewer.getBoundingClientRect();
+    return Math.round(r.left) === 0 && r.top === 0 && Math.round(r.width) === innerWidth && r.height === innerHeight
+      && [...viewer.querySelectorAll(".viewer-header button")].every((b) => { const at = b.getBoundingClientRect(); return at.left >= 0 && at.right <= innerWidth; }); })()`));
+  // On its side, with a cutout and the system's bar beside the picture: still at the window's edges
+  const phoneIs = async (width, height, insets) => {
+    await phone.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: true });
+    await phone.send("Emulation.setSafeAreaInsetsOverride", { insets });
+  };
+  await phoneIs(780, 360, { left: 28, right: 48, top: 10, bottom: 12 });
+  const covers = await seen(phone, `(() => { const r = document.querySelector(".viewer.immersive").getBoundingClientRect();
+    return innerWidth === 780 && [r.left, r.top, r.width - innerWidth, r.height - innerHeight].every((d) => Math.abs(d) < 1); })()`);
+  check("and on its side, with insets at its edges, covers it too", covers, covers ? "" : JSON.stringify(
+    await phone.evaluate(`document.querySelector(".viewer.immersive").getBoundingClientRect().toJSON()`)));
+  await phoneIs(390, 844, {});
+  await phone.evaluate(click(".viewer.immersive .viewer-header [data-tile-focus]"));
+  check("Show everyone gives the window back: the grid is what a finger meets", await seen(phone, `(() => {
+    const person = document.querySelector(".call-pane [data-stage-grid]:not(.focus) [data-stage-tile]"); if (!person) return false;
+    const r = person.getBoundingClientRect();
+    return person.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); })()`));
+  // The channel drawer over the call: a channel picked there shows its chat, not the call again
+  await phone.evaluate(`window.__voipc_back()`);
+  await waitFor(phone, `!document.querySelector(".viewer")`);
+  if (!(await phone.evaluate(`!!document.querySelector(".call-pane")`))) await phone.evaluate(click("[data-call-view]"));
+  await waitFor(phone, `document.querySelector(".call-pane")`);
+  await phone.evaluate(click(".call-pane .drawer-btn"));
+  await waitFor(phone, `document.querySelector(".pane-left").getBoundingClientRect().left >= 0 && document.querySelector(".track").getAnimations().length === 0`);
+  await phone.evaluate(click(OWN_ROOM));
+  check("on a phone, a channel picked over the call shows its chat", await seen(phone,
+    `!document.querySelector(".call-pane") && document.querySelector(".pane-left").getBoundingClientRect().right <= 8
+      && document.querySelector(".centre-chat .chat-title")?.textContent.trim() === ${JSON.stringify(SHOW)}`,
+  ));
+  // The drawer over that chat: what arrives in it now was not seen
+  await phone.evaluate(click(".centre-chat .drawer-btn"));
+  await waitFor(phone, drawerOut);
+  await say(host, "under your drawer");
+  check("on a phone, a message under the open drawer counts as unread", await seen(phone, `${unreadHere} === "1"`));
+  await phone.evaluate(`window.__voipc_back()`);
+  check("and is read once the drawer is shut", await seen(phone, `${drawerIn} && !${unreadHere}`));
+  {
+    const fatal = phone.errors.filter((e) => !/Failed to load resource/.test(e));
+    check("the phone threw nothing", fatal.length === 0, fatal.slice(0, 2).join(" | "));
+  }
+  await phone.send("Page.close").catch(() => {});
+  await late.send("Page.close").catch(() => {});
 
   // ── The sharer's preview, big ──
   await realClick(host, '.share-preview .bar-btn[title^="Enlarge"]');
@@ -1955,6 +2150,14 @@ check(
     return met === cover || cover.contains(met); })()`));
   await realClick(host, ".call-pane [data-share-tile] .cover");
   check("a click on our own share's small tile shows it big", await seen(host, `!!document.querySelector(".call-pane .share-preview.stage")`));
+  await host.evaluate(`document.querySelector('.share-preview.stage .bar-btn[title="Back to everyone"]').focus()`);
+  await realKey(host, "Enter");
+  check("Enter on its Back to everyone leaves the keyboard on the tile", await seen(host, focusedIs(SMALL_BUTTON)));
+  await host.evaluate(`document.querySelector(${JSON.stringify(SMALL_BUTTON)})?.focus()`);
+  await realKey(host, "Enter");
+  check("and Enter on that puts it back on the big one's button", await seen(host,
+    `document.activeElement?.closest(".share-preview.stage") && document.activeElement.title === "Back to everyone"`,
+  ));
   await escape(host);
   await host.evaluate(`if (document.querySelector(".call-pane")) ${callButton}?.click()`);
   check("and the call view closed, the preview is back in its corner",
@@ -1963,6 +2166,58 @@ check(
   await realClick(host, ".voice-panel .share-btn.active");
   check("stopping the share takes the preview away", await seen(host, `!document.querySelector(".share-preview")`));
   check("and the viewer's stream view closes", !(await guest.evaluate(`!!document.querySelector(".stream-stage")`)));
+
+  // ── The call where the chat is, with no share ──
+  // The open conversation is not on screen then: what arrives there counts as in any other, and
+  // whatever asks for a chat (a channel's row, Message) shows it
+  const chatInCentre = `!document.querySelector(".call-pane") && getComputedStyle(document.querySelector(".modern-shell .centre-chat")).display === "contents"`;
+  const callDot = `document.querySelector("[data-call-view] .header-dot")`;
+  await waitFor(guest, chatInCentre);
+  // The refused watch's error stays until closed, and this window is as short as the app's own
+  check("an error that stays leaves the header's buttons free in a short window", await guest.evaluate(`innerHeight < 720
+    && !!document.querySelector(".toast-error") && [...document.querySelectorAll(".centre-chat .header-btn")].filter((b) => b.offsetParent).every((b) => {
+      const at = b.getBoundingClientRect(); return b.contains(document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2)); })`));
+  await realClick(guest, "[data-call-view]");
+  await waitFor(guest, `document.querySelector(".call-pane")`);
+  await say(host, "still there?");
+  check("a message in the open conversation counts while the call hides the chat", await seen(guest, `${unreadHere} === "1"`));
+  check("and the Call button says so", await seen(guest, `!!${callDot}`));
+  await realClick(guest, "[data-call-view]");
+  check("the chat back on screen, it is read", await seen(guest, `${chatInCentre} && !${unreadHere} && !${callDot}`));
+  await say(host, "and now?");
+  await waitFor(guest, `document.querySelector(".centre-chat").textContent.includes("and now?")`);
+  check("a message in a conversation on screen still counts for nothing", !(await guest.evaluate(unreadHere)));
+  await realClick(guest, "[data-call-view]");
+  await waitFor(guest, `document.querySelector(".call-pane")`);
+  await realClick(guest, OWN_ROOM);
+  check("a click on our own room's row shows its chat over the call", await seen(guest, chatInCentre));
+  await realClick(guest, "[data-call-view]");
+  await waitFor(guest, `document.querySelector(".call-pane")`);
+  await clickEl(guest, `[...document.querySelectorAll(".channel-list.modern .channels.text .channel")].find((e) => e.querySelector(".channel-name").textContent === ${JSON.stringify(AUTO_JOIN_CHANNEL)})`);
+  check("and so does a click on a text channel", await seen(guest,
+    `${chatInCentre} && document.querySelector(".centre-chat .chat-title")?.textContent.trim() === ${JSON.stringify(AUTO_JOIN_CHANNEL)}`,
+  ));
+  await realClick(guest, "[data-call-view]");
+  await waitFor(guest, `document.querySelector(".call-pane")`);
+  await clickEl(guest, rowOf(`ui-host-${n}`));
+  await waitFor(guest, `document.querySelector(".ctx-menu .ctx-item")`);
+  await guest.evaluate(`[...document.querySelectorAll(".ctx-menu .ctx-item")].find((b) => /message/i.test(b.textContent)).click()`);
+  check("and Message in someone's menu", await seen(guest,
+    `${chatInCentre} && /^DM with ui-host/.test(document.querySelector(".centre-chat .chat-title")?.textContent.trim())`,
+  ));
+  await realClick(guest, OWN_ROOM);
+  await waitFor(guest, `document.querySelector(".centre-chat .chat-title")?.textContent.trim() === ${JSON.stringify(SHOW)}`);
+  // The Stage layout: its chat is a drawer, shut until asked for
+  await useLayout(guest, "stage");
+  await waitFor(guest, `!document.querySelector("[data-stage-chat]")`);
+  await say(host, "over here");
+  check("the Stage's shut chat drawer counts a message in the open conversation too", await seen(guest,
+    `${unreadHere} === "1" && !!document.querySelector("[data-stage-chat-toggle] .dot")`,
+  ));
+  await realClick(guest, "[data-stage-chat-toggle]");
+  check("and opened, it is read", await seen(guest, `!!document.querySelector("[data-stage-chat] .chat-panel") && !${unreadHere}`));
+  await realClick(guest, "[data-stage-chat-toggle]");
+  await useLayout(guest, "modern");
 
   // ── A share this browser cannot decode, watched while sharing (B1-N1) ──
   // It is said with the same event that a share of our own refused comes

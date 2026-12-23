@@ -13,6 +13,7 @@ import {
   MAX_FRAME_BYTES,
   VIDEO_WIRE,
   EDGE_SILENT_MS,
+  EDGE_STALLED_MS,
   edgeFailedDue,
   validEdgeView,
   BOTTOM_LEVEL,
@@ -206,19 +207,25 @@ test("a viewer stops on a picture larger than the desktop viewer decodes", () =>
   assert.equal(MAX_DECODE_PIXELS, 2048 * 2048);
 });
 
-test("edgeFailedDue: 10 s without a whole frame, and again 10 s after the last word", () => {
+test("edgeFailedDue: 10 s without a first whole frame, 45 s after one, and again 10 s after the last word", () => {
   const ready = 1_000;
-  assert.equal(edgeFailedDue(ready + EDGE_SILENT_MS - 1, ready, true), false);
-  assert.equal(edgeFailedDue(ready + EDGE_SILENT_MS, ready, true), true, "silent since the Ready");
-  // A frame 3 s ago moved the mark; the caller moves it to its last EdgeFailed too
+  assert.equal(edgeFailedDue(ready + EDGE_SILENT_MS - 1, ready, false, true), false);
+  assert.equal(edgeFailedDue(ready + EDGE_SILENT_MS, ready, false, true), true, "silent since the Ready");
+  // A frame moved the mark, and the edge that sent it is given longer
   const frame = ready + 8_000;
-  assert.equal(edgeFailedDue(ready + EDGE_SILENT_MS, frame, true), false);
-  const told = ready + EDGE_SILENT_MS;
-  assert.equal(edgeFailedDue(told + EDGE_SILENT_MS - 1, told, true), false, "no more often than every 10 s");
-  assert.equal(edgeFailedDue(told + EDGE_SILENT_MS, told, true), true, "the relay did not answer: again");
-  assert.equal(edgeFailedDue(ready + 60_000, ready, false), false, "a connect has bounds of its own");
-  assert.ok(EDGE_SILENT_MS > 2 * HEARTBEAT_MS, "a still screen's heartbeats keep a working edge quiet");
-  assert.ok(EDGE_SILENT_MS > 2 * 4_000, "and an older sharer's 4 s keyframes");
+  assert.equal(edgeFailedDue(frame + EDGE_STALLED_MS - 1, frame, true, true), false);
+  assert.equal(edgeFailedDue(frame + EDGE_STALLED_MS, frame, true, true), true, "silent since its last frame");
+  // The caller moves the mark to its last EdgeFailed too
+  const told = frame + EDGE_STALLED_MS;
+  assert.equal(edgeFailedDue(told + EDGE_SILENT_MS - 1, told, false, true), false, "no more often than every 10 s");
+  assert.equal(edgeFailedDue(told + EDGE_SILENT_MS, told, false, true), true, "the relay did not answer: again");
+  assert.equal(edgeFailedDue(ready + 60_000, ready, false, false), false, "a connect has bounds of its own");
+  assert.ok(EDGE_STALLED_MS > KEYFRAME_INTERVAL_MS + 10_000, "a slow link's next keyframe has time to arrive");
+  const rust = readFileSync(new URL("../../src-tauri/src/edge_view.rs", import.meta.url), "utf8");
+  for (const [name, ours] of Object.entries({ EDGE_SILENT_MS, EDGE_STALLED_MS })) {
+    const native = rust.match(new RegExp(`pub const ${name}: u64 = ([\\d_]+);`));
+    assert.equal(ours, Number(native?.[1].replaceAll("_", "")), `the desktop app's ${name}`);
+  }
 });
 
 /** An edge the app connects to: every field at a bound it may reach. */

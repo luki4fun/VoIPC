@@ -156,3 +156,42 @@ async fn a_direct_message_and_a_poke_name_the_senders_account() {
         "{poke:?}"
     );
 }
+
+/// Kicked out of a voice room, a person stands in the lobby and gets one row, their own, as
+/// anyone who joins it does: on a big relay the whole lobby is 700 KB, once for each person a
+/// gate change puts out.
+#[tokio::test]
+async fn a_kicked_person_gets_their_own_lobby_row_and_not_everyones() {
+    let state = admin_state();
+    let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut alice = connect(&state, "alice", lo).await;
+    let mut bob = connect(&state, "bob", lo).await;
+    let _carol = connect(&state, "carol", lo).await;
+    let room = create(&mut alice, "room", false).await;
+    bob.send(&ClientMessage::JoinChannel {
+        channel_id: room,
+        password: None,
+    })
+    .await;
+    bob.expect(
+        "the room's list",
+        |m| matches!(m, ServerMessage::UserList { channel_id, .. } if *channel_id == room),
+    )
+    .await;
+    alice
+        .send(&ClientMessage::KickUser {
+            channel_id: room,
+            user_id: 2,
+        })
+        .await;
+    let ServerMessage::UserList { users, .. } = bob
+        .expect("the lobby's list", |m| {
+            matches!(m, ServerMessage::UserList { channel_id: 0, .. })
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    let names: Vec<_> = users.iter().map(|u| u.username.as_str()).collect();
+    assert_eq!(names, ["bob"]);
+}

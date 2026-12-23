@@ -89,6 +89,30 @@ test("WebTransport: a datagram counts as pending until the browser's connection 
   assert.equal(link.datagramsPending(), 0);
 });
 
+test("WebTransport: a browser with createWritable() in place of datagrams.writable (Safari's) sends its datagrams; one with neither gets its session closed", async () => {
+  const sent: number[] = [];
+  class NewerTransport extends FakeWebTransport {
+    override datagrams = {
+      readable: new ReadableStream(),
+      createWritable: () => new WritableStream<Uint8Array>({ write: (d) => void sent.push(d[1]) }),
+    } as any;
+  }
+  const { link } = await open({ WebTransport: NewerTransport, search: "", tcp: false });
+  link.sendDatagram(new Uint8Array([0x05, 7]));
+  await settle();
+  assert.deepEqual(sent, [7]);
+  await link.close();
+  let closed = 0;
+  class NoDatagrams extends FakeWebTransport {
+    override datagrams = { readable: new ReadableStream() } as any;
+    override close() {
+      closed++;
+    }
+  }
+  await assert.rejects(open({ WebTransport: NoDatagrams, search: "", tcp: false }));
+  assert.equal(closed, 1, "not left open at the relay with no page behind it");
+});
+
 test("the TCP fallback: no datagram is pending there (its sendDatagram drops behind its own backlog)", async () => {
   const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true });
   link.sendDatagram(new Uint8Array([0x15, 1]));
@@ -408,6 +432,31 @@ test("the TCP fallback: a camera frame waits while a ping still out shows the li
     assert.ok(!link.cameraRoom(3), "the ping waits behind a queue: the camera yields");
     link.uplinkPong(7, 110);
     assert.ok(link.cameraRoom(3), "answered: room again");
+  } finally {
+    now.mock.restore();
+  }
+});
+
+test("the TCP fallback: a camera alone is timed as a share is, and its keepalives behind it are no least of the link", async () => {
+  let clock = 10_000;
+  const now = mock.method(performance, "now", () => clock);
+  try {
+    const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true });
+    link.uplinkPong(1, 40); // the keepalive, nothing sent: the link's least, 40 ms
+    assert.equal(link.uplinkTick(), false, "no video, no ping");
+    clock += 5_000;
+    assert.ok(link.sendCameraFrame(frameOf(2, 5)));
+    assert.equal(link.uplinkTick(), true, "a ping is due");
+    link.sendProbe(new Uint8Array([0x03, 7]), 7);
+    clock += 40 + 110;
+    assert.ok(!link.cameraRoom(3), "it waits behind the camera's bytes: the camera yields to voice");
+    link.uplinkPong(7, 150);
+    assert.ok(link.cameraRoom(3), "answered: room again");
+    // A keepalive that waited behind the camera's frames says nothing of the link's least
+    link.uplinkPong(2, 20);
+    assert.equal(link.uplinkLeast(), 40);
+    clock += 1_000;
+    assert.equal(link.uplinkTick(), false, "the camera went quiet: no ping");
   } finally {
     now.mock.restore();
   }
@@ -945,6 +994,57 @@ for (const { name, wire, says } of carriers) {
     assert.equal(closed(), null, "close() does not report itself");
   });
 }
+
+// A changed network leaves a WebSocket open with nothing coming: nobody tells the page
+const TUNNEL = carriers[1];
+const PING_DATAGRAM = new Uint8Array([0x03, 1]);
+
+test("the TCP fallback: a ping nothing answers ends the link in about 20 s, however often the next ones go", async () => {
+  const { link, closed } = await open(TUNNEL.wire);
+  link.sendDatagram(PING_DATAGRAM);
+  for (let s = 10; s <= 20; s += 10) {
+    mock.timers.tick(10_000);
+    link.sendDatagram(PING_DATAGRAM);
+  }
+  assert.equal(closed(), null, "one more look, a second later");
+  mock.timers.tick(1_000);
+  assert.match(closed() ?? "", /no data from server/);
+});
+
+test("the TCP fallback: whatever comes answers a ping, a moment after a frozen page wakes too", async () => {
+  const { link, closed } = await open(TUNNEL.wire);
+  // A pong the relay dropped, and then somebody's voice
+  link.sendDatagram(PING_DATAGRAM);
+  mock.timers.tick(19_000);
+  FakeSocket.last.onmessage?.({ data: new Uint8Array([0x05, 1]).buffer });
+  mock.timers.tick(60_000);
+  assert.equal(closed(), null);
+  // The page wakes from a freeze: its timer runs before the messages that waited
+  link.sendProbe(PING_DATAGRAM, 1);
+  mock.timers.tick(20_000);
+  TUNNEL.says();
+  mock.timers.tick(100_000);
+  assert.equal(closed(), null);
+});
+
+test("the TCP fallback: a ping not sent, one in a person's wait and one before a close end nothing", async () => {
+  const { link, closed } = await open(TUNNEL.wire);
+  FakeSocket.last.bufferedAmount = 64 * 1024 + 1; // past what voice goes behind: dropped here
+  link.sendDatagram(PING_DATAGRAM);
+  mock.timers.tick(60_000);
+  assert.equal(closed(), null);
+  FakeSocket.last.bufferedAmount = 0;
+  link.sendDatagram(PING_DATAGRAM);
+  link.allowQuiet(291_000);
+  link.sendDatagram(PING_DATAGRAM);
+  mock.timers.tick(200_000);
+  assert.equal(closed(), null, "the sign-in promised a person this long");
+  link.allowQuiet(0);
+  link.sendDatagram(PING_DATAGRAM);
+  await link.close();
+  mock.timers.tick(60_000);
+  assert.equal(closed(), null, "close() does not report itself");
+});
 
 // ── The edge link (protocol 26) ──────────────────────────────────────────────
 

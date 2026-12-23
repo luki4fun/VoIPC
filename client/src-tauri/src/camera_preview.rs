@@ -1,8 +1,9 @@
 //! Our own camera's preview on the desktop app (1.17): the device's picture at the size it goes
 //! out at the top rung, as a JPEG for our own main window (our tile, the camera test), at
-//! most every [`PREVIEW_INTERVAL`]. A picture it cannot make is said once, not every tick. The
-//! browser shows its stream instead.
+//! most every [`PREVIEW_INTERVAL`], and none while the page draws it nowhere (`set_own_picture_shown`).
+//! A picture it cannot make is said once, not every tick. The browser shows its stream instead.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -13,6 +14,17 @@ use voipc_share::camera_send::{CameraConverter, CameraFrame, CameraPixels};
 
 /// Our preview at most this often: a check of the picture, every frame a JPEG over IPC.
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(66);
+
+/// Whether the page draws our own picture somewhere, as it last said: our tile or the camera's
+/// settings on screen. True until it says, so a page that never does still gets its picture. One
+/// for the app, as its main window is: the call's camera and the camera test both ask it.
+static SHOWN: AtomicBool = AtomicBool::new(true);
+
+/// The page draws our own picture somewhere, or nowhere: then no picture is made for it.
+#[tauri::command]
+pub fn set_own_picture_shown(on: bool) {
+    SHOWN.store(on, Ordering::Relaxed);
+}
 
 /// Our own preview: the picture at the size it goes out at the top rung, as a JPEG, at most
 /// every [`PREVIEW_INTERVAL`].
@@ -38,6 +50,13 @@ struct Shape {
 
 impl OwnPreview {
     pub(crate) fn show(&mut self, frame: &CameraFrame) -> Option<String> {
+        self.show_if(SHOWN.load(Ordering::Relaxed), frame)
+    }
+
+    fn show_if(&mut self, shown: bool, frame: &CameraFrame) -> Option<String> {
+        if !shown {
+            return None;
+        }
         if self.at.is_some_and(|t| t.elapsed() < PREVIEW_INTERVAL) {
             return None;
         }

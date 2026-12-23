@@ -27,6 +27,20 @@ fn a_picture_becomes_a_jpeg_at_most_every_interval() {
 }
 
 #[test]
+fn no_picture_is_made_while_nothing_shows_it_and_the_first_comes_at_once_when_something_does() {
+    let mut p = OwnPreview::default();
+    let f = frame(640, 360, CameraPixels::Yuyv.len(640, 360));
+    assert!(p.show_if(false, &f).is_none());
+    assert!(p.jpeg.is_none(), "nothing was compressed");
+    assert!(p.show_if(true, &f).is_some());
+}
+
+#[test]
+fn a_page_that_never_says_still_gets_its_picture() {
+    assert!(SHOWN.load(Ordering::Relaxed));
+}
+
+#[test]
 fn a_picture_no_converter_takes_is_not_tried_again_until_it_changes() {
     let mut p = OwnPreview::default();
     assert!(p.show(&frame(0, 0, 0)).is_none());

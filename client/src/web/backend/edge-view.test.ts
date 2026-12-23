@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EDGE_CONNECT_SPACING_MS, EDGE_ENDED_GRACE_MS, EdgeView, type Clock, type EdgeViewEvent } from "./edge-view.ts";
-import { EDGE_SILENT_MS, type EdgeTarget } from "../../lib/share-rules.ts";
+import { EDGE_SILENT_MS, EDGE_STALLED_MS, type EdgeTarget } from "../../lib/share-rules.ts";
 import type { EdgeViewHandlers } from "./transport.ts";
 
 const ALICE = 7;
@@ -130,13 +130,38 @@ test("silent 10 s leads to EdgeFailed once, again after 10 s more", async () => 
 
 test("a whole decrypted frame keeps a working edge quiet", async () => {
   const t = await onEdge();
-  // A keyframe every 4 s, as a still screen sends
+  // Even a whole frame only every 4 s
   for (let s = 0; s < 60; s += 4) {
     t.clock.tick(4_000);
     t.opened[0].handlers.onVideoPacket(packet(0x13));
   }
   assert.deepEqual(t.failed, []);
   assert.equal(t.video.length, 15);
+});
+
+test("a slow viewer of a working edge waits past the sharer's periodic keyframe", async () => {
+  const t = await onEdge();
+  // It gets a keyframe, then nothing until the sharer's next one, up to 30 s later
+  t.clock.tick(3_000);
+  t.opened[0].handlers.onVideoPacket(packet(0x13));
+  t.clock.tick(30_500);
+  assert.deepEqual(t.failed, []);
+  t.opened[0].handlers.onVideoPacket(packet(0x13));
+  const last = t.clock.now();
+  t.clock.tick(EDGE_STALLED_MS - 1);
+  assert.deepEqual(t.failed, []);
+  t.clock.tick(1);
+  assert.deepEqual(t.failed, [[ALICE, 1n, last + EDGE_STALLED_MS]], "it stopped");
+  // The relay does not answer: again after the short bound, not the long one
+  t.clock.tick(EDGE_SILENT_MS);
+  assert.equal(t.failed.length, 2);
+
+  // On another edge the first frame counts afresh
+  t.view.watchAt(ALICE, 2n, target("edge-2.example.org"));
+  await t.opened[1].ready();
+  t.clock.tick(EDGE_SILENT_MS);
+  assert.equal(t.failed.at(-1)?.[1], 2n);
+  assert.equal(t.failed.length, 3);
 });
 
 test("records that make no frame do not keep it quiet", async () => {

@@ -59,6 +59,7 @@ import {
   mergedChat,
 } from "./chat-unread.js";
 import { purged } from "./chat-purged.js";
+import { chatOnScreen } from "./platform.js";
 
 /** The next id an archived conversation stands under: below the ones a
  *  stored-log row takes from its account (`fileStoredDm`), so never the same. */
@@ -387,8 +388,9 @@ export function addDmMessage(
   // Read only if it is on screen: a conversation left open on a server the
   // user has since switched away from is not being looked at, and its unread
   // count is the only thing that puts a badge on that server's rail icon.
+  // Nor is one the call hides (`chatOnScreen`).
   const onScreen =
-    server === get(serverAddress) && (activeId === peerId || (!isEcho && activeId !== null && activeName === fromName));
+    server === get(serverAddress) && get(chatOnScreen) && (activeId === peerId || (!isEcho && activeId !== null && activeName === fromName));
   const key = dmKeyOf(server, myId, fromId, fromName, toId);
   if (held(get(dmMessages).get(key), msg)) return;
   msg = bounded(msg);
@@ -517,7 +519,7 @@ export function fileStoredDm(
   if (peerUserId !== undefined && peerUserId > rowId) attachDm(server, peerName, peerUserId);
   if (changed) scheduleSave();
   const onScreen =
-    server === get(serverAddress) && get(activeDmUserId.peek(server)) !== null && get(activeDmUsername.peek(server)) === peerName;
+    server === get(serverAddress) && get(chatOnScreen) && get(activeDmUserId.peek(server)) !== null && get(activeDmUsername.peek(server)) === peerName;
   const fromBlocked = isBlocked(get(blocked.peek(server)), { account: m.peer_account, username: peerName }, false);
   const news = added && !m.from_me && !m.replay && !onScreen && !fromBlocked;
   dmConversations.of(server).update((convos) => {

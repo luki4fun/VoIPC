@@ -186,7 +186,7 @@ impl ServerState {
                 }
                 if !before.contains(&camera) {
                     let so_far = *sent.get_or_insert_with(|| {
-                        video_egress_kbps(&channels) + camera_egress_kbps(&channels)
+                        video_egress_kbps(&channels) + Self::camera_egress_kbps(&channels)
                     });
                     let more = so_far + CAMERA_CEILING_KBPS as u64;
                     if more > budget {
@@ -221,6 +221,16 @@ impl ServerState {
             session.watching_cameras = now;
         }
         asks
+    }
+
+    /// What the cameras this relay sends cost it, all together (kbit/s), at each one's ceiling:
+    /// one copy per viewer (no edge carries a camera).
+    pub(crate) fn camera_egress_kbps(channels: &HashMap<ChannelId, Channel>) -> u64 {
+        channels
+            .values()
+            .flat_map(|c| c.cameras.values())
+            .map(|camera| camera.viewers.len() as u64 * CAMERA_CEILING_KBPS as u64)
+            .sum()
     }
 
     /// `viewer` stops watching `camera`, in whichever channel it is on: refanned.
@@ -453,16 +463,6 @@ impl CameraFormat {
             same_clock: self.same_clock,
         }
     }
-}
-
-/// What the cameras this relay sends cost it, all together (kbit/s), at each one's ceiling:
-/// one copy per viewer (no edge carries a camera).
-pub(crate) fn camera_egress_kbps(channels: &HashMap<ChannelId, Channel>) -> u64 {
-    channels
-        .values()
-        .flat_map(|c| c.cameras.values())
-        .map(|camera| camera.viewers.len() as u64 * CAMERA_CEILING_KBPS as u64)
-        .sum()
 }
 
 /// A camera's viewer reports count for this long (apps report every 2 s, as for a share).

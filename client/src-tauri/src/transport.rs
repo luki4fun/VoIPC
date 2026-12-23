@@ -325,14 +325,16 @@ fn bind_for(server_addr: SocketAddr) -> SocketAddr {
 }
 
 /// The QUIC settings of a link that carries media in, the relay's and an edge's alike.
-/// Few video frames in flight, sent in order, and a cap on what the other end may
-/// make us hold across every stream (by default nothing caps the sum, so a hostile
-/// server could park ~155 MB here per open server): see server_config in
-/// crates/voipc-server/src/web.rs for why.
+/// Each frame we watch comes on a stream of its own, and a stream's credit goes back only once
+/// it was read, a round trip later for the sender: 96 is a 60 fps share and nine cameras at
+/// 30 fps over about 250 ms (24 held a share and four cameras to what 100 ms let through).
+/// What the other end may make us hold is capped by the connection's window, not by the number
+/// of streams (by default nothing caps the sum, so a hostile server could park ~155 MB here per
+/// open server): see `server_config` in crates/voipc-server/src/web/quic.rs.
 fn media_transport() -> QuicTransportConfig {
     let mut transport = QuicTransportConfig::default();
     transport
-        .max_concurrent_uni_streams(24u32.into())
+        .max_concurrent_uni_streams(96u32.into())
         .receive_window((2u32 * 1024 * 1024).into())
         .send_fairness(false)
         .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);

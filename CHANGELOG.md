@@ -87,6 +87,94 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
 - The performance check no longer tells a Linux user to start VoIPC with WebKit's DMA-BUF renderer on, which
   crashes on NVIDIA under Wayland. It says that the app decodes video itself there. A webcam under 24 fps is
   now said to be the camera's own rate, which most cameras lower in dim light.
+- **The browser client loads in a sixth of the bytes.** The relay sent its page uncompressed, 10.7 MB with 3 MB
+  of function names in it, and dropped a page connection after a minute at most: on a link under about
+  1.4 Mbit/s the page could never finish loading. It is now about 1.7 MB (Brotli).
+- A relay that runs out of file handles says so once and tries again ten times a second. It used to try without
+  a pause: 850,000 log lines and 125 MB in seven seconds, on the machine that was also carrying the voice.
+- **A watch the server refuses leaves the share you are watching as it is.** Before, the picture went away and
+  nothing took its place. The view now changes when the server confirms the new share.
+- **Your own share ends only when it should, and then whole.** Stopping a share you watched that had just ended
+  could end your own as well. When the server ended your share, the browser went on capturing the screen and refused
+  to share again. A room you could not join (a wrong password, a full room) left your share live and frozen. And a
+  share whose sound failed lost its picture too.
+- **Windows: a share ends when its window or monitor is gone**, with a line that says so. It stood frozen, still
+  "live", for everyone watching. On Linux and Windows a capture that fails, or whose source went away before anyone
+  watched, now ends the share too and says why.
+- Stopping a share right after toggling mute or deafen many times in a row ends it: the server used to drop that
+  stop, and then refused every new share as "already screen sharing". A start it drops for the same reason now says so.
+- Browser: leaving the call ends your own share at once, not when the server answers.
+- A second click on a share that is still starting no longer starts it over.
+- "Switch source" still open when your share ends by itself now starts a new share, where it failed at every pick.
+- The browser's own "Stop sharing" bar says that your share ended, and the share you watch goes on.
+- Toasts go to the top of the window while a dialog is open: two of them lay over "Start sharing" and took its click.
+- In a window under 720 pixels high, the desktop app's own 800x600 among them, toasts are at the bottom right again
+  while no dialog is open. At the top an error that stays until closed lay over the Call, mixer and member buttons.
+- A share's small tile beside a big one says whose it is, and its "Watch stream" button is no longer cut off.
+- Desktop app: watching the same share again no longer reports the pictures in between as lost to its sharer.
+- After a move or a leave the desktop app stops fetching the old share's pictures: it asked four times a second and
+  kept a decoder open for as long as it ran.
+- A person kicked out of a voice room, or put out by a gate change, gets their own row of the lobby and no longer
+  everyone's: on a relay with 10,000 people online that was about 700 KB for each of them.
+- The browser no longer makes a new canvas for every camera or share frame it scales down (up to 60 a second).
+- **Container image:** `:latest`, `:<major>` and `:<major>.<minor>` never move back to an older release, and an
+  image goes out only after it started and passed its own health check.
+- **A click on a channel, a direct message or Message shows the chat again** in the Modern layout while the call,
+  the mixer or the room is in the centre: before, nothing on screen changed. Beside a watched share it opens the
+  docked chat.
+- The chat docked under a share leaves the share its picture in a small window: at the desktop app's own 800x600
+  only a strip a few pixels high was left of it.
+- **Messages that arrive while the call hides the chat, or a share covers the whole window, count as unread and
+  make their sound**, in both layouts.
+  Modern's Call button shows a dot for them.
+- "Show everyone" leaves full window and fullscreen. On a phone's browser the picture kept the whole screen with
+  no button left to get out.
+- On a phone in the Modern layout, a share in full window shows its whole picture and all its buttons again.
+- Android: Back on a big share gives the grid back first, then stops watching. On a phone, "Watch" in a channel or
+  member drawer closes the drawer, so the share is on screen and Back does not have to pass it.
+- Looking at another channel no longer marks your own room's messages as read.
+- Browser: a camera that another program holds no longer turns your camera off when you pick it. The one that was on
+  goes on, and the app says why it did not switch.
+- A camera test stopped right after it was started no longer leaves the camera on.
+- The keyboard's focus stays on a share's tile when it goes big or small.
+- The desktop app makes no preview of your own camera while nothing on screen shows it.
+- **Voice no longer runs late behind a screen share started right after connecting** (browser, small uplink).
+  The page timed its link with one ping while it was still starting up, which read 80 to 100 ms on a 45 ms link,
+  and looked for a full uplink only past twice that. The share then filled the uplink unseen for 20 to 31
+  seconds, with voice 50 to 80 ms later than it needed to be. The page now pings five more times, a second apart.
+  The latency it shows is right from the first second too.
+- **Cameras no longer shrink and pause on a healthy connection.** A viewer's Wi-Fi delay of 50 ms made the relay
+  refuse every camera frame for 2 seconds, and the sender counted that one moment several times: three steps down,
+  half a minute below full quality, many times in a call. Now a short delay stops no camera, and one lost moment
+  lowers the picture by one step at most. On a test link with Wi-Fi delays every 4 to 8 seconds: no refusal, no step
+  and no pause in 55 seconds, where before there were 4, 8 and 5, and 1,170 camera frames sent instead of 434.
+  And when nobody talked, one hiccup kept every camera still until somebody did, up to half a minute: now 2 seconds.
+  The price falls on a link too small for any camera (200 kbit/s), where the relay now takes longer to see that: in
+  a four-minute call 5 % of the voice came more than 60 ms late, where it was under 3 %. Most of that is in the first
+  minute; after two minutes it is about as before.
+- **Cameras come back after a screen share ends.** For a viewer whose link could not carry the share they stayed
+  dark until that viewer reconnected.
+- A viewer with a slow link stays on a media edge that works, instead of being moved off it after 10 seconds.
+- On the TCP fallback, other people's cameras no longer run seconds late.
+- Switching the camera in a phone's browser works where the phone opens only one camera at a time.
+- A screen share no longer waits at the relay for a late frame of the same person's camera.
+- Desktop app: more cameras fit beside a share over a long distance (96 frame streams at once, was 24).
+- The server's Load tab counts cameras in the video the server sends.
+- The app's log says why a camera's level changed.
+- **Coming back to a voice room quickly no longer leaves you or the room without keys.** Leaving and rejoining within
+  a moment, or leaving just as you were made one of the room's keyholders, could leave people unheard for 5 seconds
+  to a minute, or until they joined again. A new test plays 200 random runs of joins, leaves, kicks and lost
+  connections against the relay: 26 of them ended with somebody without keys before, none now.
+- **A voice room whose keyholder misses a request asks again after 3 seconds**, not 30.
+- **A microphone switch that fails is tried again every second** in the browser, and a second pick made while the
+  first is still opening counts. Before, you looked live and nobody heard you.
+- **A dead connection over the TCP fallback is noticed within about 30 seconds** in the browser, not after two and a
+  half minutes.
+- A camera alone over the TCP fallback now times its link, so its quality steps down on a slow one and your voice no
+  longer waits behind it.
+- A relay whose database refuses a write waits longer between tries, up to a minute, instead of asking the apps again
+  without a pause. When only the database's answer is lost, the relay looks again until it knows: a channel's keys
+  used to stay stuck until the relay was restarted.
 
 ## [1.17.0] - 2026-12-18
 

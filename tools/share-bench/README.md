@@ -90,6 +90,9 @@ SECS=25 SOUND=flash-beep tools/share-bench/lane_browser.sh clean flash-beep-1920
   class): a clean viewer and two lossy ones, so it shows what two bad links cost the share (its keyframes, the
   clean viewer's level). `score_timing.py` scores bob3 as it scores bob2.
 - `prep_assets.sh <scene> [sound]` makes `target/share-q/out/B2-assets/<scene>.webm` once (lossless VP9 4:4:4).
+- Scene `none` is a camera and voice without a share, scored by `score_camera.py` (refusals, steps, pauses, frames,
+  voice lateness); profiles `wifi-jitter` (a healthy link with Wi-Fi's delays) and `thin` (a viewer too small for a
+  camera) are for it.
 - `matrix.sh` takes the lock per row; `ROWS="clean-code capped-av"` runs only those rows.
 - Scorers alone: `target/share-q/venv/bin/python -I tools/share-bench/score_timing.py RUN`, `score_sound.py RUN`,
   `score_live_picture.py RUN`, `report.py MATRIX_DIR`.

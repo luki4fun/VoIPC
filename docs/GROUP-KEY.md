@@ -1526,6 +1526,13 @@ about accounts, and keyholder entries still name the keyholder's account, as eve
   again. An app sends no such join either (`seat.rs` `join_moves_nobody`, `types.ts`
   `joinMovesNobody`). Tests: `e2e_a_member_joining_the_room_it_is_in_keeps_its_seat_and_hears`,
   `e2e_a_keyholder_joining_the_room_it_is_in_keeps_its_seat_and_its_keys`.
+- **Back in the room before the leave was taken** (1.18.0-rc.3). A member that returns before the
+  Join that seats it landed keeps that Join: the exit its leave had asked for goes. One that returns
+  while its seat's exit waits is seated again after that exit, and until then is shown no head and
+  is no keyholder: its app let go of the room's keys as it went. One that leaves again before its
+  exit was taken is seated by nothing. A member that leaves while a promotion of it is out takes
+  the promotion with it. Tests: `gk_e2e_churn.rs`, which plays seeded random joins, leaves, kicks
+  and reconnects of 3 to 4 people through the relay's real sessions and the apps' key code.
 - **Media that does not open asks again** (1.18.0-rc.2). A member that gets voice, a camera or a
   share it holds no key for (an epoch it was not given, or a sender its roster does not seat) for
   3 s asks the room's head again, every 5 s while it lasts (`GroupKeying::voice_unreadable`; the
@@ -3204,6 +3211,9 @@ names an epoch also names its `gen`. The crypto module is `voipc-crypto/src/grou
 | Exit batch | closes `exit_gap(N)` after its first exit (20 ms per seat, ≤ 36 s); voice: 2 s; in gated groups also at 768 exits |
 | Opening commits | at most one per group every 2 s (`EPOCH_MIN_GAP`) |
 | Deadline per keyholder | joins 5 s; exits 4 s (two fit in `CHECK_WAIT_MS`); refresh, promotion, removal, replacement 60 s; Genesis and Regenesis 30 s |
+| Every online keyholder missed | asked again after 30 s, in a voice room after 3 s |
+| A commit the store did not take | asked again after 1 s, doubled each time in a row up to 60 s; at once, the first time, if only its version ids were used |
+| A commit whose COMMIT had no answer | looked for in the database for about 2 s, then after the same waits; nothing is asked on the head before it until that is known |
 | Refresh | every 5 min; every 60 s with a single bucket |
 | No keyholder online | a new Genesis at once on a relay without accounts and in voice rooms; in a stored group a Regenesis at once (at least 2 s after the last opening) when every entry of the set in force is a connection entry and no Regenesis started that set in the last hour, else after 1 h (§5.6) |
 | Removal proposed | 3 missed or declined deadlines in an hour (any entry; a `CANDIDATE` decline, which also covers a gated build's "seated nowhere", does not count), or 7 days away (desktop entries); at disconnect (connection keyholders); at once for a device removed from its account; at once for an entry its account's own device reports swapped by a commit it did not make; 7 days after its account's counter passed the entry's. Never the last entry, and only one another online entry can sign |
@@ -3437,8 +3447,9 @@ and about 0.6 MB of headers at one per exit batch). That is about 90 MB over the
     the 3N voice join (`the_frame_after_authenticated_chooses_the_path_once` in `gk_net.rs`,
     `live-gk.test.ts`, `voice-gk.test.ts`), and the `GK=0` lane of `test-web.sh` runs a relay with
     the switch off.
-  - The nightly old-relays job covers text channels on released relays, 1.12.0 the newest (1.12.1 and
-    1.13.0 were never tagged).
+  - The `old-relays` job (`test.yml`, on every pull request and release) signs in to released relays,
+    joins a channel and gets voice relayed back. 1.12.0 is the newest of them without the group key
+    (1.12.1 and 1.13.0 were never tagged); 1.14.0 and 1.15.0-rc.1 have it on. It sends no text.
   - Golden `v26.json`, re-recorded with the group key in it, and compat rows as usual.
 - **Fuzz:** `fuzz/fuzz_targets/group.rs` covers every opener, the header decoder, the Merkle path check
   and the relay's commit validator.

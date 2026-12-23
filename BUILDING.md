@@ -377,7 +377,9 @@ container image and updates the release-candidate updater feed.
    ran a release candidate has applied them.
 6. One green PR run, with no advisory annotation in its cargo-deny job: advisories block only a
    tag.
-7. Tag and push.
+7. Tag and push. The builds run beside the tests, and nothing is signed until the tests pass.
+8. For a release candidate, look at the `Nightly` run its tag started (reproducible build,
+   native Windows build). It holds nothing up, and the schedule sees `main` only.
 
 **Pins and checks.** Every action is pinned by commit, and Dependabot moves the pins.
 Every job first checks the lockfiles against the manifests (`cargo fetch --locked`).
@@ -396,8 +398,9 @@ runner's system libraries of that day.
 | Job | Runner | Produces |
 |---|---|---|
 | `linux` | ubuntu-24.04 | AppImage, `.deb`, static musl server, web bundle |
+| `linux-smoke` | ubuntu-24.04 | starts that AppImage, installs and starts that `.deb`, and fails when one does not stay up |
 | `windows` | ubuntu-24.04 | NSIS `.exe`, cross-built with cargo-xwin |
-| `windows-smoke` | windows-2025 | installs that `.exe` and checks the app starts |
+| `windows-smoke` | windows-2025 | installs that `.exe` and fails when the app does not stay up |
 | `android` | ubuntu-24.04 | the APK, unsigned |
 | `sign` | ubuntu-24.04, `environment: release` | the signed APK, the updater signatures, `latest.json` |
 | `publish` | ubuntu-24.04 | `SHA256SUMS`, build attestations, the draft release |

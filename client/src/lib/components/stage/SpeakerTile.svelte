@@ -39,6 +39,7 @@
     ownCamera,
     ownCameraPicture,
     ownCameraStream,
+    ownPictureOnScreen,
     dropCameraCanvas,
     setCameraCanvas,
   } from "../../stores/camera.js";
@@ -71,7 +72,11 @@
     return self && camera ? ownCameraStream() : null;
   });
   // Ours on the desktop app: its pictures as JPEGs (no stream there)
-  const ownPicture = $derived(self && camera && $ownCamera.preview ? $ownCameraPicture : null);
+  const drawsOwn = $derived(self && camera && $ownCamera.preview);
+  const ownPicture = $derived(drawsOwn ? $ownCameraPicture : null);
+  $effect(() => {
+    if (drawsOwn) return ownPictureOnScreen();
+  });
   // Someone else's: this tile's canvas, handed to the backend while it is here
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   /** The camera's pictures-on-a-new-canvas count when this canvas was handed over. */

@@ -5,11 +5,12 @@
   // voice panel and the member list stay as they are beside it. ModernShell shows it while its
   // Call button is on, and always while a share is staged (watched, or ours big), so a watched
   // share never plays where nothing shows it. Back stops a watched share (Stop's meaning on a
-  // phone), or puts the chat back; a big tile's own layer comes first (CallView.svelte).
+  // phone), a big tile giving the grid back first (stores/call-view.ts), or puts the chat back.
 
   import type { Snippet } from "svelte";
   import { centreView } from "../../stores/room.js";
-  import { stopWatching, streamStage } from "../../stores/screenshare.js";
+  import { streamStage } from "../../stores/screenshare.js";
+  import { backFromWatch } from "../../stores/call-view.js";
   import { voiceChannel } from "../../stores/channels.js";
   import { callMembers } from "../../stores/roster.js";
   import { pushLayer } from "../../stores/back-stack.js";
@@ -23,7 +24,7 @@
   let { headerExtra }: Props = $props();
 
   $effect(() => {
-    if ($streamStage === "watch") return pushLayer(() => void stopWatching());
+    if ($streamStage === "watch") return pushLayer(backFromWatch);
     if ($centreView === "call") return pushLayer(() => centreView.set("chat"));
   });
 </script>

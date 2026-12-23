@@ -87,10 +87,9 @@
     }
   }
 
-  /* A short window, 800x600 the desktop's first: at the bottom the stack covered a dialog's
-     buttons and its error, Next on the first-run microphone check and the Connect error
-     among them (device pass). At the top it can cover a title for its seconds, no button */
-  @media (max-height: 720px) {
+  /* A short touch screen (a phone on its side, or with its keyboard up): at the bottom the stack
+     lay over the talk bar and what is being typed */
+  @media (max-height: 720px) and (pointer: coarse) {
     .toast-container {
       top: 12px;
       bottom: auto;
@@ -101,6 +100,25 @@
     }
 
     .toast {
+      animation-name: drop-in;
+    }
+  }
+
+  /* At the bottom the stack covered a dialog's buttons and its error: Next on the first-run
+     microphone check, the Connect error, Start sharing (device passes). Only while one is open:
+     with none, the top has the header's buttons, and an error that stays took their clicks at
+     the desktop app's own 800x600 (1.18.0-rc.3) */
+  @media (min-width: 601px) {
+    :global(body:has([aria-modal="true"])) .toast-container {
+      top: 12px;
+      bottom: auto;
+      right: auto;
+      left: 50%;
+      transform: translateX(-50%);
+      flex-direction: column;
+    }
+
+    :global(body:has([aria-modal="true"])) .toast {
       animation-name: drop-in;
     }
   }

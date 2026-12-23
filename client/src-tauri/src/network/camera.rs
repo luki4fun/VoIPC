@@ -467,7 +467,12 @@ impl OwnCamera {
     pub(crate) fn on_link_summary(&self, viewers: u32, reporters: u32, dropped: u32, behind: u32) {
         if camera::link_trouble(viewers, reporters, dropped, behind) {
             #[cfg(not(target_os = "android"))]
-            self.shared.signals.trouble(crate::screenshare::epoch_ms());
+            self.shared.signals.trouble(
+                crate::screenshare::epoch_ms(),
+                format!(
+                    "of {viewers} viewers {dropped} dropped, {behind} behind, {reporters} reports"
+                ),
+            );
         }
     }
 

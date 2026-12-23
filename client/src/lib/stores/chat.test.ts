@@ -19,10 +19,12 @@ const {
   fileStoredDm,
   markNotSent,
   mergeChannelHistory,
+  openDm,
   quietBlockedDms,
   renameChannelChat,
 } = await import("./chat.ts");
 const {
+  activeDmUserId,
   channelMessages,
   chatKey,
   dmConversations,
@@ -34,6 +36,7 @@ const { populateFromArchive } = await import("./chat-load.ts");
 const { clearServerUnread } = await import("./chat-unread.ts");
 const { blocked } = await import("./blocks.ts");
 const { serverAddress, userId } = await import("./connection.ts");
+const { chatOnScreen } = await import("./platform.ts");
 
 const S = "h.example:9987";
 const ME = 1;
@@ -112,6 +115,23 @@ test("what someone newly blocked had waiting stops counting", () => {
   quietBlockedDms(S);
   assert.equal(row()?.unread, 0);
   assert.equal(get(dmConversations.peek(S)).find((c: { username: string }) => c.username === "carol")?.unread, 1, "and only theirs");
+});
+
+test("a direct message in the open conversation counts only while the chat is hidden, live or stored", () => {
+  reset(false);
+  addDmMessage(S, ME, 5, "bobby", ME, message("hello", 10));
+  openDm(S, 5, "bobby");
+  addDmMessage(S, ME, 5, "bobby", ME, message("in front of us", 11));
+  fileStoredDm(S, stored("this one too", 12), own, undefined, 5);
+  assert.deepEqual(texts(), ["hello", "in front of us", "this one too"]);
+  assert.equal(row()?.unread, 0, "the control: it is being read");
+  chatOnScreen.set(false);
+  addDmMessage(S, ME, 5, "bobby", ME, message("while the call is there", 13));
+  assert.equal(row()?.unread, 1);
+  fileStoredDm(S, stored("and a kept one", 14), own, undefined, 5);
+  assert.equal(row()?.unread, 2);
+  chatOnScreen.set(true);
+  activeDmUserId.of(S).set(null);
 });
 
 // ── A hide in the stored log can come before what it hides ─────────────────────

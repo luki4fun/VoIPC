@@ -444,7 +444,7 @@ The simplest way is a host directory that user 65532 owns:
     install -d -o 65532 -g 65532 -m 0700 /srv/voipc
     install -o 65532 -g 65532 -m 0600 server.toml cert.pem key.pem /srv/voipc/
     docker run -d --name voipc -v /srv/voipc:/data \
-      -p 9987:9987/tcp -p 9987:9987/udp ghcr.io/luki4fun/voipc-server:1.18.0-rc.2
+      -p 9987:9987/tcp -p 9987:9987/udp ghcr.io/luki4fun/voipc-server:1.18.0-rc.3
     docker exec voipc /voipc-server --config /data/server.toml admin grant <name> admin
 
 With a named volume instead, copy the files in with a throwaway container first, then run the
@@ -800,9 +800,12 @@ one to each viewer there.
   users); an edge logs viewer addresses at `debug` only.
 - **When one goes away.** A stopped edge tells its viewers and the relay at once; a crashed or cut-off one the relay
   notices within 6 s. Either way its viewers go to another edge or back to the relay at once, and only those nobody has
-  room for are refused (6.1 s back on the relay, 7.2 s on another edge, in §10a). A viewer whose edge sends no whole
-  frame for 10 s asks the relay to move it, and is not sent to that edge again for 60 s; while the share itself sends
-  nothing (its sharer's network stalls), nobody is moved. Nobody is moved back to an edge that returns.
+  room for are refused (6.1 s back on the relay, 7.2 s on another edge, in §10a). A viewer whose edge sends no first
+  whole frame within 10 s, or none for 45 s after one, asks the relay to move it, and is not sent to that edge again
+  for 60 s. The long wait is for a viewer whose own link is too small for the share: it sees one frame in up to 30 s
+  from an edge that works, and stays on it. Where only the way between a viewer and its edge fails, the app moves once
+  that connection times out (about 30 s). While the share itself sends nothing (its sharer's network stalls), nobody
+  is moved. Nobody is moved back to an edge that returns.
 - **What edges do not carry:** voice (it never leaves the relay), and the sharer's upload. An edge is picked by its
   room, not by where it or the viewer is.
 

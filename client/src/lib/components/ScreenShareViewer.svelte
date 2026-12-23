@@ -15,7 +15,7 @@
     stopWatching,
     shareSoundVolume,
   } from "../stores/screenshare.js";
-  import { isMobile, isWeb } from "../stores/platform.js";
+  import { isMobile, isWeb, shareCoversWindow } from "../stores/platform.js";
   import { addNotification } from "../stores/notifications.js";
   import { shortName } from "../username.js";
   import { users } from "../stores/users.js";
@@ -158,10 +158,23 @@
     }
   }
 
+  // Either covers the chat too: what arrives in it is not being read (stores/platform.ts)
+  $effect(() => {
+    shareCoversWindow.set(fullscreen || immersive);
+    return () => shareCoversWindow.set(false);
+  });
+
   // Back (and Escape, through the window handler below) leaves immersive
   $effect(() => {
     if (!immersive) return;
     return pushLayer(() => (immersive = false));
+  });
+
+  // Small again, the viewer has no bar, so no way out of either: the window goes back to the call
+  $effect(() => {
+    if (!compact) return;
+    immersive = false;
+    if (viewerEl && document.fullscreenElement === viewerEl) document.exitFullscreen().catch(() => {});
   });
 
   function onkeydown(e: KeyboardEvent) {

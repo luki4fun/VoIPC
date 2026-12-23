@@ -7,14 +7,17 @@
 import { get, writable } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 
+import { shareKey } from "../call-view-rules.js";
 import { adminOp } from "./admin-ops.js";
+import { focusTile } from "./call-focus.js";
 import { attachDm } from "./chat.js";
 import { currentChannelId, voice } from "./channels.js";
 import { serverAddress, userId } from "./connection.js";
 import { addNotification } from "./notifications.js";
+import { showSharePane } from "./platform.js";
 import { confirmAction } from "./confirm.js";
 import { displayChannelId } from "./roster.js";
-import { currentFrame, showOwnShareBig, watchingUserId } from "./screenshare.js";
+import { showOwnShareBig, watchingUserId } from "./screenshare.js";
 import type { UserInfo } from "../types.js";
 
 export interface UserMenu {
@@ -111,15 +114,38 @@ export async function inviteUser(targetUserId: number): Promise<void> {
   }
 }
 
+/** The watch asked for last, while the relay's answer is out, and since when. */
+let asked: { sharer: number; at: number } | null = null;
+/** An ask with no answer after this long counts as lost, and may be made again. */
+const ASK_LOST_MS = 3_000;
+
+/** The relay confirmed or refused a watch of `sharer`'s share, or ended what we watch (none): a
+ *  Stop takes the ask that is out with it (events/share.ts). */
+export function watchAnswered(sharer?: number): void {
+  if (sharer === undefined || asked?.sharer === sharer) asked = null;
+}
+
 export async function watchUser(targetUserId: number): Promise<void> {
   // Screen shares ride on the voice connection; an id on another server is
   // somebody else there.
   if (get(voice)?.server !== get(serverAddress)) return;
+  // A watch asked for again starts over, and waits for a new keyframe: a second click while the
+  // answer is out asks nothing, and the one on screen is only shown big. With another's asked
+  // for, a click back on it is asked too: the last click counts
+  if (asked && performance.now() - asked.at >= ASK_LOST_MS) asked = null;
+  if (asked?.sharer === targetUserId) return;
+  if (!asked && get(watchingUserId) === targetUserId) {
+    focusTile(shareKey(targetUserId));
+    showSharePane();
+    return;
+  }
+  asked = { sharer: targetUserId, at: performance.now() };
   try {
+    // Only asked for here: what is on screen changes when the relay confirms it
+    // (`watching-screenshare`), so a refused watch leaves the one before
     await invoke("watch_screen_share", { sharerUserId: targetUserId });
-    watchingUserId.set(targetUserId);
-    currentFrame.set(null);
   } catch (e: any) {
+    watchAnswered(targetUserId);
     addNotification(e.toString(), "error");
   }
 }
@@ -127,8 +153,10 @@ export async function watchUser(targetUserId: number): Promise<void> {
 /** One click on a LIVE marker: watch that share, which the call view then shows big
  *  (stores/call-view.ts) — or, on our own, show the preview of what we send big. */
 export function openShare(sharerUserId: number): void {
-  if (sharerUserId === get(userId)) showOwnShareBig();
-  else void watchUser(sharerUserId);
+  if (sharerUserId === get(userId)) {
+    showOwnShareBig();
+    showSharePane();
+  } else void watchUser(sharerUserId);
 }
 
 // ── Poke ───────────────────────────────────────────────────────────────────

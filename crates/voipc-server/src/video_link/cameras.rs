@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use tracing::debug;
 use voipc_protocol::types::SessionId;
 
-use super::{KeyAsks, ViewerLink, DROPPED_LATELY};
+use super::{Gap, Inner, KeyAsks, ViewerLink, DROPPED_LATELY, SMALL_FIRST, SMALL_MOST};
 
 /// Cameras tracked at most: a viewer watches `[media] cameras_watched` (9 by default), and
 /// one it stops watching is forgotten (`forget_camera`); past this the one quiet longest goes.
@@ -50,6 +50,49 @@ impl CameraLinks {
     }
 }
 
+impl Inner {
+    /// Whether the viewer's cameras give way while its path is held to its window: a share comes
+    /// over it, or its queue lately lasted without one.
+    pub(super) fn cameras_yield(&self, now: Instant) -> bool {
+        self.share_lately(now)
+            || self
+                .small
+                .is_some_and(|(at, wait)| now.saturating_duration_since(at) < wait)
+    }
+
+    /// The path showed a queue for `QUEUE_LASTS`, or one of `QUEUE_DEEP`, with no share over it.
+    /// For `SMALL_FIRST` from now it is too small for the viewer's cameras, twice as long as
+    /// before if they were tried again only lately. Each such try costs the voice up to a second
+    /// behind them, so on the bench's 200 kbit/s link 5 % of it came over 60 ms late in four
+    /// minutes (under 3 % when they gave way at the first sign), most of it in the first.
+    ///
+    /// A round trip that rose for something else and stays (a download on the same line, a longer
+    /// way) reads the same, and holds them until the least one is forgotten (`LeastRtt`, 15 to
+    /// 30 s). Judging by what the path shows once they stopped does not tell the two apart: the
+    /// voice that queued behind them keeps it raised, on a thin link for seconds, and cameras
+    /// let in on that put the voice behind them again and again.
+    pub(super) fn queue_lasts(&mut self, now: Instant) {
+        let wait = match self.small {
+            Some((at, wait)) if now.saturating_duration_since(at) < wait => wait,
+            Some((at, wait)) if now.saturating_duration_since(at) < 2 * wait => {
+                (2 * wait).min(SMALL_MOST)
+            }
+            _ => SMALL_FIRST,
+        };
+        self.small = Some((now, wait));
+    }
+
+    /// The gap a camera's keyframe asks keep now: a round trip that rose and holds no camera
+    /// back (`web::admit_camera`) is no reason for the long gap either.
+    fn camera_gap(&self, now: Instant) -> Gap {
+        if self.tracked && !self.cameras_yield(now) {
+            Gap::Room
+        } else {
+            self.gap(now)
+        }
+    }
+}
+
 impl ViewerLink {
     /// The relay refused or dropped a frame of `camera`'s for the viewer (a drop starts, or a
     /// keyframe had no room): for that camera's link counts (`CameraLinkSummary.dropped`).
@@ -70,8 +113,9 @@ impl ViewerLink {
 
     /// Ask `camera`'s sender for a keyframe on this viewer's behalf, through `pass` (the
     /// camera's own budget, and the message), if the viewer's gap for that camera allows: the
-    /// share's gaps (`Gap`), kept per camera. The gap is spent only when `pass` sent it, and no
-    /// lock is held while `pass` runs. Whether it was sent.
+    /// share's gaps (`Gap`), kept per camera, but `Room` while cameras need not give way
+    /// (`camera_gap`). The gap is spent only when `pass` sent it, and no lock is held while
+    /// `pass` runs. Whether it was sent.
     pub fn ask_camera_keyframe(
         &self,
         camera: SessionId,
@@ -80,7 +124,7 @@ impl ViewerLink {
     ) -> bool {
         {
             let mut inner = self.lock();
-            let gap = inner.gap(now);
+            let gap = inner.camera_gap(now);
             if !inner.cameras.entry(camera).keys.open(camera, now, gap) {
                 debug!(viewer = ?self.viewer.get(), camera, ?gap, "camera keyframe ask: within its gap");
                 return false;
@@ -89,7 +133,7 @@ impl ViewerLink {
         let sent = pass();
         if sent {
             let mut inner = self.lock();
-            let gap = inner.gap(now);
+            let gap = inner.camera_gap(now);
             inner.cameras.entry(camera).keys.spent(camera, now, gap);
         }
         sent

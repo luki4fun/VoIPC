@@ -50,6 +50,25 @@ export function showChatPane(): void {
   showChatRequested.update((n) => n + 1);
 }
 
+/** "Show the share", asked again: a click on LIVE or Watch when it is on the stage already, which
+ *  changes nothing else. A drawer over the stage closes. An event, so a counter too. */
+export const showShareRequested = writable(0);
+
+export function showSharePane(): void {
+  showShareRequested.update((n) => n + 1);
+}
+
+/**
+ * Whether the shell shows the chat now, set by the shell: the call, the mixer or the room can be
+ * where it is, and the Stage's is a drawer. False, and the open conversation is not being read:
+ * what arrives in it counts and sounds as in any other. True with no shell to say.
+ */
+export const chatOnScreen = writable(true);
+
+/** Whether a share covers the whole window, chat and all (its viewer's fullscreen or full
+ *  window, ScreenShareViewer.svelte): the shells' `chatOnScreen` is false then. */
+export const shareCoversWindow = writable(false);
+
 // Detect platform on init.
 // Primary: check user agent for "Android" (always present in Android WebView).
 // Secondary: check for our Kotlin JS bridge (__VoIPC) injected by MainActivity.kt.
@@ -63,6 +82,9 @@ if (typeof window !== 'undefined') {
     || (window.matchMedia?.('(pointer: coarse)').matches && window.innerWidth < 900)
   );
   isMobile.set(isAndroid || isPhoneBrowser);
+
+  // A test build's page has Back as well: a browser lane presses it (test-ui.mjs)
+  if (__SELFTEST__) (window as any).__voipc_back = () => back();
 
   // Register global JS bridge functions for Android native → WebView communication.
   // These are called from MainActivity.kt via evaluateJavascript(). The web

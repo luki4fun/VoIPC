@@ -297,7 +297,7 @@ fn a_cameras_room_is_what_the_others_frames_let_in_still_need() {
     let now = tokio::time::Instant::now();
     let mut cameras = CameraAdmissions::default();
     cameras.of(8, now);
-    cameras.queued(8, &fragment(8, 0, 30), true);
+    cameras.queued(8, &fragment(8, 0, 30), true, now);
     assert_eq!(
         cameras.room_for(9, 100, now),
         71,
@@ -309,7 +309,7 @@ fn a_cameras_room_is_what_the_others_frames_let_in_still_need() {
         "its own rest is its frame's"
     );
     cameras.of(8, now);
-    cameras.queued(8, &fragment(8, 1, 30), false);
+    cameras.queued(8, &fragment(8, 1, 30), false, now);
     assert_eq!(cameras.room_for(9, 100, now), 72);
     let later = now + OWED_FOR;
     assert_eq!(

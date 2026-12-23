@@ -438,14 +438,13 @@ pub(super) async fn after_kick(
             .get(&target_session_id)
             .is_some_and(|s| s.channel_id == 0);
     if still_there {
-        let general_users = state.users_in_channel_for(0, target_session_id).await;
-
+        // Their own row, as a join of General answers with
+        let user_info = user_info_for(state, target_id, target_session_id, 0);
         if let Some(session) = state.sessions.get(&target_session_id) {
-            send_roster(&session.control_tx, 0, general_users, user_list);
+            send_roster(&session.control_tx, 0, vec![user_info.clone()], user_list);
         }
 
         // Broadcast UserJoined (to General) to everyone
-        let user_info = user_info_for(state, target_id, target_session_id, 0);
         broadcast_user_joined(state, user_info).await;
     }
 

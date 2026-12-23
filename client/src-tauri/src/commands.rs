@@ -6,11 +6,10 @@ use tauri::State;
 
 use voipc_protocol::messages::ClientMessage;
 
-use crate::app_state::{conn, conn_mut, AppState};
+use crate::app_state::{conn, AppState};
 use crate::native_confirm::confirm_natively;
 use crate::network;
 use crate::network::capture::{sdk_set_transmit, stop_capture};
-use crate::screenshare::control::{end_share_for_move, wait_for_capture};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioDeviceInfo {
@@ -131,22 +130,18 @@ pub async fn join_channel(
     channel_id: u32,
     password: Option<String>,
 ) -> Result<(), String> {
-    let mut conns = state.connections.write().await;
-    let connection = conn_mut(&mut conns, &server)?;
-    // Subscribing to a text channel is not a move: it costs neither the share
-    // nor the watch. Only a voice join does.
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    // Subscribing to a text channel is not a move
     let is_text = connection
         .channels
         .lock()
         .map(|list| list.iter().any(|c| c.channel_id == channel_id && c.text))
         .unwrap_or(false);
-    // The room we stand in, the call on this connection: no move, so nothing is sent and
-    // nothing of ours ends
+    // The room we stand in, the call on this connection: no move, so nothing is sent
     if !is_text && network::stands_in(connection, channel_id) {
         return Ok(());
     }
-    // The same room while the call is elsewhere: the way back, which ends nothing here either
-    let moves = connection.current_channel_id.load(Ordering::Relaxed) != channel_id;
     if !is_text && channel_id != 0 {
         network::ask_voice(&connection.voice_asked_at);
     }
@@ -163,26 +158,13 @@ pub async fn join_channel(
     )
     .await?;
     // Channel id, media key and sender-key state switch only when the server
-    // confirms the move (UserList, handled in network.rs): a rejected join
-    // (wrong password, channel full) must leave the current channel's voice
-    // working.
-    if is_text {
-        return Ok(());
-    }
-
-    // Clean up screen share state when switching channels
-    let capture = if moves {
-        end_share_for_move(connection)
-    } else {
-        None
-    };
-    // Waited for outside the lock: every other server's commands, PTT and
-    // the readers' voice handover all take it.
+    // confirms the move (UserList, handled in network/roster.rs), and our share
+    // and what we watch end only then: a rejected join (wrong password, channel
+    // full) must leave the current channel's voice and shares working.
     drop(conns);
-    wait_for_capture(capture).await;
     // A leave is the user's to make, not the server's to confirm: the
-    // microphone closes now (dive 6 F10)
-    if channel_id == 0 {
+    // microphone closes now (dive 6 F10), and the shares end
+    if channel_id == 0 && !is_text {
         network::leave_voice_now(&state, &app, &server).await;
     }
     Ok(())
@@ -228,25 +210,14 @@ pub async fn accept_invite(
     server: String,
     channel_id: u32,
 ) -> Result<(), String> {
-    let mut conns = state.connections.write().await;
-    let connection = conn_mut(&mut conns, &server)?;
-
-    // Clean up screen share state before switching channels
-    if connection.is_screen_sharing {
-        let _ =
-            network::send_tcp_message(&connection.tcp_tx, &ClientMessage::StopScreenShare).await;
-    }
-    let capture = end_share_for_move(connection);
-
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
     network::ask_voice(&connection.voice_asked_at);
-    let sent = network::send_tcp_message(
+    network::send_tcp_message(
         &connection.tcp_tx,
         &ClientMessage::AcceptInvite { channel_id },
     )
-    .await;
-    drop(conns);
-    wait_for_capture(capture).await;
-    sent
+    .await
 }
 
 /// The file a message is to carry, as the front end hands it over, checked

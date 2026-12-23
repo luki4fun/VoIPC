@@ -313,7 +313,7 @@ export class Mixer implements MixerApi {
       if (!this.noDecoderEmitted) {
         this.noDecoderEmitted = true;
         emit("audio-device-error", {
-          error: "This browser has no WebCodecs audio decoder (needs Chrome/Edge 94+, Firefox 130+ or Safari 17+)",
+          error: "This browser has no WebCodecs audio decoder (needs Chrome/Edge 94+ or Firefox 130+)",
         });
       }
       return;

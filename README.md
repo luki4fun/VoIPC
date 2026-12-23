@@ -34,17 +34,17 @@ No accounts required. No telemetry. No compromises.
   <img src="website/screenshots/modern.png" alt="VoIPC in the Modern layout, VoIPC night palette: server rail, channels with the people in each of them, an encrypted conversation, and the member list" width="800">
 </p>
 
-<p align="center"><em>The Modern layout, which is what a new install starts in. Classic and Stage are one click away in Settings.</em></p>
+<p align="center"><em>The Modern layout, which is what a new install starts in. Stage is one click away in Settings.</em></p>
 
 <table>
   <tr>
     <td><img src="website/screenshots/stage.png" alt="The Stage layout: the people in the call as large tiles, a mint ring around whoever talks, the voice controls docked underneath"><br><sub>Stage: the call in the middle</sub></td>
     <td><img src="website/screenshots/share.png" alt="Watching a shared screen on the Stage, the people in the call in a strip under it"><br><sub>Watching a screen share</sub></td>
-    <td><img src="website/screenshots/classic.png" alt="The Classic layout: channels left, members right, voice and status bars along the bottom"><br><sub>Classic, the original arrangement</sub></td>
+    <td><img src="website/screenshots/call.png" alt="The call view in the Modern layout: a shared screen, two cameras and a person without one as tiles in the centre pane, the channels and members still beside it"><br><sub>Modern's call view</sub></td>
   </tr>
   <tr>
     <td><img src="website/screenshots/day.png" alt="The Modern layout in the VoIPC day palette: a white chat, light grey sidebars and a deeper mint for whoever is talking"><br><sub>VoIPC day, for a light system</sub></td>
-    <td><img src="website/screenshots/appearance.png" alt="Settings, Appearance tab: three layout cards, the palettes and the per-colour editor"><br><sub>Appearance: layout, palette, every colour</sub></td>
+    <td><img src="website/screenshots/appearance.png" alt="Settings, Appearance tab: the two layout cards, the palettes and the per-colour editor"><br><sub>Appearance: layout, palette, every colour</sub></td>
     <td><img src="website/screenshots/phone.png" alt="The Modern layout on a phone: the chat, with the talk button in reach of a thumb" width="118"> <img src="website/screenshots/phone-stage.png" alt="The Stage layout on a phone: two tiles per row and the call dock at the bottom" width="118"><br><sub>On a phone: Modern and Stage</sub></td>
   </tr>
 </table>
@@ -87,15 +87,25 @@ No accounts required. No telemetry. No compromises.
 - Pop-out viewer window and fullscreen viewing; chat stays visible while watching
 - VPN-safe packet sizes (1280 bytes — fits inside WireGuard and OpenVPN tunnels)
 
+**Cameras**
+- One click turns yours on, one click turns it off. It opens only on that click, sends nothing while
+  nobody watches, and its device closes when it is off
+- Up to 16 on at once in a room and nine on your screen by default; the operator sets both, and a
+  channel can switch cameras off
+- Encrypted end to end like voice, 640x360 in H.264. On a weak link the cameras give way first, then
+  the share, then the voice
+- Shares and cameras are tiles in one call view, in both layouts: a click shows one big, with the
+  rest in a strip under it
+- Windows, Linux and browsers send and watch; Android watches
+
 **Interface**
-- **Three layouts, switchable at any time.** **Modern**: server rail, channel sidebar showing who is
-  in every channel, chat in the middle, members on the right. **Classic**, the original: channels
-  left, members right, voice and status bars along the bottom. **Stage**: the call in the middle,
+- **Two layouts, switchable at any time.** **Modern**: server rail, channel sidebar showing who is
+  in every channel, chat in the middle, members on the right. **Stage**: the call in the middle,
   a tile for each person with a ring around whoever talks, and the chat in a drawer.
-  In Modern and Classic, a click on a channel previews it and the button under the chat joins it
+  In Modern, a click on a channel previews it and the button under the chat joins it
   (a double click on the row still works, where there is a mouse to do it with).
   Modern is the default, inspired by the chat apps most people arrive here from; you are asked
-  which you want on the first connection, a layout you picked is kept, and the others are one
+  which you want on the first connection, a layout you picked is kept, and the other is one
   click away in Settings → Appearance
 - Seeing who is in a channel you are not in respects the same rules as everything else: a channel
   that hides its members or has a password shows nobody, an anonymous one shows its pseudonyms, and
@@ -187,8 +197,8 @@ No accounts required. No telemetry. No compromises.
 the audio indicator shows "no signal".
 ³ Every client decodes H.264, VP8 and VP9, so any browser can watch any share encoded in them —
 which is why H.264 is the default. H.265 is the exception: browsers decode it only where the
-platform provides it (Chrome/Edge on Windows and macOS, Safari 17+, Chrome on Android; Firefox
-nowhere, and no browser on Linux). A viewer that cannot decode a share's codec is told so instead
+platform provides it (Chrome/Edge on Windows and macOS, Chrome on Android; Firefox nowhere, and
+no browser on Linux). A viewer that cannot decode a share's codec is told so instead
 of showing a black frame.
 
 **Web client (browser)**
@@ -196,7 +206,7 @@ of showing a black frame.
 The server hosts the web client itself: open its address on port 9987 in a browser (the public
 demo: <https://ivy.l4f.cc:9987>) and you get the same
 UI as the desktop app, with the Signal Protocol and AES-256-GCM media crypto compiled to
-WebAssembly. Needs Chrome 97+, Edge 98+, Firefox 130+, or Safari 26.4+ (WebTransport + WebCodecs);
+WebAssembly. Needs Chrome 97+, Edge 98+ or Firefox 130+ (WebTransport + WebCodecs; Safari is not tested);
 Chromium and Firefox are both covered by the end-to-end test, including sharing a screen and
 watching one. Sharing from a browser uses the browser's own picker; VoIPC picks the codec by
 trying to encode with it, so Chromium shares H.264 and Firefox VP9 (its WebCodecs H.264 encoder
@@ -468,7 +478,7 @@ certificate hash, so for them the server presents a short-lived certificate it g
 rotates, and publishes by hash to the page — there is nothing to configure. Desktop clients
 get the operator certificate on the same endpoint and pin it on first use as before.
 
-Requires Chrome 97+, Edge 98+, Firefox 130+, or Safari 26.4+ for voice, chat and watching a
+Requires Chrome 97+, Edge 98+ or Firefox 130+ for voice, chat and watching a
 share (H.265 shares are the exception — see the platform table). Sharing your own screen
 additionally needs `VideoEncoder` and `getDisplayMedia`, which rules out most mobile browsers;
 it is tested on Chromium 152 and Firefox 155, and the Share button hides itself where the

@@ -1,17 +1,104 @@
 //! Screen sharing on this connection: the share we watch (whose, from where, and the page's
 //! commands to watch, stop, pop out or change its decoder) and what viewers say of ours
 //! (keyframes asked for, losses). Our own share's commands are screenshare/control.rs.
+//!
+//! A watch starts when the relay confirms it (`WatchingScreenShare`): asking changes nothing
+//! here, so a refused one leaves the share watched before as it is. The browser's
+//! share-watch.ts does the same.
 
 use super::*;
-use crate::app_state::{voice, voice_mut, AppState};
-use crate::network;
+use crate::app_state::{voice, AppState, ShareHandles};
 use crate::screenshare;
+use crate::screenshare::control::end_share;
 use std::sync::atomic::Ordering;
 use tauri::State;
 use voipc_protocol::messages::ClientMessage;
 use voipc_protocol::types::EdgeView;
 use voipc_protocol::types::UserId;
 use voipc_protocol::types::VideoCodec;
+
+#[cfg(test)]
+mod tests;
+
+/// Ask the relay for a share.
+async fn ask_watch(
+    tcp_tx: &ControlTx,
+    screen: &ShareHandles,
+    sharer_user_id: UserId,
+) -> Result<(), String> {
+    screen.watch_wanted.store(true, Ordering::SeqCst);
+    send_tcp_message(
+        tcp_tx,
+        // Nothing said of our decoders: no sharer picks AV1 yet, and l4f-video has none
+        &ClientMessage::WatchScreenShare {
+            sharer_user_id,
+            decodes: 0,
+        },
+    )
+    .await
+}
+
+/// The relay confirmed a watch: this share is the one watched from here on, with stats of its
+/// own. False when it was stopped, or the call left, while the ask was out: the relay is told
+/// to stop it, and nothing starts.
+async fn watch_confirmed(
+    tcp_tx: &ControlTx,
+    screen: &ShareHandles,
+    sharer_user_id: UserId,
+    codec: VideoCodec,
+) -> bool {
+    // Before the first fragment arrives: the decode task builds its
+    // decoder from this and rebuilds it when the value changes.
+    screen.watching_codec.store(codec as u8, Ordering::Relaxed);
+    screen.video_frames_received.store(0, Ordering::Relaxed);
+    screen.video_frames_dropped.store(0, Ordering::Relaxed);
+    screen.video_bytes_received.store(0, Ordering::Relaxed);
+    screen.video_resolution.store(0, Ordering::Relaxed);
+    // The id first, then the flag, as `stop_watch` goes the other way round: a Stop on another
+    // task at this moment sees the id, or its flag is seen here
+    screen
+        .watching_user_id
+        .store(sharer_user_id, Ordering::SeqCst);
+    if screen.watch_wanted.load(Ordering::SeqCst) {
+        return true;
+    }
+    stop_watch(tcp_tx, screen).await;
+    false
+}
+
+/// Stop what we watch, and an ask still out; the relay is told only of a watch there was.
+/// Whether there was one.
+pub(super) async fn stop_watch(tcp_tx: &ControlTx, screen: &ShareHandles) -> bool {
+    screen.watch_wanted.store(false, Ordering::SeqCst);
+    let was = watch_ended(screen);
+    if was {
+        let _ = send_tcp_message(tcp_tx, &ClientMessage::StopWatchingScreenShare).await;
+    }
+    was
+}
+
+/// The watch is over here, whoever ended it. Whether there was one.
+pub(super) fn watch_ended(screen: &ShareHandles) -> bool {
+    let was = screen.watching_user_id.swap(0, Ordering::SeqCst) != 0;
+    if was {
+        screen.watches_ended.fetch_add(1, Ordering::SeqCst);
+        crate::view_queue::native();
+    }
+    was
+}
+
+/// Our share and what we watch end with the room they belonged to: a move the relay confirmed,
+/// the call left, or voice gone to another server. A join only asked for ends neither: the relay
+/// may refuse it. The relay is told of both, for one that did not end them itself. Whether there
+/// was either.
+pub(super) async fn leave_shares(c: &mut ActiveConnection) -> bool {
+    // Its capture stops on its flag by itself: nobody here may wait for it
+    let shared = end_share(c).is_some();
+    if shared {
+        let _ = send_tcp_message(&c.tcp_tx, &ClientMessage::StopScreenShare).await;
+    }
+    stop_watch(&c.tcp_tx, &c.screen).await || shared
+}
 
 /// `ServerMessage::VideoLossReported`.
 pub(super) fn on_video_loss_reported(
@@ -61,16 +148,15 @@ pub(super) async fn on_watching_screen_share(
     same_clock: bool,
 ) {
     let app_handle = &cx.app;
-    let watching_codec = &cx.screen.watching_codec;
     let edge_cmd = &cx.edge_cmd;
     let server: &str = &cx.server;
     // A watch starts over the session. When the relay puts us on an edge its
     // `WatchAt` follows at once, a watch of the same share again included (it
     // revoked the old ticket for a new one).
     let _ = edge_cmd.send(EdgeCmd::Close).await;
-    // Before the first fragment arrives: the decode task builds its
-    // decoder from this and rebuilds it when the value changes.
-    watching_codec.store(codec as u8, Ordering::Relaxed);
+    if !watch_confirmed(&cx.tcp_tx, &cx.screen, sharer_user_id, codec).await {
+        return;
+    }
     // A codec the WebView decodes goes to it from the first frame (view_queue.rs)
     let gen = crate::view_queue::watch(crate::view_queue::Watch {
         sharer: sharer_user_id,
@@ -99,7 +185,7 @@ pub(super) async fn on_stopped_watching_screen_share(cx: &ConnCtx, reason: Strin
     let edge_cmd = &cx.edge_cmd;
     let server: &str = &cx.server;
     let _ = edge_cmd.send(EdgeCmd::Close).await;
-    crate::view_queue::native();
+    watch_ended(&cx.screen);
     emit_server(
         app_handle,
         server,
@@ -255,50 +341,15 @@ pub async fn view_fallback() {
     crate::view_queue::native();
 }
 
-/// Start watching another user's screen share.
+/// Ask to watch another user's screen share (`on_watching_screen_share` starts it).
 #[tauri::command]
 pub async fn watch_screen_share(
     state: State<'_, AppState>,
     sharer_user_id: u32,
 ) -> Result<(), String> {
-    let mut conns = state.connections.write().await;
-    let connection = voice_mut(&state, &mut conns)?;
-
-    network::send_tcp_message(
-        &connection.tcp_tx,
-        // Nothing said of our decoders: no sharer picks AV1 yet, and l4f-video has none
-        &ClientMessage::WatchScreenShare {
-            sharer_user_id,
-            decodes: 0,
-        },
-    )
-    .await?;
-
-    connection.watching_user_id = Some(sharer_user_id);
-    connection
-        .screen
-        .watching_user_id
-        .store(sharer_user_id, Ordering::Relaxed);
-
-    // Reset receiver stats for this new viewing session
-    connection
-        .screen
-        .video_frames_received
-        .store(0, Ordering::Relaxed);
-    connection
-        .screen
-        .video_frames_dropped
-        .store(0, Ordering::Relaxed);
-    connection
-        .screen
-        .video_bytes_received
-        .store(0, Ordering::Relaxed);
-    connection
-        .screen
-        .video_resolution
-        .store(0, Ordering::Relaxed);
-
-    Ok(())
+    let conns = state.connections.read().await;
+    let c = voice(&state, &conns)?;
+    ask_watch(&c.tcp_tx, &c.screen, sharer_user_id).await
 }
 
 /// Open the share viewer in its own window, or bring it to the front.
@@ -340,22 +391,11 @@ pub async fn open_share_popout(app: tauri::AppHandle, sharer_name: String) -> Re
     }
 }
 
-/// Stop watching the current screen share.
+/// Stop watching the current screen share; not watching, it only takes back an ask still out.
 #[tauri::command]
 pub async fn stop_watching_screen_share(state: State<'_, AppState>) -> Result<(), String> {
-    let mut conns = state.connections.write().await;
-    let connection = voice_mut(&state, &mut conns)?;
-
-    if connection.watching_user_id.is_none() {
-        return Ok(()); // Already not watching
-    }
-
-    network::send_tcp_message(&connection.tcp_tx, &ClientMessage::StopWatchingScreenShare).await?;
-    crate::view_queue::native();
-    connection.watching_user_id = None;
-    connection
-        .screen
-        .watching_user_id
-        .store(0, Ordering::Relaxed);
+    let conns = state.connections.read().await;
+    let c = voice(&state, &conns)?;
+    stop_watch(&c.tcp_tx, &c.screen).await;
     Ok(())
 }

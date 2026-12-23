@@ -11,7 +11,7 @@
 // viewer left never reach the assembler. The assembler's frame-id floor backs that up
 // (voipc_protocol::video).
 
-import { edgeFailedDue, EDGE_SILENT_MS, validEdgeView, type EdgeTarget } from "../../lib/share-rules.ts";
+import { edgeFailedDue, edgeSilenceMs, validEdgeView, type EdgeTarget } from "../../lib/share-rules.ts";
 import type { EdgeViewHandlers, EdgeViewLink } from "./transport.ts";
 
 /** At most one edge connect per this long on a connection; a later WatchAt waits its turn. */
@@ -93,6 +93,8 @@ export class EdgeView {
    * last EdgeFailed, or the link's end while the relay has its grace.
    */
   private since = 0;
+  /** Whether `since` is a frame's: an edge that delivers one is given longer (edgeSilenceMs). */
+  private delivered = false;
   private readonly host: EdgeViewHost;
   private readonly clock: Clock;
 
@@ -160,7 +162,7 @@ export class EdgeView {
       onVideoPacket: (bytes) => {
         if (!live() || !this.ofShare(bytes, 0x13, 0x14)) return;
         // Stamped only by what the decode path made a whole frame of
-        if (this.host.video(bytes) && this.phase === "ready") this.since = this.clock.now();
+        if (this.host.video(bytes) && this.phase === "ready") this.mark(true);
       },
       onDatagram: (bytes) => {
         if (live() && this.ofShare(bytes, 0x15, 0x15)) this.host.datagram(bytes);
@@ -174,7 +176,7 @@ export class EdgeView {
         if (!live()) return link.close();
         this.link = link;
         this.phase = "ready";
-        this.since = this.clock.now();
+        this.mark(false);
         this.say(current, "ready");
         this.arm();
       },
@@ -196,7 +198,7 @@ export class EdgeView {
   private ended(reason: string): void {
     this.link = null;
     this.phase = "ended";
-    this.since = this.clock.now();
+    this.mark(false);
     this.say(this.current!, "closed", reason);
     this.arm();
   }
@@ -211,17 +213,23 @@ export class EdgeView {
 
   private tell(reason: string): void {
     const current = this.current!;
-    this.since = this.clock.now();
+    this.mark(false);
     this.host.edgeFailed(current.sharer, current.placement);
     this.say(current, "failed", reason);
     this.arm();
+  }
+
+  /** Silence counts from now; `delivered`: from a frame of the edge's. */
+  private mark(delivered: boolean): void {
+    this.since = this.clock.now();
+    this.delivered = delivered;
   }
 
   /** The one timer, for what the phase waits on next. */
   private arm(): void {
     this.clearTimer();
     if (this.phase !== "ready" && this.phase !== "failed" && this.phase !== "ended") return;
-    const bound = this.phase === "ended" ? EDGE_ENDED_GRACE_MS : EDGE_SILENT_MS;
+    const bound = this.phase === "ended" ? EDGE_ENDED_GRACE_MS : edgeSilenceMs(this.delivered);
     const gen = this.gen;
     const wait = Math.max(0, this.since + bound - this.clock.now());
     this.timer = this.clock.setTimeout(() => {
@@ -234,8 +242,9 @@ export class EdgeView {
     const now = this.clock.now();
     if (this.phase === "ended") {
       if (now - this.since >= EDGE_ENDED_GRACE_MS) return this.fail("the edge ended the link and the relay said nothing");
-    } else if (edgeFailedDue(now, this.since, this.phase === "ready" || this.phase === "failed")) {
-      return this.tell(this.phase === "ready" ? "no whole frame from the edge for 10 s" : "the relay has not answered");
+    } else if (edgeFailedDue(now, this.since, this.delivered, this.phase === "ready" || this.phase === "failed")) {
+      const silent = `no whole frame from the edge for ${edgeSilenceMs(this.delivered) / 1000} s`;
+      return this.tell(this.phase === "ready" ? silent : "the relay has not answered");
     }
     // A frame came meanwhile: the deadline moved with it
     this.arm();

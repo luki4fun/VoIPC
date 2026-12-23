@@ -12,29 +12,28 @@ use voipc_protocol::messages::ClientMessage;
 #[cfg(not(target_os = "android"))]
 use voipc_share::ladder::{self, Content, Plan};
 
-/// Our share and our watching end with a channel move: the flags drop here,
-/// and the capture task is handed back to be waited for once the connections
-/// lock is released.
-pub(crate) fn end_share_for_move(
+/// Our share as it ends on this connection, whoever ended it: the capture stops on its flag by
+/// itself, and its task and session come back for a caller that waits for the one before it lets
+/// go of the other. Dropped at once elsewhere, so the system's "sharing your screen" indicator
+/// does not outlive the call. What we watch goes on. None when we do not share.
+pub(crate) fn end_share(
     connection: &mut crate::app_state::ActiveConnection,
-) -> Option<tokio::task::JoinHandle<()>> {
-    let mut capture = None;
-    if connection.is_screen_sharing {
-        connection.screen.active.store(false, Ordering::Relaxed);
-        capture = connection.screen_capture_task.take();
-        connection.capture_session = None;
-        connection.is_screen_sharing = false;
-        connection.screen.viewers.store(0, Ordering::Relaxed);
+) -> Option<(
+    Option<tokio::task::JoinHandle<()>>,
+    Option<screenshare::CaptureSession>,
+)> {
+    connection.screen.active.store(false, Ordering::Relaxed);
+    if !std::mem::replace(&mut connection.is_screen_sharing, false) {
+        return None;
     }
-    connection.watching_user_id = None;
-    connection
-        .screen
-        .watching_user_id
-        .store(0, Ordering::Relaxed);
-    capture
+    connection.screen.viewers.store(0, Ordering::Relaxed);
+    Some((
+        connection.screen_capture_task.take(),
+        connection.capture_session.take(),
+    ))
 }
 
-pub(crate) async fn wait_for_capture(capture: Option<tokio::task::JoinHandle<()>>) {
+async fn wait_for_capture(capture: Option<tokio::task::JoinHandle<()>>) {
     if let Some(task) = capture {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
     }
@@ -126,32 +125,28 @@ pub async fn start_screen_share(
     }
 }
 
-/// Stop screen sharing — stops capture, closes portal session, sends TCP stop.
+/// Stop screen sharing: the capture, the portal session, and the relay is told, unless it ended
+/// the share itself (`tell` false).
 #[tauri::command]
-pub async fn stop_screen_share(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn stop_screen_share(
+    state: State<'_, AppState>,
+    tell: Option<bool>,
+) -> Result<(), String> {
     let _gate = state.share_gate.lock().await;
-    let (task, session) = {
+    let ended = {
         let mut conns = state.connections.write().await;
         let connection = voice_mut(&state, &mut conns)?;
-
-        if !connection.is_screen_sharing {
-            return Ok(());
+        let ended = end_share(connection);
+        if ended.is_some() && tell.unwrap_or(true) {
+            network::send_tcp_message(&connection.tcp_tx, &ClientMessage::StopScreenShare).await?;
         }
-
-        // Stop the capture task
-        connection.screen.active.store(false, Ordering::Relaxed);
-        connection.screen.viewers.store(0, Ordering::Relaxed);
-
-        network::send_tcp_message(&connection.tcp_tx, &ClientMessage::StopScreenShare).await?;
-        connection.is_screen_sharing = false;
-        (
-            connection.screen_capture_task.take(),
-            connection.capture_session.take(),
-        )
+        ended
     };
-    wait_for_capture(task).await;
-    // Close the capture session (stops screen capture) once nothing reads it
-    drop(session);
+    if let Some((task, session)) = ended {
+        wait_for_capture(task).await;
+        // Close the capture session (stops screen capture) once nothing reads it
+        drop(session);
+    }
     Ok(())
 }
 

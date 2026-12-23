@@ -134,9 +134,9 @@ pub async fn connect_to_server(
 
     // Video decode channel — assembled video frames sent to a blocking decode task
     // to avoid stalling the UDP receiver (which also handles voice).
-    // Tuple: (frame_data, is_keyframe, gap_before), in order, so the decode task
-    // sees each loss exactly where it happened.
-    let (video_decode_tx, video_decode_rx) = mpsc::channel::<(Vec<u8>, bool, bool)>(64);
+    // Each is a `receive::ToDecode`, in order, so the decode task sees each loss
+    // exactly where it happened.
+    let (video_decode_tx, video_decode_rx) = mpsc::channel(64);
 
     // Per-user volume control — shared between voice mixer and commands
     let user_volumes: Arc<std::sync::Mutex<HashMap<u32, f32>>> =
@@ -450,7 +450,6 @@ pub async fn connect_to_server(
     }
     let video_decode_handle = tokio::task::spawn_blocking({
         let app_handle = app_handle.clone();
-        let watching_uid = screen.watching_user_id.clone();
         let watch_codec = screen.watching_codec.clone();
         let video_res = screen.video_resolution.clone();
         let needs_kf = screen.needs_keyframe.clone();
@@ -459,7 +458,6 @@ pub async fn connect_to_server(
             video_decode_render_task(
                 video_decode_rx,
                 app_handle,
-                watching_uid,
                 watch_codec,
                 video_res,
                 needs_kf,
@@ -496,6 +494,7 @@ pub async fn connect_to_server(
         screen.video_bytes_received.clone(),
         tcp_tx.clone(),
         screen.watching_user_id.clone(),
+        screen.watches_ended.clone(),
         screen.needs_keyframe.clone(),
         cameras.clone(),
         key_health.clone(),
@@ -588,7 +587,6 @@ pub async fn connect_to_server(
         is_screen_sharing: false,
         screen_share_codec: voipc_protocol::types::VideoCodec::H264,
         screen_capture_task: None,
-        watching_user_id: None,
         capture_session: None,
         screen,
         cameras,

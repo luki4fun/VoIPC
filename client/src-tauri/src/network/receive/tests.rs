@@ -1,6 +1,16 @@
 use super::*;
 use crate::view_queue::Pushed;
 
+/// The frame `n` of the share of 7 as the decode task gets it.
+fn to_decode(n: u8, key: bool, gap: bool) -> ToDecode {
+    ToDecode {
+        sharer: 7,
+        data: vec![n],
+        key,
+        gap,
+    }
+}
+
 /// Whether a control frame is a keyframe request.
 fn is_ask(frame: &[u8]) -> bool {
     matches!(
@@ -17,7 +27,7 @@ fn is_ask(frame: &[u8]) -> bool {
 #[test]
 fn the_first_frame_back_from_the_webview_breaks_the_decoders_chain_and_asks_for_a_key() {
     let (stamp, received, dropped) = (AtomicU64::new(0), AtomicU32::new(0), AtomicU32::new(0));
-    let watching = AtomicU32::new(7);
+    let (watching, ended) = (AtomicU32::new(7), AtomicU32::new(0));
     let (decode_tx, mut decode_rx) = mpsc::channel(8);
     let (tx, mut control) = mpsc::unbounded_channel();
     let tcp_tx = ControlTx::new(tx, PROTOCOL_VERSION);
@@ -30,6 +40,8 @@ fn the_first_frame_back_from_the_webview_breaks_the_decoders_chain_and_asks_for_
         frames_dropped: &dropped,
         tcp_tx: &tcp_tx,
         watching_user_id: &watching,
+        watches_ended: &ended,
+        ended_seen: 0,
         key_health: &health,
         last_keyframe_request: now - std::time::Duration::from_secs(10),
         gap: false,
@@ -43,17 +55,17 @@ fn the_first_frame_back_from_the_webview_breaks_the_decoders_chain_and_asks_for_
     };
 
     // The watch's first frames go to the decode task as they come
-    watch.handed(Pushed::Native(vec![1]), true);
-    watch.handed(Pushed::Native(vec![2]), false);
-    assert_eq!(decode_rx.try_recv().unwrap(), (vec![1], true, false));
-    assert_eq!(decode_rx.try_recv().unwrap(), (vec![2], false, false));
+    watch.handed(Pushed::Native(vec![1]), true, 7);
+    watch.handed(Pushed::Native(vec![2]), false, 7);
+    assert_eq!(decode_rx.try_recv().unwrap(), to_decode(1, true, false));
+    assert_eq!(decode_rx.try_recv().unwrap(), to_decode(2, false, false));
     // The WebView takes the share (a later watch), then gives it back
-    watch.handed(Pushed::Queued, true);
-    watch.handed(Pushed::Queued, false);
-    watch.handed(Pushed::Native(vec![5]), false);
+    watch.handed(Pushed::Queued, true, 7);
+    watch.handed(Pushed::Queued, false, 7);
+    watch.handed(Pushed::Native(vec![5]), false, 7);
     assert_eq!(
         decode_rx.try_recv().unwrap(),
-        (vec![5], false, true),
+        to_decode(5, false, true),
         "the decoder never saw what came before it"
     );
     assert!(
@@ -66,14 +78,19 @@ fn the_first_frame_back_from_the_webview_breaks_the_decoders_chain_and_asks_for_
         "nothing was lost on the way"
     );
     // The frames after it follow it
-    watch.handed(Pushed::Native(vec![6]), false);
-    assert_eq!(decode_rx.try_recv().unwrap(), (vec![6], false, false));
+    watch.handed(Pushed::Native(vec![6]), false, 7);
+    assert_eq!(decode_rx.try_recv().unwrap(), to_decode(6, false, false));
 
     // A keyframe back from the WebView starts the chain itself: no gap, no ask
-    watch.handed(Pushed::Queued, false);
+    watch.handed(Pushed::Queued, false, 7);
     watch.last_keyframe_request = now - std::time::Duration::from_secs(10);
-    watch.handed(Pushed::Native(vec![8]), true);
-    assert_eq!(decode_rx.try_recv().unwrap(), (vec![8], true, false));
+    watch.handed(Pushed::Native(vec![8]), true, 7);
+    assert_eq!(decode_rx.try_recv().unwrap(), to_decode(8, true, false));
+
+    // The keyframe of the share asked for next, before the relay's word that we watch it: it
+    // opens its own sharer's decoder, or it was lost with the one before
+    watch.handed(Pushed::Native(vec![9]), true, 9);
+    assert_eq!(decode_rx.try_recv().unwrap().sharer, 9);
     assert!(
         !std::iter::from_fn(|| control.try_recv().ok()).any(|f| is_ask(&f)),
         "no key asked for on a key"
@@ -87,7 +104,7 @@ fn the_first_frame_back_from_the_webview_breaks_the_decoders_chain_and_asks_for_
 fn a_share_whose_frames_do_not_open_is_asked_for_no_keyframe() {
     use crate::network::key_health::{KeyHealth, UNREADABLE_AFTER};
     let (stamp, received, dropped) = (AtomicU64::new(0), AtomicU32::new(0), AtomicU32::new(0));
-    let watching = AtomicU32::new(7);
+    let (watching, ended) = (AtomicU32::new(7), AtomicU32::new(0));
     let (decode_tx, _decode_rx) = mpsc::channel(8);
     let (tx, mut control) = mpsc::unbounded_channel();
     let tcp_tx = ControlTx::new(tx, PROTOCOL_VERSION);
@@ -100,6 +117,8 @@ fn a_share_whose_frames_do_not_open_is_asked_for_no_keyframe() {
         frames_dropped: &dropped,
         tcp_tx: &tcp_tx,
         watching_user_id: &watching,
+        watches_ended: &ended,
+        ended_seen: 0,
         key_health: &health,
         last_keyframe_request: now - std::time::Duration::from_secs(10),
         gap: false,

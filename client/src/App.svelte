@@ -124,11 +124,12 @@
     firstVisit,
     selectChannel,
   } from "./lib/stores/channel-ui.js";
+  import { isPreviewing } from "./lib/stores/roster.js";
   import { askProfiles } from "./lib/stores/profiles.js";
   import { MAX_CONVERSATIONS } from "./lib/chat-rules.js";
   import { LAYOUT_PICKER_VERSION } from "./lib/ui-prefs.js";
   import { voiceMode, vadThreshold } from "./lib/stores/voice.js";
-  import { isMobile, isWeb } from "./lib/stores/platform.js";
+  import { chatOnScreen, isMobile, isWeb } from "./lib/stores/platform.js";
   import { centreView, clearRoom, currentProximity, positions, syncing } from "./lib/stores/room.js";
   import { cleanLane, micLane, silenceUser, silencedIds } from "./lib/stores/mixer.js";
   import {
@@ -442,9 +443,13 @@
 
   // Clear unread for the channel the pane is actually showing, when returning
   // from DM view. Not `$currentChannelId`: with a text channel open, that one
-  // is the voice room next door, whose badge is the user's to keep.
+  // is the voice room next door, whose badge is the user's to keep. Nothing
+  // while the shell shows no chat: then it is read once the chat is back.
   $effect(() => {
+    if (!$chatOnScreen) return;
     if ($activeDmUserId === null) {
+      // Another channel looked at in the pane: ours is behind it, unread
+      if ($isPreviewing) return;
       const channel = $channels.find(
         (c) => c.channel_id === ($activeTextChannelId ?? $currentChannelId),
       );

@@ -159,7 +159,7 @@ export class ScreenAudio implements ScreenAudioApi {
     if (this.screenEncoderFailed) return;
     this.screenEncoderFailed = true;
     console.warn("screen audio encoder failed, sharing video only:", message);
-    this.a.ctx?.emit("screenshare-error", { reason: `Screen audio is not being sent: ${message}` });
+    this.a.ctx?.emit("share-sound-failed", { reason: message });
   }
 
   private onScreenAudioChunk(chunk: EncodedAudioChunk): void {

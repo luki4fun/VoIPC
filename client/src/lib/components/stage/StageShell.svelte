@@ -21,14 +21,15 @@
   // panel is the chat drawer, so `members`/`members_open` hold the chat's width
   // and whether it is open.
 
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { get } from "svelte/store";
   import { resizeHandle } from "../../actions/resizable.js";
   import { defaultPanels } from "../../ui-prefs.js";
   import { activePanels, updateActivePanels } from "../../stores/ui-prefs.js";
-  import { isMobile, showChatRequested } from "../../stores/platform.js";
+  import { chatOnScreen, isMobile, shareCoversWindow, showChatRequested, showShareRequested } from "../../stores/platform.js";
   import { centreView, currentProximity } from "../../stores/room.js";
-  import { stopWatching, streamStage } from "../../stores/screenshare.js";
+  import { streamStage, watchingUserId } from "../../stores/screenshare.js";
+  import { backFromWatch, chatDocked } from "../../stores/call-view.js";
   import { voice, voiceChannel, viewingVoice } from "../../stores/channels.js";
   import { latency } from "../../stores/connection.js";
   import { quality } from "../../stores/connection-quality.js";
@@ -110,6 +111,18 @@
     });
   });
 
+  // A share watched from the channel sheet on a phone shows at once, the next one too, and the
+  // same one or our own asked for again
+  let handledShare = get(showShareRequested);
+  $effect(() => {
+    const again = $showShareRequested !== handledShare;
+    handledShare = $showShareRequested;
+    if (!again && ($streamStage !== "watch" || $watchingUserId === null)) return;
+    untrack(() => {
+      if (isNarrow() && sheet === "channels") sheet = "none";
+    });
+  });
+
   // A sheet over the stage is a layer: Back and Escape put the stage back
   $effect(() => {
     if (sheet === "none") return;
@@ -117,14 +130,14 @@
   });
 
   // Android's Back leaves what is on the stage the way the other layouts do:
-  // a big tile gives the grid back first (the call view's own layer, pushed
-  // later), then a watched share stops (Stop's meaning), and the mixer or the
-  // room gives the stage back to the people. Escape only does the first: on a
+  // a big tile gives the grid back first, then a watched share stops (Stop's
+  // meaning; stores/call-view.ts has the order), and the mixer or the room
+  // gives the stage back to the people. Escape only does the first: on a
   // desktop it also leaves fullscreen. A sheet opened over it is pushed
   // later, so Back reaches the sheet first.
   $effect(() => {
     if ($streamStage !== "watch") return;
-    return pushLayer(() => void stopWatching());
+    return pushLayer(backFromWatch);
   });
   $effect(() => {
     if (!inCallHere || $centreView === "chat") return;
@@ -139,6 +152,18 @@
   }
 
   const inCallHere = $derived($voice !== null && $viewingVoice);
+  const roomShown = $derived(inCallHere && $centreView === "room" && $currentProximity !== "off");
+  const mixerShown = $derived(inCallHere && $centreView === "mixer");
+
+  // Whether the chat can be read now: in its drawer, or docked beside a share where the stage
+  // shows that. What arrives in the open conversation while it cannot counts (chat-arrival.ts)
+  $effect(() =>
+    chatOnScreen.set(
+      (chatOpen || ($chatDocked && !narrow && !roomShown && !mixerShown)) && !$shareCoversWindow,
+    ),
+  );
+  onDestroy(() => chatOnScreen.set(true));
+
   const callElsewhere = $derived($voice !== null && !$viewingVoice);
   const unread = $derived($serverEntries.find((e) => e.active)?.unread ?? 0);
   const showPtt = $derived($isMobile && $voice !== null);
@@ -276,11 +301,11 @@
           <p>Your call is on another server.</p>
           <p class="quiet">Pick it in the server rail to see who is talking there.</p>
         </div>
-      {:else if inCallHere && $centreView === "room" && $currentProximity !== "off"}
+      {:else if roomShown}
         <!-- Asked for while watching too: they come first, and Back (or the
              same button) gives the stage back to the share underneath -->
         <RoomView />
-      {:else if inCallHere && $centreView === "mixer"}
+      {:else if mixerShown}
         <MixerView />
       {:else if inCallHere || $streamStage !== null}
         <StreamStage dockChat={!narrow} />

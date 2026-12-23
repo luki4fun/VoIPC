@@ -5,9 +5,10 @@
   // and otherwise says we share; one watched in its own window says so; any other offers "Watch
   // stream". A click on a playing tile shows it big, on a poster it does what the poster offers.
   // A share starts big when we start to watch it (stores/call-view.ts). The same viewer stays
-  // through small and big, so its canvas, zoom and fullscreen are never made again.
+  // through small and big, so its canvas and zoom are never made again. The buttons are not the
+  // same: the focus goes from the one that leaves the page to the one that takes its place.
 
-  import type { Snippet } from "svelte";
+  import { untrack, type Snippet } from "svelte";
   import { shortName } from "../../username.js";
   import { userId } from "../../stores/connection.js";
   import { voiceUsers } from "../../stores/channels.js";
@@ -50,6 +51,18 @@
   const previewing = $derived(self && $previewShown);
   const label = $derived(self ? "Your screen" : `${name}'s screen`);
 
+  let tileEl = $state<HTMLDivElement>();
+  // Read before the page changes, while the pressed button is still on it
+  let hadFocus = false;
+  $effect.pre(() => {
+    void focused;
+    hadFocus = untrack(() => tileEl)?.contains(document.activeElement) ?? false;
+  });
+  $effect(() => {
+    void focused;
+    if (hadFocus) untrack(() => tileEl)?.querySelector<HTMLElement>("[data-tile-focus]")?.focus();
+  });
+
   /** What a click on the poster does: watch it, or show ours. */
   function open() {
     if (self) {
@@ -59,7 +72,7 @@
   }
 </script>
 
-<div class="share-tile" class:focused class:live={playing || previewing} data-share-tile={sharer}>
+<div class="share-tile" class:focused class:live={playing || previewing} data-share-tile={sharer} bind:this={tileEl}>
   {#if playing}
     <ScreenShareViewer compact={!focused} headerExtra={focused ? bar : undefined} />
   {:else if previewing}
@@ -135,13 +148,15 @@
     align-items: center;
     justify-content: center;
     gap: var(--sp-2);
-    padding: var(--sp-3);
+    padding: var(--sp-2);
     min-width: 0;
     text-align: center;
     color: var(--text-secondary);
+    container-type: size;
   }
 
   .poster-title {
+    flex-shrink: 0;
     max-width: 100%;
     font-size: var(--fs-md);
     font-weight: 600;
@@ -166,6 +181,24 @@
     color: var(--on-accent);
     font-size: var(--fs-sm);
     font-weight: 600;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  /* In the strip under a big tile there is room for whose it is and the button, no more */
+  @container (max-height: 110px) {
+    .poster > :global(.icon) {
+      display: none;
+    }
+
+    .poster-title {
+      font-size: var(--fs-sm);
+    }
+
+    .watch {
+      min-height: 24px;
+      padding: 2px 8px;
+    }
   }
 
   .live-dot {

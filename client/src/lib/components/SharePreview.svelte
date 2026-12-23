@@ -69,7 +69,7 @@
     <span class="audience">{audience}</span>
     {#if headerExtra}{@render headerExtra()}{/if}
     {#if stage}
-      <button aria-label="Back to everyone" class="bar-btn" onclick={shrink} title="Back to everyone">
+      <button aria-label="Back to everyone" class="bar-btn" onclick={shrink} title="Back to everyone" data-tile-focus>
         <Icon name="minimize" size={14} />
       </button>
     {:else}

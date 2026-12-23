@@ -14,6 +14,7 @@ import { olderRelay } from "./relay.js";
 import { userId } from "./connection.js";
 import { addNotification } from "./notifications.js";
 import { isWeb } from "./platform.js";
+import { pageShown } from "./page-shown.js";
 import { setNativeCameraCanvas } from "../native-camera-view.js";
 import {
   NO_CAMERA_SUPPORT,
@@ -51,6 +52,40 @@ export const ownCamera: Readable<OwnCamera> = ownCameraOf.at(voiceServer);
  *  tile while the device is open; the browser shows its stream instead and never sets it. */
 export const ownCameraPictureOf = scoped<string | null>(() => null);
 export const ownCameraPicture: Readable<string | null> = ownCameraPictureOf.at(voiceServer);
+
+/** How many places on the page draw our own picture now (our tile, the camera's settings). */
+const ownPictureDrawn = writable(0);
+/** One of them, on a page that is on a screen: only then does the desktop app make the picture. */
+const ownPictureShown = derived([ownPictureDrawn, pageShown], ([$drawn, $shown]) => $drawn > 0 && $shown);
+/** What the backend was told; it makes the picture until it is told anything. */
+let ownPictureTold: boolean | null = null;
+let ownPictureTelling = false;
+
+/** Told once the page has settled: one place giving way to another says nothing. */
+function tellOwnPicture(): void {
+  if (ownPictureTelling) return;
+  ownPictureTelling = true;
+  queueMicrotask(() => {
+    ownPictureTelling = false;
+    const on = get(ownPictureShown);
+    if (on === ownPictureTold) return;
+    ownPictureTold = on;
+    invoke("set_own_picture_shown", { on }).catch(() => (ownPictureTold = null));
+  });
+}
+
+let ownPictureFollowed = false;
+/** Our own picture is drawn here from now on: the returned function says it is not any more. */
+export function ownPictureOnScreen(): () => void {
+  ownPictureDrawn.update((n) => n + 1);
+  // From the first place that draws it on: a window that never does has nothing to say. The
+  // browser shows its stream, which costs nothing unseen
+  if (!isWeb && !ownPictureFollowed) {
+    ownPictureFollowed = true;
+    ownPictureShown.subscribe(tellOwnPicture);
+  }
+  return () => ownPictureDrawn.update((n) => n - 1);
+}
 
 /** Whose camera is on in our voice room on that server, ours included (`camera-started`). */
 export const camerasOnOf = scoped<ReadonlySet<number>>(() => new Set());

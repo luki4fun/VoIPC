@@ -15,6 +15,7 @@
     ownCamera,
     ownCameraPicture,
     ownCameraStream,
+    ownPictureOnScreen,
     pickCameraDevice,
     rememberedCameraDevice,
     type CameraDevice,
@@ -74,6 +75,10 @@
   });
   // The desktop app's is a JPEG per picture
   const jpeg = $derived(callOn ? $ownCameraPicture : testing ? $cameraTestPicture : null);
+  const drawsOwn = $derived(callOn || $cameraTesting || $cameraTestOpening);
+  $effect(() => {
+    if (drawsOwn) return ownPictureOnScreen();
+  });
 </script>
 
 {#if $cameraSupport.send || $cameraSupport.view}

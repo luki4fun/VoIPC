@@ -19,18 +19,21 @@
   // beside it, and a staged share (watched, or ours big) keeps it there. The
   // chat stays mounted under it, hidden, so a half-written message waits.
 
+  import { onDestroy, untrack } from "svelte";
+  import { get } from "svelte/store";
   import { backdrop, dialog } from "../../actions/dialog.js";
   import { resizeHandle } from "../../actions/resizable.js";
   import { swipeable, type Pane } from "../../actions/swipe.js";
   import { defaultPanels } from "../../ui-prefs.js";
-  import { activePanels, updateActivePanels } from "../../stores/ui-prefs.js";
-  import { isMobile, showChatRequested } from "../../stores/platform.js";
+  import { activePanels, updateActivePanels, updateActiveStreamChat } from "../../stores/ui-prefs.js";
+  import { chatOnScreen, isMobile, shareCoversWindow, showChatRequested, showShareRequested } from "../../stores/platform.js";
   import { centreView, currentProximity } from "../../stores/room.js";
-  import { streamStage } from "../../stores/screenshare.js";
+  import { streamStage, watchingUserId } from "../../stores/screenshare.js";
+  import { chatDocked } from "../../stores/call-view.js";
   import { micLane } from "../../stores/mixer.js";
   import { viewingVoice, voice } from "../../stores/channels.js";
   import { ownCamera } from "../../stores/camera.js";
-  import { showConnectDialog } from "../../connect.js";
+  import { serverEntries, showConnectDialog } from "../../connect.js";
   import { pushLayer } from "../../stores/back-stack.js";
   import { shellContextMenu } from "../../context-menu.js";
   import { olderRelay, type OlderRelay } from "../../stores/relay.js";
@@ -123,13 +126,45 @@
     pane = pane === which ? 1 : which;
   }
 
-  // Picking a channel asks for the chat, and here the channel list is a drawer
-  // over it: without this the tap changes what is behind the drawer and looks
-  // like it did nothing. The classic layout answers the same request with its
-  // tab (stores/platform.ts showChatPane).
+  // Picking a channel or "Message" asks for the chat (stores/platform.ts showChatPane), and
+  // something can be where it is: the channel list, a drawer over it on a phone, or the call, the
+  // mixer or the room. Left there, the click looked like it did nothing. A staged share keeps the
+  // centre, its docked chat opening beside it.
+  // Only a *new* request, as in StageShell: the counter is read once at mount, and what is open is
+  // untracked, or showing the call would ask for the chat again.
+  let handledRequest = get(showChatRequested);
   $effect(() => {
-    $showChatRequested;
-    if (isNarrow()) pane = 1;
+    const n = $showChatRequested;
+    if (n === handledRequest) return;
+    handledRequest = n;
+    untrack(() => {
+      const staged = $streamStage !== null;
+      if (staged && !$chatDocked) updateActiveStreamChat((c) => (c.open = true));
+      if ($centreView !== "chat" && !(staged && $centreView === "call")) centreView.set("chat");
+      if (isNarrow()) pane = 1;
+    });
+  });
+
+  // Whether the chat can be read now. What arrives in the open conversation while it cannot
+  // counts, as in any other (chat-arrival.ts), and the Call button says so
+  $effect(() =>
+    chatOnScreen.set(
+      !(narrow && pane !== 1) && !activityOpen && (!callPaneShown || $chatDocked) && !$shareCoversWindow,
+    ),
+  );
+  onDestroy(() => chatOnScreen.set(true));
+  const unread = $derived($serverEntries.find((e) => e.active)?.unread ?? 0);
+
+  // A share watched from a drawer on a phone shows at once, and Back meets no drawer behind it.
+  // The next one too, watched while the first is on the stage, and the same one or our own asked for again
+  let handledShare = get(showShareRequested);
+  $effect(() => {
+    const again = $showShareRequested !== handledShare;
+    handledShare = $showShareRequested;
+    if (!again && ($streamStage !== "watch" || $watchingUserId === null)) return;
+    untrack(() => {
+      if (isNarrow()) pane = 1;
+    });
   });
 
   // An open drawer is a layer: Android's Back and Escape put the chat back
@@ -330,12 +365,13 @@
         : callPaneShown
           ? "Back to the chat"
           : "Show the call"}
-      aria-label="Call"
+      aria-label={callPaneShown && unread > 0 ? `Call, ${unread} unread in the chat` : "Call"}
       aria-pressed={callPaneShown}
       aria-disabled={$streamStage !== null}
       data-call-view
     >
       <Icon name="volume" size={18} />
+      {#if callPaneShown && $streamStage === null && unread > 0}<span class="header-dot" aria-hidden="true"></span>{/if}
     </button>
   {/if}
   <button
@@ -567,6 +603,7 @@
 
   /* ── Header controls, rendered into ChatPanel's header ── */
   .header-btn {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -594,6 +631,18 @@
 
   .header-btn.warn {
     color: var(--danger);
+  }
+
+  /* As the Stage's, on its chat button */
+  .header-dot {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--danger);
+    border: 2px solid var(--bg-primary);
   }
 
   /* A finger needs 44px; the 30px box stays for a mouse */
@@ -689,6 +738,22 @@
 
     .pane-main {
       position: relative;
+    }
+
+    /* A share over the whole window (ScreenShareViewer's `immersive`) is fixed, and the track's
+       transform makes the track what that is placed in: all three panes wide, its bar's buttons
+       off the window. This pane's place on it is the window: 82 % of the shell inside its insets,
+       as PANE_OFFSET moves the track, and back over those. In vw: a cqw would be of the nearest
+       container, and there are some in between. */
+    .pane-main :global(.viewer.immersive) {
+      left: calc(
+        (100vw - env(safe-area-inset-left) - env(safe-area-inset-right)) * 0.82 - env(safe-area-inset-left)
+      );
+      right: auto;
+      width: 100vw;
+      top: calc(-1 * env(safe-area-inset-top));
+      bottom: calc(-1 * env(safe-area-inset-bottom));
+      height: auto;
     }
 
     /* The dimmed backdrop: the sliver of chat still showing is the way

@@ -157,10 +157,19 @@ export function frameOf(video: HTMLVideoElement, startedAt: number): VideoFrame 
   }
 }
 
+/** What `drawnAt` draws on, kept between frames: a canvas each was 20 MB a second to collect.
+ *  shortcut: one for every sender, so a scaled camera beside a scaled share resizes it twice a
+ *  frame, as a new one each cost before; one per sender if that shows in a profile. */
+let canvas: OffscreenCanvas | null = null;
+
 /** `frame` drawn at `width` x `height` (a smaller rung's picture); null when it is that size. */
 export function drawnAt(frame: VideoFrame, width: number, height: number): VideoFrame | null {
   if (width === frame.displayWidth && height === frame.displayHeight) return null;
-  const canvas = new OffscreenCanvas(width, height);
+  canvas ??= new OffscreenCanvas(width, height);
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
   canvas.getContext("2d")?.drawImage(frame, 0, 0, width, height);
   return new VideoFrame(canvas, { timestamp: frame.timestamp });
 }

@@ -49,12 +49,15 @@ pub const LEVELS: [Rung; 4] = [
 /// The level past the last rung: nothing is encoded, the tile says "paused: weak link".
 pub const PAUSED: usize = LEVELS.len();
 
-/// The safety net: a keyframe at least this often while encoding (never the share's 4 s).
+/// The safety net: a keyframe at least this often while encoding (the share has its own, 30 s).
 pub const KEY_NET_MS: u64 = 20_000;
 /// Forced keyframes (viewers' asks) at most this often: 9 tiles joining are not 9 keys.
 pub const KEY_SPACING_MS: u64 = 500;
 /// A step down waits this long after the last change, so one trouble is one step.
 pub const STEP_HOLD_MS: u64 = 2_000;
+/// Trouble seen this soon after a change is still the trouble that made it: the relay says one
+/// drop at its next tick or two, before the lower rung had time to help.
+pub const STEP_SETTLE_MS: u64 = 1_500;
 /// A climb (or a paused camera's return) needs this long without trouble since the last one.
 pub const CLIMB_AFTER_MS: u64 = 8_000;
 /// The most cameras a viewer watches at once: the relay's default cap (`cameras_watched`),
@@ -100,9 +103,10 @@ pub fn size(source: (u32, u32), level: usize) -> (u32, u32) {
 /// sign that the camera is too much (its viewers' links dropped or fell behind,
 /// `CameraLinkSummary`; our uplink queued; frames that had to yield to the share); None: never.
 /// `since_change_ms`: since the level last changed. Trouble steps it down one rung (to the pause
-/// at most), at most once per [`STEP_HOLD_MS`]; a quiet [`CLIMB_AFTER_MS`] climbs one rung.
+/// at most), at most once per [`STEP_HOLD_MS`] and only if it went on past [`STEP_SETTLE_MS`]
+/// after the last change; a quiet [`CLIMB_AFTER_MS`] climbs one rung.
 pub fn next_level(level: usize, since_trouble_ms: Option<u64>, since_change_ms: u64) -> usize {
-    let fresh = since_trouble_ms.is_some_and(|t| t < since_change_ms);
+    let fresh = since_trouble_ms.is_some_and(|t| since_change_ms >= t + STEP_SETTLE_MS);
     if fresh && level < PAUSED && since_change_ms >= STEP_HOLD_MS {
         return level + 1;
     }
@@ -129,9 +133,14 @@ pub fn in_flight_cap(fps: u32, least_ms: Option<u64>) -> usize {
 }
 
 /// Whether the camera's link summary counts as trouble (`cameraLinkTrouble` on the page): most of
-/// its viewers' links dropped for or behind (as a share's), or most of them reported loss.
+/// its viewers' links dropped for or behind (as a share's), or most of them reported loss while
+/// the relay says so of at least one. Reports alone never count (a share's do from two viewers
+/// on, the app's `reports_step_down`): a viewer reports the gap a drop left up to 2 s after the
+/// relay counted the drop, and the relay keeps that report for 2 s more, so one drop walked a
+/// camera down to its pause; and a lone lost frame is a keyframe's to repair.
 pub fn link_trouble(viewers: u32, reporters: u32, dropped: u32, behind: u32) -> bool {
-    viewers > 0 && 2 * u64::from(dropped.max(behind).max(reporters)) > u64::from(viewers)
+    let said = dropped.max(behind);
+    viewers > 0 && said > 0 && 2 * u64::from(said.max(reporters)) > u64::from(viewers)
 }
 
 /// Whether the next frame is a keyframe (`cameraWantsKey` on the page): the first since the

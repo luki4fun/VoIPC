@@ -234,7 +234,10 @@ async fn a_camera_watch_past_the_relays_video_budget_is_not_carried() {
         .unwrap();
     {
         let channels = state.channels.read().await;
-        assert_eq!(camera_egress_kbps(&channels), CAMERA_CEILING_KBPS as u64);
+        assert_eq!(
+            ServerState::camera_egress_kbps(&channels),
+            CAMERA_CEILING_KBPS as u64
+        );
     }
     // The one it watches stays on a new set that adds others
     let mut again = vec![kept];

@@ -32,13 +32,20 @@ export async function startCameraTest(): Promise<void> {
   cameraTestOpening.set(true);
   try {
     if (unlisten.length === 0) {
-      unlisten.push(
+      const mineOnly = [
         await listen<{ url: string | null }>("camera-test-picture", (e) => cameraTestPicture.set(e.payload.url ?? null)),
         await listen<{ reason: string }>("camera-test-error", (e) => {
           cameraTestError.set(e.payload.reason);
           void stopCameraTest();
         }),
-      );
+      ];
+      // Stopped meanwhile, its close already sent: an open now would leave the camera on with no
+      // button to end it
+      if (mine !== gen) {
+        for (const u of mineOnly) u();
+        return;
+      }
+      unlisten = mineOnly;
     }
     await openPickedCamera("open_camera_test", () => mine !== gen);
     if (mine === gen) cameraTesting.set(true);

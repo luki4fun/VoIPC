@@ -29,7 +29,7 @@ use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, WS_CHILD, WS_EX_TOOLWINDOW,
+    IsWindow, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, WS_CHILD, WS_EX_TOOLWINDOW,
 };
 
 // ── WGC imports for screen capture (displays + windows) ──────────────────
@@ -288,15 +288,11 @@ pub fn spawn_capture_task(
     plan: Plan,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let source = session.source.clone();
-
-    // Get source dimensions before spawning (needed for encoder setup).
-    let (src_w, src_h) = get_source_dimensions(&source)?;
+    let (events, active) = (app.clone(), share.active.clone());
 
     Ok(tokio::task::spawn_blocking(move || {
         if let Err(e) = run_capture_and_encode(
-            source,
-            src_w,
-            src_h,
+            source.clone(),
             target_width,
             target_height,
             target_fps,
@@ -312,8 +308,27 @@ pub fn spawn_capture_task(
             plan,
         ) {
             error!("Screen capture error: {}", e);
+            // The capture starts once somebody watches: the window may have been closed by then
+            let failed = source_exists(&source).then_some(e.as_str());
+            super::capture_ended(&events, &active, failed);
         }
     }))
+}
+
+/// Whether the shared monitor or window still exists (a minimized window does).
+fn source_exists(source: &CaptureSource) -> bool {
+    match source {
+        CaptureSource::Display { hmonitor } => {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            unsafe { GetMonitorInfoW(HMONITOR(*hmonitor as *mut _), &mut info) }.as_bool()
+        }
+        CaptureSource::Window { hwnd } => {
+            unsafe { IsWindow(Some(HWND(*hwnd as *mut _))) }.as_bool()
+        }
+    }
 }
 
 /// Get source dimensions (width, height) for encoder initialization.
@@ -353,8 +368,6 @@ fn get_source_dimensions(source: &CaptureSource) -> Result<(usize, usize), Strin
 #[allow(clippy::too_many_arguments)]
 fn run_capture_and_encode(
     source: CaptureSource,
-    src_w: usize,
-    src_h: usize,
     target_width: u32,
     target_height: u32,
     target_fps: u32,
@@ -387,6 +400,7 @@ fn run_capture_and_encode(
         video_in_flight,
         ..
     } = share;
+    let (src_w, src_h) = get_source_dimensions(&source)?;
     // The source's own shape within the tier's pixels (the source's size is known here)
     let tier = (target_width, target_height);
     let (target_width, target_height) =
@@ -423,14 +437,18 @@ fn run_capture_and_encode(
     let capture_slot = slot.clone();
     let capture_active = active.clone();
     let capture_source = source.clone();
+    let events = app.clone();
     let capture_thread = std::thread::Builder::new()
         .name("wgc-capture".into())
         .spawn(move || {
-            if let Err(e) =
-                run_wgc_capture_loop(capture_source, target_fps, capture_active, capture_slot)
-            {
+            // Returned with nobody stopping it: the source is gone, or the capture failed
+            let failed =
+                run_wgc_capture_loop(capture_source, target_fps, &capture_active, capture_slot)
+                    .err();
+            if let Some(e) = &failed {
                 error!("WGC capture error: {}", e);
             }
+            super::capture_ended(&events, &capture_active, failed.as_deref());
         })
         .map_err(|e| format!("Failed to spawn capture thread: {e}"))?;
 
@@ -516,6 +534,10 @@ fn run_capture_and_encode(
 /// being copied out is still captured (Microsoft's sample uses two too).
 const POOL_BUFFERS: i32 = 2;
 
+/// How often the capture looks whether its source still exists: the frame pool of a closed
+/// window or an unplugged monitor just stays empty, and the share stood frozen and "live".
+const SOURCE_LOOK: Duration = Duration::from_millis(500);
+
 /// Windows.Graphics.Capture-based capture loop for both displays and windows.
 ///
 /// Uses the WinRT GraphicsCapture API with hardware acceleration.
@@ -523,10 +545,11 @@ const POOL_BUFFERS: i32 = 2;
 /// - Windows: `CreateForWindow(HWND)`
 ///
 /// Frames are BGRA, stored in the FrameSlot for the encode thread to consume.
+/// Returns once `active` is cleared, or by itself when the source is gone.
 fn run_wgc_capture_loop(
     source: CaptureSource,
     target_fps: u32,
-    active: Arc<AtomicBool>,
+    active: &AtomicBool,
     slot: Arc<FrameSlot>,
 ) -> Result<(), String> {
     // WGC requires COM to be initialized on this thread.
@@ -597,7 +620,15 @@ fn run_wgc_capture_loop(
 
     // Pace at the loop top so error-path `continue`s can't busy-loop.
     let mut next_frame = Instant::now();
+    let mut looked = Instant::now();
     while active.load(Ordering::Relaxed) {
+        if looked.elapsed() >= SOURCE_LOOK {
+            looked = Instant::now();
+            if !source_exists(&source) {
+                info!("the screen share's source went away: {}", source_desc);
+                break;
+            }
+        }
         let now = Instant::now();
         if now < next_frame {
             std::thread::sleep(next_frame - now);

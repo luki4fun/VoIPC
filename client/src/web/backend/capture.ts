@@ -67,15 +67,22 @@ export class Capture {
         autoGainControl: true,
       },
     });
-    const source = ac.createMediaStreamSource(stream);
-    const gainNode = ac.createGain();
-    gainNode.gain.value = gain;
-    const node = new AudioWorkletNode(ac, "voipc-capture", {
-      numberOfInputs: 1,
-      numberOfOutputs: 1,
-      channelCount: 1,
-      channelCountMode: "explicit",
-    });
+    let source: MediaStreamAudioSourceNode, gainNode: GainNode, node: AudioWorkletNode;
+    try {
+      source = ac.createMediaStreamSource(stream);
+      gainNode = ac.createGain();
+      gainNode.gain.value = gain;
+      node = new AudioWorkletNode(ac, "voipc-capture", {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        channelCount: 1,
+        channelCountMode: "explicit",
+      });
+    } catch (e) {
+      // No graph for it (its worklet never loaded): nobody else could stop this microphone
+      for (const t of stream.getTracks()) t.stop();
+      throw e;
+    }
     source.connect(gainNode);
     gainNode.connect(node);
     // The worklet outputs silence; connecting it makes the graph pull it.

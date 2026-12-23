@@ -158,14 +158,23 @@ impl CameraEncoder for l4f_video::encoder::Encoder {
 pub struct CameraSignals {
     /// A viewer asked for a keyframe (`CameraKeyframeRequested`).
     pub key_asked: AtomicBool,
-    /// Epoch ms of the last trouble seen outside the sender; 0: none.
-    pub trouble_ms: AtomicU64,
+    /// The last trouble seen outside the sender: when (epoch ms), and what it was, for the log
+    /// line of the step it causes.
+    trouble: Mutex<Option<(u64, String)>>,
 }
 
 impl CameraSignals {
     /// Trouble at `now_ms`: the ladder steps down (at most once per its hold).
-    pub fn trouble(&self, now_ms: u64) {
-        self.trouble_ms.fetch_max(now_ms, Ordering::Relaxed);
+    pub fn trouble(&self, now_ms: u64, why: String) {
+        *self.trouble.lock().unwrap_or_else(PoisonError::into_inner) = Some((now_ms, why));
+    }
+
+    /// The last trouble, if any.
+    pub fn last_trouble(&self) -> Option<(u64, String)> {
+        self.trouble
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -476,30 +485,37 @@ impl<S: CameraSink, E: CameraEncoder> CameraSender<S, E> {
 
     /// The face ladder: trouble steps it down, quiet climbs it (`camera::next_level`).
     fn adapt(&mut self, now_ms: u64) -> bool {
-        let outside = self.signals.trouble_ms.load(Ordering::Relaxed);
-        let trouble = [self.own_trouble_ms, (outside != 0).then_some(outside)]
+        let own = self
+            .own_trouble_ms
+            .map(|at| (at, "our frames had to yield".to_string()));
+        let trouble = [own, self.signals.last_trouble()]
             .into_iter()
             .flatten()
-            .max();
+            .max_by_key(|&(at, _)| at);
         let since_change = now_ms.saturating_sub(self.level_changed_ms);
         let next = camera::next_level(
             self.level,
-            trouble.map(|t| now_ms.saturating_sub(t)),
+            trouble.as_ref().map(|&(at, _)| now_ms.saturating_sub(at)),
             since_change,
         );
         if next == self.level {
             return false;
         }
+        let why = match trouble {
+            Some((_, why)) if next > self.level => why,
+            _ => "quiet".to_string(),
+        };
         match camera::rung(next) {
             Some(r) => info!(
                 level = next,
+                why,
                 width = r.width,
                 height = r.height,
                 fps = r.fps,
                 kbps = r.kbps,
                 "camera level changed"
             ),
-            None => info!("camera paused: weak link"),
+            None => info!(why, "camera paused: weak link"),
         }
         self.level = next;
         self.level_changed_ms = now_ms;

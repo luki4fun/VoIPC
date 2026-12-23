@@ -55,7 +55,10 @@
 //!   frame is taken for the share's; a camera's keyframe is none of the share's (it ends no
 //!   drop hold and holds no wait), and a camera's drops and keyframe asks are counted per camera
 //!   (`cameras`), never in the share's link counts or its gap: a share's loss never steps a
-//!   camera, nor the other way round.
+//!   camera, nor the other way round. They give way while the path is held if a share comes over
+//!   it too (`share_lately`), or if it lately proved too small for them alone (`QUEUE_LASTS`,
+//!   `QUEUE_DEEP`, `SMALL_FIRST`: the voice waits in their queue, which drains once they stop);
+//!   else a round trip raised for a moment, as Wi-Fi's is many times a minute, stops none.
 //!
 //! The trade, said out loud: a viewer on a lossy link with room waits up to `KEY_GAP_ROOM` for
 //! its next keyframe after a loss instead of ~1 s, and a viewer whose link cannot carry the
@@ -126,6 +129,24 @@ pub const QUEUE_SHOWS: Duration = Duration::from_millis(50);
 /// ... and its window holds for this long after it last did (keys and a full window show it
 /// again well within it on a path that cannot carry the share).
 pub const HELD_FOR: Duration = Duration::from_secs(2);
+/// A share comes over this link while one of its frames came for the viewer, let in or refused,
+/// in this long: a watched share sends one a second at least, a still screen's too. Past it the
+/// share ended, the viewer closed it, or an edge carries it.
+pub const SHARE_LATELY: Duration = Duration::from_secs(5);
+/// A queue that shows for this long without a break is the path's own: it is too small for what
+/// it is sent, and the viewer's voice waits in it. Wi-Fi raises a round trip for less.
+pub const QUEUE_LASTS: Duration = Duration::from_secs(1);
+/// ... or gets this deep, however short: a second of a camera's upper levels is more than the
+/// voice behind it should wait on a path that cannot carry them, and Wi-Fi raises quinn's
+/// smoothed round trip by less.
+pub const QUEUE_DEEP: Duration = Duration::from_millis(100);
+/// A path whose queue lasted counts as too small for its viewer's cameras for this long: in
+/// that time they give way at the first sign of a queue, not only at one that lasts. They come
+/// back `HELD_FOR` after it drained, so on a path that cannot carry them they fill it again
+/// every few seconds ...
+pub const SMALL_FIRST: Duration = Duration::from_secs(30);
+/// ... doubled each time it proves too small again soon, to this at most.
+pub const SMALL_MOST: Duration = Duration::from_secs(240);
 /// The path's rate is the most it delivered over this long (TCP BBR's 10 round trips, at
 /// least): a keyframe's delivery measures it best, and keys come every few seconds at least.
 pub const RATE_WINDOW: Duration = Duration::from_secs(10);
@@ -161,8 +182,15 @@ struct Inner {
     rate: Option<MostRate>,
     /// When the path last showed a queue (round trip `QUEUE_SHOWS` over its least).
     queued_at: Option<Instant>,
+    /// Since when it shows it without a break and with no share over it.
+    queued_since: Option<Instant>,
+    /// When it last had shown it for `QUEUE_LASTS`, and for how long it counts as too small for
+    /// cameras from then (`cameras_yield`).
+    small: Option<(Instant, Duration)>,
     /// A drop that came while the path was held, until the keyframe that ends it is delivered.
     drop_hold: DropHold,
+    /// When a share's frame last came for the viewer, let in or refused (`saw_share`).
+    share_at: Option<Instant>,
     /// Acked frames lately: (when, bytes), oldest first (`cannot_carry`).
     recent: VecDeque<(Instant, u64)>,
     /// The least round trip its connection had lately, and its latest.
@@ -189,12 +217,20 @@ impl Inner {
     }
 
     /// Whether the path is held to its window: it showed a queue in the last `HELD_FOR`, or a
-    /// drop that came while it was held goes on (`DropHold`).
+    /// drop that came while it was held goes on (`DropHold`). Only while the share does: once it
+    /// ended, the keyframe that would end the drop never comes, and the viewer's cameras would
+    /// give way to nothing until it reconnects.
     fn held(&self, now: Instant) -> bool {
-        self.drop_hold != DropHold::Off
+        (self.drop_hold != DropHold::Off && self.share_lately(now))
             || self
                 .queued_at
                 .is_some_and(|at| now.saturating_duration_since(at) < HELD_FOR)
+    }
+
+    /// Whether a share came over this link in the last `SHARE_LATELY`.
+    fn share_lately(&self, now: Instant) -> bool {
+        self.share_at
+            .is_some_and(|at| now.saturating_duration_since(at) < SHARE_LATELY)
     }
 
     /// The gap the viewer's keyframe asks keep now: `Held` while its path is held to its window
@@ -274,10 +310,39 @@ impl ViewerLink {
             Some(least) => least.saw(rtt, now),
             None => inner.least_rtt = Some(LeastRtt::new(rtt, now)),
         }
+        // The same to the nanosecond, with no frame on its way: nobody measured it again. In a
+        // silent call the refused cameras' frames would show an old queue for up to 30 s
+        let stale = inner.rtt == Some(rtt) && inner.in_flight.is_empty();
         inner.rtt = Some(rtt);
-        if rtt > inner.least() + QUEUE_SHOWS {
-            inner.queued_at = Some(now);
+        if stale {
+            return;
         }
+        if rtt > inner.least() + QUEUE_SHOWS {
+            // Seen lately too: no frames, no samples, and nothing is known of the time between
+            let lately = |at: Instant| now.saturating_duration_since(at) < QUEUE_LASTS;
+            // A share's queue says nothing of the cameras alone
+            let unbroken = inner.queued_at.is_some_and(lately) && !inner.share_lately(now);
+            let since = inner.queued_since.filter(|_| unbroken).unwrap_or(now);
+            inner.queued_since = Some(since);
+            inner.queued_at = Some(now);
+            let deep = rtt > inner.least() + QUEUE_DEEP && !inner.share_lately(now);
+            if deep || now.saturating_duration_since(since) >= QUEUE_LASTS {
+                inner.queue_lasts(now);
+            }
+        } else {
+            inner.queued_since = None;
+        }
+    }
+
+    /// A frame of a share came for the viewer `now`, whether it is let in or refused.
+    pub fn saw_share(&self, now: Instant) {
+        self.lock().share_at = Some(now);
+    }
+
+    /// Whether the viewer's cameras give way while its path is held to its window
+    /// (`Inner::cameras_yield`).
+    pub fn cameras_yield(&self, now: Instant) -> bool {
+        self.lock().cameras_yield(now)
     }
 
     /// Whether the path is queued (round trip `QUEUED_OVER` over its least) and the oldest

@@ -84,6 +84,8 @@ export class Camera {
   private level = 0;
   private levelChangedAt = 0;
   private troubleAt = -Infinity;
+  /** What the last trouble was, for the console line of the step it causes. */
+  private troubleWhy = "";
   private uplinkSeenAt = 0;
   private yieldTimes: number[] = [];
 
@@ -133,7 +135,8 @@ export class Camera {
 
   /**
    * Opens the camera (`deviceId`, or the browser's choice) for the local preview: nothing goes
-   * out until `turnOn`. Another device while on replaces the picture the viewers get.
+   * out until `turnOn`. Another device while on replaces the picture the viewers get; the one
+   * before closes once the new one is open, or first where the browser opens only one at a time.
    */
   async openPreview(deviceId: string | null): Promise<void> {
     const s = this.s;
@@ -142,17 +145,39 @@ export class Camera {
     // A test in Settings gives the device to the call's camera
     closeCameraTest();
     const gen = ++this.gen;
-    const stream = await navigator.mediaDevices
-      .getUserMedia({
+    const open = (id = deviceId) =>
+      navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
-          ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+          ...(id ? { deviceId: { exact: id } } : {}),
           width: { ideal: 640 },
           height: { ideal: 360 },
           frameRate: { ideal: 30 },
         },
+      });
+    let refused: unknown = null;
+    const stream = await open()
+      .catch((e: unknown) => {
+        // Many phones open one camera at a time and call the second one busy: ours is what
+        // keeps it so. Any other refusal (not allowed, not there) leaves ours as it is.
+        const busy = e instanceof Error && (e.name === "NotReadableError" || e.name === "AbortError");
+        if (!busy || !this.stream || gen !== this.gen) throw e;
+        const before = this.stream.getVideoTracks()[0]?.getSettings().deviceId;
+        stopStream(this.stream);
+        this.stream = null;
+        return open().catch((again: unknown) => {
+          // Another app holds it, not we: back to the camera that was on, and the switch refused
+          if (gen !== this.gen || !before) throw again;
+          return open(before).then(
+            (old) => ((refused = again), old),
+            () => Promise.reject(again),
+          );
+        });
       })
       .catch((e: unknown) => {
+        // The last pick failed and none is open any more (ours was closed for it, or for a pick
+        // it overtook): off, and the room told
+        if (gen === this.gen && this.on && !this.stream) this.stop();
         // The camera picked is not there: said as the desktop app says it, for the page's one
         // rule (camera-stage-rules.ts cameraDeviceGone); the browser's error has no message
         if (deviceId && e instanceof Error && e.name === "OverconstrainedError") throw new Error(CAMERA_GONE);
@@ -177,15 +202,14 @@ export class Camera {
     });
     const old = this.stream;
     this.stream = stream;
-    if (old) {
-      stopStream(old);
-      // The new device's frames into the running encode
-      if (this.encoding) {
-        this.stopEncoding();
-        this.startEncoding();
-      }
+    if (old) stopStream(old);
+    // Watched: the new device's frames from here on
+    if (this.on && this.viewers > 0) {
+      this.stopEncoding();
+      this.startEncoding();
     }
     this.emitState();
+    if (refused) throw refused;
   }
 
   /** "Turn on": the room is told (`StartCamera`); frames go once someone watches. */
@@ -271,7 +295,8 @@ export class Camera {
 
   /** `CameraLinkSummary`: most viewers dropping or behind is trouble for the ladder. */
   onLinkSummary(viewers: number, reporters: number, dropped: number, behind: number): void {
-    if (cameraLinkTrouble(viewers, reporters, dropped, behind)) this.troubleAt = performance.now();
+    if (!cameraLinkTrouble(viewers, reporters, dropped, behind)) return;
+    this.trouble(performance.now(), `of ${viewers} viewers ${dropped} dropped, ${behind} behind, ${reporters} reports`);
   }
 
   getStats(): { frames_sent: number; bytes_sent: number; yields: number; width: number; height: number } & CameraState {
@@ -341,6 +366,9 @@ export class Camera {
   private onFrame(frame: VideoFrame): void {
     try {
       if (!this.encoding) return;
+      // The camera alone keeps its link timed on the TCP fallback, as a share does: its queue
+      // there shows in the pings only, and our voice waits in it
+      this.s.uplinkTick();
       this.adapt();
       const rung = cameraRung(this.level);
       if (!rung) return; // paused: weak link
@@ -479,9 +507,14 @@ export class Camera {
     this.yieldTimes.push(now);
     while (this.yieldTimes.length > 0 && now - this.yieldTimes[0] > 1000) this.yieldTimes.shift();
     if (this.yieldTimes.length >= YIELDS_FOR_TROUBLE) {
-      this.troubleAt = now;
+      this.trouble(now, "our frames had to yield");
       this.yieldTimes = [];
     }
+  }
+
+  private trouble(at: number, why: string): void {
+    this.troubleAt = Math.max(this.troubleAt, at);
+    this.troubleWhy = why;
   }
 
   /** The face ladder: trouble steps it down, quiet climbs it (camera-rules.ts cameraNextLevel). */
@@ -492,15 +525,18 @@ export class Camera {
     const queuedAt = this.s.uplinkQueuedAt();
     if (queuedAt > this.uplinkSeenAt) {
       this.uplinkSeenAt = queuedAt;
-      this.troubleAt = Math.max(this.troubleAt, queuedAt);
+      this.trouble(queuedAt, "our uplink queued");
     }
     const next = cameraNextLevel(this.level, now - this.troubleAt, now - this.levelChangedAt);
     if (next === this.level) return;
     const was = this.level;
     this.setLevel(next);
     const rung = cameraRung(next);
+    const why = next > was ? this.troubleWhy : "quiet";
     console.info(
-      rung ? `camera level ${next}: ${rung.width}x${rung.height}@${rung.fps} ${rung.kbps} kbps` : "camera paused: weak link",
+      rung
+        ? `camera level ${next}: ${rung.width}x${rung.height}@${rung.fps} ${rung.kbps} kbps (${why})`
+        : `camera paused: weak link (${why})`,
     );
     if (next >= CAMERA_PAUSED || was >= CAMERA_PAUSED) this.emitState();
   }

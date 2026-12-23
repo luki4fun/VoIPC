@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::net::{TcpListener, TcpStream};
@@ -63,6 +63,9 @@ pub(super) async fn serve(
         state: state.clone(),
         limits,
     };
+    // Tries that failed in this shortage, and when the last did
+    let mut failed = 0u32;
+    let mut failed_at = Instant::now();
     loop {
         let accept_result = tokio::select! {
             result = tcp_listener.accept() => result,
@@ -79,10 +82,23 @@ pub(super) async fn serve(
         let (tcp_stream, peer_addr) = match accept_result {
             Ok(result) => result,
             Err(e) => {
-                error!("TCP accept error: {}", e);
+                // Out of file handles the next try fails at once too, and the connection waits
+                // in the kernel: said once, and no loop at full speed beside the voice
+                if failed == 0 {
+                    error!("TCP accept error: {e}; trying again every 100 ms");
+                }
+                failed = failed.saturating_add(1);
+                failed_at = Instant::now();
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
         };
+        // One handle freed takes one connection and the next try fails again: the shortage is
+        // over once none failed for a while
+        if failed > 0 && failed_at.elapsed() >= Duration::from_secs(10) {
+            info!(failed, "TCP connections are accepted again");
+            failed = 0;
+        }
         accept.connection(tcp_stream, peer_addr);
     }
     Ok(updating_to)

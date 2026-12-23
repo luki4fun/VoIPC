@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Starts the release's Linux packages on a machine that did not build them: the AppImage as it
+# is, then the .deb, installed with apt. Each has to stay up for 20 s on a virtual display, its
+# WebView's process too. Ubuntu 24.04, needs sudo (release.yml, linux-smoke).
+#
+#   tools/ci-linux-smoke.sh <directory of the AppImage> <directory of the .deb>
+set -euo pipefail
+appimage=$(realpath "$1"/*.AppImage)
+deb=$(realpath "$2"/*.deb)
+
+# A desktop has these; the AppImage leaves them to it (tools/tasks/bundle-libs.mjs, HOST_LIBS)
+bash "$(dirname "$0")/ci-apt.sh" xvfb dbus-daemon libegl1 libgl1 libgles2 libgbm1 libva2 libasound2t64 fonts-dejavu-core
+
+# stays_up <name> <command>: `timeout` ends it after 20 s and answers 124; any other answer is
+# an app that ended by itself. A WebView that dies leaves the app running with a blank window.
+stays_up() {
+  local name=$1 home rc=0 view=gone
+  shift
+  home=$(mktemp -d)
+  env HOME="$home" XDG_CONFIG_HOME="$home/config" XDG_DATA_HOME="$home/data" \
+    xvfb-run -a dbus-run-session -- timeout -k 5 20 "$@" > "$home/out.log" 2>&1 &
+  sleep 15
+  if pgrep -f WebKitWebProcess > /dev/null; then view=up; fi
+  wait $! || rc=$?
+  tail -40 "$home/out.log"
+  if [ "$rc" != 124 ] || [ "$view" != up ]; then
+    echo "$name did not stay up: its exit code is $rc (124 is up until stopped), its WebView was $view"
+    exit 1
+  fi
+  echo "[ok] $name stayed up"
+}
+
+chmod +x "$appimage"
+stays_up "the AppImage" env APPIMAGE_EXTRACT_AND_RUN=1 "$appimage"
+
+sudo apt-get install -y -q "$deb" < /dev/null
+bin=/usr/bin/voipc-client
+if ldd "$bin" | grep 'not found'; then
+  echo "the .deb leaves libraries unresolved"
+  exit 1
+fi
+stays_up "the installed .deb" "$bin"

@@ -435,9 +435,10 @@ export class AudioEngine implements AudioApi {
     if (!c) throw new Error("Not in a voice channel");
     if (this.leaving) throw new Error("Leaving the voice channel");
     if (this.transmitting) {
-      // Push-to-talk between presses: the open microphone sends from here on
-      if (this.voiceMode === "ptt" && !this.pttHeld && this.capture) {
-        const latency = Math.max(this.capture.latencyS() ?? 0, PTT_DEFAULT_LATENCY_S);
+      // Push-to-talk between presses: the open microphone sends from here on, one that is
+      // opening again as soon as it is there
+      if (this.voiceMode === "ptt" && !this.pttHeld) {
+        const latency = Math.max(this.capture?.latencyS() ?? 0, PTT_DEFAULT_LATENCY_S);
         this.pttOpenAt = this.graphNow() + latency + PTT_PRESS_MARGIN_S;
         this.pttCloseAt = null;
         this.pttHeld = true;
@@ -456,7 +457,7 @@ export class AudioEngine implements AudioApi {
       const ac = await this.ensureGraph();
       if (typeof AudioEncoder === "undefined") {
         throw new Error(
-          "This browser has no WebCodecs audio encoder (needs Chrome/Edge 94+, Firefox 130+ or Safari 17+)",
+          "This browser has no WebCodecs audio encoder (needs Chrome/Edge 94+ or Firefox 130+)",
         );
       }
       const { cap, chosen } = await this.openVoiceCapture(ac, true);
@@ -590,11 +591,7 @@ export class AudioEngine implements AudioApi {
   }
 
   /**
-   * The device went away (unplugged): report and retry every second.
-   *
-   * The retry belongs to the transmission it was armed in: a stop or a new start moves
-   * `captureGen`, and an open that lands after that closes itself, as a start's does, instead
-   * of taking the place of the capture that start opened (dive 6 F9). A capture that was on
+   * The device went away (unplugged): report and retry every second. A capture that was on
    * the chosen microphone comes back on that one only, or on another the user chooses
    * meanwhile, never on the default (dive 6 F8): unplugging it is a way to stop talking.
    */
@@ -604,14 +601,24 @@ export class AudioEngine implements AudioApi {
     emit("audio-device-error", { error: "capture device error", retrying: true });
     this.capture?.close();
     this.capture = null;
+    this.retryCapture(!this.captureChosen);
+  }
+
+  /**
+   * Opens the microphone again, a second from now and then every second until it opens.
+   *
+   * The retry belongs to the transmission it was armed in: a stop, a new start or another
+   * device picked moves `captureGen`, and an open that lands after that closes itself, as a
+   * start's does, instead of taking the place of the capture that start opened (dive 6 F9).
+   */
+  private retryCapture(orDefault: boolean): void {
     const gen = this.captureGen;
-    const orDefault = !this.captureChosen;
     let saidGone = false;
     const retry = async () => {
       this.captureRestartTimer = null;
-      if (!this.transmitting || gen !== this.captureGen || !this.audioContext) return;
+      if (!this.transmitting || gen !== this.captureGen) return;
       try {
-        const { cap, chosen } = await this.openVoiceCapture(this.audioContext, orDefault);
+        const { cap, chosen } = await this.openVoiceCapture(await this.ensureGraph(), orDefault);
         if (!this.transmitting || gen !== this.captureGen) {
           cap.close();
           return;
@@ -932,23 +939,27 @@ export class AudioEngine implements AudioApi {
   async setInputDevice(name: string): Promise<void> {
     this.inputDevice = name;
     // Re-open the live voice capture on the new device (the settings panel
-    // restarts its own mic test)
-    if (this.transmitting && this.capture && this.audioContext) {
-      this.capture.close();
-      this.capture = null;
-      const gen = ++this.captureGen;
-      try {
-        const { cap, chosen } = await this.openVoiceCapture(this.audioContext, true);
-        if (!this.transmitting || gen !== this.captureGen) {
-          cap.close();
-          return;
-        }
-        cap.onended = () => this.onCaptureEnded();
-        this.capture = cap;
-        this.captureChosen = chosen;
-      } catch (e) {
-        emit("audio-device-error", { error: describeError(e) });
+    // restarts its own mic test), in place of one still opening or being retried too
+    if (!this.transmitting) return;
+    if (this.captureRestartTimer) clearTimeout(this.captureRestartTimer);
+    this.captureRestartTimer = null;
+    this.capture?.close();
+    this.capture = null;
+    const gen = ++this.captureGen;
+    try {
+      const { cap, chosen } = await this.openVoiceCapture(await this.ensureGraph(), true);
+      if (!this.transmitting || gen !== this.captureGen) {
+        cap.close();
+        return;
       }
+      cap.onended = () => this.onCaptureEnded();
+      this.capture = cap;
+      this.captureChosen = chosen;
+    } catch (e) {
+      if (!this.transmitting || gen !== this.captureGen) return;
+      // The one before is closed already: without a retry nobody would hear us, live on screen
+      emit("audio-device-error", { error: describeError(e), retrying: true });
+      this.retryCapture(true);
     }
   }
 

@@ -56,12 +56,83 @@ test("a quiet camera climbs one rung after the climb wait, a paused one comes ba
   assert.equal(cameraNextLevel(0, Infinity, Infinity), 0);
 });
 
-test("the link summary is trouble when most viewers dropped, fell behind or reported loss", () => {
+test("the link summary is trouble when most viewers dropped or fell behind; reports only beside the relay's word", () => {
   assert.equal(cameraLinkTrouble(0, 0, 0, 0), false);
+  assert.equal(cameraLinkTrouble(0, 1, 1, 1), false);
   assert.equal(cameraLinkTrouble(1, 0, 1, 0), true);
-  assert.equal(cameraLinkTrouble(4, 2, 0, 0), false);
   assert.equal(cameraLinkTrouble(4, 0, 0, 3), true);
-  assert.equal(cameraLinkTrouble(3, 2, 0, 0), true);
+  // Reports alone: a lone lost frame, or the echo of a drop counted already
+  assert.equal(cameraLinkTrouble(1, 1, 0, 0), false);
+  assert.equal(cameraLinkTrouble(3, 2, 0, 0), false);
+  // Beside the relay's word for some of them: most viewers' links
+  assert.equal(cameraLinkTrouble(3, 2, 1, 0), true);
+  assert.equal(cameraLinkTrouble(4, 2, 1, 1), false);
+});
+
+/** What becomes of a camera's level while each of its `viewers` has the same trouble. */
+interface Trouble {
+  /** When the relay starts a drop for a viewer or refuses its keyframe (ms): `dropped` for 1 s. */
+  drops: number[];
+  /** While the viewer is behind. */
+  behind?: (t: number) => boolean;
+  /** When a frame reaches the viewer after a gap: in its next report, one every 2 s, which the
+   *  relay counts for 2 s. */
+  gaps: number[];
+}
+
+/** The levels a camera takes over 40 s, [ms, level] each: the relay's word once a second through
+ *  cameraLinkTrouble, a frame every 33 ms through cameraNextLevel. */
+function levelsOver(viewers: number, { drops, behind, gaps }: Trouble, tickAt: number, reportAt: number): [number, number][] {
+  const steps: [number, number][] = [];
+  let level = 0;
+  let changedAt = -Infinity;
+  let troubleAt = -Infinity;
+  let reportedAt = -Infinity;
+  for (let t = 0; t < 40_000; t++) {
+    if (t % 2000 === reportAt && gaps.some((g) => g > t - 2000 && g <= t)) reportedAt = t;
+    if (t % 1000 === tickAt) {
+      const dropped = drops.some((d) => d <= t && t - d < 1000);
+      const count = (yes: boolean) => (yes ? viewers : 0);
+      const late = behind?.(t) ?? false;
+      if (cameraLinkTrouble(viewers, count(t - reportedAt < 2000), count(dropped), count(late))) troubleAt = t;
+    }
+    if (t % 33 !== 0) continue;
+    const next = cameraNextLevel(level, t - troubleAt, t - changedAt);
+    if (next === level) continue;
+    level = next;
+    changedAt = t;
+    steps.push([t, level]);
+  }
+  return steps;
+}
+
+/** Every phase of the relay's tick and the viewers' report, for one viewer and for two. */
+function everyPhase(trouble: Trouble, check: (steps: [number, number][], what: string) => void): void {
+  for (const viewers of [1, 2]) {
+    for (let tickAt = 0; tickAt < 1000; tickAt += 100) {
+      for (let reportAt = 0; reportAt < 2000; reportAt += 200) {
+        check(levelsOver(viewers, trouble, tickAt, reportAt), `${viewers} viewers, tick ${tickAt}, report ${reportAt}`);
+      }
+    }
+  }
+}
+
+test("one 2 s hold at the relay costs a camera at most one step, a lone lost frame none", () => {
+  // The drop, a keyframe refused half a second into it (wifi-jitter's lane), then the gap
+  everyPhase({ drops: [10_000, 10_500], gaps: [12_100] }, (steps, what) => {
+    assert.deepEqual(steps.map(([, l]) => l), [1, 0], what);
+  });
+  everyPhase({ drops: [], gaps: [10_000] }, (steps, what) => assert.deepEqual(steps, [], what));
+});
+
+test("a link too small for every rung still pauses the camera in about 8 s", () => {
+  // Alone on its link a camera is dropped for, asked for a keyframe 2 s after the last, behind again
+  const drops = Array.from({ length: 15 }, (_, i) => 10_000 + 2000 * i);
+  const behind = (t: number) => t >= 10_000 && t % 2000 < 700;
+  everyPhase({ drops, behind, gaps: drops.map((d) => d + 1900) }, (steps, what) => {
+    assert.deepEqual(steps.slice(0, 4).map(([, l]) => l), [1, 2, 3, CAMERA_PAUSED], what);
+    assert.ok(steps[3][0] <= 18_100, `${what}: paused at ${steps[3][0]}`);
+  });
 });
 
 test("a camera's keys: the first, an ask spaced from the last forced one, and the 20 s net", () => {

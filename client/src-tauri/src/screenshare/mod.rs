@@ -106,6 +106,19 @@ mod video_tx_tests {
     }
 }
 
+/// Our capture ended though nobody stopped it: its source is gone, or it failed (`failed`, the
+/// error in words). The page ends the share as a Stop would (relay, portal) and says why. Said
+/// once, and not at all once a stop, a source switch or a leave cleared `active`.
+#[cfg(not(target_os = "android"))]
+fn capture_ended(app: &tauri::AppHandle, active: &AtomicBool, failed: Option<&str>) {
+    if active.swap(false, Ordering::Relaxed) {
+        let _ = app.emit(
+            "screenshare-source-ended",
+            serde_json::json!({ "reason": failed }),
+        );
+    }
+}
+
 // ── Platform-specific capture backends ───────────────────────────────────
 
 #[cfg(target_os = "linux")]

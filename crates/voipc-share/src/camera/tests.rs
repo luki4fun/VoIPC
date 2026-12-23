@@ -42,6 +42,7 @@ fn the_rules_numbers_are_the_pages() {
     assert_eq!(page_number("CAMERA_KEY_NET_MS"), KEY_NET_MS as f64);
     assert_eq!(page_number("CAMERA_KEY_SPACING_MS"), KEY_SPACING_MS as f64);
     assert_eq!(page_number("CAMERA_STEP_HOLD_MS"), STEP_HOLD_MS as f64);
+    assert_eq!(page_number("CAMERA_STEP_SETTLE_MS"), STEP_SETTLE_MS as f64);
     assert_eq!(page_number("CAMERA_CLIMB_AFTER_MS"), CLIMB_AFTER_MS as f64);
     assert_eq!(page_number("CAMERA_IN_FLIGHT_MIN"), IN_FLIGHT_MIN as f64);
     assert_eq!(page_number("CAMERA_IN_FLIGHT_MAX"), IN_FLIGHT_MAX as f64);
@@ -134,16 +135,114 @@ fn the_frames_in_flight_follow_the_round_trip_within_three_and_eight() {
 }
 
 #[test]
-fn most_viewers_dropping_behind_or_reporting_is_trouble() {
+fn most_viewers_dropping_or_behind_is_trouble_and_reports_only_beside_the_relays_word() {
+    // As camera-rules.test.ts cameraLinkTrouble
     assert!(!link_trouble(0, 1, 1, 1));
     assert!(
         !link_trouble(2, 1, 1, 1),
         "one of two is that viewer's own link"
     );
-    assert!(link_trouble(3, 2, 0, 0));
     assert!(link_trouble(3, 0, 2, 0));
     assert!(link_trouble(3, 0, 0, 2));
-    assert!(link_trouble(1, 1, 0, 0));
+    // Reports alone: a lone lost frame, or the echo of a drop counted already
+    assert!(!link_trouble(1, 1, 0, 0));
+    assert!(!link_trouble(3, 2, 0, 0));
+    // Beside the relay's word for some of them: most viewers' links
+    assert!(link_trouble(3, 2, 1, 0));
+}
+
+/// What becomes of a camera's level while each of its viewers has the same trouble (`Trouble` in
+/// camera-rules.test.ts).
+struct Trouble {
+    /// When the relay starts a drop for a viewer or refuses its keyframe (ms): `dropped` for 1 s.
+    drops: Vec<u64>,
+    /// While the viewer is behind.
+    behind: fn(u64) -> bool,
+    /// When a frame reaches the viewer after a gap: in its next report, one every 2 s, which the
+    /// relay counts for 2 s.
+    gaps: Vec<u64>,
+}
+
+impl Trouble {
+    /// The levels the camera takes over 40 s, (ms, level) each: the relay's word once a second
+    /// through `link_trouble`, a frame every 33 ms through `next_level`.
+    fn levels(&self, viewers: u32, tick_at: u64, report_at: u64) -> Vec<(u64, usize)> {
+        let (mut steps, mut level, mut changed) = (Vec::new(), 0, 0);
+        let (mut trouble, mut reported) = (None, None);
+        for t in 0..40_000u64 {
+            let since = |at: u64| t.checked_sub(at);
+            let lately = |at: u64, ms: u64| since(at).is_some_and(|ago| ago < ms);
+            if t % 2000 == report_at && self.gaps.iter().any(|&g| lately(g, 2000)) {
+                reported = Some(t);
+            }
+            if t % 1000 == tick_at {
+                let count = |yes: bool| if yes { viewers } else { 0 };
+                let reporters = count(reported.is_some_and(|at| lately(at, 2000)));
+                let dropped = count(self.drops.iter().any(|&d| lately(d, 1000)));
+                if link_trouble(viewers, reporters, dropped, count((self.behind)(t))) {
+                    trouble = Some(t);
+                }
+            }
+            if t % 33 != 0 {
+                continue;
+            }
+            let next = next_level(level, trouble.map(|at| t - at), t - changed);
+            if next != level {
+                (level, changed) = (next, t);
+                steps.push((t, level));
+            }
+        }
+        steps
+    }
+
+    /// Every phase of the relay's tick and the viewers' report, for one viewer and for two.
+    fn every_phase(&self, check: impl Fn(Vec<(u64, usize)>, String)) {
+        for viewers in [1, 2] {
+            for tick_at in (0..1000).step_by(100) {
+                for report_at in (0..2000).step_by(200) {
+                    let what = format!("{viewers} viewers, tick {tick_at}, report {report_at}");
+                    check(self.levels(viewers, tick_at, report_at), what);
+                }
+            }
+        }
+    }
+}
+
+fn levels_of(steps: &[(u64, usize)]) -> Vec<usize> {
+    steps.iter().map(|&(_, level)| level).collect()
+}
+
+#[test]
+fn one_2_s_hold_at_the_relay_costs_at_most_one_step_and_a_lone_lost_frame_none() {
+    // The drop, a keyframe refused half a second into it (wifi-jitter's lane), then the gap
+    let hold = Trouble {
+        drops: vec![10_000, 10_500],
+        behind: |_| false,
+        gaps: vec![12_100],
+    };
+    hold.every_phase(|steps, what| assert_eq!(levels_of(&steps), [1, 0], "{what}"));
+    let lone = Trouble {
+        drops: vec![],
+        behind: |_| false,
+        gaps: vec![10_000],
+    };
+    lone.every_phase(|steps, what| assert!(steps.is_empty(), "{what}: {steps:?}"));
+}
+
+#[test]
+fn a_link_too_small_for_every_rung_still_pauses_the_camera_in_about_8_s() {
+    // Alone on its link a camera is dropped for, asked for a keyframe 2 s after the last, behind
+    // again
+    let drops: Vec<u64> = (0..15).map(|n| 10_000 + 2000 * n).collect();
+    let small = Trouble {
+        behind: |t| t >= 10_000 && t % 2000 < 700,
+        gaps: drops.iter().map(|d| d + 1900).collect(),
+        drops,
+    };
+    small.every_phase(|steps, what| {
+        assert_eq!(levels_of(&steps[..4]), [1, 2, 3, PAUSED], "{what}");
+        assert!(steps[3].0 <= 18_100, "{what}: paused at {}", steps[3].0);
+    });
 }
 
 #[test]

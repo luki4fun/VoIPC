@@ -69,8 +69,18 @@ pub const DEADLINE_EXITS_MS: u64 = 4 * SEC;
 pub const DEADLINE_SLOW_MS: u64 = MIN;
 /// For a Genesis or a Regenesis.
 pub const DEADLINE_GENESIS_MS: u64 = 30 * SEC;
-/// All online keyholders missed: the relay asks again this often.
+/// All online keyholders missed: the relay asks again this often…
 pub const RETRY_ALL_MISSED_MS: u64 = 30 * SEC;
+/// …and this often in a voice room, where who waits for keys hears nobody meanwhile.
+pub const RETRY_ALL_MISSED_VOICE_MS: u64 = 3 * SEC;
+
+/// How long the relay waits before it asks a group again once every online keyholder missed.
+pub fn retry_all_missed_ms(kind: GroupKind) -> u64 {
+    match kind {
+        GroupKind::Text => RETRY_ALL_MISSED_MS,
+        GroupKind::Voice => RETRY_ALL_MISSED_VOICE_MS,
+    }
+}
 
 /// An open commit is dropped this long after its first part, or when the
 /// head moves.
@@ -340,6 +350,12 @@ mod tests {
         }
         assert_eq!(deadline_ms(DueKind::Genesis), 30_000);
         assert_eq!(deadline_ms(DueKind::Regenesis), 30_000);
+    }
+
+    #[test]
+    fn a_voice_room_whose_keyholders_all_missed_is_asked_again_in_three_seconds_text_in_thirty() {
+        assert_eq!(retry_all_missed_ms(GroupKind::Voice), 3_000);
+        assert_eq!(retry_all_missed_ms(GroupKind::Text), 30_000);
     }
 
     #[test]

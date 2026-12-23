@@ -1,15 +1,17 @@
 // The call view (1.18): its tiles (call-view-rules.ts `callTiles`: the call's shares, then its
 // people), how they stand around the focus (stores/call-focus.ts), and the focus's life: it
 // follows a share we start to watch and ends with that watch, lapses when its tile leaves the call,
-// and starts over when our seat changes. Whether a call view is on screen at all is here too, for
-// what shows only where none is (our share's floating card).
+// and starts over when our seat changes. Here too: whether a call view is on screen at all, for
+// what shows only where none is (our share's floating card), whether the chat is docked beside it,
+// and what Back does over a watched share.
 
 import { derived, get, writable, type Readable } from "svelte/store";
 import { callMembers } from "./roster.js";
 import { voice } from "./channels.js";
 import { userId } from "./connection.js";
-import { isSharingScreen, watchingUserId } from "./screenshare.js";
-import { callFocus } from "./call-focus.js";
+import { isSharingScreen, stopWatching, streamStage, watchingUserId } from "./screenshare.js";
+import { callFocus, unfocus } from "./call-focus.js";
+import { activeStreamChat } from "./ui-prefs.js";
 import {
   arrange,
   callTiles as tilesOf,
@@ -53,6 +55,23 @@ voice.subscribe((v) => {
   seat = now;
   callFocus.set(null);
 });
+
+/**
+ * Back (Android's) over a watched share: a big tile gives the grid back first, then the share
+ * stops. Decided here and not by the back stack's order: a watch starts big, so this layer and
+ * the call view's own go up in one flush, this one on top.
+ */
+export function backFromWatch(): void {
+  if (get(callFocus) !== null) unfocus();
+  else void stopWatching();
+}
+
+/** The chat is docked beside the call view, where the layout docks one: a share is staged, and
+ *  this layout's docked chat is open. */
+export const chatDocked: Readable<boolean> = derived(
+  [streamStage, activeStreamChat],
+  ([$stage, $chat]) => $stage !== null && $chat.open,
+);
 
 const views = writable(0);
 

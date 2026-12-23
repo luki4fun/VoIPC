@@ -17,12 +17,15 @@ export const CAMERA_LEVELS = [
 /** The level past the last rung: nothing is encoded, the tile says "paused: weak link". */
 export const CAMERA_PAUSED = CAMERA_LEVELS.length;
 
-/** The safety net: a keyframe at least this often while encoding (never the share's 4 s). */
+/** The safety net: a keyframe at least this often while encoding (the share has its own, 30 s). */
 export const CAMERA_KEY_NET_MS = 20_000;
 /** Forced keyframes (viewers' asks) at most this often: 9 tiles joining are not 9 keys. */
 export const CAMERA_KEY_SPACING_MS = 500;
 /** A step down waits this long after the last change, so one trouble is one step. */
 export const CAMERA_STEP_HOLD_MS = 2_000;
+/** Trouble seen this soon after a change is still the trouble that made it: the relay says one
+ *  drop at its next tick or two, before the lower rung had time to help. */
+export const CAMERA_STEP_SETTLE_MS = 1_500;
 /** A climb (or a paused camera's return) needs this long without trouble since the last one. */
 export const CAMERA_CLIMB_AFTER_MS = 8_000;
 /** The most cameras a viewer watches at once: the relay's default cap (`cameras_watched`). */
@@ -55,11 +58,12 @@ export function cameraSize(sourceWidth: number, sourceHeight: number, level: num
  * The camera's next level. `sinceTroubleMs`: since the last sign that the camera is too much
  * (its viewers' links dropped or fell behind, `CameraLinkSummary`; our uplink queued; a frame
  * that had to yield to the share); `sinceChangeMs`: since the level last changed. Trouble steps
- * it down one rung (to the pause at most), at most once per CAMERA_STEP_HOLD_MS; a quiet
- * CAMERA_CLIMB_AFTER_MS climbs one rung.
+ * it down one rung (to the pause at most), at most once per CAMERA_STEP_HOLD_MS and only if it
+ * went on past CAMERA_STEP_SETTLE_MS after the last change; a quiet CAMERA_CLIMB_AFTER_MS climbs
+ * one rung.
  */
 export function cameraNextLevel(level: number, sinceTroubleMs: number, sinceChangeMs: number): number {
-  const fresh = sinceTroubleMs < sinceChangeMs;
+  const fresh = sinceChangeMs - sinceTroubleMs >= CAMERA_STEP_SETTLE_MS;
   if (fresh && level < CAMERA_PAUSED && sinceChangeMs >= CAMERA_STEP_HOLD_MS) return level + 1;
   if (level > 0 && sinceTroubleMs >= CAMERA_CLIMB_AFTER_MS && sinceChangeMs >= CAMERA_CLIMB_AFTER_MS) {
     return level - 1;
@@ -83,11 +87,15 @@ export function cameraInFlightCap(fps: number, leastMs: number): number {
 
 /**
  * Whether the camera's link summary counts as trouble: most of its viewers' links dropped for or
- * behind (as a share's), or most of them reported loss.
+ * behind (as a share's), or most of them reported loss while the relay says so of at least one.
+ * Reports alone never count (a share's do from two viewers on, share-rules.ts reportsStepDown): a
+ * viewer reports the gap a drop left up to 2 s after the relay counted the drop, and the relay
+ * keeps that report for 2 s more, so one drop walked a camera down to its pause; and a lone lost
+ * frame is a keyframe's to repair.
  */
 export function cameraLinkTrouble(viewers: number, reporters: number, dropped: number, behind: number): boolean {
-  if (viewers <= 0) return false;
-  return 2 * Math.max(dropped, behind, reporters) > viewers;
+  const said = Math.max(dropped, behind);
+  return viewers > 0 && said > 0 && 2 * Math.max(said, reporters) > viewers;
 }
 
 /**

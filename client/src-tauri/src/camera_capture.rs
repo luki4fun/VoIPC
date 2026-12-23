@@ -176,6 +176,7 @@ impl PictureSlot {
 
     /// The capture ended for `why` (the person's words): kept, then closed. A reason given
     /// before stays: it is the first cause, the later ones follow from it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn end(&self, why: String) {
         self.ended
             .lock()

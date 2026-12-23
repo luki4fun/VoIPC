@@ -311,6 +311,9 @@ impl VideoAdmission {
 #[derive(Default)]
 pub(crate) struct CameraAdmissions {
     by_sender: HashMap<SessionId, Camera>,
+    /// When each fragment still in the queue went into it, oldest first, and maybe some of those
+    /// the writer took since (`late`).
+    queued_at: VecDeque<Instant>,
 }
 
 /// One camera's admission, when it was last used, and the fragments of its frame let in that
@@ -327,6 +330,11 @@ const MAX_CAMERAS: usize = 32;
 /// How long the rest of a camera's frame let in is owed room after its last fragment came: a
 /// frame's fragments come within milliseconds of each other.
 const OWED_FOR: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a camera's fragment may wait for a writer that nothing tells the path of (the TCP
+/// tunnel's) before the cameras' deltas are refused: past it they show the past, and only a
+/// drop tells their senders to send less.
+const LATE_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl CameraAdmissions {
     /// `sender`'s camera's admission, used `now`.
@@ -364,9 +372,20 @@ impl CameraAdmissions {
         free.saturating_sub(owed)
     }
 
-    /// `packet`, a fragment of `sender`'s camera that passed, is in the queue (`starts`: the
-    /// first of its frame): the rest of its frame is owed room.
-    pub(crate) fn queued(&mut self, sender: SessionId, packet: &[u8], starts: bool) {
+    /// Whether the oldest of the `waiting` fragments in the queue went in longer than
+    /// `LATE_AFTER` before `now`.
+    pub(crate) fn late(&mut self, waiting: usize, now: Instant) -> bool {
+        let taken = self.queued_at.len().saturating_sub(waiting);
+        self.queued_at.drain(..taken);
+        self.queued_at
+            .front()
+            .is_some_and(|&at| now.duration_since(at) > LATE_AFTER)
+    }
+
+    /// `packet`, a fragment of `sender`'s camera that passed, is in the queue since `now`
+    /// (`starts`: the first of its frame): the rest of its frame is owed room.
+    pub(crate) fn queued(&mut self, sender: SessionId, packet: &[u8], starts: bool, now: Instant) {
+        self.queued_at.push_back(now);
         if let Some(camera) = self.by_sender.get_mut(&sender) {
             camera.owed = if starts {
                 usize::from(packet[10]).saturating_sub(1)

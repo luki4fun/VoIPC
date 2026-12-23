@@ -19,6 +19,7 @@ const { invoked } = await import("./node-stores.mjs");
 const { voice } = await import("./channels.ts");
 const { notifications } = await import("./notifications.ts");
 const camera = await import("./camera.ts");
+const { pageShownAppListeners } = await import("./page-shown.ts");
 const { get } = await import("svelte/store");
 const { CAMERA_GONE } = await import("../camera-stage-rules.ts");
 
@@ -138,4 +139,39 @@ test("a pick in the device menu is remembered, and switches a camera that is on"
   await camera.pickCameraDevice(null);
   assert.equal(camera.rememberedCameraDevice(), null);
   assert.deepEqual(asked(), ["open_camera_preview(null)"]);
+});
+
+test("the desktop app makes our own picture only while the page draws it, on a screen", async () => {
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  const windowShown = (shown: boolean) =>
+    pageShownAppListeners["window-shown"]({ event: "window-shown", id: 0, payload: { shown } } as never);
+  /** What the backend was told since the last look. */
+  let seen = invoked().length;
+  const told = async () => {
+    await settle();
+    const said = invoked().slice(seen).filter(([c]: [string]) => c === "set_own_picture_shown").map(([, a]: [string, { on: boolean }]) => a.on);
+    seen = invoked().length;
+    return said;
+  };
+  assert.deepEqual(await told(), [], "nothing said before anything draws it: it is made until then");
+  const tile = camera.ownPictureOnScreen();
+  assert.deepEqual(await told(), [true]);
+  // The chat takes the call view's place
+  tile();
+  assert.deepEqual(await told(), [false]);
+  const again = camera.ownPictureOnScreen();
+  assert.deepEqual(await told(), [true]);
+  // Settings opens over the tile, or in its place: no word about it
+  const settings = camera.ownPictureOnScreen();
+  again();
+  assert.deepEqual(await told(), []);
+  settings();
+  const back = camera.ownPictureOnScreen();
+  assert.deepEqual(await told(), []);
+  windowShown(false);
+  assert.deepEqual(await told(), [false], "the window minimized");
+  windowShown(true);
+  assert.deepEqual(await told(), [true]);
+  back();
+  assert.deepEqual(await told(), [false]);
 });

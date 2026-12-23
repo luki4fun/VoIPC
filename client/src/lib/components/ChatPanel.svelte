@@ -17,6 +17,7 @@
   import { channels } from "../stores/channels.js";
   import { uiPrefs } from "../stores/ui-prefs.js";
   import { serverAddress, serverKey, userId, username } from "../stores/connection.js";
+  import { chatOnScreen } from "../stores/platform.js";
   import { searchNames } from "../stores/lobby.js";
   import { addNotification } from "../stores/notifications.js";
   import { confirmAction } from "../stores/confirm.js";
@@ -513,7 +514,7 @@
   const gkShown = $derived(gkHere ? gkLines(channelLabel, gkHere) : []);
 
   $effect(() => {
-    if (!followedHere || !liveHere) return;
+    if (!followedHere || !liveHere || !$chatOnScreen) return;
     const [server, id] = [$serverAddress, $displayChannelId];
     untrack(() => channelOpened(server, id));
   });

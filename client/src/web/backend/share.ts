@@ -50,6 +50,7 @@ import {
 import type { SessionContext, ShareApi, VideoCodec } from "./types";
 import type { ShareStats } from "../../lib/share-stats";
 import { audio } from "./audio";
+import { emit } from "./events";
 import { PACE_GATE_MS } from "../../lib/video-pacer";
 import { traceFrame, traceShareClockStart } from "./share-trace";
 import {
@@ -109,8 +110,6 @@ export class ShareSender implements ShareApi {
   private _sharing = false;
   /** Set before the first await in start(), so a second call cannot race in. */
   private starting = false;
-  /** StartScreenShare was sent; cleared once the server confirms or refuses. */
-  private announced = false;
   private encoding = false;
   private audioEnabled = true;
   private startedAt = 0;
@@ -230,8 +229,14 @@ export class ShareSender implements ShareApi {
       throw e;
     }
     // The session may have ended, moved channel, or been stopped while the
-    // picker was open — do not announce a share on it.
-    if (!this.starting || this.ctx !== ctx || ctx.channelId !== channelAtStart) {
+    // picker was open, and the capture itself while the encoder was probed
+    // (its track says so only once) — do not announce a share on it.
+    if (
+      !this.starting ||
+      this.ctx !== ctx ||
+      ctx.channelId !== channelAtStart ||
+      stream.getVideoTracks()[0]?.readyState !== "live"
+    ) {
       stopStream(stream);
       this.starting = false;
       throw new Error("Screen sharing was cancelled");
@@ -245,21 +250,20 @@ export class ShareSender implements ShareApi {
     this.webCodec = picked.webCodec;
 
     this.stream = stream;
-    // The user pressed the browser's own "Stop sharing" bar: end the share and
-    // tell the UI, which resets its own sharing state on this event. Only the
-    // video track ends the share; an ending audio track is the audio path's.
+    // The user pressed the browser's own "Stop sharing" bar, or the shared
+    // window closed: end the share and tell the UI, as the desktop app does
+    // (screenshare/linux.rs). Only the video track ends the share; an ending
+    // audio track is the audio path's.
     for (const track of stream.getVideoTracks()) {
       track.addEventListener("ended", () => {
         if (!this._sharing) return;
         this.stop();
-        // Still the session it started on: a share never outlives its attach
-        ctx.emit("screen-share-force-stopped");
+        emit("screenshare-source-ended");
       });
     }
 
     this._sharing = true;
     this.starting = false;
-    this.announced = true;
     this.startedAt = performance.now();
     this.clock = new ShareClock(this.startedAt);
     if (__SELFTEST__) traceShareClockStart(this.startedAt);
@@ -287,12 +291,11 @@ export class ShareSender implements ShareApi {
     if (audioTrack && this.audioEnabled) audio.screenAudio.startScreenAudio(stream, this.clock);
   }
 
-  stop(): void {
+  stop(tell = true): void {
     // Cancels a start that is still waiting on the picker or the codec probe.
     this.starting = false;
     if (!this._sharing) return;
     this._sharing = false;
-    this.announced = false;
     this.audioEnabled = true;
     this.stopEncoding();
     audio.screenAudio.stopScreenAudio();
@@ -300,24 +303,7 @@ export class ShareSender implements ShareApi {
     audio.screenAudio.setViewers(0);
     if (this.stream) stopStream(this.stream);
     this.stream = null;
-    this.ctx?.sendControl("StopScreenShare");
-  }
-
-  /** ScreenShareStarted for our own user: the server accepted the share. */
-  onStarted(): void {
-    this.announced = false;
-  }
-
-  /**
-   * ScreenShareError. The server refuses a share (already sharing, not in a
-   * voice channel) after we have already opened the capture, so tear it down
-   * instead of leaving the browser's sharing bar up with nothing behind it.
-   * Errors that arrive later belong to watching, not to our share.
-   */
-  onServerError(): void {
-    if (!this.announced || !this._sharing) return;
-    this.stop();
-    this.ctx?.emit("screen-share-force-stopped");
+    if (tell) this.ctx?.sendControl("StopScreenShare");
   }
 
   startEncoding(resolution: number, fps: number, content: ShareContent = "text"): void {
@@ -701,12 +687,11 @@ export class ShareSender implements ShareApi {
     }
     this.fallingBack = false;
     if (!next) {
-      const ctx = this.ctx;
-      ctx?.emit("screenshare-error", {
+      // Stopped first: the page ends the share on this event without a word to the relay
+      this.stop();
+      this.ctx?.emit("screenshare-error", {
         reason: `Screen sharing stopped: the video encoder failed (${e.message})`,
       });
-      this.stop();
-      ctx?.emit("screen-share-force-stopped");
       return;
     }
     console.info(`video encoder ${this.webCodec} keeps failing: falling to ${next.webCodec}`);

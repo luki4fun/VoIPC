@@ -16,11 +16,11 @@ use voipc_crypto::group_key::commit::{
     Joiner, Listed, Make, Pair, ReplaceAsk,
 };
 use voipc_crypto::group_key::timers::{
-    deadline_ms, refresh_ms, regenesis_after_ms, BLOBS_PER_WRITER, BLOB_MAX_BYTES,
-    DEADLINE_SLOW_MS, EPOCH_AGE_MAX_SECS, EPOCH_MIN_GAP_MS, FLOOR_AHEAD_GAP_SECS,
+    deadline_ms, refresh_ms, regenesis_after_ms, retry_all_missed_ms, BLOBS_PER_WRITER,
+    BLOB_MAX_BYTES, DEADLINE_SLOW_MS, EPOCH_AGE_MAX_SECS, EPOCH_MIN_GAP_MS, FLOOR_AHEAD_GAP_SECS,
     MATERIAL_SWEEP_MS, OPEN_COMMIT_MS, OPEN_PER_CONN_BYTES, OPEN_PER_RELAY_BYTES, REFRESH_MS,
-    REGENESIS_AFTER_MS, REGENESIS_FAST_AFTER_MS, RETRY_ALL_MISSED_MS, SEAT_EXPIRY_SECS,
-    SEED_PAGE_EVERY_MS, SEED_PAGE_SEATS,
+    REGENESIS_AFTER_MS, REGENESIS_FAST_AFTER_MS, SEAT_EXPIRY_SECS, SEED_PAGE_EVERY_MS,
+    SEED_PAGE_SEATS,
 };
 use voipc_crypto::group_key::tree::BucketTree;
 use voipc_crypto::group_key::{
@@ -96,6 +96,11 @@ pub struct Page {
 /// the keyholder built at its parent comes within a round trip, one that waited for the
 /// keyring there never does (the relay hands the ring at the head it holds now).
 const PAGE_MOVED_MS: u64 = 5_000;
+
+/// A commit the store failed is asked again after this long, doubled each time in a row…
+const STORE_RETRY_MS: u64 = 1_000;
+/// …up to this.
+const STORE_RETRY_MOST_MS: u64 = 60_000;
 
 /// Frames to one session, queued as one unit in this order.
 #[derive(Debug)]
@@ -266,6 +271,11 @@ pub struct GroupState {
     /// Keyholders that missed or declined since the last commit landed: pass-over skips them.
     passed: Vec<UserId>,
     retry_at: Option<u64>,
+    /// Commits the store did not take since the last that landed (`store_failed`).
+    store_fails: u32,
+    /// A commit the database may hold as the head or may not (`Fail::Unsure`): nothing is
+    /// asked on the head before it until that is known.
+    unsure: Option<Taken>,
     pub blobs: HashMap<(u32, GkWriter), Vec<Vec<u8>>>,
     pub last_opening: u64,
     pub next_refresh: Option<u64>,
@@ -363,6 +373,8 @@ impl GroupState {
             next_due: 1,
             passed: vec![],
             retry_at: None,
+            store_fails: 0,
+            unsure: None,
             blobs: HashMap::new(),
             last_opening: 0,
             next_refresh: None,
@@ -475,7 +487,16 @@ impl GroupState {
         self.holders.unable.remove(&sid);
         let voice = self.kind == GroupKind::Voice;
         let keyholder = voice && self.is_keyholder(sid);
+        if let Some(v) = self.vols.get(&sid).filter(|_| keyholder) {
+            self.holders.left.insert(v.pair.kx());
+        }
         let rostered = voice && self.vols.contains_key(&sid);
+        // A promotion out for it could only be refused from here on, and its keyholder passed
+        // over for that: in a room with one keyholder nobody was left to ask, and who came
+        // next got no keys until the retry
+        if voice {
+            self.offer_gone(sid, out);
+        }
         self.vols.remove(&sid);
         if let Some((p, _)) = self.open.remove(&sid) {
             self.caps.charge(sid, p.held(), 0);
@@ -509,6 +530,14 @@ impl GroupState {
         for w in &mut self.rejoins {
             w.sids.retain(|s| *s != sid);
         }
+        // Back and gone again before its exit was taken: a memory group seats nobody no
+        // session waits for (`Joins::leave`). Another session on that seat still needs it
+        if !self.stored {
+            let members = &self.members;
+            self.rejoins.retain(|w| {
+                !w.sids.is_empty() || members.values().any(|m| m.seat == Some(w.joiner.seat))
+            });
+        }
         self.holders.seen(&self.vols, now);
         self.ask(now, out);
     }
@@ -520,7 +549,11 @@ impl GroupState {
     pub fn account_exit(&mut self, account: &[u8; 16], cause: u8, now: u64, out: &mut Vec<Out>) {
         if matches!(cause, cause::BAN | cause::RESET | cause::DELETED) {
             let ours = |m: &MemberId| m.account().as_ref() == Some(account);
-            for k in &self.holders.set {
+            let coming = self
+                .unsure
+                .iter()
+                .filter_map(|t| t.applied.keyholders.as_ref());
+            for k in self.holders.set.iter().chain(coming.flatten()) {
                 let r = HolderRef::of(k);
                 if ours(&k.m) && !self.holders.forced.contains(&r) {
                     self.holders.forced.push(r);
@@ -573,8 +606,7 @@ impl GroupState {
             .filter_map(|(r, s)| Some((*r, cause_of(s.account.as_ref())?)))
             .collect();
         seats.extend(
-            self.dues
-                .iter()
+            self.dues_out()
                 .flat_map(|d| &d.due.joiners)
                 .filter_map(|j| Some((j.seat, cause_of(j.seat.m.account().as_ref())?))),
         );
@@ -639,6 +671,11 @@ impl GroupState {
         self.exit_if(seat, cause, now, out, |e| e.has(&seat))
     }
 
+    /// The dues a commit may still land for.
+    fn dues_out(&self) -> impl Iterator<Item = &DueOut> {
+        self.dues.iter().chain(self.unsure.iter().map(|t| &t.due))
+    }
+
     /// `exit`, `exiting` telling whether the seat is in an exit batch already.
     fn exit_if(
         &mut self,
@@ -651,12 +688,12 @@ impl GroupState {
         self.joins.take(&seat);
         if !self.seats.contains_key(&seat) {
             let seating = self
-                .dues
-                .iter()
-                .find(|d| d.due.joiners.iter().any(|j| j.seat == seat));
-            if let Some(d) = seating {
+                .dues_out()
+                .find(|d| d.due.joiners.iter().any(|j| j.seat == seat))
+                .map(|d| d.id);
+            if let Some(due) = seating {
                 if !self.exit_late.iter().any(|(_, s, _)| *s == seat) {
-                    self.exit_late.push((d.id, seat, cause));
+                    self.exit_late.push((due, seat, cause));
                 }
             }
             return;
@@ -723,9 +760,11 @@ impl GroupState {
         self.ask(now, out);
     }
 
-    /// A session's offer taken back: a due out that would make it a keyholder goes, its
-    /// promotion's (as the candidate) and a new start asked of it (as the volunteer). An
-    /// offer that went only to hand over (holder.rs `hand_over`: on, resigns, off at once)
+    /// A session's offer taken back, or a voice room's member gone (`leave`): a due out that
+    /// would make it a keyholder goes, its promotion's (as the candidate) and a new start
+    /// asked of it (as the volunteer).
+    ///
+    /// An offer that went only to hand over (holder.rs `hand_over`: on, resigns, off at once)
     /// was asked those by the groups it reached in between; taken, they made it a keyholder
     /// with "Help hold keys" off, and its next hand-over's offer asked them again (churn).
     fn offer_gone(&mut self, sid: UserId, out: &mut Vec<Out>) {
@@ -803,9 +842,29 @@ impl GroupState {
         if let Some(mm) = self.members.get_mut(&sid) {
             mm.seat = Some(seat);
         }
+        let voice = self.kind == GroupKind::Voice;
+        // Back in the room before the Join that seats it landed: its leave has nothing to take
+        // out any more. Kept, it put the seat out a moment after that Join
+        if voice {
+            self.exit_late.retain(|(_, s, c)| {
+                *s != seat || !matches!(*c, cause::LEAVE | cause::KICK | cause::DISCONNECT)
+            });
+        }
         // A seat already seated (another session of the account) is answered now; only a
         // queued fetch waits, so no stray answer follows at the next commit
         if self.seats.contains_key(&seat) && self.head.is_some() && !self.new_gen {
+            // Back while its leave's exit waits: seated again once that is taken, whether or
+            // not its welcome is still here (it left before its Join landed). Answered as
+            // seated, it was put out a moment later
+            if voice && self.exits.has(&seat) {
+                let f = Fetch {
+                    have: f.have,
+                    pair: Some(pair),
+                    ik: Some(ik),
+                };
+                self.rejoin(sid, f, now, out);
+                return Fetched::Not;
+            }
             self.room_roster_again(sid, out);
             return Fetched::Seated(seat);
         }
@@ -899,9 +958,9 @@ impl GroupState {
     }
 
     pub fn is_keyholder(&self, sid: UserId) -> bool {
-        self.vols
-            .get(&sid)
-            .is_some_and(|v| self.holders.entry_of(v).is_some())
+        self.vols.get(&sid).is_some_and(|v| {
+            self.holders.entry_of(v).is_some() && !self.holders.left.contains(&v.pair.kx())
+        })
     }
 
     // ── Asking dues ───────────────────────────────────────────────────────
@@ -1056,7 +1115,7 @@ impl GroupState {
 
     /// Asks the next due if one is wanted and none is out (plan 2d, "How dues interleave").
     pub fn ask(&mut self, now: u64, out: &mut Vec<Out>) {
-        if self.retry_at.is_some_and(|t| now < t) {
+        if self.retry_at.is_some_and(|t| now < t) || self.unsure.is_some() {
             return;
         }
         self.retry_at = None;
@@ -1157,7 +1216,7 @@ impl GroupState {
                 if !self.passed.is_empty() {
                     warn!(group = %self.id, missed = self.passed.len(), "every online keyholder missed its deadline");
                     self.passed.clear();
-                    self.retry_at = Some(now + RETRY_ALL_MISSED_MS);
+                    self.retry_at = Some(now + retry_all_missed_ms(self.kind));
                 }
             }
         }
@@ -1455,7 +1514,7 @@ impl GroupState {
         else {
             if !self.passed.is_empty() {
                 self.passed.clear();
-                self.retry_at = Some(now + RETRY_ALL_MISSED_MS);
+                self.retry_at = Some(now + retry_all_missed_ms(self.kind));
             }
             return;
         };
@@ -1576,6 +1635,14 @@ impl GroupState {
                 self.stale(out, sid, due, stale::HEAD_MOVED, "");
                 return None;
             }
+        }
+        // Nobody knows yet whether the commit before landed (`commit_unsure`), and of two on one
+        // head only one can: written now, this one's answer would hide the first's for good. The
+        // due is asked again once that is known
+        if self.unsure.is_some() {
+            self.dues.remove(at);
+            self.stale(out, sid, due, stale::STORE, "");
+            return None;
         }
         let d = &self.dues[at];
         let checked = self.check(d, &commit, now);
@@ -1728,8 +1795,53 @@ impl GroupState {
         }
     }
 
-    /// The store failed a valid commit (`STORE`, never a miss): the due is asked again.
+    /// The store failed a valid commit (`STORE`, never a miss): the due is asked again, later
+    /// each time in a row. Asked at once, a full disk had the keyholder build and send the
+    /// same commit again as fast as its link went, for as long as the disk was full.
     pub fn store_failed(&mut self, t: Taken, now: u64, out: &mut Vec<Out>) {
+        self.retry_at = Some(now + self.store_wait());
+        self.commit_again(t, now, out);
+    }
+
+    /// The store had seen a version id the commit makes (rule 16): the next try takes others,
+    /// so the first goes at once.
+    pub fn versions_used(&mut self, t: Taken, now: u64, out: &mut Vec<Out>) {
+        match self.store_fails {
+            0 => self.commit_again(t, now, out),
+            _ => self.store_failed(t, now, out),
+        }
+    }
+
+    fn store_wait(&self) -> u64 {
+        (STORE_RETRY_MS << self.store_fails.min(6)).min(STORE_RETRY_MOST_MS)
+    }
+
+    /// Nobody can say yet whether the database holds commit `t` (`Fail::Unsure`): it is kept,
+    /// and looked for again after the waits of `store_failed`.
+    pub fn commit_unsure(&mut self, t: Taken, now: u64) {
+        self.retry_at = Some(now + self.store_wait());
+        self.store_fails = self.store_fails.saturating_add(1);
+        self.unsure = Some(t);
+    }
+
+    /// The commit to look for now, if one is unsure.
+    pub fn unsure_due(&mut self, now: u64) -> Option<Taken> {
+        self.unsure
+            .take_if(|_| self.retry_at.is_none_or(|t| now >= t))
+    }
+
+    /// An unsure commit the database does not hold: the due is asked again.
+    pub fn commit_lost(&mut self, t: Taken, now: u64, out: &mut Vec<Out>) {
+        // Removals asked meanwhile of entries it would have brought in
+        let set = &self.holders.set;
+        self.holders
+            .forced
+            .retain(|r| set.iter().any(|k| HolderRef::of(k) == *r));
+        self.store_failed(t, now, out);
+    }
+
+    fn commit_again(&mut self, t: Taken, now: u64, out: &mut Vec<Out>) {
+        self.store_fails = self.store_fails.saturating_add(1);
         self.stale(out, t.sid, t.due.id, stale::STORE, "");
         self.ask(now, out);
     }
@@ -1763,12 +1875,7 @@ impl GroupState {
             .map(|x| x.sh.header())
             .filter(|x| x.gen == h.gen)
             .map(|x| x.seed_floor);
-        let before_online: Vec<UserId> = self
-            .members
-            .iter()
-            .filter(|(_, m)| m.seat.is_some_and(|s| self.seats.contains_key(&s)))
-            .map(|(s, _)| *s)
-            .collect();
+        let before_online: Vec<UserId> = self.seated_sids().into_iter().map(|(s, _)| s).collect();
         let writers: Vec<UserId> = self
             .members
             .iter()
@@ -1978,10 +2085,29 @@ impl GroupState {
         self.seed_first.retain(|s| seats.contains_key(s));
         self.seed_owed.retain(|s| seats.contains_key(s));
         // Re-joins whose exit was taken join now (2b)
-        let (back, wait): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut self.rejoins)
+        let (mut back, mut wait): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut self.rejoins)
             .into_iter()
             .partition(|w| !self.seats.contains_key(&w.joiner.seat));
+        // A new start took the exit and seated it again: it waits for nothing any more
+        wait.retain(|w| self.exits.has(&w.joiner.seat));
         self.rejoins = wait;
+        // Each is every session's that holds the seat, not only of those that asked: with none of
+        // them left in it, the next leave would take the joiner (`Joins::leave`). One walk of the
+        // members for all of them
+        if !back.is_empty() {
+            let at: HashMap<SeatRef, usize> = back
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (w.joiner.seat, i))
+                .collect();
+            for (sid, m) in &self.members {
+                if let Some(&i) = m.seat.as_ref().and_then(|s| at.get(s)) {
+                    if !back[i].sids.contains(sid) {
+                        back[i].sids.push(*sid);
+                    }
+                }
+            }
+        }
         for w in back {
             self.joins.add(w, now);
         }
@@ -2002,6 +2128,11 @@ impl GroupState {
         self.last_commit = now;
         self.passed.clear();
         self.retry_at = None;
+        self.store_fails = 0;
+        // Another commit was taken on the head an unsure one was built on: that one never was
+        if let Some(t) = self.unsure.take() {
+            self.stale(out, t.sid, t.due.id, stale::STORE, "");
+        }
         if h.kind.opens_epoch() {
             self.last_opening = now;
             self.next_refresh = Some(now + refresh_ms(h.buckets));
@@ -2070,12 +2201,7 @@ impl GroupState {
         }
         if h.kind.sets_keyholders() {
             let mut to: Vec<UserId> = before_online;
-            to.extend(
-                self.members
-                    .iter()
-                    .filter(|(_, m)| m.seat.is_some_and(|s| self.seats.contains_key(&s)))
-                    .map(|(s, _)| *s),
-            );
+            to.extend(self.seated_sids().into_iter().map(|(s, _)| s));
             to.sort_unstable();
             to.dedup();
             for sid in to.iter().filter(|s| !holders.contains(s)) {
@@ -2126,9 +2252,10 @@ impl GroupState {
         // Who gets a full answer now: the joiners seated, and every waiting fetcher seated
         let seated: HashSet<SeatRef> = a.seated.iter().map(|(s, _)| *s).collect();
         let mut answer = vec![];
+        let again = self.seated_again();
         for (sid, m) in self.members.iter_mut() {
             let Some(seat) = m.seat else { continue };
-            if !self.seats.contains_key(&seat) {
+            if !self.seats.contains_key(&seat) || again.contains(&seat) {
                 continue;
             }
             if seated.contains(&seat) || m.waiting {
@@ -2316,7 +2443,12 @@ impl GroupState {
             }
             _ => {}
         }
-        self.passed.push(sid);
+        // A candidate refused is no keyholder passed over: that promotion is not asked again,
+        // and the next due may go to it at once. The only one online, passed over, left
+        // everything else waiting for the retry
+        if why != gk::decline::CANDIDATE || d.due.candidate.is_none() {
+            self.passed.push(sid);
+        }
         self.drop_open(sid);
         self.ask(now, out);
     }
@@ -3102,16 +3234,32 @@ impl GroupState {
             && self.open.is_empty()
             && self.joins.is_empty()
             && self.rejoins.is_empty()
+            && self.unsure.is_none()
             && (forced.is_empty() || forced.len() >= self.holders.set.len())
     }
 
-    /// Who is seated, for the fetches answered outside the actor.
+    /// The seats whose sessions wait for their own exit and a Join after it (`rejoin`).
+    fn seated_again(&self) -> HashSet<SeatRef> {
+        self.rejoins.iter().map(|w| w.joiner.seat).collect()
+    }
+
+    /// `sid`'s seat, if it is seated (`seated_sids`).
+    pub fn seat_of(&self, sid: UserId) -> Option<SeatRef> {
+        let seat = self.members.get(&sid)?.seat?;
+        let again = self.rejoins.iter().any(|w| w.joiner.seat == seat);
+        (self.seats.contains_key(&seat) && !again).then_some(seat)
+    }
+
+    /// Who is seated: the fetches answered outside the actor, and whom a new head is pushed to.
+    /// One that waits to be seated again is not: it has no key of its seat, and shown a head
+    /// meanwhile, it refused the answer it waited for.
     pub fn seated_sids(&self) -> Vec<(UserId, SeatRef)> {
+        let again = self.seated_again();
         self.members
             .iter()
             .filter_map(|(sid, m)| {
                 m.seat
-                    .filter(|s| self.seats.contains_key(s))
+                    .filter(|s| self.seats.contains_key(s) && !again.contains(s))
                     .map(|s| (*sid, s))
             })
             .collect()

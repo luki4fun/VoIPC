@@ -28,7 +28,7 @@
   import { serverAddress } from "../stores/connection.js";
   import { blocked, revealedRows } from "../stores/blocks.js";
   import { newestUnfolded } from "../block-rules.js";
-  import { callArrangement } from "../stores/call-view.js";
+  import { callArrangement, chatDocked } from "../stores/call-view.js";
   import ChatPanel from "./ChatPanel.svelte";
   import CallView from "./CallView.svelte";
   import Icon from "./Icons.svelte";
@@ -49,7 +49,7 @@
   /** That share is big: the chat's toggles are on its bar. Otherwise on a bar over the grid. */
   const streamBig = $derived(staged && $callArrangement.focused?.kind === "share");
   const gridBar = $derived(dockChat && staged && !streamBig);
-  const docked = $derived(dockChat && prefs.open && staged);
+  const docked = $derived(dockChat && $chatDocked);
   const narrow = $derived(width > 0 && width < 600);
   const split = $derived(narrow ? "below" : prefs.split);
   const size = $derived(split === "side" ? prefs.width : prefs.height);
@@ -222,6 +222,15 @@
     height: var(--stream-chat-size);
     max-height: 70%;
     border-top: 1px solid var(--border);
+  }
+
+  /* The call view keeps room for the share's bar, the strip and a picture worth seeing: at the
+     app's own 800 x 600 the chat's usual height left the picture a few pixels. Not on a
+     phone, where the keyboard takes that height from the chat. */
+  @media not all and (pointer: coarse) {
+    .below .stream-chat {
+      max-height: max(140px, min(70%, 100% - 350px));
+    }
   }
 
   .stream-chat > :global(.chat-panel) {

@@ -426,15 +426,10 @@ async fn viewer_counts_before_turn_on_and_link_trouble_are_taken_as_the_page_tak
     s.camera.on_viewer_count(3);
     assert_eq!(s.own()["viewers"], 0, "not on: no viewers");
     s.camera.on_link_summary(2, 1, 0, 0);
-    assert_eq!(
-        s.camera.shared.signals.trouble_ms.load(Ordering::Relaxed),
-        0
-    );
-    s.camera.on_link_summary(3, 0, 2, 0);
-    assert_ne!(
-        s.camera.shared.signals.trouble_ms.load(Ordering::Relaxed),
-        0
-    );
+    assert_eq!(s.camera.shared.signals.last_trouble(), None);
+    s.camera.on_link_summary(3, 1, 2, 0);
+    let (_, why) = s.camera.shared.signals.last_trouble().expect("trouble");
+    assert_eq!(why, "of 3 viewers 2 dropped, 0 behind, 1 reports");
     s.camera.on_keyframe_requested();
     assert!(s.camera.shared.signals.key_asked.load(Ordering::Relaxed));
 }

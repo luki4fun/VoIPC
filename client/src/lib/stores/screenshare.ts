@@ -6,6 +6,7 @@ import { userId } from "./connection.js";
 import { callFocus } from "./call-focus.js";
 import { shareKey } from "../call-view-rules.js";
 import type { ShareFigures } from "../share-stats.js";
+import { stopPull } from "../native-view.js";
 
 export interface ScreenShareInfo {
   user_id: number;
@@ -182,6 +183,7 @@ export function resetScreenShareState() {
     popoutWindowRef = null;
   }
   poppedOut.set(false);
+  stopPull();
   activeScreenShares.set([]);
   watchingUserId.set(null);
   isSharingScreen.set(false);

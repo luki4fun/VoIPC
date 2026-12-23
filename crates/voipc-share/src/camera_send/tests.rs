@@ -246,7 +246,7 @@ fn trouble_from_outside_steps_down_and_a_quiet_eight_seconds_climbs_back() {
     let lane = Lane::default();
     let (mut s, signals, counts) = sender(lane.clone());
     let t0 = Instant::now();
-    signals.trouble(2_500);
+    signals.trouble(2_500, String::new());
     assert!(s.process(&yuyv(t0, 0, 640, 360), 2_600));
     assert_eq!(s.level(), 1);
     assert_eq!(counts.level.load(Ordering::Relaxed), 1);
@@ -283,7 +283,7 @@ fn a_paused_camera_encodes_nothing_and_closes_its_encoder() {
     let mut now = 0;
     for _ in 0..=PAUSED {
         now += 2_100;
-        signals.trouble(now - 1);
+        signals.trouble(now - 1, String::new());
         s.process(&yuyv(t0, now, 640, 360), now);
     }
     assert_eq!(s.level(), PAUSED);
@@ -302,7 +302,7 @@ fn at_fifteen_frames_a_second_every_other_picture_of_thirty_goes() {
     let mut now = 0;
     for _ in 0..3 {
         now += 2_100;
-        signals.trouble(now - 1);
+        signals.trouble(now - 1, String::new());
         s.process(&yuyv(t0, 0, 640, 360), now);
     }
     assert_eq!(s.level(), 3);

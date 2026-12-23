@@ -528,6 +528,8 @@ pub fn run() {
             network::camera::camera_devices,
             network::camera::open_camera_preview,
             network::camera::close_camera_preview,
+            #[cfg(not(target_os = "android"))]
+            camera_preview::set_own_picture_shown,
             camera_test::open_camera_test,
             camera_test::close_camera_test,
             network::camera::start_camera,

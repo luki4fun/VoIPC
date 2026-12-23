@@ -335,14 +335,6 @@ pub fn conn<'a>(map: &'a Connections, server: &str) -> Result<&'a ActiveConnecti
         .ok_or_else(|| format!("Not connected to {server}"))
 }
 
-pub fn conn_mut<'a>(
-    map: &'a mut Connections,
-    server: &str,
-) -> Result<&'a mut ActiveConnection, String> {
-    map.get_mut(server)
-        .ok_or_else(|| format!("Not connected to {server}"))
-}
-
 /// The connection we are in voice on, for a command that acts on the call
 /// rather than on a server.
 pub fn voice<'a>(state: &AppState, map: &'a Connections) -> Result<&'a ActiveConnection, String> {
@@ -680,8 +672,6 @@ pub struct ActiveConnection {
     pub screen_share_codec: VideoCodec,
     /// Handle to the screen capture task (when sharing).
     pub screen_capture_task: Option<tokio::task::JoinHandle<()>>,
-    /// The user_id of the screenshare we're currently watching (if any).
-    pub watching_user_id: Option<UserId>,
     /// Active capture session (keeps screen capture alive while sharing).
     pub capture_session: Option<crate::screenshare::CaptureSession>,
     /// The screen share's handles every task of this connection shares (`ShareHandles`).
@@ -1076,8 +1066,14 @@ pub struct ShareHandles {
     /// The level, size and frame rate our last frame went out at (the sharer's stats, row 6.1).
     pub video_going_out: Arc<voipc_share::stats::GoingOut>,
     // ── The share we watch ──
-    /// Whose share we watch, for cross-task access (0 = not watching).
+    /// Whose share we watch, as the relay confirmed it (0 = none).
     pub watching_user_id: Arc<AtomicU32>,
+    /// We asked for a watch and did not stop since: one the relay confirms without it is
+    /// stopped (`network/share.rs`).
+    pub watch_wanted: Arc<AtomicBool>,
+    /// How many of our watches ended: the video receiver starts over at each
+    /// (`network/receive.rs`).
+    pub watches_ended: Arc<AtomicU32>,
     /// Codec of the share we are watching (VideoCodec as u8), set from
     /// WatchingScreenShare before its first frame arrives.
     pub watching_codec: Arc<AtomicU8>,
@@ -1120,6 +1116,8 @@ impl ShareHandles {
             video_bytes_sent: Arc::new(AtomicU64::new(0)),
             video_going_out: Arc::default(),
             watching_user_id: Arc::new(AtomicU32::new(0)),
+            watch_wanted: Arc::new(AtomicBool::new(false)),
+            watches_ended: Arc::new(AtomicU32::new(0)),
             watching_codec: Arc::new(AtomicU8::new(VideoCodec::H264 as u8)),
             needs_keyframe: Arc::new(AtomicBool::new(false)),
             audio_recv_count: Arc::new(AtomicU32::new(0)),

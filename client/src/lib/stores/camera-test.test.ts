@@ -73,6 +73,19 @@ test("a refusal is said in place, and the device closes", async () => {
   assert.equal(get(t.cameraTestError), "Your camera is on in the call: its picture is your own tile.");
 });
 
+test("a stop while the test is still starting opens nothing", async () => {
+  const starting = t.startCameraTest();
+  // Settings closed at once: its listeners are not registered yet
+  await t.stopCameraTest();
+  await starting;
+  assert.deepEqual(asked(), ["close_camera_test"], "nothing opened that no button can close");
+  assert.equal(get(t.cameraTesting), false);
+  // And the next test works
+  await t.startCameraTest();
+  assert.deepEqual(asked(), ["close_camera_test", "open_camera_test(null)"]);
+  assert.equal(get(t.cameraTesting), true);
+});
+
 test("the call's camera taking the device ends the test", async () => {
   await t.startCameraTest();
   assert.equal(get(t.cameraTesting), true);
