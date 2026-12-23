@@ -748,6 +748,16 @@ gated group's commit and make every member refuse the epoch.
   each joiner with its `IK` and counter, and `names_hash` takes in that list with the header's own
   `time`, `epoch` and `join` (§11.3).
 
+**A seat the group holds is never a joiner** (1.18.0-rc.2). The relay takes a queued joiner whose
+seat sits off the queue before it asks a Join (`drop_seated_joiners`), and a promotion goes by the
+seat the volunteer's offer names, not only by the one its session fetched with. An eager seat
+(above) sits with no session of its account there. When that account's desktop then offered to
+hold the keys before it fetched, the promotion found no seat on its session and queued the
+account's seat again; a commit seating it twice fails rule 10, nothing ever took it off the
+queue, and the keyholder was asked the same Join every 30 s for as long as the relay ran (ivy,
+2026-12-19 to 21). Tests: `a_volunteer_whose_seat_an_eager_join_seated_is_promoted_with_no_join`,
+`a_join_due_never_names_a_seat_the_group_holds`.
+
 **Seats a commit sealed but nobody named.**
 - The keyholder keeps, on the device, every seat it sealed to in a Join commit `J`, until the chain
   it stands on reaches a later epoch from `J`: by signed `parent` links, or, in a gated group, by the
@@ -1509,6 +1519,23 @@ about accounts, and keyholder entries still name the keyholder's account, as eve
   it began.
 - A leave is an opening commit within 2 s: at most about 5 KB in a room of 62. Today the minter
   sends N keys.
+- **A join of the room a member stands in is no join** (1.18.0-rc.2). The relay answers it with the
+  room's roster and changes nothing: no leave, no exit, nobody told. Until then it left the room
+  first and joined it again, as it does for a move: the member's seat exited, the next opening
+  was sealed without it, and its app, told only a roster of the room it stood in, never fetched
+  again. An app sends no such join either (`seat.rs` `join_moves_nobody`, `types.ts`
+  `joinMovesNobody`). Tests: `e2e_a_member_joining_the_room_it_is_in_keeps_its_seat_and_hears`,
+  `e2e_a_keyholder_joining_the_room_it_is_in_keeps_its_seat_and_its_keys`.
+- **Media that does not open asks again** (1.18.0-rc.2). A member that gets voice, a camera or a
+  share it holds no key for (an epoch it was not given, or a sender its roster does not seat) for
+  3 s asks the room's head again, every 5 s while it lasts (`GroupKeying::voice_unreadable`; the
+  apps' `key_health.rs` and `key-health.ts`, which also tell the person). The relay answers a
+  member that sits with the head and with the whole roster again (`room_roster_again`); one whose
+  seat is gone it tells it holds no seat keys, the fetch goes again with the connection's pair,
+  and a Join seats it. So a seat lost while the member stayed in the room (a relay before
+  1.18.0-rc.2 at a join of its own room) and a roster out of step both mend without a rejoin.
+  Tests: `e2e_a_member_whose_seat_the_relay_took_out_asks_again_and_hears`,
+  `e2e_a_member_whose_roster_lost_a_seat_asks_again_and_hears`.
 - Refresh runs as in §5.5. Voice senders never stop on epoch age; the app only shows the keys as
   late. Voice must not break.
 - **After an exit, voice keeps going too.** Every seated member is told each exit (`EpochExit`), a

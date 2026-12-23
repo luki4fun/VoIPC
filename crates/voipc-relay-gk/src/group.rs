@@ -770,6 +770,7 @@ impl GroupState {
                 return Fetched::Not;
             }
             if self.seats.contains_key(&seat) {
+                self.room_roster_again(sid, out);
                 return Fetched::Seated(seat);
             }
             if self.joins.has(&seat)
@@ -805,6 +806,7 @@ impl GroupState {
         // A seat already seated (another session of the account) is answered now; only a
         // queued fetch waits, so no stray answer follows at the next commit
         if self.seats.contains_key(&seat) && self.head.is_some() && !self.new_gen {
+            self.room_roster_again(sid, out);
             return Fetched::Seated(seat);
         }
         if let Some(mm) = self.members.get_mut(&sid) {
@@ -1238,11 +1240,25 @@ impl GroupState {
                     .cloned(),
             };
             if let Some(v) = promote {
-                let seated = self
+                // Seated by the seat its session holds, or by the one its offer names: an
+                // account's seat may sit with no session of it having fetched (an eager seat,
+                // another device's), and queueing it again made a joiner no Join can seat
+                let own = self
                     .members
                     .get(&v.sid)
                     .and_then(|m| m.seat)
-                    .is_some_and(|s| self.seats.contains_key(&s));
+                    .filter(|s| self.seats.contains_key(s));
+                let named = v
+                    .seat
+                    .as_ref()
+                    .map(|j| j.seat)
+                    .filter(|s| self.seats.contains_key(s));
+                let seated = own.is_some() || named.is_some();
+                if let (None, Some(seat)) = (own, named) {
+                    if let Some(m) = self.members.get_mut(&v.sid) {
+                        m.seat = Some(seat);
+                    }
+                }
                 if seated {
                     return Some((
                         Due {
@@ -1307,6 +1323,9 @@ impl GroupState {
                 .refresh_at()
                 .is_some_and(|t| now >= t.saturating_add(r));
         if !refresh_late && self.joins.closes_at(self.kind).is_some_and(|t| now >= t) {
+            self.drop_seated_joiners();
+        }
+        if !refresh_late && self.joins.closes_at(self.kind).is_some_and(|t| now >= t) {
             let due = Due {
                 joiners: self.joins.batch().into_iter().map(|w| w.joiner).collect(),
                 ..Due::of(DueKind::Join, self.head_gated())
@@ -1325,6 +1344,35 @@ impl GroupState {
             return Some((self.exits_due(DueKind::Refresh), None));
         }
         None
+    }
+
+    /// Takes the joiners whose seat the group holds off the queue, before a Join is asked:
+    /// a commit seating one again fails this relay's own check (rule 10, "a seat in two
+    /// leaves") each time it is asked, and nothing else ever took it off. Whatever queued it
+    /// (ivy, 2026-12-19: a promotion, for three days), it is said once here. A session that
+    /// waited for such a seat is answered at the next commit, or at its own next fetch.
+    fn drop_seated_joiners(&mut self) {
+        if self.head.is_none() || self.new_gen {
+            return;
+        }
+        let seated: Vec<SeatRef> = self
+            .joins
+            .batch()
+            .into_iter()
+            .map(|w| w.joiner.seat)
+            .filter(|s| self.seats.contains_key(s))
+            .collect();
+        if seated.is_empty() {
+            return;
+        }
+        warn!(group = %self.id, n = seated.len(), "joiners queued whose seats sit already: taken off the queue");
+        // The batch's clock stays: the joiners behind them waited as long
+        for s in &seated {
+            self.joins.take(s);
+        }
+        if self.joins.is_empty() {
+            self.joins.first_ms = None;
+        }
     }
 
     /// When a stored group with no keyholder online may be asked a Regenesis (relay ms):

@@ -295,6 +295,8 @@ pub(super) async fn on_user_list(cx: &ConnCtx, channel_id: ChannelId, users: Vec
         }
         // So did the cameras we watched: the new room's come with its own `CameraStarted`
         cx.cameras.forget();
+        // And whose media did not open there
+        cx.key_health.forget();
         // And our camera: its device closes, never on again by itself (privacy rules 1, 3)
         cx.camera.stop(true);
 

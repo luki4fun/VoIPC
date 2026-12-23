@@ -1942,6 +1942,24 @@ check(
     await host.evaluate(`!document.querySelector(".call-pane") && !!document.querySelector(".share-preview:not(.stage)")`),
   );
 
+  // Our own share's small tile in the call view: the picture is the button that shows it big.
+  // The preview kept a layer of its own inside the tile and lay over that button and its name
+  // (1.18.0-rc.1, found on Windows): a pointer met the picture, only the keyboard the button.
+  const callButton = `[...document.querySelectorAll("button")].find((b) => (b.getAttribute("aria-label") ?? b.title) === "Call")`;
+  await host.evaluate(`${callButton}?.click()`);
+  await waitFor(host, `document.querySelector(".call-pane [data-share-tile] .cover")`, 10_000);
+  check("the button over our own share's small tile is what a pointer meets", await host.evaluate(`(() => {
+    const cover = document.querySelector(".call-pane [data-share-tile] .cover");
+    const r = cover.getBoundingClientRect();
+    const met = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return met === cover || cover.contains(met); })()`));
+  await realClick(host, ".call-pane [data-share-tile] .cover");
+  check("a click on our own share's small tile shows it big", await seen(host, `!!document.querySelector(".call-pane .share-preview.stage")`));
+  await escape(host);
+  await host.evaluate(`if (document.querySelector(".call-pane")) ${callButton}?.click()`);
+  check("and the call view closed, the preview is back in its corner",
+    await seen(host, `!document.querySelector(".call-pane") && !!document.querySelector(".share-preview:not(.stage)")`));
+
   await realClick(host, ".voice-panel .share-btn.active");
   check("stopping the share takes the preview away", await seen(host, `!document.querySelector(".share-preview")`));
   check("and the viewer's stream view closes", !(await guest.evaluate(`!!document.querySelector(".stream-stage")`)));
@@ -2178,6 +2196,40 @@ async function chatLane() {
         sent.includes("DistributeSenderKey") && sent.includes("SendEncryptedChannelMessage"), JSON.stringify(sent));
     }
   }
+
+  // ── A join of the room you stand in moves nobody (1.18.0-rc.2) ──
+  // ivy, 2026-12-22: a second click on the room's row sent its join again. The relay took it as
+  // a leave and a join, which exited the member's seat in the room's keys: no voice, camera or
+  // share to or from them for the rest of the call, and nothing on screen said so. The app
+  // sends no such join; and the relay, sent one by an older app (the tap), answers with the
+  // room's list, tells nobody else, and the seat stays: both still write and read under the key.
+  const roomId = await ann.evaluate(`(window.__voipc_heard.filter(([t, c]) => t === "UserList" && c).pop() ?? [])[1] ?? 0`);
+  const from = {
+    said: await ann.evaluate(`window.__voipc_said.length`),
+    ann: await ann.evaluate(`window.__voipc_heard.length`),
+    ben: await ben.evaluate(`window.__voipc_heard.length`),
+  };
+  await ann.evaluate(
+    `(() => { const el = [...document.querySelectorAll(".channel")].find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(ROOM)});
+       if (!el) return false; el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); return true; })()`,
+  );
+  check("past ann and ben's barrier", await barrier(SERVER, ann, ben));
+  const joinsSaid = await ann.evaluate(
+    `window.__voipc_said.slice(${from.said}).filter((m) => m && typeof m === "object" && "JoinChannel" in m).length`);
+  check("a double click on the room you stand in sends no join", roomId > 0 && joinsSaid === 0, `room ${roomId}, ${joinsSaid} sent`);
+  await ann.evaluate(`window.__voipc_send(${JSON.stringify(SERVER)}, { JoinChannel: { channel_id: ${roomId}, password: null } }); 0`);
+  check("past ann and ben's barrier", await barrier(SERVER, ann, ben));
+  const heardSince = async (tab, at) => JSON.parse(await tab.evaluate(`JSON.stringify(window.__voipc_heard.slice(${at}).map(([t, c]) => [t, c]))`));
+  const annGot = await heardSince(ann, from.ann);
+  const benGot = await heardSince(ben, from.ben);
+  check("the relay answers a join of the room one stands in with the room's list",
+    annGot.some(([t, c]) => t === "UserList" && c === roomId), JSON.stringify(annGot));
+  check("and tells nobody that they left or came",
+    !benGot.some(([t]) => t === "UserLeft" || t === "UserJoined"), JSON.stringify(benGot));
+  await say(ann, "still seated after the join");
+  check("the one who sent it still writes under the room's key", await arrived(ben, "still seated after the join"));
+  await say(ben, "and still reads");
+  check("and still reads what the room writes", await arrived(ann, "and still reads"));
 
   // ── A reply, from the row's own tool ──
   check("a message's Reply tool is reached with a real pointer", await useTool(ben, "bold move", "Reply"));

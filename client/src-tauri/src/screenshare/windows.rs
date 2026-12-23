@@ -382,6 +382,7 @@ fn run_capture_and_encode(
         video_bytes_sent: bytes_sent,
         video_going_out: going_out,
         preview,
+        preview_width,
         viewers,
         video_in_flight,
         ..
@@ -491,8 +492,10 @@ fn run_capture_and_encode(
     };
     let preview = SharePreview {
         preview,
+        want_width: preview_width,
         app,
         preview_conv: None,
+        preview_dims: (0, 0),
         preview_jpeg: None,
         preview_at: None,
         tier,

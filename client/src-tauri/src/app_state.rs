@@ -1055,6 +1055,9 @@ pub struct ShareHandles {
     pub viewers: Arc<AtomicU32>,
     /// The sharer's own preview is on screen: the capture task renders to it.
     pub preview: Arc<AtomicBool>,
+    /// How wide the page shows that preview, in device pixels (0: not said): it is drawn no
+    /// wider (`voipc_share::size::preview_size`).
+    pub preview_width: Arc<AtomicU32>,
     /// Whether screen share audio is enabled (toggle for the sharer).
     pub audio_enabled: Arc<AtomicBool>,
     /// Counter of screen audio packets sent (for activity indicator).
@@ -1108,6 +1111,7 @@ impl ShareHandles {
             video_in_flight: Arc::default(),
             viewers: Arc::new(AtomicU32::new(0)),
             preview: Arc::new(AtomicBool::new(false)),
+            preview_width: Arc::new(AtomicU32::new(0)),
             audio_enabled: Arc::new(AtomicBool::new(true)),
             audio_send_count: Arc::new(AtomicU32::new(0)),
             sound_loss_ms: Arc::new(AtomicU64::new(0)),

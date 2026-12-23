@@ -111,6 +111,8 @@ fn run(
     let gone: Rc<RefCell<Vec<u32>>> = Rc::default();
     // Cleared once the list is read: a camera plugged in later is not bound for nothing
     let listing = Rc::new(Cell::new(true));
+    // Video nodes and devices that are no camera of ours, for the log when none is found
+    let others: Rc<RefCell<Vec<String>>> = Rc::default();
     let registry = core
         .get_registry_rc()
         .map_err(|e| format!("PipeWire registry: {e}"))?;
@@ -118,7 +120,7 @@ fn run(
         .add_listener_local()
         .global({
             let (cameras, bound, registry) = (cameras.clone(), bound.clone(), registry.clone());
-            let (named, listing) = (pick.clone(), listing.clone());
+            let (named, listing, others) = (pick.clone(), listing.clone(), others.clone());
             move |global| {
                 if !listing.get() {
                     return;
@@ -130,7 +132,13 @@ fn run(
                 // A test build's named stand-in counts whatever its role
                 let stand_in =
                     only_named(&named, &name) && global.type_ == pipewire::types::ObjectType::Node;
-                if !nodes::is_camera(&global.type_, class, role) && !stand_in {
+                if !nodes::is_camera(&global.type_, class, role, &name) && !stand_in {
+                    // Said when none is found: what else this PipeWire shows as video
+                    if class.starts_with("Video/") {
+                        others
+                            .borrow_mut()
+                            .push(format!("{class} {name} role={role:?}"));
+                    }
                     return;
                 }
                 let index = {
@@ -236,6 +244,15 @@ fn run(
         ms = started.elapsed().as_millis() as u64,
         "camera: nodes listed"
     );
+    if cameras.is_empty() {
+        // "No camera was found" with a camera the system and a browser use (Ubuntu 24.04,
+        // 2026-12-22) left nothing to go on: what this PipeWire does show as video is said
+        warn!(
+            portal = granted_late,
+            video = ?others.borrow(),
+            "camera: this PipeWire shows no camera node (a browser reads cameras from the kernel, VoIPC from PipeWire)"
+        );
+    }
     for c in &cameras {
         info!(
             node = c.id,

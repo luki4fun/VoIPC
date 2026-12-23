@@ -19,9 +19,20 @@ pub(super) const NO_LAYOUT: &str = "This camera sends no picture format VoIPC ca
 
 /// Whether a registry global is a camera: a node of class `Video/Source` with the `Camera` role
 /// (the v4l2 and libcamera sources set both; a screen cast and any app's stream do not), as the
-/// camera portal counts them.
-pub(super) fn is_camera(type_: &ObjectType, class: &str, role: &str) -> bool {
-    *type_ == ObjectType::Node && class == "Video/Source" && role == "Camera"
+/// camera portal counts them. A `Video/Source` that shows no role at all counts by its name,
+/// when it is one the session manager gives a camera device's node ([`device_node`]): a
+/// PipeWire that keeps the role off the registry would else show no camera at all.
+pub(super) fn is_camera(type_: &ObjectType, class: &str, role: &str, name: &str) -> bool {
+    *type_ == ObjectType::Node
+        && class == "Video/Source"
+        && (role == "Camera" || (role.is_empty() && device_node(name)))
+}
+
+/// Whether `name` is a camera device's node as WirePlumber names them: its v4l2 monitor's
+/// (`v4l2_input.…`) or its libcamera monitor's (`libcamera_input.…`). A screen cast is named
+/// for its compositor, an app's stream for the app.
+pub(super) fn device_node(name: &str) -> bool {
+    name.starts_with("v4l2_input.") || name.starts_with("libcamera_input.")
 }
 
 /// What a camera node is called: its description (`node.description`), else its nick, else its

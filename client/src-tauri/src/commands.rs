@@ -140,6 +140,13 @@ pub async fn join_channel(
         .lock()
         .map(|list| list.iter().any(|c| c.channel_id == channel_id && c.text))
         .unwrap_or(false);
+    // The room we stand in, the call on this connection: no move, so nothing is sent and
+    // nothing of ours ends
+    if !is_text && network::stands_in(connection, channel_id) {
+        return Ok(());
+    }
+    // The same room while the call is elsewhere: the way back, which ends nothing here either
+    let moves = connection.current_channel_id.load(Ordering::Relaxed) != channel_id;
     if !is_text && channel_id != 0 {
         network::ask_voice(&connection.voice_asked_at);
     }
@@ -164,7 +171,11 @@ pub async fn join_channel(
     }
 
     // Clean up screen share state when switching channels
-    let capture = end_share_for_move(connection);
+    let capture = if moves {
+        end_share_for_move(connection)
+    } else {
+        None
+    };
     // Waited for outside the lock: every other server's commands, PTT and
     // the readers' voice handover all take it.
     drop(conns);

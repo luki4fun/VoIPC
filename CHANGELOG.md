@@ -36,6 +36,50 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   picture after about 340 ms; in the release app, one click on, a camera picked while on, off (its device closed),
   the Settings test, and a browser in the same call drew it (1015 of 1017 pictures). Ubuntu 24.04 and Windows: not
   run yet.
+- **A double click on the voice room you are in no longer breaks the call.** Since 1.17.0 a join of the room you
+  stand in was sent to the relay: a double click on its row in the channel list, in both layouts.
+  The relay left the room first and joined it again, which took your seat out of the room's keys. From then on you
+  heard and saw nobody and nobody heard or saw you (voice, cameras, a screen share stuck on "Waiting for the
+  stream…"), with nothing on screen to say so, until you left the call and joined again. The desktop app also
+  stopped its own screen share at that click while the room still listed it as live. Now the app sends no such join
+  and ends nothing, and the relay answers one from an older app with the room's list and changes nothing else.
+- **Sound and pictures that do not open are said, and the app mends them.** When someone's voice, camera or
+  share arrives and this device holds no key that opens it, after 3 seconds their tile shows a lock, the share
+  viewer says so in place of "Waiting for the stream…", and one line names who it is and what to do if it stays.
+  Meanwhile the app asks for the room's keys again every 5 seconds: the relay answers with the room's head and its
+  whole list of seats, and a seat that was lost is given again. Run against a relay still on 1.18.0-rc.1: pictures
+  were back 4 seconds after the seat was lost, where before they stayed gone for the rest of the call.
+- **One viewer who cannot open a camera or a share no longer costs it its quality.** A tile with no picture
+  asked its sender for a keyframe every second, so a camera watched by one such viewer sent a keyframe a second to
+  everyone, and its sender stepped the quality down or paused it as on a weak link. A viewer whose pictures do not
+  open asks for none.
+- **A text channel's keys no longer get stuck after its keyholders change.** An account that keeps a channel's
+  history is seated ahead of time. When its desktop then offered to hold the channel's keys before it had fetched
+  them, the relay queued its seat to be seated a second time. No commit can seat a seat twice, so every Join that
+  keyholder was asked failed the relay's own check, once every 30 seconds, for as long as the relay ran, and its
+  deadlines counted as missed. The relay now promotes by the seat the offer names, and never asks a keyholder to
+  seat a seat the channel already holds.
+- **Your own share's preview costs what it shows.** The desktop app drew the preview at the stream's full size
+  ten times a second whatever its box: a 1920x1080 JPEG for the 280-pixel card, about 2 MB a second through the
+  page, beside your camera's and everyone's pictures. It is now drawn no wider than its box (in steps of 160
+  pixels, at least 320), and at the stream's size only when you show it big: about a seventeenth of the bytes
+  for the card, a fifth for a tile.
+- In the Stage layout the call keeps at least 320 pixels beside the channel list when the room's chat is open:
+  at the window's first size (800 pixels wide) the chat took all but a sliver of it.
+- Linux camera: an AppImage started from a snap (a browser's downloads, a terminal inside a snap editor) no longer
+  counts as a snap and so no longer asks the camera portal, whose answer for it was "No camera was found.": only a
+  snap's own program does. A camera node that shows no role on PipeWire's registry is taken by its device name
+  (`v4l2_input.…`, `libcamera_input.…`), and when no camera is found the log says what video PipeWire does show and
+  which way the app asked. The released 1.18.0-rc.1 AppImage was run on Ubuntu 24.04's own PipeWire 1.0.5 and
+  WirePlumber 0.4.17 with a USB camera: it lists the camera and picks its mode, so neither is why one Ubuntu
+  machine found none; that machine's log is still to be read.
+- A click on your own share's small tile shows it big, and the tile carries its "Your screen" name again: the
+  picture lay over both (only the keyboard reached the button).
+- A camera tile keeps its picture when the room's list arrives again: it put the avatar back over a picture that
+  was still playing.
+- The app's kept log now carries what the channel keys said (their state per channel, the room keys taken, each
+  time media did not open and when it opened again), with no names and no keys, so a call that went wrong can be
+  read afterwards.
 - The desktop app's own reasons reach the page as they are, no longer turned into the browser's.
 - A camera tile with no marks no longer shows an empty dark pill on its corner.
 - In the Stage layout, a toast no longer covers the voice bar. At the bottom right it sat on the camera button and

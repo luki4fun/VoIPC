@@ -156,6 +156,16 @@ export class Gk {
     }
   }
 
+  /** Media came in the room we stand in that we hold no key for, for longer than a join or a
+   *  switch of epochs takes (`key-health.ts`): the room's head is asked again. A seat the relay
+   *  took out while we stayed in the room comes back so (gk_net.rs `voice_unreadable`). */
+  voiceUnreadable(): void {
+    const channelId = this.s.channelId;
+    if (channelId === 0 || !gkRuns(this.path)) return;
+    console.info(`the room's keys are asked again: media came in ${channelId} that does not open`);
+    this.run(() => this.s.signal.gkVoiceUnreadable(channelId));
+  }
+
   /** The channels the group key tracks: the text channels we follow and the room we stand
    *  in, each as the list last said. The same channel again keeps its keys. */
   trackAll(): void {

@@ -189,6 +189,8 @@ pub(crate) struct ConnCtx {
     pub(crate) files: Arc<crate::files::Files>,
     pub(crate) edge_cmd: mpsc::Sender<EdgeCmd>,
     pub(crate) gk: crate::gk_net::GkLink,
+    /// Media we cannot open on this connection (`key_health.rs`).
+    pub(crate) key_health: Arc<super::key_health::KeyHealth>,
     pub(crate) voice_quality: Arc<VoiceQuality>,
 }
 

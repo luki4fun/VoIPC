@@ -293,6 +293,21 @@ test("F7: a move to another room needs an ask on the connection carrying the cal
   assert.equal(seatNeedsAsk(0, false, 0), false);
 });
 
+// 1.18.0-rc.2 (ivy, 2026-12-22): a second click on the room's row sent its join again. The relay
+// took it as a leave and a join, which exited our seat in the room's keys: no voice, camera or
+// share to or from us for the rest of the call, and nothing on screen said so.
+test("a join of the room the call stands in moves nobody and is not sent", async () => {
+  const { joinMovesNobody } = await import("./types.ts");
+  assert.equal(joinMovesNobody(7, true, 7), true);
+  assert.equal(joinMovesNobody(8, true, 7), false, "another room");
+  assert.equal(joinMovesNobody(0, true, 0), false, "the lobby is the leave");
+  assert.equal(joinMovesNobody(7, false, 7), false, "the way back to a call held elsewhere");
+  const commands = read(new URL("./commands/channels.ts", import.meta.url), "utf8");
+  assert.match(commands, /join_channel: async[^]*?if \(standsIn\(s, channel\)\) return;[^]*?s\.sendControl\(\{ JoinChannel:/, "asked before anything is sent or ended");
+  const call = read(new URL("./call.ts", import.meta.url), "utf8");
+  assert.match(call, /return joinMovesNobody\(channelId, voiceOwner === s, s\.channelId\);/);
+});
+
 test("F10 and F7: the browser closes the microphone at a leave, and at a move it refused", () => {
   const commands = read(new URL("./commands/channels.ts", import.meta.url), "utf8");
   assert.match(commands, /join_channel: async[^]*?if \(channel !== 0\) s\.askVoice\(\);[^]*?else if \(voiceSession\(\) === s\) await audio\.closeForLeave\(\);/);

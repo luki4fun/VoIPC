@@ -145,6 +145,7 @@
     getPopoutWindow,
     setPopoutWindow,
     previewShown,
+    previewWidth,
   } from "./lib/stores/screenshare.js";
   import { callViewShown } from "./lib/stores/call-view.js";
   import { clearShareStats, sampleShareStats } from "./lib/stores/share-stats.js";
@@ -414,7 +415,7 @@
   // The capture task renders the preview only while it is on screen
   $effect(() => {
     if (isWeb) return;
-    invoke("set_share_preview", { on: $previewShown }).catch(() => {});
+    invoke("set_share_preview", { on: $previewShown, width: $previewWidth }).catch(() => {});
   });
 
   // Close pop-out window when watching stops

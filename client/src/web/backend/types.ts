@@ -5,6 +5,7 @@
 import type { CallStats } from "../../lib/call-stats";
 import type { ShareStats } from "../../lib/share-stats";
 import type { MediaKeys } from "./wasm";
+import type { KeyHealth } from "./key-health";
 import type { ProximityMode } from "../../lib/spatial";
 
 /** Codec of a screen share, as the protocol names it (voipc-protocol types.rs). AV1 is on
@@ -64,6 +65,15 @@ export function seatNeedsAsk(channelId: number, holdsVoice: boolean, standsIn: n
   return channelId !== 0 && (!holdsVoice || channelId !== standsIn);
 }
 
+/**
+ * Whether a join of `channelId` would move nobody: the call stands in that voice room on this
+ * connection (`call.ts` `standsIn`; the desktop app's `seat.rs` `join_moves_nobody`). Never the
+ * lobby: that join is the leave.
+ */
+export function joinMovesNobody(channelId: number, holdsVoice: boolean, standsIn: number): boolean {
+  return channelId !== 0 && holdsVoice && channelId === standsIn;
+}
+
 /** What the media modules may use from the voice session. */
 export interface SessionContext {
   readonly sessionId: number;
@@ -78,6 +88,8 @@ export interface SessionContext {
    * sender's session id and stream id.
    */
   readonly mediaKeys: MediaKeys;
+  /** Media that does not open is reported here (`key-health.ts`). */
+  readonly keyHealth: KeyHealth;
   /** Monotonic per-connection voice sequence (never restarts within a session). */
   nextVoiceSequence(): number;
   /**

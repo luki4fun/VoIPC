@@ -1031,6 +1031,22 @@ fn a_relay_moving_the_call_needs_an_ask_too() {
     );
 }
 
+/// A join of the room the call stands in moves nobody and is not sent: until 1.18.0-rc.2 the
+/// relay took it as a leave and a join, which exited our seat in the room's keys (ivy,
+/// 2026-12-22: a second click on the room's row, and no voice, camera or share to or from us
+/// for the rest of the call). The lobby is the leave, and the same room while the call is
+/// on another server is the way back: both go out.
+#[test]
+fn a_join_of_the_room_the_call_stands_in_moves_nobody() {
+    assert!(super::seat::join_moves_nobody(7, 7, true));
+    assert!(!super::seat::join_moves_nobody(8, 7, true), "another room");
+    assert!(!super::seat::join_moves_nobody(0, 0, true), "the lobby");
+    assert!(
+        !super::seat::join_moves_nobody(7, 7, false),
+        "the way back to a call held elsewhere"
+    );
+}
+
 /// A keyframe leaves over two of the path's round trips, at most 100 ms (the browser's
 /// keySpreadMs): its first fragments at once, then each its share; a delta (no spread) at once.
 #[test]
@@ -1333,6 +1349,7 @@ async fn only_a_frame_that_decrypts_feeds_the_edge_watchdog() {
         watching,
         Arc::default(),
         no_cameras(tx),
+        super::key_health::KeyHealth::quiet(),
     ));
     gen.store(1, Ordering::Release);
 
@@ -1401,6 +1418,7 @@ async fn a_keyframe_after_a_gap_counts_the_loss_and_asks_for_no_other_key() {
         watching,
         Arc::default(),
         no_cameras(tx),
+        super::key_health::KeyHealth::quiet(),
     ));
     gen.store(1, Ordering::Release);
     let is_ask = |frame: Vec<u8>| {
@@ -1459,6 +1477,7 @@ async fn a_viewer_waiting_for_a_keyframe_asks_again_each_second_without_packets(
         watching,
         Arc::default(),
         no_cameras(tx),
+        super::key_health::KeyHealth::quiet(),
     ));
     let started = std::time::Instant::now();
     let mut asked = Vec::new();
@@ -1772,6 +1791,7 @@ async fn under_the_group_key_a_share_is_watched_under_its_sharers_own_key() {
         watching,
         Arc::default(),
         no_cameras(tx),
+        super::key_health::KeyHealth::quiet(),
     ));
 
     core.send(keyframe(&sharer, 1)).await.unwrap();
@@ -2097,6 +2117,7 @@ async fn a_cameras_fragments_go_to_its_tile_and_never_count_as_the_shares() {
         watching,
         Arc::default(),
         cameras.clone(),
+        super::key_health::KeyHealth::quiet(),
     ));
 
     let one = camera_key(CAMERA, 1);

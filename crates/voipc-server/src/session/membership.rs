@@ -64,6 +64,18 @@ pub(super) async fn handle_join_channel(
         return Ok(());
     }
 
+    // A join of the voice room they stand in is no move: nobody leaves, nobody is told, and
+    // the room's group key keeps their seat. The roster goes again, since an app takes it as
+    // the room's word (its way back to a call it held on another server). Leaving first, as
+    // any other join does, exited the seat of someone who never left (1.18.0-rc.2).
+    if channel_id != 0 && state.stands_in(user_id, session_id, channel_id).await {
+        let users = state.users_in_channel_for(channel_id, session_id).await;
+        send_roster(tx, channel_id, users, user_list);
+        tell_listen_only(state, session_id, channel_id, tx);
+        camera::tell_cameras_on(state, channel_id, tx).await;
+        return Ok(());
+    }
+
     // Validate the join BEFORE leaving the current channel.
     // This way, if the password is wrong or the channel is full,
     // the user stays where they are instead of being dumped into General.

@@ -24,6 +24,7 @@ import { Messaging } from "./messaging";
 import { ShareWatch } from "./share-watch";
 import { Camera } from "./camera";
 import { CameraView } from "./camera-view";
+import { KeyHealth } from "./key-health";
 import { handlers } from "./dispatch";
 import { sessions } from "./sessions";
 import { voiceOwner, detachVoice } from "./call";
@@ -75,6 +76,8 @@ export class Session implements SessionContext, AccountHost {
   readonly camera = new Camera(this);
   /** The cameras we watch: who has one on, the tiles asked for, their frames (1.17). */
   readonly cameras = new CameraView(this);
+  /** Media we cannot open: told to the page, and the room's keys asked again. */
+  readonly keyHealth = new KeyHealth(this);
 
   sessionId = 0;
   /** Current voice channel (0 = none: the server parks us there). Confirmed by UserList. */

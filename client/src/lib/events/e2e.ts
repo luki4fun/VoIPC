@@ -14,6 +14,7 @@ import { noteReaders, type NamedReader } from "../stores/noticing.js";
 import { confirmAction } from "../stores/confirm.js";
 import { shortName } from "../username.js";
 import { dropMediaKeyWait, showMediaKeyWait } from "../stores/media-key-wait.js";
+import { setUnreadable } from "../stores/key-health.js";
 import { bareRow } from "../stores/chat-arrival.js";
 
 /** Channels already told nobody else is there, this run. */
@@ -23,6 +24,9 @@ const nobodyHereSaid = new Set<string>();
 export const e2eListeners = {
   "media-key-missing": (server: string) => showMediaKeyWait(server),
   "media-key-installed": (server: string) => dropMediaKeyWait(server),
+  // Whose media does not open here (the whole list each time): their tiles are marked, and
+  // the call says so once
+  "media-unreadable": (server: string, data: { users?: number[] }) => setUnreadable(server, data.users ?? []),
   // `name` comes with an account's change, which may be somebody away.
   // `as_guest`: a name first met as an account turned up without one.
   "identity-key-changed": (server: string, data: { user_id?: number | null; name?: string; as_guest?: boolean; replaced?: boolean }) => {

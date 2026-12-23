@@ -15,7 +15,7 @@
 
   import type { Snippet } from "svelte";
   import { isWeb } from "../stores/platform.js";
-  import { isSharingScreen, previewFrame, setOwnPreview, showOwnShareBig, viewerCount } from "../stores/screenshare.js";
+  import { isSharingScreen, previewFrame, previewWidth, setOwnPreview, showOwnShareBig, viewerCount } from "../stores/screenshare.js";
   import { unfocus } from "../stores/call-focus.js";
   import Icon from "./Icons.svelte";
 
@@ -30,6 +30,15 @@
   let { stage = false, tile = false, headerExtra }: Props = $props();
 
   let videoEl = $state<HTMLVideoElement | null>(null);
+
+  // How wide the picture's box is, for the desktop app to draw the preview no wider. The
+  // box, not the picture: an <img> takes its width from what it was last sent
+  let boxWidth = $state(0);
+  $effect(() => {
+    if (isWeb) return;
+    previewWidth.set(Math.ceil(boxWidth * (window.devicePixelRatio || 1)));
+    return () => previewWidth.set(0);
+  });
 
   // The browser's capture, over the one bridge the web backend keeps
   // (web/backend/video.ts; components never import src/web). The getter is
@@ -74,7 +83,7 @@
     </button>
   </div>
   {/if}
-  <div class="media">
+  <div class="media" bind:clientWidth={boxWidth}>
     {#if isWeb}
       <video bind:this={videoEl} muted autoplay playsinline></video>
     {:else if $previewFrame}
@@ -103,9 +112,13 @@
     z-index: var(--z-floating);
   }
 
+  /* In the flow of a tile or the stage, so with no layer of its own either: as a flex item
+     its z-index counted though it was static, and in our share's small tile the picture lay
+     over the button that shows it big (stage/ShareTile.svelte `.cover`), its name with it */
   .share-preview.stage,
   .share-preview.tile {
     position: static;
+    z-index: auto;
     width: auto;
     height: 100%;
     flex: 1;

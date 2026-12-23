@@ -46,17 +46,56 @@ fn icspring() -> Camera {
 
 #[test]
 fn only_camera_sources_are_cameras() {
-    assert!(is_camera(&ObjectType::Node, "Video/Source", "Camera"));
+    let cam = "v4l2_input.pci-0000_00_14.0-usb-0_10_1.0";
+    assert!(is_camera(&ObjectType::Node, "Video/Source", "Camera", cam));
     // A screen cast, our own stream, another app's: never the camera
-    assert!(!is_camera(&ObjectType::Node, "Video/Source", ""));
-    assert!(!is_camera(&ObjectType::Node, "Video/Source", "Screen"));
+    assert!(!is_camera(
+        &ObjectType::Node,
+        "Video/Source",
+        "",
+        "kwin_wayland"
+    ));
+    assert!(!is_camera(
+        &ObjectType::Node,
+        "Video/Source",
+        "",
+        "voipc-camera"
+    ));
+    assert!(!is_camera(&ObjectType::Node, "Video/Source", "Screen", cam));
     assert!(!is_camera(
         &ObjectType::Node,
         "Stream/Input/Video",
-        "Camera"
+        "Camera",
+        cam
     ));
-    assert!(!is_camera(&ObjectType::Node, "Audio/Source", "Camera"));
-    assert!(!is_camera(&ObjectType::Port, "Video/Source", "Camera"));
+    assert!(!is_camera(&ObjectType::Node, "Audio/Source", "Camera", cam));
+    assert!(!is_camera(&ObjectType::Port, "Video/Source", "Camera", cam));
+}
+
+/// A PipeWire that shows a camera's node with no role on the registry (the role is the
+/// node's own property; not every version copies it there): the session manager's name for a
+/// camera device's node says it, v4l2's or libcamera's, and nothing else's does.
+#[test]
+fn a_video_source_with_no_role_is_a_camera_by_its_device_node_name() {
+    assert!(is_camera(
+        &ObjectType::Node,
+        "Video/Source",
+        "",
+        "v4l2_input.pci-0000_00_14.0-usb-0_10_1.0"
+    ));
+    assert!(is_camera(
+        &ObjectType::Node,
+        "Video/Source",
+        "",
+        "libcamera_input.__SB_.PC00.XHCI.RHUB.HS06-6.1.0-0c45_6a14"
+    ));
+    assert!(!is_camera(
+        &ObjectType::Node,
+        "Video/Source",
+        "",
+        "gnome-shell"
+    ));
+    assert!(!is_camera(&ObjectType::Node, "Video/Source", "", ""));
 }
 
 #[test]

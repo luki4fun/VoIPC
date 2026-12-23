@@ -43,6 +43,8 @@
     setCameraCanvas,
   } from "../../stores/camera.js";
   import { cameraTile } from "../../stores/camera-watch.js";
+  import { unreadable } from "../../stores/key-health.js";
+  import { UNREADABLE_MARK } from "../../key-health-rules.js";
   import { mediaStream } from "../../actions/media-stream.js";
 
   interface Props {
@@ -59,6 +61,8 @@
   const marks = $derived(shownMarks(user, $userId, $isMuted, $isDeafened));
   const talking = $derived($speakingUsers.has(user.user_id));
   const culled = $derived(isCulled(user.user_id, $audibleIds, $userId, false));
+  // Their sound and picture do not open on this device (the backend's key health)
+  const sealed = $derived($unreadable.has(user.user_id));
 
   const camera = $derived($camerasShownNow.has(user.user_id));
   // Ours: the preview's stream, read again whenever the device opens or closes
@@ -72,8 +76,12 @@
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   /** The camera's pictures-on-a-new-canvas count when this canvas was handed over. */
   let framesBefore = $state(0);
+  // By the id alone: a roster for the room we stand in hands every tile a new `user` object,
+  // and a canvas handed over again waited for a first picture the backend had drawn long
+  // before, the avatar back over a picture still playing
+  const tileUser = $derived(user.user_id);
   $effect(() => {
-    const id = user.user_id;
+    const id = tileUser;
     const canvas = canvasEl;
     if (!canvas) return;
     framesBefore = untrack(() => $cameraFrames.get(id) ?? 0);
@@ -99,6 +107,7 @@
       user.is_screen_sharing ? "sharing their screen" : null,
       $camerasMarkedNow.has(user.user_id) ? "camera on" : null,
       culled ? "out of earshot in the game" : null,
+      sealed ? "cannot be heard or seen on this device yet" : null,
     ]
       .filter(Boolean)
       .join(", "),
@@ -144,6 +153,7 @@
       {#if $restrictions.has(user.user_id)}{@const held = markTitle($restrictions.get(user.user_id)!, Date.now())}<span class="mark restricted-mark" role="img" title={held} aria-label={held}><Icon name="hourglass" size={14} /></span>{/if}
       {#if marks.deafened}<span class="mark" title="Deafened"><Icon name="headphones-off" size={14} /></span>{/if}
       {#if $camerasMarkedNow.has(user.user_id) && !picture}<span class="mark camera-mark" title="Camera on"><Icon name="camera" size={14} /></span>{/if}
+      {#if sealed}<span class="mark sealed-mark" role="img" title={UNREADABLE_MARK} aria-label={UNREADABLE_MARK} data-sealed><Icon name="lock" size={14} /></span>{/if}
     </span>
   </div>
   {#if focusable}
@@ -268,6 +278,10 @@
 
   .mark {
     display: inline-flex;
+  }
+
+  .mark.sealed-mark {
+    color: var(--danger);
   }
 
   .mark.camera-mark {

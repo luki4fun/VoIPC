@@ -628,6 +628,7 @@ fn gk_out(conn: &GkLink, out: GkOut, todo: &mut VecDeque<Work>) {
     if !events.is_empty() {
         let shown = conn.lock().gk.shown(&events);
         for (name, payload) in shown {
+            said(&conn.server, name, &payload);
             emit_server(&conn.app, &conn.server, name, payload);
         }
     }
@@ -673,6 +674,21 @@ fn gk_out(conn: &GkLink, out: GkOut, todo: &mut VecDeque<Work>) {
     }
 }
 
+/// One event of the group key in the kept log: its name, its channel, and the state or the
+/// kind it carries, never a name or a key. A call that went wrong left nothing to read
+/// (ivy, 2026-12-22): what the keys said of a channel is in the log from here on.
+fn said(server: &str, name: &str, payload: &serde_json::Value) {
+    let field = |k: &str| payload.get(k).map(|v| v.to_string()).unwrap_or_default();
+    tracing::info!(
+        server,
+        event = name,
+        channel = %field("channel_id"),
+        state = %field("state"),
+        kind = %field("kind"),
+        "group key"
+    );
+}
+
 /// The room's voice keys from its epoch key into the ring (`MediaKeyRing::install_gk`), and,
 /// once the ring's lock is let go, `media-key-installed` said once if it took any, as a key a
 /// member handed over says it (`install_media_key`): the "waiting for the channel's key" line
@@ -693,6 +709,11 @@ fn install_voice(
         took.then(|| ring.current().map_or(0, |k| k.key_id))
     };
     if let Some(key_id) = key_id {
+        tracing::info!(
+            channel = own,
+            epoch = key_id,
+            "the room's voice keys were taken"
+        );
         emit(json!({ "channel_id": own, "key_id": key_id }));
     }
 }
@@ -1191,6 +1212,21 @@ async fn tick(conn: &GkLink) {
     };
     carry_out(conn, out).await;
     file(conn, due).await;
+}
+
+/// Media came in the room we stand in that we hold no key for, for longer than a join or a
+/// switch of epochs takes (`network/key_health.rs`): the room's head is asked again
+/// (`GroupKeying::voice_unreadable`). A seat the relay took out while we stayed in the room
+/// comes back so.
+pub(crate) async fn voice_unreadable(conn: &GkLink) {
+    let channel_id = conn.channel_id.load(Ordering::Relaxed);
+    if channel_id == 0 || !conn.lock().gk.started {
+        return;
+    }
+    tracing::info!(server = %conn.server, channel_id, "the room's keys are asked again: media came that does not open");
+    if let Some(out) = with_gk(conn, |k, _, c| k.voice_unreadable(channel_id, c)) {
+        carry_out(conn, out).await;
+    }
 }
 
 /// Every keyholder job waiting, each stepped to its end on a blocking thread while the lock is

@@ -551,9 +551,11 @@
     display: none;
   }
 
+  /* As wide as it was dragged, but the stage keeps 320 px beside the channel list: at the
+     window's least width (800 px) the chat took all but 80 px of it, the call a sliver */
   .chat {
     display: flex;
-    width: var(--memberlist-width, 360px);
+    width: min(var(--memberlist-width, 360px), max(280px, 100cqw - var(--sidebar-width, 240px) - 320px));
     min-width: 0;
     flex-shrink: 0;
     border-left: 1px solid var(--border);

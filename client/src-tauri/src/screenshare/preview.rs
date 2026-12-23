@@ -1,7 +1,7 @@
-//! The sharer's own preview: each frame the share sends, at the stream's size and scaling, as a
-//! JPEG to the main window, at most every `PREVIEW_INTERVAL`.
+//! The sharer's own preview: each frame the share sends, at the stream's scaling and no wider
+//! than the page shows it, as a JPEG to the main window, at most every `PREVIEW_INTERVAL`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,10 +22,14 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) struct SharePreview {
     /// The sharer's own preview is on screen (`set_share_preview`).
     pub preview: Arc<AtomicBool>,
+    /// How wide the page shows it, in device pixels (`set_share_preview`); 0: not said.
+    pub want_width: Arc<AtomicU32>,
     pub app: tauri::AppHandle,
-    /// Source → stream size in RGB, for the preview JPEG. Rebuilt like the
-    /// encoder's converter when the source changes.
+    /// Source → preview size in RGB, for the preview JPEG. Rebuilt like the
+    /// encoder's converter when the source changes, and when the preview's size does.
     pub preview_conv: Option<convert::FrameConverter>,
+    /// The size `preview_conv` draws.
+    pub preview_dims: (u32, u32),
     pub preview_jpeg: Option<turbojpeg::Compressor>,
     /// Last preview rendered; None while it is off, or not drawn yet.
     pub preview_at: Option<Instant>,
@@ -70,14 +74,19 @@ impl SharePreview {
             PixFmt::Unknown => return,
         };
         let (src_w, src_h) = (frame.width as u32, frame.height as u32);
-        if self
-            .preview_conv
-            .as_ref()
-            .is_some_and(|c| c.src_dims() != (src_w, src_h) || c.input_format() != fmt)
-        {
+        // The stream's own picture, no wider than its box on the page
+        let (tw, th) = voipc_share::size::preview_size(
+            voipc_share::size::send_size((src_w, src_h), self.tier),
+            self.want_width.load(Ordering::Relaxed),
+        );
+        if self.preview_conv.as_ref().is_some_and(|c| {
+            c.src_dims() != (src_w, src_h)
+                || c.input_format() != fmt
+                || self.preview_dims != (tw, th)
+        }) {
             self.preview_conv = None;
         }
-        let (tw, th) = voipc_share::size::send_size((src_w, src_h), self.tier);
+        self.preview_dims = (tw, th);
         let conv = match &mut self.preview_conv {
             Some(c) => c,
             None => {

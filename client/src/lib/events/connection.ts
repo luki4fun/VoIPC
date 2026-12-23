@@ -25,6 +25,7 @@ import { chatMods, mentionPower, reportTakers } from "../stores/powers.js";
 import { restrictions } from "../stores/restrictions.js";
 import { playDisconnectedSound } from "../sounds.js";
 import { dropMediaKeyWait } from "../stores/media-key-wait.js";
+import { dropUnreadable } from "../stores/key-health.js";
 
 /** What each of this area's server events does, by name (`listenTable`). */
 export const connectionListeners = {
@@ -66,6 +67,7 @@ export const connectionListeners = {
 
     // Session-scoped warnings die with the session
     dropMediaKeyWait(server);
+    dropUnreadable(server);
 
     // Its ids go with the connection: a restarted relay numbers from 1 again,
     // and whoever gets a holder's old id must not call on everybody. The relay

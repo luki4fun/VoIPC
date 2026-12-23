@@ -227,14 +227,18 @@ export class Mixer implements MixerApi {
 
   onVoicePacket(bytes: Uint8Array): void {
     const c = this.a.ctx;
-    if (!c?.mediaKeys.hasChannel(c.channelId)) return; // never feed undecryptable audio anywhere
+    if (!c) return;
+    // Never feed undecryptable audio anywhere: no key for the room, or none that fits
+    if (!c.mediaKeys.hasChannel(c.channelId)) return c.keyHealth.failed(wasm().mediaSender(bytes), "voice: no key");
     let info;
     try {
       info = wasm().decryptVoicePacket(c.mediaKeys, c.channelId, bytes);
     } catch (e) {
+      c.keyHealth.failed(wasm().mediaSender(bytes), "voice");
       console.warn("voice decryption failed:", e);
       return;
     }
+    c.keyHealth.opened(info.session_id);
     this.feedSource(info.session_id, info.sequence, info.opus);
     const order = this.eotOrder.get(info.session_id);
     const seq = info.sequence >>> 0;
@@ -281,14 +285,17 @@ export class Mixer implements MixerApi {
 
   onScreenAudioPacket(bytes: Uint8Array): void {
     const c = this.a.ctx;
-    if (!c?.mediaKeys.hasChannel(c.channelId)) return;
+    if (!c) return;
+    if (!c.mediaKeys.hasChannel(c.channelId)) return c.keyHealth.failed(wasm().mediaSender(bytes), "share sound: no key");
     let info;
     try {
       info = wasm().parseScreenAudioPacket(c.mediaKeys, c.channelId, bytes);
     } catch (e) {
+      c.keyHealth.failed(wasm().mediaSender(bytes), "share sound");
       console.warn("screen audio decryption failed:", e);
       return;
     }
+    c.keyHealth.opened(info.session_id);
     this.feedSource((info.session_id | SCREEN_AUDIO_FLAG) >>> 0, info.sequence, info.opus, info.timestamp);
     this.screenAudioRecv++;
   }

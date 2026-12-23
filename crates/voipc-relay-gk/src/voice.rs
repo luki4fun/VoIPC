@@ -266,6 +266,22 @@ impl GroupState {
         seat
     }
 
+    /// The whole roster to `sid` again, at a fetch of a member that sits already: an app whose
+    /// media does not open asks the room's head again (`GroupKeying::voice_unreadable`), and a
+    /// roster it holds out of step is mended by that same ask. A fetch is on its own budget.
+    pub fn room_roster_again(&self, sid: UserId, out: &mut Vec<Out>) {
+        let has = self.members.get(&sid).is_some_and(|m| m.roster);
+        if self.kind != GroupKind::Voice || !has {
+            return;
+        }
+        let whole = VoiceSeatsPiece {
+            seats: self.room_seats(),
+            gone: vec![],
+            whole: true,
+        };
+        out.push(Out(sid, seats_frames(&self.id, whole)));
+    }
+
     /// `sid` left the room: every member who has the roster hears it.
     pub fn room_gone(&self, sid: UserId, out: &mut Vec<Out>) {
         let gone = VoiceSeatsPiece {

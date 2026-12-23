@@ -131,6 +131,8 @@ export interface SignalClient {
   gkPost(channelId: number, messageId: string, envelope: Uint8Array, log: string, ttlSecs?: number | null): GkOut;
   /** Each second. */
   gkTick(): GkOut;
+  /** Media came in voice room `channelId` that does not open: its keys are asked again. */
+  gkVoiceUnreadable(channelId: number): GkOut;
   /** After the account's own calls: what they said for the group key. */
   gkNews(): GkOut;
   /** Keyholder lines a list named a holder in for the first time: told again (A-1). */
@@ -677,6 +679,9 @@ export interface WasmApi {
   decryptPositionPacket(keys: MediaKeys, channelId: number, bytes: Uint8Array): DecryptedPosition;
   /** Encrypted screen-share audio packet (0x15). Throws on failure. */
   parseScreenAudioPacket(keys: MediaKeys, channelId: number, bytes: Uint8Array): ScreenAudioInfo;
+  /** Who a voice (0x05) or share sound (0x15) packet says it is from, by its header alone:
+   *  for one that did not open. 0: neither. */
+  mediaSender(bytes: Uint8Array): number;
   /** Encrypted screen-share audio packet (0x15) for one Opus frame we captured. */
   buildScreenAudioPacket(
     keys: MediaKeys,
@@ -791,6 +796,7 @@ export async function loadWasm(): Promise<WasmApi> {
     buildPositionPacket: (keys, s, q, x, y, z) => mod.buildPositionPacket(keys, s, q, x, y, z),
     decryptPositionPacket: (keys, c, b) => mod.decryptPositionPacket(keys, c, b),
     parseScreenAudioPacket: (keys, c, b) => mod.parseScreenAudioPacket(keys, c, b),
+    mediaSender: (b) => mod.mediaSender(b),
     buildScreenAudioPacket: (keys, s, q, t, o) => mod.buildScreenAudioPacket(keys, s, q, t, o),
     buildVideoFrameStream: (keys, s, f, t, k, d) => mod.buildVideoFrameStream(keys, s, f, t, k, d),
     buildCameraFrameStream: (keys, s, f, t, k, d) => mod.buildCameraFrameStream(keys, s, f, t, k, d),

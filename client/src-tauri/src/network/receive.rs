@@ -29,6 +29,7 @@ pub(super) async fn datagram_receiver_task(
     server: Arc<str>,
     is_voice: Arc<AtomicBool>,
     probes: Option<Arc<super::camera::probe::TunnelProbes>>,
+    key_health: Arc<super::key_health::KeyHealth>,
 ) {
     use l4f_audio::mix_thread::Inbound;
     // A game hears who talks only in the call it is placing people in
@@ -93,8 +94,12 @@ pub(super) async fn datagram_receiver_task(
                             &buf[header_size..n],
                         );
                         let opus_data: Vec<u8> = match opened {
-                            Some(Ok(decrypted)) => decrypted,
+                            Some(Ok(decrypted)) => {
+                                key_health.opened(session_id);
+                                decrypted
+                            }
                             Some(Err(e)) => {
+                                key_health.failed(session_id, "voice: the key does not fit");
                                 if log_due(&mut decrypt_log) {
                                     warn!(
                                         "Voice decryption failed from session {}: {}",
@@ -104,6 +109,7 @@ pub(super) async fn datagram_receiver_task(
                                 continue;
                             }
                             None => {
+                                key_health.failed(session_id, "voice: no key");
                                 if log_due(&mut key_log) {
                                     warn!("Received encrypted voice but no media key available");
                                 }
@@ -289,14 +295,19 @@ pub(super) async fn datagram_receiver_task(
                             &packet.opus_data,
                         );
                         let opus_data = match opened {
-                            Some(Ok(decrypted)) => decrypted,
+                            Some(Ok(decrypted)) => {
+                                key_health.opened(packet.session_id);
+                                decrypted
+                            }
                             Some(Err(e)) => {
+                                key_health.failed(packet.session_id, "share sound: the key does not fit");
                                 if log_due(&mut decrypt_log) {
                                     warn!("Screen audio decryption failed: {}", e);
                                 }
                                 continue;
                             }
                             None => {
+                                key_health.failed(packet.session_id, "share sound: no key");
                                 if log_due(&mut key_log) {
                                     warn!("Received encrypted screen audio but no media key");
                                 }
@@ -365,6 +376,7 @@ pub(super) async fn datagram_receiver_task(
             }
             // Periodically check for users who stopped sending voice (VAD mode timeout)
             _ = speaking_timeout.tick() => {
+                key_health.sweep();
                 let now = std::time::Instant::now();
                 let expired: Vec<u32> = last_voice_time.iter()
                     .filter(|(_, t)| now.duration_since(**t).as_millis() > SPEAKING_TIMEOUT_MS)
@@ -426,6 +438,7 @@ pub(super) async fn video_stream_receiver_task(
     watching_user_id: Arc<AtomicU32>,
     needs_keyframe: Arc<AtomicBool>,
     cameras: Arc<super::camera_view::CameraView>,
+    key_health: Arc<super::key_health::KeyHealth>,
 ) {
     let mut video_assembler = Assembly::default();
     let (mut key_log, mut decrypt_log) = (None, None);
@@ -436,6 +449,7 @@ pub(super) async fn video_stream_receiver_task(
         frames_dropped: &screen_video_frames_dropped,
         tcp_tx: &tcp_tx,
         watching_user_id: &watching_user_id,
+        key_health: &key_health,
         last_keyframe_request: std::time::Instant::now() - std::time::Duration::from_secs(10),
         gap: false,
         to_webview: false,
@@ -527,14 +541,19 @@ pub(super) async fn video_stream_receiver_task(
                 &packet.payload,
             );
             match opened {
-                Some(Ok(decrypted)) => packet.payload = decrypted,
+                Some(Ok(decrypted)) => {
+                    key_health.opened(packet.session_id);
+                    packet.payload = decrypted;
+                }
                 Some(Err(e)) => {
+                    key_health.failed(packet.session_id, "video: the key does not fit");
                     if log_due(&mut decrypt_log) {
                         warn!("Video decryption failed: {}", e);
                     }
                     continue;
                 }
                 None => {
+                    key_health.failed(packet.session_id, "video: no key");
                     if log_due(&mut key_log) {
                         warn!("Received encrypted video but no media key");
                     }
@@ -573,6 +592,8 @@ struct Watched<'a> {
     frames_dropped: &'a AtomicU32,
     tcp_tx: &'a ControlTx,
     watching_user_id: &'a AtomicU32,
+    /// The sharer's frames do not open here (`key_health.rs`): no keyframe is asked meanwhile
+    key_health: &'a super::key_health::KeyHealth,
     last_keyframe_request: std::time::Instant,
     /// A frame went missing since the last one handed to the decode task
     gap: bool,
@@ -593,6 +614,11 @@ impl Watched<'_> {
     fn request_keyframe(&mut self) {
         let sharer_id = self.watching_user_id.load(Ordering::Relaxed);
         if sharer_id == 0 || std::time::Instant::now() < self.next_request_at() {
+            return;
+        }
+        // Their frames do not open here: a keyframe would not either, and asking one a
+        // second made the sharer's stream worse for everyone who can see it
+        if self.key_health.is_told(sharer_id) {
             return;
         }
         let msg = ClientMessage::RequestKeyframe {

@@ -222,6 +222,26 @@ pub(super) const VOICE_ASK_TTL_MS: u64 = 10_000;
 
 /// We are about to ask this connection's server for a voice seat. Called
 /// before the request goes out, so the answer cannot beat it.
+/// Whether a join of `channel_id` would move nobody: this connection stands in that voice
+/// room and carries the call. Such a join is not sent, and costs nothing here (our share,
+/// what we watch): a relay before 1.18.0-rc.2 took it as a leave and a join, which exited
+/// our seat in the room's keys and left us deaf and unheard there. Standing in the room
+/// while the call is on another server, the join is our way back and does go out. The
+/// browser's `call.ts` `standsIn`.
+pub(crate) fn stands_in(c: &ActiveConnection, channel_id: u32) -> bool {
+    join_moves_nobody(
+        channel_id,
+        c.current_channel_id.load(Ordering::Relaxed),
+        c.is_voice.load(Ordering::Relaxed),
+    )
+}
+
+/// [`stands_in`]'s rule: a join of the room the call stands in (`current`, `holds_voice`).
+/// Never the lobby: that join is the leave.
+pub(super) fn join_moves_nobody(channel_id: u32, current: u32, holds_voice: bool) -> bool {
+    channel_id != 0 && holds_voice && channel_id == current
+}
+
 /// Asks for a voice seat not answered yet, oldest first: one ask a seat, so two joins
 /// clicked within one round trip both land (the browser keeps the same list, session.ts).
 /// Since dive 6 F7 a move on the connection that carries the call needs an ask as well, and

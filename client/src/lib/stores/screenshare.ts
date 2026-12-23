@@ -68,6 +68,11 @@ export const previewShown = derived(
   ([$sharing, $ownBig, $prefs]) => $sharing && ($ownBig || $prefs.share_preview),
 );
 
+/** How wide our own preview is shown, in device pixels (0: not on screen, or not measured yet):
+ *  the desktop app draws it no wider (`set_share_preview`; the card is 280 px, a tile a few
+ *  hundred, and a full-size JPEG ten times a second for either was most of the page's IPC). */
+export const previewWidth = writable(0);
+
 /** Our own share's tile, big in the call view: what we send, as large as it goes. */
 export function showOwnShareBig(): void {
   callFocus.set(shareKey(get(userId)));

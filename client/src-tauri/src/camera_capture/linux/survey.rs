@@ -113,8 +113,8 @@ fn look() -> Result<Seen, String> {
                 }
                 let class = props.get("media.class").unwrap_or_default();
                 let role = props.get("media.role").unwrap_or_default();
-                if nodes::is_camera(&global.type_, class, role) {
-                    let name = props.get("node.name").unwrap_or_default();
+                let name = props.get("node.name").unwrap_or_default();
+                if nodes::is_camera(&global.type_, class, role, name) {
                     let label =
                         nodes::label(props.get("node.description"), props.get("node.nick"), name);
                     seen.borrow_mut().cameras.push(format!("{label} ({name})"));

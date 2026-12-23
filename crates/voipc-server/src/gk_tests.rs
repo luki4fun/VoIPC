@@ -7155,3 +7155,91 @@ async fn a_stored_group_moved_back_to_while_nobody_follows_starts_anew_after_a_r
     drop_db(&file);
     assert!(marked, "the store keeps that a new generation is due");
 }
+
+/// ivy, 2026-12-19 to 21 (1.18.0-rc.1's kept log: 19,494 `a commit went stale … "rule 10: a
+/// joiner already seated: a seat in two leaves"`, one every 30 s in each of three channels).
+/// An account that keeps a channel's history is seated eagerly, with no session of it there.
+/// Its desktop then offers to hold the keys before it ever fetched: the promotion looked for
+/// the seat its session holds, found none, and queued the account's seat as a joiner though
+/// it sat already. No Join seats it and none refuses it, so it stayed queued for good and
+/// every Join asked for it failed the relay's own check. The promotion goes by the seat
+/// the offer names.
+#[tokio::test]
+async fn a_volunteer_whose_seat_an_eager_join_seated_is_promoted_with_no_join() {
+    let store = Store::memory();
+    let (mut g, k, mut hk, _people, mut now) = seated_group(&store).await;
+    let a = [0xaa; 16];
+    let (desk, offer) = desktop(5, a);
+    let seat = offer.seat.clone().expect("the account's seat");
+    // The eager seat: nobody of the account is there
+    let mut out = vec![];
+    g.eager(seat.clone(), a, now, &mut out);
+    now += 2_000;
+    g.tick(now, &mut out);
+    let (due, piece) = dues(&out, k.sid).pop().expect("the eager seat's Join");
+    assert_eq!((piece.kind, piece.joins.len()), (gk::due::JOIN, 1));
+    let b = join(&g, &k, &mut hk, &piece, now);
+    let mut out = vec![];
+    let t = send(&mut g, k.sid, due, &b, now, &mut out).expect("taken");
+    land(&mut g, &store, t, now, &mut out).await;
+    hk.took(b);
+    assert!(g.seats.contains_key(&seat.seat), "seated eagerly");
+    // Its desktop comes and offers, and has not fetched
+    let mut out = vec![];
+    g.follow(desk.sid, Some(a));
+    g.volunteer(desk.sid, Some(offer), now, &mut out);
+    now += 2_000;
+    g.tick(now, &mut out);
+    assert!(!g.joins.has(&seat.seat), "a seat that sits is no joiner");
+    let asked = dues(&out, k.sid);
+    assert!(
+        asked.iter().all(|(_, p)| p.kind != gk::due::JOIN),
+        "no Join is asked for a seat that sits"
+    );
+    assert!(
+        asked.iter().any(|(_, p)| p.kind == gk::due::PROMOTE),
+        "the promotion is asked at once"
+    );
+}
+
+/// The same rule where a Join is asked, whatever queued the joiner: a seat the group holds
+/// is taken off the queue, never sent to a keyholder, whose commit seating it again the
+/// relay's own check refuses (rule 10) every time it is asked.
+#[tokio::test]
+async fn a_join_due_never_names_a_seat_the_group_holds() {
+    let store = Store::memory();
+    let (mut g, k, _hk, people, mut now) = seated_group(&store).await;
+    let seated = &people[0];
+    let newcomer = Person::guest(9);
+    g.joins.add(
+        Waiting {
+            joiner: seated.joiner(),
+            sids: vec![],
+            account: None,
+        },
+        now,
+    );
+    let mut out = vec![];
+    g.follow(newcomer.sid, None);
+    assert_eq!(
+        g.fetch(newcomer.sid, newcomer.fetch(), now, &mut out),
+        Fetched::Not
+    );
+    now += 2_000;
+    g.tick(now, &mut out);
+    let (_, piece) = dues(&out, k.sid).pop().expect("the newcomer's Join");
+    let asked: Vec<SeatRef> = piece
+        .joins
+        .iter()
+        .map(|j| Joiner::try_from(j).unwrap().seat)
+        .collect();
+    assert_eq!(
+        asked,
+        vec![newcomer.seat()],
+        "only the seat that does not sit"
+    );
+    assert!(
+        !g.joins.has(&seated.seat()),
+        "and the other is off the queue"
+    );
+}

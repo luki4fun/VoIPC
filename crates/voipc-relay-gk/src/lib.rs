@@ -152,6 +152,11 @@ enum Msg {
         sid: UserId,
         f: Fetch,
     },
+    /// A voice room's member that sits fetched again, answered from the snapshot: its roster
+    /// goes to it whole again (`GroupState::room_roster_again`).
+    RosterAgain {
+        sid: UserId,
+    },
     Commit {
         sid: UserId,
         due: u64,
@@ -2386,6 +2391,7 @@ async fn handle_msg(
         Msg::FloorAhead { sid, header } => g.floor_ahead(sid, &header, now, out),
         Msg::Gate { gated } => g.set_gate(gated, now, out),
         Msg::Anonymous { anonymous } => g.room_anonymous(anonymous, now, out),
+        Msg::RosterAgain { sid } => g.room_roster_again(sid, out),
         Msg::Welcomes {
             sid,
             due,

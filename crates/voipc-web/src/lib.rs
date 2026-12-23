@@ -666,6 +666,13 @@ impl SignalClient {
         gk_out(self.core.gk_tick())
     }
 
+    /// Media came in voice room `channel_id` that does not open: its keys asked again, as
+    /// `GkOut`.
+    #[wasm_bindgen(js_name = gkVoiceUnreadable)]
+    pub fn gk_voice_unreadable(&mut self, channel_id: u32) -> Result<JsValue, JsError> {
+        gk_out(self.core.gk.voice_unreadable(channel_id))
+    }
+
     /// After the account's own calls: what they said for the group key, as `GkOut`.
     #[wasm_bindgen(js_name = gkNews)]
     pub fn gk_news(&mut self) -> Result<JsValue, JsError> {
@@ -1359,6 +1366,13 @@ pub fn build_camera_frame_stream(
         frame,
     )
     .map_err(js_err)
+}
+
+/// Who a voice (0x05) or share sound (0x15) packet says it is from, by its header alone:
+/// for one that did not open. 0: neither.
+#[wasm_bindgen(js_name = mediaSender)]
+pub fn media_sender(data: &[u8]) -> u32 {
+    media::media_sender(data)
 }
 
 /// `{ session_id, sequence, timestamp, opus }` from an encrypted screen-share

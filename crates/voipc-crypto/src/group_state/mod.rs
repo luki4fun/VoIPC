@@ -1166,6 +1166,27 @@ impl GroupKeying {
         out
     }
 
+    /// Media came in voice room `channel_id` that this device holds no key for (an epoch it
+    /// was not given, or a sender its roster does not seat) for longer than a join or a switch
+    /// of epochs takes: the room's head is asked again, at the pace of any fetch. A seat the
+    /// relay took out while this connection stayed in the room comes back so (a relay before
+    /// 1.18.0-rc.2 did that at a join of the room one stands in): the relay answers that it
+    /// holds no seat keys, the fetch goes again with the connection's pair, and a Join seats
+    /// it. Seated all along, the answer is the head it holds. Voice must not break (§5.9).
+    pub fn voice_unreadable(&mut self, channel_id: u32, c: GkCtx) -> GkOut {
+        let mut out = GkOut::default();
+        let Some(group) = self.channels.get(&channel_id) else {
+            return out;
+        };
+        let (Some(who), Some(m)) = (self.who.as_mut(), self.groups.get_mut(group)) else {
+            return out;
+        };
+        if m.t.kind == GroupKind::Voice {
+            m.fetch(who, c.now, &mut out);
+        }
+        out
+    }
+
     /// Every second or so while connected: what waits goes again, what waited too long is
     /// given up.
     pub fn tick(&mut self, st: &mut SignalStores, c: GkCtx) -> GkOut {

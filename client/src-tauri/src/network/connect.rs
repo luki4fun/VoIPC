@@ -344,6 +344,11 @@ pub async fn connect_to_server(
         super::camera_view::emit_of(&app_handle, &server),
         super::camera_view::picture_out(&app_handle, &server),
     );
+    // Media that does not open: told to the page, and the room's keys asked again
+    let key_health = Arc::new(super::key_health::KeyHealth::of(
+        gk.clone(),
+        cameras.clone(),
+    ));
     let cameras_handle = tokio::spawn(super::camera_view::tick_task(cameras.clone()));
     // How long the TCP fallback's socket holds our video: the camera's lane times it with
     // pings, whose pongs the datagram receiver hands back (camera/probe.rs)
@@ -425,6 +430,7 @@ pub async fn connect_to_server(
         files: files.clone(),
         edge_cmd,
         gk: gk.clone(),
+        key_health: key_health.clone(),
         voice_quality: voice_quality.clone(),
     };
     let reader_handle = tokio::spawn(control_reader_task(control_recv, buf, cx));
@@ -476,6 +482,7 @@ pub async fn connect_to_server(
         server.clone(),
         is_voice.clone(),
         tunnel.then_some(tunnel_probes),
+        key_health.clone(),
     ));
     let video_recv_handle = tokio::spawn(video_stream_receiver_task(
         video_in,
@@ -491,6 +498,7 @@ pub async fn connect_to_server(
         screen.watching_user_id.clone(),
         screen.needs_keyframe.clone(),
         cameras.clone(),
+        key_health.clone(),
     ));
 
     // A ping every 10 s on the media path, either transport: its pong is

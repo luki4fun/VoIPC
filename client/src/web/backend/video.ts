@@ -144,15 +144,19 @@ export class VideoViewer implements VideoApi, SinkHost {
     if (!this.watching || !sink || !feed) return;
     this.bytesReceived += bytes.length;
     const c = this.ctx;
-    if (!c?.mediaKeys.hasChannel(c.channelId)) return; // no key: the fragment is dropped
+    if (!c) return;
+    // No key: the fragment is dropped, and said (`key-health.ts`)
+    if (!c.mediaKeys.hasChannel(c.channelId)) return c.keyHealth.failed(this.sharerUserId, "video: no key");
     let r;
     try {
       r = feed.push(c.mediaKeys, c.channelId, bytes);
     } catch (e) {
+      c.keyHealth.failed(this.sharerUserId, "video");
       console.warn("video decryption failed:", e);
       this.framesDropped++;
       return;
     }
+    c.keyHealth.opened(this.sharerUserId);
     // Asked on every delta while waiting: the assembler hides every delta until
     // the first keyframe without flagging a drop, and the server rate-limits
     // keyframe relays and relies on the client asking again.
@@ -218,6 +222,9 @@ export class VideoViewer implements VideoApi, SinkHost {
   requestKeyframe(): void {
     const c = this.ctx;
     if (!c || this.sharerUserId === 0) return;
+    // Their frames do not open here: a keyframe would not either, and one asked a second made
+    // the share worse for everyone who can see it
+    if (c.keyHealth.isTold(this.sharerUserId)) return;
     const now = performance.now();
     if (now - this.lastKeyframeRequest < KEYFRAME_REQUEST_INTERVAL_MS) return;
     this.lastKeyframeRequest = now;

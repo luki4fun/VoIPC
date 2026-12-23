@@ -55,7 +55,7 @@ const sinks = (globalThis as any).__sinks as { opened: string[]; closed: number;
 const ALICE = 7;
 
 /** A view on a connection that carries the call; what it sent the relay. */
-function view() {
+function view(told: () => boolean = () => false) {
   const sent: any[] = [];
   const s = {
     userId: 1,
@@ -65,6 +65,8 @@ function view() {
     sendControl: (m: unknown) => void sent.push(m),
     emit: () => {},
     mediaKeys: { hasChannel: () => true },
+    // Every fragment here opens: nothing is told unreadable (key-health.ts has its own tests)
+    keyHealth: { failed: () => {}, opened: () => {}, isTold: told },
     camera: { onStarted() {}, onStoppedByRelay() {} },
   };
   const v = new CameraView(s as any);
@@ -141,6 +143,28 @@ test("a tile asks no keyframe at its start; a delta while it waits for one does 
   // ... and again while none came, at most one a second
   await settle(2000);
   assert.ok(keyAsks() >= 2 && keyAsks() <= 3, `${keyAsks()} asks in 2 s`);
+  v.close();
+});
+
+// ivy, 2026-12-22: a viewer without the room's keys watched a camera. Its tile got no picture, so
+// it asked the camera for a keyframe every second for the whole call, and that camera sent a
+// keyframe a second to everyone who could see it. A tile whose frames do not open asks none.
+test("a tile whose frames do not open asks its camera for no keyframe", async (t) => {
+  clocks(t);
+  let sealed = true;
+  const { v, keyAsks } = view(() => sealed);
+  sinks.waiting = true;
+  v.watch([ALICE]);
+  v.handleCameraStarted({ user_id: ALICE, codec: "H264", width: 640, height: 360 });
+  await settle();
+  const packet = (type: number) => new Uint8Array([type, 0, 0, 0, ALICE, 0, 0, 0, 1]);
+  v.onPacket(packet(0x16));
+  await settle(3000);
+  assert.equal(keyAsks(), 0, "nothing asked while its frames do not open");
+  // They open again: the tile asks as any tile waiting for its keyframe
+  sealed = false;
+  await settle(2000);
+  assert.ok(keyAsks() >= 1, `${keyAsks()} asks once they open`);
   v.close();
 });
 

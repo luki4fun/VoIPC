@@ -22,6 +22,8 @@
   import { currentProximity } from "../stores/room.js";
   import { screenAudioSpatial, spatialAudio } from "../stores/settings.js";
   import { pushLayer } from "../stores/back-stack.js";
+  import { unreadable } from "../stores/key-health.js";
+  import { UNREADABLE_SHARE } from "../key-health-rules.js";
   import { zoomable } from "../actions/zoom.js";
   import { framePainted, latestFrame } from "../view-timing.js";
   import { viewStats } from "../share-view-stats.js";
@@ -42,6 +44,8 @@
 
   // activeScreenShares only hears of shares that start while we are in the
   // channel; one already running when we joined is known from the user list
+  // The watched share's frames do not open on this device (the backend's key health)
+  const sealed = $derived($unreadable.has($watchingUserId ?? 0));
   let sharerName = $derived(
     shortName(
       $activeScreenShares.find((s) => s.user_id === $watchingUserId)?.username ??
@@ -308,7 +312,7 @@
       {/if}
     </div>
     {#if !displayFrame}
-      <div class="waiting" role="status">Waiting for the stream…</div>
+      <div class="waiting" class:sealed role="status">{sealed ? UNREADABLE_SHARE : "Waiting for the stream…"}</div>
     {/if}
   </div>
 </div>
@@ -509,6 +513,13 @@
     justify-content: center;
     color: var(--text-secondary);
     font-size: var(--fs-md);
+  }
+
+  /* Words that want reading, not a spinner's caption */
+  .waiting.sealed {
+    padding: var(--sp-4);
+    text-align: center;
+    color: var(--text-primary);
   }
 
   @media (pointer: coarse) {

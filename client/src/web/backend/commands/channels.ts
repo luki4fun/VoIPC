@@ -2,7 +2,7 @@
 // Each entry mirrors the Tauri command of the same name.
 
 import { audio } from "../audio";
-import { voiceSession } from "../call";
+import { standsIn, voiceSession } from "../call";
 import { setMetered } from "../page";
 import { bool, byteLength, fail, ids, need, optStr, proximityMode, str, u32 } from "./args";
 import type { Handler } from "./args";
@@ -33,7 +33,10 @@ export const channelsCommands: Record<string, Handler> = {
     // Subscribing to a text channel is not a move, so it costs no share and no
     // viewer: only a voice join does (roster.ts onUserList tears down the rest).
     if (!s.roster.isTextChannel(channel)) {
-      s.watch.clearWatching();
+      // The room we stand in, the call on this session: no move, nothing sent, nothing ends
+      if (standsIn(s, channel)) return;
+      // The same room while the call is elsewhere is the way back: what we watch stays
+      if (s.channelId !== channel) s.watch.clearWatching();
       // Leaving the call: the camera's device closes here, as the microphone below
       if (channel === 0 && voiceSession() === s) s.camera.stop();
       if (channel !== 0) s.askVoice();

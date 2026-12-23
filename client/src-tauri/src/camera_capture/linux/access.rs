@@ -41,6 +41,7 @@ pub(super) async fn remote() -> Result<Remote, String> {
         info!("camera: in a sandbox, through the camera portal");
         return portal().await.map(Remote::Portal);
     }
+    info!("camera: through the session's PipeWire");
     let locked = tauri::async_runtime::spawn_blocking(locked_down)
         .await
         .unwrap_or(false);
@@ -52,10 +53,25 @@ pub(super) async fn remote() -> Result<Remote, String> {
 
 /// Whether this app runs in a sandbox ([`sandboxed`], asked of this process).
 pub(super) fn in_sandbox() -> bool {
+    let snap = std::env::var_os("SNAP").map(std::path::PathBuf::from);
+    let exe = std::env::current_exe().ok();
     sandboxed(
         std::path::Path::new("/.flatpak-info").exists(),
-        std::env::var_os("SNAP").is_some(),
+        in_snap(snap.as_deref(), exe.as_deref()),
     )
+}
+
+/// Whether this app is a snap's own program: `$SNAP` names a snap and our executable is inside
+/// it. A program a snap only started (an AppImage opened from a snap browser's downloads, from
+/// a terminal inside a snap editor) inherits `$SNAP` and is no snap: it reads the session's
+/// PipeWire as any installed app does, where the portal's answer for it was "no camera".
+/// `$SNAP` with no executable path to check is taken as a snap.
+pub(super) fn in_snap(snap: Option<&std::path::Path>, exe: Option<&std::path::Path>) -> bool {
+    match (snap, exe) {
+        (Some(snap), Some(exe)) => exe.starts_with(snap),
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
 }
 
 /// Whether this app runs in a sandbox that hides the session's cameras: Flatpak (its

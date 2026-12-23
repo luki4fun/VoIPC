@@ -149,6 +149,24 @@ impl ServerState {
         Ok(())
     }
 
+    /// Whether the session stands in voice room `channel_id` now: its own `channel_id` names
+    /// the room and the room lists it. Read under the channel lock, where both change.
+    pub async fn stands_in(
+        &self,
+        user_id: UserId,
+        session_id: SessionId,
+        channel_id: ChannelId,
+    ) -> bool {
+        let channels = self.channels.read().await;
+        let here = self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| s.channel_id == channel_id);
+        here && channels
+            .get(&channel_id)
+            .is_some_and(|c| !c.info.text && c.members.contains(&user_id))
+    }
+
     /// Remove a user from their current channel.
     /// Returns (channel_id, remaining_session_ids, remaining_member_count).
     pub async fn leave_current_channel(

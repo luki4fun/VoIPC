@@ -538,12 +538,21 @@ pub async fn set_screen_share_codec(
     Ok(())
 }
 
-/// Whether the sharer's own preview is on screen; the capture task renders to
-/// it only then (`screenshare-preview` events).
+/// Whether the sharer's own preview is on screen, and how wide the page shows it (device
+/// pixels; none: not said); the capture task renders to it only then, and no wider
+/// (`screenshare-preview` events).
 #[tauri::command]
-pub async fn set_share_preview(state: State<'_, AppState>, on: bool) -> Result<(), String> {
+pub async fn set_share_preview(
+    state: State<'_, AppState>,
+    on: bool,
+    width: Option<u32>,
+) -> Result<(), String> {
     let conns = state.connections.read().await;
     let connection = voice(&state, &conns)?;
     connection.screen.preview.store(on, Ordering::Relaxed);
+    connection
+        .screen
+        .preview_width
+        .store(width.unwrap_or(0), Ordering::Relaxed);
     Ok(())
 }

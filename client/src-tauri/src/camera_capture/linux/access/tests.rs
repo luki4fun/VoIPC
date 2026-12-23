@@ -7,6 +7,27 @@ fn only_flatpak_or_snap_is_a_sandbox() {
     assert!(sandboxed(false, true));
 }
 
+/// An AppImage opened from a snap (a browser's downloads, a terminal in a snap editor) inherits
+/// `$SNAP` and is no snap: the camera portal is for a snap's own program only.
+#[test]
+fn a_program_a_snap_started_is_no_snap() {
+    use std::path::Path;
+    let snap = Path::new("/snap/voipc/12");
+    assert!(in_snap(
+        Some(snap),
+        Some(Path::new("/snap/voipc/12/usr/bin/voipc-client"))
+    ));
+    assert!(!in_snap(
+        Some(Path::new("/snap/firefox/5361")),
+        Some(Path::new("/tmp/.mount_VoIPC_abc/usr/bin/voipc-client"))
+    ));
+    assert!(!in_snap(None, Some(Path::new("/usr/bin/voipc-client"))));
+    assert!(
+        in_snap(Some(snap), None),
+        "no path to check: taken at its word"
+    );
+}
+
 #[test]
 fn gnomes_privacy_switch_keeps_the_camera_off() {
     assert!(camera_locked("GNOME", Some("true\n")));

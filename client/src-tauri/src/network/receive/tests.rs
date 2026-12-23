@@ -22,6 +22,7 @@ fn the_first_frame_back_from_the_webview_breaks_the_decoders_chain_and_asks_for_
     let (tx, mut control) = mpsc::unbounded_channel();
     let tcp_tx = ControlTx::new(tx, PROTOCOL_VERSION);
     let now = std::time::Instant::now();
+    let health = crate::network::key_health::KeyHealth::quiet();
     let mut watch = Watched {
         last_good_frame_ms: &stamp,
         video_decode_tx: &decode_tx,
@@ -29,6 +30,7 @@ fn the_first_frame_back_from_the_webview_breaks_the_decoders_chain_and_asks_for_
         frames_dropped: &dropped,
         tcp_tx: &tcp_tx,
         watching_user_id: &watching,
+        key_health: &health,
         last_keyframe_request: now - std::time::Duration::from_secs(10),
         gap: false,
         to_webview: false,
@@ -76,4 +78,47 @@ fn the_first_frame_back_from_the_webview_breaks_the_decoders_chain_and_asks_for_
         !std::iter::from_fn(|| control.try_recv().ok()).any(|f| is_ask(&f)),
         "no key asked for on a key"
     );
+}
+
+/// The share we watch does not open here (no key for its epoch or its sharer's seat): no
+/// keyframe is asked meanwhile. One would not open either, and a viewer asking a second cost
+/// the sharer a keyframe a second for everyone who could see the share (ivy, 2026-12-22).
+#[test]
+fn a_share_whose_frames_do_not_open_is_asked_for_no_keyframe() {
+    use crate::network::key_health::{KeyHealth, UNREADABLE_AFTER};
+    let (stamp, received, dropped) = (AtomicU64::new(0), AtomicU32::new(0), AtomicU32::new(0));
+    let watching = AtomicU32::new(7);
+    let (decode_tx, _decode_rx) = mpsc::channel(8);
+    let (tx, mut control) = mpsc::unbounded_channel();
+    let tcp_tx = ControlTx::new(tx, PROTOCOL_VERSION);
+    let now = std::time::Instant::now();
+    let health = KeyHealth::quiet();
+    let mut watch = Watched {
+        last_good_frame_ms: &stamp,
+        video_decode_tx: &decode_tx,
+        frames_received: &received,
+        frames_dropped: &dropped,
+        tcp_tx: &tcp_tx,
+        watching_user_id: &watching,
+        key_health: &health,
+        last_keyframe_request: now - std::time::Duration::from_secs(10),
+        gap: false,
+        to_webview: false,
+        window_started: now,
+        window_dropped: 0,
+        window_received: 0,
+        budget: FrameBudget::new(now),
+        budget_log: None,
+        first_fragment: None,
+    };
+    health.failed_at(7, "video: no key", now - UNREADABLE_AFTER);
+    health.failed_at(7, "video: no key", now);
+    watch.request_keyframe();
+    assert!(
+        control.try_recv().is_err(),
+        "nothing asked of a share that does not open"
+    );
+    health.opened(7);
+    watch.request_keyframe();
+    assert!(control.try_recv().is_ok(), "asked once its frames open");
 }
