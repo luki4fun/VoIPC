@@ -24,7 +24,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "1.18.0-rc.3"
+version = "1.18.0-rc.4"
 edition = "2021"
 license = "MIT"
 # The toolchain CI tests with (rust-toolchain.toml)
