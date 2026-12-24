@@ -45,6 +45,10 @@ export function serverKey(server: string): string {
   return `${host}:${port}`;
 }
 
+/** Every address a connect was tried with since the start, open or not: a typed one that failed is
+ *  in no list any more, and a problem report still has to blank it. */
+export const triedServers = new Set<string>();
+
 /** What a server is called: its bookmark's name, or else its host. */
 export function serverName(id: string, saved: SavedServer[]): string {
   const bookmark = saved.find((s) => serverId(s.host, s.port) === id);

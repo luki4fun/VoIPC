@@ -16,7 +16,8 @@ export interface KnownThing {
   values: string[];
 }
 
-/** Values shorter than this are left alone: a one-letter name would blank every "a". */
+/** Values shorter than this are left alone: a one-letter name would blank every "a". Not so in a
+ *  script written without spaces, where one letter can be a whole name. */
 const MIN_KNOWN = 2;
 /** The app's own name is never a name to blank, whoever calls a server or a channel that:
  *  `voipc-client.exe` and "VoIPC" are the report's own words. */
@@ -24,6 +25,10 @@ const APP_NAME = "voipc";
 
 const WORD = /[\p{L}\p{N}_]/u;
 const isWord = (ch: string | undefined) => ch !== undefined && WORD.test(ch);
+/** Scripts that put no space between words: a name there stands right against the next word
+ *  (`田中さんの声`), so nothing marks where it ends. */
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+const isUnspaced = (ch: string | undefined) => ch !== undefined && UNSPACED.test(ch);
 
 interface KnownEntry {
   value: string;
@@ -34,14 +39,14 @@ interface KnownEntry {
 
 /** The placeholders, numbered per kind in the order the things come; the first thing that
  *  names a value keeps it. */
-function knownEntries(known: KnownThing[]): KnownEntry[] {
+function knownEntries(known: KnownThing[], anyCase: boolean): KnownEntry[] {
   const counts = { server: 0, user: 0, channel: 0 };
   const seen = new Set<string>();
   const out: KnownEntry[] = [];
   for (const thing of known) {
-    const fold = thing.kind === "server";
+    const fold = anyCase || thing.kind === "server";
     const values = [...new Set(thing.values.map((v) => v.trim()))].filter(
-      (v) => v.length >= MIN_KNOWN && v.toLowerCase() !== APP_NAME && !seen.has(v.toLowerCase()),
+      (v) => (v.length >= MIN_KNOWN || isUnspaced(v[0])) && v.toLowerCase() !== APP_NAME && !seen.has(v.toLowerCase()),
     );
     if (values.length === 0) continue;
     const placeholder = `${thing.kind}-${++counts[thing.kind]}`;
@@ -54,14 +59,14 @@ function knownEntries(known: KnownThing[]): KnownEntry[] {
 }
 
 /** Every known value that stands as a whole word (no letter, digit or `_` right before or
- *  after it), longest first, becomes its placeholder. One pass: at each word's start, one look
+ *  after it, in a script that has spaces), longest first, becomes its placeholder. One pass: at each word's start, one look
  *  per length a known value starting with those two letters has, so a big roster (where many
  *  names start alike) does not make it slow. */
-function replaceKnown(text: string, known: KnownThing[]): string {
+function replaceKnown(text: string, known: KnownThing[], anyCase: boolean): string {
   const exact = new Map<string, string>();
   const folded = new Map<string, string>();
   const lengths = new Map<string, number[]>();
-  for (const e of knownEntries(known)) {
+  for (const e of knownEntries(known, anyCase)) {
     if (e.fold) folded.set(e.value.toLowerCase(), e.placeholder);
     else exact.set(e.value, e.placeholder);
     const key = e.value.slice(0, 2).toLowerCase();
@@ -76,9 +81,10 @@ function replaceKnown(text: string, known: KnownThing[]): string {
   let copied = 0;
   for (let i = 0; i < text.length; ) {
     let hit: { len: number; placeholder: string } | null = null;
-    if (!isWord(text[i - 1])) {
-      for (const len of lengths.get(text.slice(i, i + 2).toLowerCase()) ?? []) {
-        if (isWord(text[i + len])) continue;
+    if (!isWord(text[i - 1]) || isUnspaced(text[i])) {
+      const here = lengths.get(text.slice(i, i + 2).toLowerCase()) ?? (isUnspaced(text[i]) ? lengths.get(text[i]) : undefined);
+      for (const len of here ?? []) {
+        if (isWord(text[i + len]) && !isUnspaced(text[i + len - 1])) continue;
         const here = text.slice(i, i + len);
         const placeholder = exact.get(here) ?? folded.get(here.toLowerCase());
         if (placeholder) {
@@ -101,8 +107,9 @@ function replaceKnown(text: string, known: KnownThing[]): string {
 /** A placeholder `replaceKnown` wrote: a field that holds one keeps it. */
 const PLACEHOLDER = /^(?:server|user|channel)-\d+$/;
 
-/** The log's name fields, as tracing writes them: `name="alice"`, `host=example.org`. */
-const FIELD = /\b(account|name|username|host|hostname|server|addr|address)=("[^"]*"|[^\s,;)\]}]+)/g;
+/** The log's name fields, as tracing writes them: `name="alice"`, `host=example.org`. A person's
+ *  name without quotes can hold spaces (`account=Max Mustermann`): it goes on to the next field. */
+const FIELD = /\b(account|name|username)=("[^"]*"|[^\s,;)\]}]+(?: +(?![\w.]+=)[^\s,;)\]}]+)*)|\b(host|hostname|server|addr|address)=("[^"]*"|[^\s,;)\]}]+)/g;
 /** A string as Rust's Debug form prints it, escapes and all. */
 const DEBUG_STR = String.raw`"(?:[^"\\]|\\.)*"`;
 /** The same fields, and the ones that end in them (`from_username`, `channel_name`,
@@ -116,8 +123,15 @@ const DEBUG_FIELD = new RegExp(
 
 const URL_SHAPE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>()\]]+/gi;
 const EMAIL = /[\p{L}\p{N}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/gu;
-const WINDOWS_HOME = /([A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/))([^\\/\s"'<>|:*?]+)/gi;
-const UNIX_HOME = /(\/home\/|\/Users\/)([^/\s"'<>:]+)/g;
+/** A home folder: the owner's name (with its spaces, where a separator says it ended) and what
+ *  lies below it, up to a quote, a colon or the line's end. */
+const WINDOWS_HOME = /([A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/))(?:[^\\/\n"'<>|:*?]+(?=[\\/])|[^\\/\s"'<>|:*?]+)([\\/][^"'<>|:*?\n]*)?/gi;
+const UNIX_HOME = /(\/home\/|\/Users\/)[^/\s"'<>:]+(\/[^"'<>|:\n]*)?/g;
+/** The app's own folders say where a file was looked for; any other folder or file name is the
+ *  person's (`Music/Anna's birthday.wav`). */
+const belowHome = (rest: string | undefined) => (!rest ? "" : /[\\/]\.?(?:com\.)?voipc/i.test(rest) ? rest : `${rest.match(/^[\\/]+/)?.[0]}<path>`);
+/** An invite's code without its address: `#join=…`, `#channel=…`. */
+const INVITE = /#(?:join|channel)=[^\s"'<>]+/g;
 const IPV4 = /(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(?![\w]|\.\d)/g;
 /** A dotted quad that is a version: `Chrome/131.0.0.0`, `version 1.17.0.0`. */
 const VERSION_BEFORE = /(?:\/|\b(?:version|ver|v|build)[\s:=]*)$/i;
@@ -150,6 +164,9 @@ const NOT_A_HOST_NAME = /^(?:org\.freedesktop|org\.gnome|org\.kde|com\.voipc)\./
 const RESOLVED = /\b(resolv(?:e|es|ed|ing)\s+(?:(?:the|a|an)\s+)?(?:(?:edge|host|hostname|address|server|relay)\s+)?)([^\s:]+)/gi;
 /** Words after "resolve" that are no host: `Failed to resolve path`, `resolved to`. */
 const NOT_A_HOST = new Set(["path", "to", "in", "by", "at", "from", "for", "with", "after", "within", "it", "this", "that", "and", "or", "of"]);
+/** A one-label host with its port, after the word that says it is one (transport.rs: `Could not
+ *  connect to nas:9987`, `fingerprint changed for nas:9987`). */
+const NAMED_PORT = /\b(to|with|for|from|at|edge|reach|server) (?=[a-z0-9-]*[a-z])[a-z0-9][a-z0-9-]*:(\d{2,5})(?![\d:])/gi;
 /** A placeholder this rule wrote: `<host>`, `<ip>`, `<url>`. */
 const SHAPE_PLACEHOLDER = /^<[a-z]+>$/;
 /** A run of 32 hex digits or more: a key, a hash, a nonce. No log line should carry one (the
@@ -162,15 +179,19 @@ const HEX_RUN = /(?<![0-9a-f])[0-9a-f]{32,}(?![0-9a-f])/gi;
  * stable placeholders), then whatever has the shape of an address, a host name, an e-mail, a
  * home folder, a long hex run or a name field. Version numbers, figures (`59.8 fps`,
  * `1920x1080`), codec names, file names, plain numbers and times stay.
+ *
+ * `anyCase`: names count however they are capitalised. For the person's own words; in the log a
+ * name is as the app wrote it, and `max` anywhere would blank ordinary words.
  */
-export function redact(text: string, known: KnownThing[]): string {
-  let t = replaceKnown(text, known);
+export function redact(text: string, known: KnownThing[], anyCase = false): string {
+  let t = replaceKnown(text, known, anyCase);
   t = t.replace(URL_SHAPE, "<url>");
+  t = t.replace(INVITE, "#<invite>");
   t = t.replace(EMAIL, "<email>");
-  t = t.replace(WINDOWS_HOME, "$1<user>");
-  t = t.replace(UNIX_HOME, "$1<user>");
-  t = t.replace(FIELD, (all, key: string, value: string) =>
-    PLACEHOLDER.test(value.replace(/^"|"$/g, "")) ? all : `${key}=<blanked>`,
+  t = t.replace(WINDOWS_HOME, (_all, home: string, rest?: string) => `${home}<user>${belowHome(rest)}`);
+  t = t.replace(UNIX_HOME, (_all, home: string, rest?: string) => `${home}<user>${belowHome(rest)}`);
+  t = t.replace(FIELD, (all, who?: string, name?: string, where?: string, place?: string) =>
+    PLACEHOLDER.test((name ?? place ?? "").replace(/^"|"$/g, "")) ? all : `${who ?? where}=<blanked>`,
   );
   t = t.replace(DEBUG_FIELD, (all, key: string, value: string) =>
     PLACEHOLDER.test(value.replace(/^Some\(|\)$/g, "").replace(/^"|"$/g, "")) ? all : `${key}: <blanked>`,
@@ -190,6 +211,9 @@ export function redact(text: string, known: KnownThing[]): string {
   t = t.replace(HOST_PORT, (all, _host: string, last: string, port: string) =>
     FILE_EXTENSIONS.has(last.toLowerCase()) ? all : `<host>:${port}`,
   );
+  t = t.replace(NAMED_PORT, (all, lead: string, port: string) =>
+    PLACEHOLDER.test(all.slice(lead.length + 1, -port.length - 1)) ? all : `${lead} <host>:${port}`,
+  );
   t = t.replace(HOST_NAME, (all, name: string, last: string) =>
     FILE_EXTENSIONS.has(last.toLowerCase()) || NOT_A_HOST_NAME.test(name) ? all : "<host>",
   );
@@ -199,6 +223,14 @@ export function redact(text: string, known: KnownThing[]): string {
     return lead + word.replace(bare, "<host>");
   });
   return t;
+}
+
+/** A device's name without its owner's: `Anna's AirPods` and `AirPods von Anna` name a person,
+ *  and the model is what a report needs. */
+export function deviceModel(name: string): string {
+  return name
+    .replace(/[\p{L}\p{N}._-]+(?: [\p{L}\p{N}._-]+)?['’]s? (?=\p{L})/gu, "<user>'s ")
+    .replace(/\b(AirPods(?: Pro| Max)?|iPhone|iPad|Galaxy [\p{L}\p{N}]+|Buds|Pixel(?: [\p{L}\p{N}]+)?) (von|de|di|van|of|from) [^()";,\n]+/gu, "$1 $2 <user>");
 }
 
 // --- The report's parts ----------------------------------------------------------------------

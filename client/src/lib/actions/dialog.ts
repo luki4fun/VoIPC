@@ -30,6 +30,9 @@ const TITLE = "h1, h2, h3, h4, .dialog-title";
 
 let titles = 0;
 
+/** The dialogs that are open, the innermost last. */
+const open: HTMLElement[] = [];
+
 /** A backdrop's click handler: it closes only for a click on the backdrop
  *  itself, so the box on top needs no handler of its own to stop the click. */
 export function backdrop(close: () => void) {
@@ -81,23 +84,30 @@ export function dialog(node: HTMLElement, opts: DialogOptions = {}) {
       options.onclose();
       return;
     }
-    if (e.key !== "Tab") return;
-    const list = focusables();
-    if (list.length === 0) {
-      e.preventDefault();
-      return;
-    }
-    const first = list[0];
-    const last = list[list.length - 1];
-    const active = document.activeElement;
-    if (e.shiftKey && (active === first || active === node)) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && active === last) {
-      e.preventDefault();
-      first.focus();
-    }
+    if (e.key === "Tab") tab(e);
   }
+
+  // Round the dialog's controls, then the buttons of the toasts that are up: they lie over the
+  // dialog and outside it, and "Try again" is the way out of what they say. Only the steps from
+  // one to the other are ours; the rest is the browser's
+  const toasts = document.querySelector<HTMLElement>(".toast-container");
+  function tab(e: KeyboardEvent) {
+    const own = focusables();
+    const ring = [...own, ...(toasts?.querySelectorAll<HTMLElement>("button") ?? [])];
+    const active = document.activeElement;
+    const at = ring.indexOf(active as HTMLElement);
+    const steps = e.shiftKey
+      ? at === 0 || at === own.length || active === node
+      : at === own.length - 1 || at === ring.length - 1;
+    if (!steps && ring.length > 0) return;
+    e.preventDefault();
+    ring[e.shiftKey ? (at <= 0 ? ring.length - 1 : at - 1) : (at + 1) % ring.length]?.focus();
+  }
+  const ontoastkey = (e: KeyboardEvent) => {
+    if (e.key === "Tab" && open[open.length - 1] === node) tab(e);
+  };
+  open.push(node);
+  toasts?.addEventListener("keydown", ontoastkey);
   node.addEventListener("keydown", onkeydown);
   // Read through `options` at close time: `update` can hand it a new onclose
   const offBack = pushLayer(
@@ -113,6 +123,8 @@ export function dialog(node: HTMLElement, opts: DialogOptions = {}) {
       offBack();
       relabel?.disconnect();
       node.removeEventListener("keydown", onkeydown);
+      toasts?.removeEventListener("keydown", ontoastkey);
+      open.splice(open.indexOf(node), 1);
       if (before?.isConnected) before.focus();
     },
   };

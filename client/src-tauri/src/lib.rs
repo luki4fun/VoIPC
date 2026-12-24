@@ -641,8 +641,18 @@ pub fn run() {
         })
         .unwrap_or_else(|e| {
             tracing::error!("Tauri runtime failed: {e}");
+            // A Windows app has no console: without a window of its own it just never appears
             #[cfg(not(target_os = "android"))]
-            eprintln!("Tauri runtime failed: {e}");
+            {
+                eprintln!("Tauri runtime failed: {e}");
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("VoIPC could not start")
+                    .set_description(format!(
+                        "{e}\n\nPlease report this: https://github.com/luki4fun/voipc/issues"
+                    ))
+                    .show();
+            }
         });
 }
 

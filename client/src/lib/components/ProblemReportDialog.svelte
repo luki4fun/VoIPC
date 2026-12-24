@@ -12,7 +12,12 @@
   import { datedFileName } from "../problem-report-rules.js";
   import { gatherReport, reportIssueUrl, reportText, type GatheredReport } from "../problem-report.js";
 
-  let { onclose }: { onclose: () => void } = $props();
+  interface Props {
+    /** What VoIPC said, for a report asked for from an error: stands in the report as it is. */
+    about?: string;
+    onclose: () => void;
+  }
+  let { about = "", onclose }: Props = $props();
 
   /** Where a security problem goes instead (SECURITY.md): shown to copy, never opened. */
   const ADVISORY_URL = "https://github.com/luki4fun/voipc/security/advisories/new";
@@ -25,7 +30,7 @@
   let reportBox = $state<HTMLTextAreaElement | null>(null);
 
   /** The report as it stands, made again as the words change. Its time is when it was made. */
-  const report = $derived(gathered ? reportText(gathered, words, new Date()) : "");
+  const report = $derived(gathered ? reportText(gathered, words, about, new Date()) : "");
 
   onMount(() => {
     gatherReport()
@@ -76,6 +81,8 @@
       blanked: read it first. It includes your audio and camera device names.
     </p>
 
+    {#if about}<p class="about">{about}</p>{/if}
+
     <label class="field">
       <span>What happened?</span>
       <textarea
@@ -125,7 +132,8 @@
   .overlay {
     position: fixed;
     inset: 0;
-    z-index: var(--z-dialog-over);
+    /* Over every other dialog: an error in one of them opens it */
+    z-index: var(--z-picker);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -161,6 +169,13 @@
 
   .security {
     color: var(--text-secondary);
+  }
+
+  .about {
+    padding: var(--sp-2) var(--sp-3);
+    border-left: 3px solid var(--danger);
+    font-size: var(--fs-body);
+    overflow-wrap: anywhere;
   }
 
   .field {

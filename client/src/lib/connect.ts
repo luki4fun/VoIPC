@@ -34,6 +34,7 @@ import { releaseBrowserMarks } from "./stores/chat-save.js";
 import { clearServerUnread } from "./stores/chat-unread.js";
 import { loadGuestBlocks } from "./stores/blocks.js";
 import { pendingInvites } from "./stores/invites.js";
+import { failureOf, type FailureCode } from "./failure-rules.js";
 import { parseHostPort } from "./invite.js";
 import { addNotification, removeNotification } from "./stores/notifications.js";
 import { pendingPokes } from "./stores/pokes.js";
@@ -53,6 +54,7 @@ import {
   openServers,
   serverId,
   serverName,
+  triedServers,
   type ServerEntry,
 } from "./stores/servers.js";
 import {
@@ -283,9 +285,11 @@ export interface ConnectOptions {
   view?: boolean;
 }
 
+/** `error` is what was said, whole; `code` is what to decide by, and `failureOf(error).text` what
+ *  to show (failure-rules.ts). */
 export type ConnectResult =
   | { ok: true; server: string; userId: number }
-  | { ok: false; error: string };
+  | { ok: false; code: FailureCode; error: string };
 
 /**
  * Open a server, and leave its stores describing what happened.
@@ -306,12 +310,13 @@ export async function connectTo(
   // has no tag: the account is what tells it apart.
   const { name, tag } = account ? { name: request.username.trim(), tag: "" } : splitName(request.username.trim());
   // A provider's sign-in has no name yet: its answer decides the account.
-  if (!host.trim() || (!name.trim() && account?.mode !== "provider")) return { ok: false, error: "Please fill in all fields" };
+  if (!host.trim() || (!name.trim() && account?.mode !== "provider")) return { ok: false, code: "other", error: "Please fill in all fields" };
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return { ok: false, error: "Port must be between 1 and 65535" };
+    return { ok: false, code: "other", error: "Port must be between 1 and 65535" };
   }
 
   const server = serverId(host, port);
+  triedServers.add(server);
   if (get(openServers).includes(server)) {
     // One connection per server: this one is open, or on its way. Show it.
     if (view) serverAddress.set(server);
@@ -346,12 +351,12 @@ export async function connectTo(
       });
       break;
     } catch (e) {
-      const error = String(e);
+      const { code, text, raw: error } = failureOf(e);
       // Closed while it was trying: that already was the answer
-      if (!get(openServers).includes(server)) return { ok: false, error };
+      if (!get(openServers).includes(server)) return { ok: false, code, error };
       // Somebody there goes by this name and tag already. Another tag is
       // another name, and nobody's name is proof of who they are yet.
-      if (!account && error.includes("username already taken") && tries < 3) {
+      if (!account && code === "name_taken" && tries < 3) {
         actual = withTag(name, "");
         details.set(server, { host, port, username: actual, asked, acceptSelfSigned: selfSigned, account: false });
         continue;
@@ -359,17 +364,17 @@ export async function connectTo(
       if (manual) {
         removeServer(server);
       } else {
-        addNotification(`${serverName(server, get(savedServers))}: could not connect: ${error}`, "warning");
-        void startReconnect(server, { voice: null, text: [] }, error);
+        addNotification(`${serverName(server, get(savedServers))}: could not connect. ${text}`, "warning");
+        void startReconnect(server, { voice: null, text: [] }, text);
       }
-      return { ok: false, error };
+      return { ok: false, code, error };
     }
   }
 
   if (!get(openServers).includes(server)) {
     // Closed while the connect was on its way: do not adopt it
     invoke("disconnect", { server }).catch(() => {});
-    return { ok: false, error: "Disconnected" };
+    return { ok: false, code: "cancelled", error: "Disconnected" };
   }
 
   // A provider's sign-in only knows now who it is, and a reconnect goes by the name
@@ -816,31 +821,31 @@ async function reconnectLoop(
         });
       }
       return;
-    } catch (e: any) {
+    } catch (e) {
       if (run.cancelled) return;
-      const errMsg = typeof e === "string" ? e : e?.message ?? "Unknown error";
-      if (errMsg.includes("username already taken")) {
-        info.update((i) => ({ ...i, error: "Username still held by server, waiting..." }));
-      } else if (errMsg.includes("version mismatch")) {
+      const { code, text } = failureOf(e);
+      if (code === "name_taken") {
+        info.update((i) => ({ ...i, error: "The server still holds your name. Waiting for it…" }));
+      } else if (code === "version") {
         removeServer(server);
         // The panel says which side has to update; a relay before 1.0 sends
         // only the text, which the toast carries
         if (get(updateNeeded)?.server === server) {
           showConnectDialog.set(true);
         } else {
-          addNotification(`${fromServer(server)}${errMsg}`, "error");
+          addNotification(`${fromServer(server)}${text}`, "error");
         }
         return;
-      } else if (d.account && (errMsg.includes("not remembered") || errMsg.includes("key is damaged"))) {
+      } else if (d.account && code === "not_remembered") {
         // Only the password signs this account in now, and a reconnect has
         // none to give: asked for, instead of retried for five minutes.
-        addNotification(`${fromServer(server)}${errMsg}`, "error");
+        addNotification(`${fromServer(server)}${text}`, "error");
         removeServer(server);
         signInAgain.set({ host: d.host, port: d.port, name: d.username });
         showConnectDialog.set(true);
         return;
       } else {
-        info.update((i) => ({ ...i, error: errMsg }));
+        info.update((i) => ({ ...i, error: text }));
       }
     }
   }

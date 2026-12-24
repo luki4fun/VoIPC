@@ -29,6 +29,13 @@
   type Tab = "voice" | "appearance" | "sounds" | "privacy" | "files" | "games" | "about";
   let activeTab = $state<Tab>(get(settingsAsk)?.tab ?? "voice");
   let panelBody = $state<HTMLElement | null>(null);
+  // Asked for again while it is open; a tab without a place has nobody else to clear it
+  $effect(() => {
+    const ask = $settingsAsk;
+    if (!ask) return;
+    activeTab = ask.tab;
+    if (ask.tab === "voice" && !ask.place) settingsAsk.set(null);
+  });
 
   // Game SDK (desktop only): the local port a game mod connects to
   let sdkEnabled = $state(false);

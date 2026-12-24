@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   datedFileName,
+  deviceModel,
   ISSUE_BASE,
   ISSUE_URL_MAX,
   issueUrl,
@@ -75,8 +76,63 @@ test("home folders lose their owner's name and keep the rest", () => {
     shapes(String.raw`C:\Users\Robert\AppData\Roaming\VoIPC\logs\voipc.log`),
     String.raw`C:\Users\<user>\AppData\Roaming\VoIPC\logs\voipc.log`,
   );
-  assert.equal(shapes(String.raw`"C:\\Users\\Robert\\x"`), String.raw`"C:\\Users\\<user>\\x"`);
+  assert.equal(shapes(String.raw`"C:\\Users\\Robert\\x"`), String.raw`"C:\\Users\\<user>\\<path>"`);
   assert.equal(shapes("/home/robert/.config/VoIPC/logs"), "/home/<user>/.config/VoIPC/logs");
+});
+
+test("a home folder's owner can have a space, and what lies in it is the person's too", () => {
+  assert.equal(
+    shapes(String.raw`C:\Users\Max Mustermann\AppData\Roaming\VoIPC\settings.json does not read`),
+    String.raw`C:\Users\<user>\AppData\Roaming\VoIPC\settings.json does not read`,
+  );
+  assert.equal(
+    shapes(String.raw`Failed to open C:\Users\Max Mustermann\Music\Anna und ich.wav: not found`),
+    String.raw`Failed to open C:\Users\<user>\<path>: not found`,
+  );
+  assert.equal(shapes(String.raw`C:\Users\Max`), String.raw`C:\Users\<user>`);
+  assert.equal(shapes("cannot read /home/robert/Taxes 2025/letter.pdf: gone"), "cannot read /home/<user>/<path>: gone");
+  assert.equal(shapes("/home/robert/.local/share/VoIPC/logs/voipc.log"), "/home/<user>/.local/share/VoIPC/logs/voipc.log");
+});
+
+test("a person's name without quotes goes to the next field", () => {
+  assert.equal(shapes("signed in account=Max Mustermann server=x.org tries=2"), "signed in account=<blanked> server=<blanked> tries=2");
+  assert.equal(shapes("left username=Max Mustermann"), "left username=<blanked>");
+  // The control: a server's field ends at the space
+  assert.equal(shapes("server=nas answered in 5 ms"), "server=<blanked> answered in 5 ms");
+});
+
+test("names in a script without spaces are found inside a sentence", () => {
+  const known: KnownThing[] = [
+    { kind: "user", values: ["田中"] },
+    { kind: "user", values: ["林"] },
+    { kind: "user", values: ["anna"] },
+  ];
+  assert.equal(redact("田中さんの声が出ない、林も", known), "user-1さんの声が出ない、user-2も");
+  assert.equal(redact("annabel", known), "annabel");
+});
+
+test("in the person's own words a name counts however it is written", () => {
+  assert.equal(redact("ALICE kicked Alice", KNOWN, true), "user-1 kicked user-1");
+});
+
+test("a server of one word is blanked with its port, a time is not", () => {
+  assert.equal(shapes("Could not connect to nas:9987 (<ip>:9987): refused"), "Could not connect to <host>:9987 (<ip>:9987): refused");
+  assert.equal(shapes("fingerprint changed for nas:9987."), "fingerprint changed for <host>:9987.");
+  assert.equal(shapes("at 20:31 from 08:15:02 to frame:7"), "at 20:31 from 08:15:02 to frame:7");
+  assert.equal(redact("connect to 203.0.113.7:9987", KNOWN), "connect to server-2");
+});
+
+test("an invite's code goes without its address too", () => {
+  assert.equal(shapes("I used #join=Zm9vYmFy and #channel=Raid&p=secret"), "I used #<invite> and #<invite>");
+});
+
+test("a device keeps its model and loses its owner", () => {
+  assert.equal(deviceModel("Anna's AirPods Pro"), "<user>'s AirPods Pro");
+  assert.equal(deviceModel("Anna Marie’s iPhone Microphone"), "<user>'s iPhone Microphone");
+  assert.equal(deviceModel("AirPods Pro von Anna"), "AirPods Pro von <user>");
+  for (const keep of ["USB PnP Audio Device", "Headset (Jabra Evolve 65)", "HD Pro Webcam C920", "Built-in Audio Analog Stereo"]) {
+    assert.equal(deviceModel(keep), keep);
+  }
 });
 
 test("the log's name fields are blanked, a placeholder in one kept", () => {

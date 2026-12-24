@@ -7,6 +7,7 @@ import { get } from "svelte/store";
 
 import { appVersion, buildHash, buildLine } from "./build-info";
 import {
+  deviceModel,
   redact,
   redactSections,
   sectionText,
@@ -23,7 +24,7 @@ import { shortName } from "./username";
 import type { CallStats } from "./call-stats";
 import { isAndroidApp, isWeb } from "./stores/platform";
 import { savedServers } from "./stores/settings";
-import { openServers, serverId } from "./stores/servers";
+import { openServers, serverId, triedServers } from "./stores/servers";
 import { connectionState, username } from "./stores/connection";
 import { olderRelay } from "./stores/relay";
 import { account } from "./stores/account";
@@ -119,6 +120,7 @@ export function knownThings(): KnownThing[] {
     ...get(openServers),
     ...get(connectionState.all()).keys(),
     ...saved.map((s) => serverId(s.host, s.port)),
+    ...triedServers,
   ]);
   for (const id of ids) {
     const { host: h, port } = splitAddress(id);
@@ -253,7 +255,7 @@ export async function gatherReport(): Promise<GatheredReport> {
     ...(relays.length ? relays.map((r) => `Server ${r}`) : ["No server connected."]),
   ];
 
-  const device = (d: AudioDevice) => `${d.name}${d.is_default ? " (default)" : ""}`;
+  const device = (d: AudioDevice) => `${deviceModel(d.name)}${d.is_default ? " (default)" : ""}`;
   const system = facts
     ? [
         `OS: ${facts.os}`,
@@ -273,7 +275,7 @@ export async function gatherReport(): Promise<GatheredReport> {
   system.push(
     `Microphones: ${inputs.length ? inputs.map(device).join("; ") : "none listed"}`,
     `Speakers: ${outputs.length ? outputs.map(device).join("; ") : "none listed"}`,
-    `Cameras: ${cameras.length ? cameras.map((c) => c.label || "(name not given yet)").join("; ") : "none listed"}`,
+    `Cameras: ${cameras.length ? cameras.map((c) => deviceModel(c.label) || "(name not given yet)").join("; ") : "none listed"}`,
   );
 
   const call: string[] = [];
@@ -339,15 +341,17 @@ export async function gatherReport(): Promise<GatheredReport> {
   };
 }
 
-/** The whole report: a header, the person's words (blanked by the same rule), the rest. */
-export function reportText(g: GatheredReport, words: string, now: Date): string {
-  const said = words.trim() ? redact(words.trim(), g.known) : "(not filled in)";
+/** The whole report: a header, the person's words (blanked by the same rule), what VoIPC said
+ *  (`about`, for a report asked for from an error), the rest. */
+export function reportText(g: GatheredReport, words: string, about: string, now: Date): string {
+  const said = words.trim() ? redact(words.trim(), g.known, true) : "(not filled in)";
   return [
     "VoIPC problem report",
     `Made ${now.toISOString()}. VoIPC sent none of this anywhere: it is the file you attach.`,
-    "Names and addresses are blanked: server-1, user-2, channel-3, <ip>, <host>, <url>, <email>, <user>, <hex>.",
+    "Names and addresses are blanked: server-1, user-2, channel-3, <ip>, <host>, <url>, <email>, <user>, <path>, <hex>.",
     "",
     sectionText("What happened", [said]),
+    ...(about ? [sectionText("What VoIPC said", [redact(about, g.known)])] : []),
     g.body,
   ].join("\n");
 }
@@ -356,7 +360,7 @@ export function reportText(g: GatheredReport, words: string, now: Date): string 
 export function reportIssueUrl(g: GatheredReport, words: string): string {
   const first = words.trim().split("\n")[0]?.trim() ?? "";
   return issueUrl("problem-report.yml", {
-    title: first ? redact(first, g.known) : "Problem report",
+    title: first ? redact(first, g.known, true) : "Problem report",
     version: g.version,
     system: g.system,
   });

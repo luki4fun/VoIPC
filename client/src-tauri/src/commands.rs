@@ -729,11 +729,11 @@ fn play_audio_file(path: std::path::PathBuf) {
             // It prints a warning when dropped, which here is after every sound
             device_sink.log_on_drop(false);
             let Ok(file) = std::fs::File::open(&path) else {
-                tracing::warn!("Failed to open sound file: {}", path.display());
+                tracing::warn!("Failed to open a sound file of the user's");
                 return;
             };
             let Ok(source) = rodio::Decoder::new(std::io::BufReader::new(file)) else {
-                tracing::warn!("Failed to decode sound file: {}", path.display());
+                tracing::warn!("Failed to decode a sound file of the user's");
                 return;
             };
             let player = rodio::Player::connect_new(device_sink.mixer());

@@ -892,9 +892,12 @@ export async function submitChannelSettings(): Promise<void> {
 
 /** Settings asked for from elsewhere: the chat's Files button opens Files on
  *  one conversation (`"<kind> <key>"`, as file-index.ts names a place), the
- *  camera button's menu the camera settings. App opens Settings, Settings
- *  picks the tab, and the part asked for takes the place and clears it. */
-export const settingsAsk = writable<{ tab: "files"; place: string } | { tab: "voice"; place: "camera" } | null>(null);
+ *  camera button's menu the camera settings, a toast the voice settings. App opens Settings,
+ *  Settings picks the tab, and the part asked for takes the place and clears it. */
+export const settingsAsk = writable<{ tab: "files"; place: string } | { tab: "voice"; place: "camera" | "" } | null>(null);
+
+/** "Open settings" on a toast about a microphone or a speaker. */
+export const openVoiceSettings = () => settingsAsk.set({ tab: "voice", place: "" });
 
 /** A message to bring into view once its conversation is on screen. Each chat
  *  pane goes to it once (ChatPanel.svelte); it lapses after a few seconds, so

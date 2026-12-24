@@ -234,7 +234,7 @@
   }
   .category {
     margin-top: 10px;
-    border-top: 1px solid var(--border-color);
+    border-top: 1px solid var(--border);
     padding-top: 10px;
   }
   .category strong,
@@ -249,7 +249,7 @@
   }
   .pill {
     font-size: 0.7rem;
-    border: 1px solid var(--border-color);
+    border: 1px solid var(--border);
     border-radius: 999px;
     padding: 0 6px;
   }

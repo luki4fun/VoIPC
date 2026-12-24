@@ -4,9 +4,17 @@
     pauseNotification,
     removeNotification,
     resumeNotification,
+    tellDeveloper,
+    type Notification,
   } from "../stores/notifications.js";
   import { holdsToast } from "../notify-rules.js";
   import Icon from "./Icons.svelte";
+
+  /** A button's work is the toast's last: it goes first, so what the button says is not under it. */
+  function press(notification: Notification, run: () => void) {
+    removeNotification(notification.id);
+    run();
+  }
 
   let stackHeight = $state(0);
   // How much room the stack takes, for a phone's open dialog to move down by
@@ -41,6 +49,19 @@
         aria-label="Dismiss"
         onclick={() => removeNotification(notification.id)}
       ><Icon name="close" size={14} /></button>
+      {#if notification.action || notification.type === "error"}
+        <div class="toast-actions">
+          {#if notification.action}
+            {@const action = notification.action}
+            <button class="toast-action" onclick={() => press(notification, action.run)}>{action.label}</button>
+          {/if}
+          {#if notification.type === "error"}
+            <button class="toast-action quiet" onclick={() => press(notification, () => tellDeveloper.set(notification.message))}
+              >Tell the developer</button
+            >
+          {/if}
+        </div>
+      {/if}
     </div>
   {/each}
 </div>
@@ -61,8 +82,9 @@
 
   .toast {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 4px 8px;
     padding: 10px 14px;
     border-radius: 6px;
     background: var(--bg-secondary);
@@ -190,11 +212,50 @@
   }
 
   .toast-message {
-    flex: 1;
+    /* The words, their dot and the close button on one line, the buttons under them */
+    flex: 1 1 60%;
     /* A fingerprint or a link has no spaces to break at; on a phone it ran
        off the screen */
     overflow-wrap: anywhere;
     min-width: 0;
+  }
+
+  .toast-actions {
+    flex-basis: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    /* Under the words, past the dot */
+    padding-left: 16px;
+  }
+
+  .toast-action {
+    background: none;
+    border: none;
+    padding: 2px 0;
+    color: var(--text-primary);
+    font-size: var(--fs-sm);
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+
+  .toast-action.quiet {
+    color: var(--text-secondary);
+    font-weight: 400;
+  }
+
+  .toast-action:hover {
+    color: var(--text-primary);
+  }
+
+  @media (pointer: coarse) {
+    .toast-action,
+    .toast-close {
+      min-height: 44px;
+      min-width: 44px;
+    }
   }
 
   .toast-close {

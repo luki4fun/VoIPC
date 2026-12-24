@@ -8,9 +8,35 @@
     <!-- The browser's own chrome; theme.ts rewrites it with the palette -->
     <meta name="theme-color" content="#1c1f24" />
     <title>VoIPC</title>
+    <style>
+      /* What stands here until the app draws, and stays where it cannot (main.ts `sayBroken`).
+         Seen only after 3 s: a normal start never flashes it */
+      .starting {
+        max-width: 44ch;
+        margin: 30vh auto 0;
+        padding: 0 16px;
+        text-align: center;
+        font: 15px/1.5 system-ui, sans-serif;
+        color: #808a98;
+      }
+      .starting.waits {
+        opacity: 0;
+        animation: say-starting 1ms 3s forwards;
+      }
+      @keyframes say-starting {
+        to {
+          opacity: 1;
+        }
+      }
+    </style>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <p class="starting waits">
+        VoIPC is loading. If this stays, reload the page, or use a current Chrome, Edge or Firefox.
+      </p>
+    </div>
+    <noscript><p class="starting">VoIPC needs JavaScript: allow it for this page and reload.</p></noscript>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

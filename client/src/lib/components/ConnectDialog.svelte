@@ -23,7 +23,8 @@
   import PerfCheckDialog from "./settings/PerfCheckDialog.svelte";
   import { pendingInvite, pendingJoin, serverAddress } from "../stores/connection.js";
   import { parseInviteLink, parseJoinLink } from "../invite.js";
-  import { DOWNLOAD_PAGE, RESET_DONE, USE_PASSWORD, connectTo, serverId, showConnectDialog, signInAgain, updateNeeded, type AccountSignIn } from "../connect.js";
+  import { DOWNLOAD_PAGE, USE_PASSWORD, connectTo, serverId, showConnectDialog, signInAgain, updateNeeded, type AccountSignIn } from "../connect.js";
+  import { failureOf } from "../failure-rules.js";
   import { isAccountName, randomTag, splitName, withTag } from "../username.js";
   import { availableUpdate, checkForUpdate, checkUpdates, installUpdate, updateBusy, updatesSupported } from "../stores/updates.js";
   import { updateFits } from "../update-rules.js";
@@ -67,7 +68,9 @@
   let name = $state(splitName($lastUsername).name);
   /** The four digits after the name. Random unless the user picks them. */
   let tag = $state(splitName($lastUsername).tag || randomTag());
+  /** What was said, whole; the form shows `failure.text`, and the rest behind "Details". */
   let error = $state("");
+  const failure = $derived(failureOf(error));
   let errorEl = $state<HTMLElement | undefined>();
   // At the window's first size an error can sit below the fold of this dialog, and
   // a person just sees the form come back.
@@ -213,7 +216,7 @@
     connecting = false;
     if (result.ok) {
       showConnectDialog.set(false);
-    } else if (result.error.includes(USE_PASSWORD)) {
+    } else if (result.code === "use_password") {
       name = result.error.slice(result.error.indexOf(USE_PASSWORD) + USE_PASSWORD.length).trim();
       accountAction = "signin";
       // A device that remembers the account signs in with its own key: no password to ask
@@ -297,7 +300,7 @@
     const request = { host: h, port: p, username: u, acceptSelfSigned: selfSignedOk, remember, account };
     let result = await connectTo(request);
     // A reset ends its connection: sign in with the new password at once
-    if (!result.ok && account?.mode === "reset" && result.error.includes(RESET_DONE)) {
+    if (!result.ok && account?.mode === "reset" && result.code === "reset_done") {
       accountAction = "signin";
       recoveryKey = "";
       result = await connectTo({ ...request, account: { mode: "login", password: account.password } });
@@ -308,7 +311,7 @@
     if (!result.ok) {
       error = result.error;
       // A server that takes no guests: the form turns to signing in.
-      if (error.includes("needs an account")) mode = "account";
+      if (result.code === "needs_account") mode = "account";
     } else showConnectDialog.set(false);
   }
 
@@ -367,7 +370,7 @@
   }
 
   // Offered when the TOFU pin rejected the server's certificate
-  let pinRejected = $derived(error.includes("fingerprint changed"));
+  let pinRejected = $derived(failure.code === "pin_changed");
   // A refusal for another protocol, for the server in the form
   let update = $derived($updateNeeded?.server === serverId(host, port) ? $updateNeeded : null);
   // In the browser, the server this page came from: a reload brings its version
@@ -392,7 +395,7 @@
   // Offered when a server named a relay id this app knows from another
   // address, or a different one than before (account.rs `relay_ok`)
   let relayClash = $derived(
-    error.includes("forget its account id")
+    failure.code === "relay_id_clash"
       ? (error.match(/says it is (\S+), another server/)?.[1] ?? serverId(host, port))
       : null,
   );
@@ -766,7 +769,15 @@
         {/if}
       </div>
     {:else if error}
-      <div class="error" role="alert" bind:this={errorEl}>{error}</div>
+      <div class="error" role="alert" bind:this={errorEl}>
+        {failure.text}
+        {#if failure.raw !== failure.text}
+          <details>
+            <summary>Details</summary>
+            {failure.raw}
+          </details>
+        {/if}
+      </div>
       {#if pinRejected && !isWeb}
         <button
           type="button"
@@ -879,7 +890,7 @@
   .connect-provider {
     padding: 10px 12px;
     border-radius: 8px;
-    border: 1px solid var(--border-color);
+    border: 1px solid var(--border);
     background: var(--bg-tertiary);
     color: var(--text-primary);
     cursor: pointer;

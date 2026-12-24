@@ -8,6 +8,8 @@
   import ScreenShareSourcePicker from "./lib/components/ScreenShareSourcePicker.svelte";
   import SettingsPanel from "./lib/components/SettingsPanel.svelte";
   import Toast from "./lib/components/Toast.svelte";
+  import FailedPane from "./lib/components/FailedPane.svelte";
+  import ProblemReportDialog from "./lib/components/ProblemReportDialog.svelte";
   import PerfCheckInvite from "./lib/components/PerfCheckInvite.svelte";
   import ConfirmDialog from "./lib/components/ConfirmDialog.svelte";
   import InvitePopup from "./lib/components/InvitePopup.svelte";
@@ -42,7 +44,7 @@
   } from "./lib/stores/channels.js";
   import { blocked } from "./lib/stores/blocks.js";
   import { silenceChanges } from "./lib/block-rules.js";
-  import { addNotification } from "./lib/stores/notifications.js";
+  import { addNotification, tellDeveloper } from "./lib/stores/notifications.js";
   import { initUpdates } from "./lib/stores/updates.js";
   import { authorsHere, quietBlockedDms } from "./lib/stores/chat.js";
   import {
@@ -170,6 +172,18 @@
   import { pageShownAppListeners } from "./lib/stores/page-shown.js";
 
   let showSettings = $state(false);
+
+  /** An error while drawing, which a boundary keeps from the rest of the window: still an error
+   *  in the console, for the report and the test lanes. */
+  const drawingFailed = (e: unknown) => console.error("drawing failed:", e);
+  /** Out of a dialog that cannot be drawn: closed first, or it would fail again. */
+  function closeFailedDialogs(reset: () => void) {
+    showSettings = false;
+    settingsAsk.set(null);
+    showSourcePicker.set(false);
+    showConnectDialog.set(false);
+    reset();
+  }
   $effect(() => {
     if ($settingsAsk) showSettings = true;
   });
@@ -710,6 +724,10 @@
   });
 </script>
 
+<!-- The dialogs and the layout each in a boundary: an error in one leaves the other, the talk key
+     and the toasts working. The dialogs of a call or a server stand below the layout. -->
+<svelte:boundary onerror={drawingFailed}>
+{#snippet failed(error, reset)}<FailedPane {error} again={() => closeFailedDialogs(reset)} label="Close it" />{/snippet}
 <!-- Both wait for the config, which says whether there is history to unlock
      and what to fill in: before it, a start with history off flashed "Set up
      chat history", and the connect dialog showed empty fields first -->
@@ -736,6 +754,7 @@
 {#if showLayoutSetup}
   <LayoutSetup onclose={closeLayoutSetup} />
 {/if}
+</svelte:boundary>
 
 <!-- Push-to-talk, Ctrl+M/Ctrl+D, the tray's toggles and the voice-activation
      polling. Mounted here rather than inside a layout on purpose: a layout is a
@@ -746,6 +765,8 @@
 
 <!-- The layout itself. Both shells read the same stores; App.svelte stays
      the event bus and the modal stack above them. -->
+<svelte:boundary onerror={drawingFailed}>
+{#snippet failed(error, reset)}<FailedPane {error} again={reset} label="Show it again" />{/snippet}
 {#if $uiPrefsReady}
   {#if $uiLayout === "stage"}
     <StageShell onopensettings={() => (showSettings = true)} />
@@ -753,6 +774,10 @@
     <ModernShell onopensettings={() => (showSettings = true)} />
   {/if}
 {/if}
+</svelte:boundary>
+
+<svelte:boundary onerror={drawingFailed}>
+{#snippet failed(error, reset)}<FailedPane {error} again={() => closeFailedDialogs(reset)} label="Close it" />{/snippet}
 
 {#if showSettings}
   <SettingsPanel onclose={() => (showSettings = false)} />
@@ -775,7 +800,12 @@
 
 <ConfirmDialog />
 <PerfCheckInvite />
-<Toast />
 <InvitePopup />
 <PokePopup />
+</svelte:boundary>
+
+{#if $tellDeveloper !== null}
+  <ProblemReportDialog about={$tellDeveloper} onclose={() => tellDeveloper.set(null)} />
+{/if}
+<Toast />
 

@@ -10,6 +10,7 @@
   import { backdrop } from "../../actions/dialog.js";
   import { invoke } from "@tauri-apps/api/core";
   import { avatarStyle } from "../../avatar.js";
+  import { failureOf } from "../../failure-rules.js";
   import { serverAddress } from "../../stores/connection.js";
   import { addNotification } from "../../stores/notifications.js";
   import { savedServers, type SavedServer } from "../../stores/settings.js";
@@ -53,7 +54,7 @@
       username: bookmark.username,
       acceptSelfSigned: bookmark.accept_self_signed,
     });
-    if (!result.ok) addNotification(`${entry.name}: ${result.error}`, "error");
+    if (!result.ok) addNotification(`${entry.name}: ${failureOf(result.error).text}`, "error");
   }
 
   /** Another server here goes by the same name (two ports of one host): the

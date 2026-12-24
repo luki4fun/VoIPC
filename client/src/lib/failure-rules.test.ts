@@ -1,0 +1,101 @@
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+
+import { FAILURE_RULES, failureOf } from "./failure-rules.ts";
+
+const REPO = join(import.meta.dirname, "../../..");
+
+/** Every Rust and TypeScript source that can say one of the sentences, tests left out. */
+function sources(dir: string): string[] {
+  return readdirSync(join(REPO, dir), { recursive: true, encoding: "utf8" })
+    .filter((f) => /\.(rs|ts)$/.test(f) && !/test/.test(f) && !f.endsWith("failure-rules.ts"))
+    .map((f) => readFileSync(join(REPO, dir, f), "utf8"));
+}
+
+test("every sentence looked for still stands in the source that says it", () => {
+  // As one line: a long string is broken with `\` in Rust and `" + "` in TypeScript
+  const all = [
+    ...sources("client/src-tauri/src"),
+    ...sources("client/src/web/backend"),
+    ...sources("client/src/lib"),
+    ...sources("crates/voipc-server/src"),
+    ...sources("crates/voipc-crypto/src"),
+  ]
+    .join("\n")
+    .replace(/\\\n\s*/g, "");
+  // The TLS library's own words, in no source of ours
+  const theirs = new Set(["invalid peer certificate"]);
+  for (const { has } of FAILURE_RULES) {
+    if (!theirs.has(has)) assert.ok(all.includes(has), `nobody says "${has}" any more`);
+  }
+});
+
+test("a connect that failed says what to do", () => {
+  const cases: [string, string, RegExp][] = [
+    [
+      "Could not connect to nas:9987 (10.0.0.2:9987): invalid peer certificate: UnknownIssuer (QUIC over UDP). TCP fallback: TLS handshake with 10.0.0.2:9987 failed: invalid peer certificate: UnknownIssuer",
+      "own_certificate",
+      /own certificate/,
+    ],
+    ["Could not resolve voip.exmaple.org: failed to lookup address information", "no_address", /"voip\.exmaple\.org"/],
+    ["No addresses found for nas", "no_address", /"nas"/],
+    [
+      "Timed out connecting to voip.example.org:9987 (QUIC over UDP). TCP fallback: Timed out connecting to voip.example.org:9987 over TCP",
+      "no_answer",
+      /^voip\.example\.org:9987 does not answer/,
+    ],
+    [
+      "Could not reach https://nas:9987 (Failed to fetch) — is the server's certificate trusted by this browser?",
+      "no_answer",
+      /^nas:9987 does not answer.*accept it\.$/,
+    ],
+    ["Could not connect to nas:1 (10.0.0.2:1): refused", "no_answer", /^nas:1 does not answer/],
+    [
+      "Timed out connecting to nas:9987 (QUIC over UDP). TCP fallback: this server has no TCP fallback (if UDP to it is blocked, its operator can turn on tcp_fallback)",
+      "udp_blocked",
+      /blocks UDP/,
+    ],
+    [
+      "Server certificate fingerprint changed for nas:9987. Remembered SHA-256 AA; offered SHA-256 BB",
+      "pin_changed",
+      /fingerprint changed/,
+    ],
+  ];
+  for (const [raw, code, text] of cases) {
+    const f = failureOf(raw);
+    assert.equal(f.code, code, raw);
+    assert.match(f.text, text);
+    assert.equal(f.raw, raw);
+  }
+});
+
+test("sign-in answers keep their own words and get a code", () => {
+  for (const [raw, code] of [
+    ["This device is not remembered on this server. Sign in with your password.", "not_remembered"],
+    ["This browser is not remembered on this server. Sign in with your password.", "not_remembered"],
+    ["This device's key is damaged. Sign in with your password.", "not_remembered"],
+    ["Sign in with your password: anna", "use_password"],
+    ["You are banned from this server: spam", "banned"],
+  ]) {
+    const f = failureOf(raw);
+    assert.equal(f.code, code, raw);
+    assert.equal(f.text, raw);
+  }
+  // Another key's damage is not this device's to sign in again for
+  assert.equal(failureOf("The vault's identity key is damaged.").code, "other");
+});
+
+test("what was tried stays in front of the reason", () => {
+  assert.equal(failureOf("Could not join #lobby: Signal not initialized").text, "Could not join #lobby: you are not connected right now.");
+  assert.equal(failureOf("Could not join #lobby: channel does not exist").text, "Could not join #lobby: that channel is gone.");
+  assert.equal(failureOf("TCP send channel closed").text, "You are not connected right now.");
+});
+
+test("an unknown text stays as it is, without the Error a catch puts in front", () => {
+  assert.deepEqual(failureOf(new Error("No such thing")), { code: "other", text: "No such thing", raw: "No such thing" });
+  assert.equal(failureOf("Error: No such thing").text, "No such thing");
+  assert.equal(failureOf("Could not save: Error: disk full").text, "Could not save: disk full");
+  assert.equal(failureOf("NotAllowedError: Permission denied").text, "NotAllowedError: Permission denied");
+});
