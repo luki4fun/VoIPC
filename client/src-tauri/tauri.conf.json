@@ -37,7 +37,7 @@
     "linux": {
       "deb": {
         "depends": [
-          "libturbojpeg",
+          "libturbojpeg0 | libturbojpeg",
           "libpipewire-0.3-0t64",
           "libgbm1",
           "libasound2t64"

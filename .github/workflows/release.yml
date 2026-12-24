@@ -292,13 +292,20 @@ jobs:
           if-no-files-found: error
           path: target/release/bundle/deb/*.deb
 
-  # The AppImage and the .deb on a machine that never built them: each is started
+  # The AppImage and the .deb on machines that never built them: each is started
   # (the .deb installed with apt first) and has to stay up. Gates publish, as
-  # windows-smoke does.
+  # windows-smoke does. On the runner's own Ubuntu, and in the containers of what else people
+  # run: until 1.18 the .deb asked for a package Debian and newer Ubuntus do not have, and the
+  # AppImage had no sound on Arch and Fedora, with this job green on Ubuntu 24.04 alone. The
+  # tags follow the systems on purpose; nothing here holds a secret or makes what is published.
   linux-smoke:
     needs: linux
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ["ubuntu:24.04 (the runner)", "ubuntu:26.04", "debian:trixie", "fedora:latest", "archlinux:latest"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -308,7 +315,15 @@ jobs:
           path: artifacts
 
       - name: Start the AppImage, install and start the .deb
-        run: bash tools/ci-run.sh "linux smoke" bash tools/ci-linux-smoke.sh artifacts/linux artifacts/linux-deb
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          smoke=(bash tools/ci-linux-smoke.sh artifacts/linux artifacts/linux-deb)
+          case "$SYSTEM" in
+            *runner*) ;;
+            *) smoke=(docker run --rm --shm-size=1g -v "$PWD:/repo" -w /repo "docker.io/library/$SYSTEM" "${smoke[@]}") ;;
+          esac
+          bash tools/ci-run.sh "linux smoke, $SYSTEM" "${smoke[@]}"
 
   # Windows is cross-built from Linux, by the same task the maintainer runs at
   # home (`npm run build:windows`), so a red CI build can be reproduced in
