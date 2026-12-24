@@ -1086,7 +1086,7 @@ pub fn seal_file(plain: &[u8], compress: bool) -> Result<JsValue, JsValue> {
     ]))
 }
 
-/// `{ host, key, reader }` of the developer's inbox, or `null` when this build sends no reports.
+/// `{ host, key, reader, through }` of the developer's inbox, or `null` when this build sends no reports.
 #[wasm_bindgen(js_name = feedbackInbox)]
 pub fn feedback_inbox() -> JsValue {
     voipc_crypto::feedback::INBOX.map_or(JsValue::NULL, |inbox| {
@@ -1094,6 +1094,10 @@ pub fn feedback_inbox() -> JsValue {
             ("host", JsValue::from_str(inbox.host)),
             ("key", JsValue::from_str(inbox.key)),
             ("reader", JsValue::from_str(inbox.reader)),
+            (
+                "through",
+                inbox.through.map_or(JsValue::NULL, JsValue::from_str),
+            ),
         ])
     })
 }

@@ -4,9 +4,12 @@
 to the developer's key on the sender's device. This machine keeps it for 30 days and cannot read it.
 
 What this machine does see: the sender's address, the time, the size, and from a browser which relay's page it came from.
-The script writes none of that down. Your web server must not either, so its access log is off for this path below.
+The script writes none of that down. Your web server must not either, so both its logs are off for this path below. Leave
+`/var/lib/private/voipc-inbox` out of backups: the app promises that a report is gone after 30 days.
 
-You need a small machine that is not a relay's, a host name with a public certificate on port 443, and Python 3.10 or newer.
+You need a small machine that is not a relay's, a host name with a public certificate on port 443 and TLS 1.3 (the
+installed apps speak nothing older), and Python 3.10 or newer. The host name is built into every app that ships, so give the
+inbox one of its own: it can then move to another machine by DNS alone.
 
 ## 1. Make the key pair, on your own machine
 
@@ -49,6 +52,8 @@ With nginx, inside the `server` block of a host that has its certificate:
 ```
 location = /voipc-feedback {
     access_log off;
+    # nginx writes the sender's address there too, for a report too large or an inbox that is down
+    error_log /dev/null crit;
     client_max_body_size 256k;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_pass http://127.0.0.1:8790;
@@ -64,13 +69,16 @@ printf voipc | curl --data-binary @- https://reports.example.org/voipc-feedback
 ## 3. Tell VoIPC about it
 
 In `crates/voipc-crypto/src/feedback.rs` set `INBOX`: the host name, the public key, and the reader, which is your name
-and a way to reach you. The dialog's privacy notice shows it. Until then VoIPC offers no Send button.
+and a way to reach you. The dialog's privacy notice shows it. With a proxy such as Cloudflare in front, name it in `through`,
+so the notice does too, and have your web server put the sender's own address into `X-Forwarded-For`: with the proxy's,
+strangers share one limit. Until then VoIPC offers no Send button.
 
 ```rust
 pub const INBOX: Option<Inbox> = Some(Inbox {
     host: "reports.example.org",
     key: "<the public key from step 1>",
     reader: "Jane Doe (jane@example.org)",
+    through: None,
 });
 ```
 

@@ -29,7 +29,7 @@
   let details = $state(false);
   let gathered = $state<GatheredReport | null>(null);
   /** The developer's inbox (`problem_report_inbox`): null when this build sends no reports. */
-  let inbox = $state<{ host: string; reader: string } | null>(null);
+  let inbox = $state<{ host: string; reader: string; through: string | null } | null>(null);
   /** Whether that is known yet: until then neither way is offered. */
   let asked = $state(false);
   let sending = $state(false);
@@ -55,7 +55,7 @@
       .then((g) => (gathered = g))
       // The words can still go
       .catch((e) => (gathered = bareReport(String(e))));
-    invoke<{ host: string; reader: string } | null>("problem_report_inbox")
+    invoke<typeof inbox>("problem_report_inbox")
       .then((i) => (inbox = i ?? null))
       .catch(() => {})
       .finally(() => (asked = true));
@@ -186,9 +186,10 @@
           <summary>Who reads it, and for how long it is kept</summary>
           <p class="quiet" data-report-notice>
             {inbox.reader} reads it, to find and fix the problem (the legitimate interest in an app that works). It is
-            encrypted on this device for them alone. The server it waits on, {inbox.host}, sees your internet
-            address{isWeb ? ", the address of this page" : ""}, the time and the size, not the report. It is deleted
-            there after 30 days, and the opened copy once the problem is dealt with. Tell them its reference to see it
+            encrypted on this device for them alone. The server it waits on, {inbox.host}{inbox.through
+              ? `, and ${inbox.through}, whose network stands in front of it, see`
+              : ", sees"} your internet address{isWeb ? ", the address of this page" : ""}, the time and the size, not the
+            report. It is deleted there after 30 days, and the opened copy once the problem is dealt with. Tell them its reference to see it
             or to have it deleted. You can also complain to a data protection authority.
             {#if isWeb}The server that gave you this page could read what you type into it, as everywhere on the web.{/if}
           </p>

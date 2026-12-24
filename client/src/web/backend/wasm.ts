@@ -570,6 +570,7 @@ export interface FeedbackInbox {
   host: string;
   key: string;
   reader: string;
+  through: string | null;
 }
 
 export interface WasmApi {

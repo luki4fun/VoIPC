@@ -18,11 +18,18 @@ pub struct Inbox {
     pub key: &'static str,
     /// Who reads them, a name and a way to reach them: the notice in the dialog says it.
     pub reader: &'static str,
+    /// Whose network stands in front of the host and sees what it sees, for the notice.
+    pub through: Option<&'static str>,
 }
 
 /// This app's inbox. `None`: nothing is sent, and the report is saved or attached to an issue
 /// instead. A fork puts its own here, or leaves it out: its users' reports are its to read.
-pub const INBOX: Option<Inbox> = None;
+pub const INBOX: Option<Inbox> = Some(Inbox {
+    host: "voipc.l4f.cc",
+    key: "f79aa60afc104120534d912aa6078baf6ca19c57af8e2a0aa8703eebd393c463",
+    reader: "luki4fun (voipc-feedback@luki4fun.net)",
+    through: Some("Cloudflare"),
+});
 
 /// The path a report is posted to.
 pub const PATH: &str = "/voipc-feedback";

@@ -615,7 +615,7 @@ your devices, the call's figures, and the app's recent log, with names and serve
 it first, and nothing leaves your device before you press **Send**.
 
 A sent report is encrypted on your device for the developer alone and waits, at most 30 days, on a server that cannot
-read it. You get a short reference such as `K7Q4-9FMX` to ask about it or have it deleted. You can also save the report
+read it. That server, and Cloudflare in front of it, see your internet address, not the report. You get a short reference such as `K7Q4-9FMX` to ask about it or have it deleted. You can also save the report
 and attach it to a GitHub issue, which is the only way in a build without the developer's inbox. The desktop app keeps
 its log for this run and the one before in its data folder (`logs/`), which is what the report reads after a crash.
 
