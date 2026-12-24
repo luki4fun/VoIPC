@@ -90,6 +90,21 @@ export function parseHostPort(value: string, port = 9987): { host: string; port:
   return null;
 }
 
+/**
+ * A server as people type or paste it: the address of its page ("https://host:port/…", port 443
+ * when it names none, as in an invite), or what `parseHostPort` takes. Null for neither.
+ */
+export function readAddress(value: string, port = 9987): { host: string; port: number } | null {
+  const text = value.trim();
+  if (!/^https?:\/\//i.test(text)) return parseHostPort(text.replace(/\/+$/, ""), port);
+  try {
+    const url = new URL(text);
+    return { host: url.hostname.replace(/^\[|\]$/g, ""), port: url.port ? Number(url.port) : url.protocol === "https:" ? 443 : port };
+  } catch {
+    return null;
+  }
+}
+
 function withPort(host: string, typed: string | null, port: number): { host: string; port: number } | null {
   if (typed === null) return { host, port };
   const n = Number(typed);

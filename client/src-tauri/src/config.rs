@@ -1,7 +1,17 @@
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
+
+/// Why the settings were not saved the last time, and where a file that could not be read was
+/// put: most callers only log it, so `storage_trouble.rs` tells the page.
+static NOT_SAVED: Mutex<Option<String>> = Mutex::new(None);
+static REPLACED: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn trouble() -> (Option<String>, Option<String>) {
+    let of = |m: &Mutex<Option<String>>| m.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    (of(&NOT_SAVED), of(&REPLACED))
+}
 
 /// Overridden data directory (set via init_data_dir on Android).
 static DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
@@ -18,7 +28,7 @@ pub fn init_data_dir(dir: PathBuf) {
 #[serde(default)]
 pub struct SoundEntry {
     pub enabled: bool,
-    /// Absolute path to audio file (.mp3, .wav, or .ogg). None = no sound.
+    /// Absolute path to audio file (.mp3, .wav, or .ogg). None = the built-in tone.
     pub path: Option<String>,
 }
 
@@ -76,6 +86,9 @@ pub struct AppConfig {
     pub vad_threshold_db: f32,
 
     // PTT
+    /// Missing from a settings file that was there before: it goes on with the key it had. Only a
+    /// new install starts with the new default (`AppConfig::default`).
+    #[serde(default = "ptt_key_before_1_18")]
     pub ptt_key: String,
     pub ptt_hold_mode: bool,
     /// Optional global hotkeys (binding strings like "Ctrl+M"; None = unbound).
@@ -266,6 +279,15 @@ pub fn vad_threshold_after_ns_switch(noise_suppression: bool, threshold_db: f32)
     }
 }
 
+/// The push-to-talk key a new install starts with: one nobody types with, since the desktop app
+/// hears it in every program. It was Space until 1.18, which opened the microphone at each space
+/// typed anywhere during a call.
+pub const DEFAULT_PTT_KEY: &str = "ControlRight";
+
+fn ptt_key_before_1_18() -> String {
+    "Space".into()
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -276,7 +298,7 @@ impl Default for AppConfig {
             noise_suppression: true,
             voice_mode: "ptt".into(),
             vad_threshold_db: VAD_THRESHOLD_NS_ON_DB,
-            ptt_key: "Space".into(),
+            ptt_key: DEFAULT_PTT_KEY.into(),
             ptt_hold_mode: true,
             mute_key: None,
             deafen_key: None,
@@ -440,6 +462,10 @@ pub(crate) fn load_config_at(path: &std::path::Path) -> AppConfig {
                     let aside = path.with_file_name(format!("settings.json.unreadable-{secs}"));
                     let kept = std::fs::rename(path, &aside);
                     tracing::warn!("Failed to parse {}: {e} — using defaults (the file is kept as {}: {kept:?})", path.display(), aside.display());
+                    if kept.is_ok() {
+                        *REPLACED.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(aside.display().to_string());
+                    }
                     AppConfig::default()
                 }
             }
@@ -478,13 +504,15 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
 
 /// Save config to disk atomically.
 pub fn save_config(config: &AppConfig) -> Result<(), String> {
-    save_config_at(&config_path(), config)
+    let saved = save_config_at(&config_path(), config);
+    *NOT_SAVED.lock().unwrap_or_else(|e| e.into_inner()) = saved.clone().err();
+    saved
 }
 
 fn save_config_at(path: &std::path::Path, config: &AppConfig) -> Result<(), String> {
     if config.format > SETTINGS_FORMAT {
         return Err(
-            "Settings were saved by a newer VoIPC: changes are not saved by this one".into(),
+            "a newer VoIPC wrote them, and this one would damage them. Update VoIPC".into(),
         );
     }
     let json = serde_json::to_string_pretty(config)
@@ -493,8 +521,7 @@ fn save_config_at(path: &std::path::Path, config: &AppConfig) -> Result<(), Stri
     // finite becomes `null`, which then fails the whole parse.
     serde_json::from_str::<AppConfig>(&json)
         .map_err(|e| format!("Refusing to save settings that would not load again: {e}"))?;
-    write_atomic(path, json.as_bytes())
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+    write_atomic(path, json.as_bytes()).map_err(|e| crate::storage_trouble::why(&e, path))
 }
 
 /// Delete the config file (for reset).
@@ -669,6 +696,29 @@ mod tests {
         assert!(back.open_servers[1].accept_self_signed);
     }
 
+    /// Right Ctrl for new installs only (owner, 1.18): a settings file that is already there
+    /// keeps its key, also one that never named it.
+    #[test]
+    fn only_a_new_install_gets_the_new_talk_key() {
+        let dir = std::env::temp_dir().join(format!("voipc-share-{}-key", std::process::id()));
+        let config = load_config_at(&dir.join("settings.json"));
+        assert_eq!(config.ptt_key, "ControlRight", "no settings file yet");
+        for (name, text, key) in [
+            ("key-space", r#"{ "ptt_key": "Space" }"#, "Space"),
+            ("key-own", r#"{ "ptt_key": "KeyV" }"#, "KeyV"),
+            ("key-none", r#"{ "volume": 0.5 }"#, "Space"),
+        ] {
+            let path = start_with(name, text);
+            let config = load_config_at(&path);
+            assert_eq!(config.ptt_key, key, "{name}");
+            // And it is written out with the next save, whatever changed
+            save_config_at(&path, &config).unwrap();
+            assert_eq!(load_config_at(&path).ptt_key, key, "{name}, saved");
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+        assert!(crate::global_keys::parse_ptt_binding(DEFAULT_PTT_KEY).is_some());
+    }
+
     /// A settings file of its own, read as a start would.
     fn start_with(name: &str, contents: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("voipc-share-{}-{name}", std::process::id()));
@@ -720,6 +770,20 @@ mod tests {
         let again = load_config_at(&path);
         assert!(again.share_channel_history && !again.share_off_notice);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// FV-9: the page can say where the old file went, and why nothing is saved.
+    #[test]
+    fn a_file_that_cannot_be_read_is_kept_and_what_is_not_saved_says_why() {
+        let path = start_with("bad", "{ no json");
+        assert!(load_config_at(&path).saved_servers.is_empty());
+        let kept = trouble().1.unwrap();
+        assert!(kept.contains("settings.json.unreadable-"), "{kept}");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{ no json");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+
+        let e = save_config_at(&path, &AppConfig::default()).unwrap_err();
+        assert!(e.starts_with("that folder is not there ("), "{e}");
     }
 
     #[test]

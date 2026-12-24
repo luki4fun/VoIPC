@@ -43,6 +43,27 @@ const LINUX_KEYS_REASON: &str = "VoIPC cannot read the keyboard while it is in t
      On Wayland that needs read access to the input devices: \
      `sudo usermod -aG input $USER`, then log out and back in.";
 
+/// Why the keys do not work outside the window, once that is known: the listener finds out
+/// seconds before the page can hear an event, so the page asks (`global_keys_problem`).
+static KEYS_PROBLEM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Kept for a page that asks later, and said to one that listens already.
+#[cfg(not(target_os = "android"))]
+fn keys_unavailable(handle: &tauri::AppHandle, reason: &str) {
+    let reason = KEYS_PROBLEM.get_or_init(|| reason.to_owned());
+    let _ = handle.emit(
+        "global-keys-unavailable",
+        serde_json::json!({ "reason": reason }),
+    );
+}
+
+/// Why the talk key and the mute and deafen keys do nothing while the window is in the
+/// background; None while they work.
+#[tauri::command]
+pub fn global_keys_problem() -> Option<String> {
+    KEYS_PROBLEM.get().cloned()
+}
+
 #[cfg(not(target_os = "android"))]
 /// Spawn a background thread that monitors global keyboard events and triggers
 /// PTT start/stop. Keys are NOT consumed — they still propagate to all applications.
@@ -82,10 +103,7 @@ pub fn spawn_listener(
             // toast below never fires — yet it hears keys only while an X11
             // window has focus, which on a Wayland desktop is almost never (H4-13).
             if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                let _ = handle.emit(
-                    "global-keys-unavailable",
-                    serde_json::json!({ "reason": LINUX_KEYS_REASON }),
-                );
+                keys_unavailable(&handle, LINUX_KEYS_REASON);
             }
         }
 
@@ -527,15 +545,13 @@ fn run_rdev_loop(
         // the one call where it mattered. On Wayland it is the ordinary case —
         // evdev found no keyboard it may read (the `input` group) and the X11
         // fallback has no display to record.
-        let _ = on_failure.emit(
-            "global-keys-unavailable",
-            serde_json::json!({
-                "reason": if cfg!(target_os = "linux") {
-                    LINUX_KEYS_REASON
-                } else {
-                    "VoIPC cannot read the keyboard while it is in the background."
-                },
-            }),
+        keys_unavailable(
+            &on_failure,
+            if cfg!(target_os = "linux") {
+                LINUX_KEYS_REASON
+            } else {
+                "VoIPC cannot read the keyboard while it is in the background."
+            },
         );
     }
 }

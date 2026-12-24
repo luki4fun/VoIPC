@@ -174,7 +174,7 @@
   {/if}
 
   {#if $isPreviewing}
-    <div class="preview-hint">Click the channel to join</div>
+    <div class="preview-hint">Press Join to talk here</div>
   {/if}
 </aside>
 

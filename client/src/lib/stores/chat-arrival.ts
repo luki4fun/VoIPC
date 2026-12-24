@@ -17,6 +17,7 @@ import { goesByList } from "../follow-rules.js";
 import { clearRing, moveRead } from "./marks.js";
 import type { PostFlags } from "./channel-ui.js";
 import { chatOnScreen } from "./platform.js";
+import { pageInFront } from "./page-shown.js";
 import { hasPower, ownMentionNames, powerTokens } from "../mention-rules.js";
 import { mentionPower } from "./powers.js";
 import { mentionsName, parse } from "../markdown.js";
@@ -60,7 +61,7 @@ export function noteArrival(server: string, channelId: number, uid: number, name
   if (!channel?.text) return;
   moveRead(server, channel, at);
   if (uid === get(userId.peek(server))) return;
-  if (viewingChannel(server, channelId)) clearRing(server, channelId);
+  if (channelOnScreen(server, channelId)) clearRing(server, channelId);
   if (!post) return;
   if (!goesByList(channel, get(textSeats.peek(server)).get(channelId)?.gated)) return;
   exchangedKey(server, channelId, bareRow(channelId, uid, name, writer, post));
@@ -82,9 +83,15 @@ export function bareRow(channelId: number, uid: number, name: string, account: n
   };
 }
 
+/** That channel's chat is being read: it is on screen, and the person has this window in front of
+ *  them. Else its posts count and sound as any other channel's. */
+export function viewingChannel(server: string, channelId: number): boolean {
+  return channelOnScreen(server, channelId) && get(pageInFront);
+}
+
 /** That channel's chat is on screen: this server, the chat shown at all, no DM over the pane,
  *  and this channel in it. */
-export function viewingChannel(server: string, channelId: number): boolean {
+export function channelOnScreen(server: string, channelId: number): boolean {
   return (
     server === get(serverAddress) &&
     get(chatOnScreen) &&

@@ -61,6 +61,8 @@ dirs = "7"
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # Adds the system-tray features on desktop (merged with the base tauri dep)
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# A second start raises the first one's window (one VoIPC per data folder)
+tauri-plugin-single-instance = "2.5.5"
 rdev = "0.5"
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-wav", "symphonia-vorbis"] }
 rfd = "0.18"

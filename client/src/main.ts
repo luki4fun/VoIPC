@@ -17,6 +17,14 @@ paintRememberedTheme();
 const params = new URLSearchParams(window.location.search);
 const app = document.getElementById("app")!;
 
+// The app has no pages to reload: F5 or Ctrl+R in the Windows app took the call and every server
+// with it (the menu's "Reload" is gone too, lib/context-menu.ts)
+if (!__WEB__) {
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "F5" || (e.ctrlKey && e.key.toLowerCase() === "r")) e.preventDefault();
+  });
+}
+
 /** The app could not be drawn: a sentence and a button where an empty window would be. In plain
  *  DOM, since what failed may be anything the app is made of. */
 function sayBroken(e: unknown) {

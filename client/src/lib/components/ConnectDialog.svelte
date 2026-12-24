@@ -6,6 +6,7 @@
   // leaves every open server as it is. It stays up until a connect succeeds,
   // so the reason one failed stays on screen under the form.
 
+  import { tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { confirmAction } from "../stores/confirm.js";
   import Icon from "./Icons.svelte";
@@ -22,7 +23,7 @@
   import { tellDeveloper } from "../stores/notifications.js";
   import PerfCheckDialog from "./settings/PerfCheckDialog.svelte";
   import { pendingInvite, pendingJoin, serverAddress } from "../stores/connection.js";
-  import { parseInviteLink, parseJoinLink } from "../invite.js";
+  import { parseInviteLink, parseJoinLink, readAddress } from "../invite.js";
   import { DOWNLOAD_PAGE, USE_PASSWORD, connectTo, serverId, showConnectDialog, signInAgain, updateNeeded, type AccountSignIn } from "../connect.js";
   import { failureOf } from "../failure-rules.js";
   import { isAccountName, randomTag, splitName, withTag } from "../username.js";
@@ -49,7 +50,16 @@
     }
     const parsed = parseInviteLink(inviteLink);
     if (!parsed) {
-      if (inviteLink.trim()) error = "Not a VoIPC invite link (expected https://host:port/#channel=…)";
+      // The server's address alone is as good as one in the field above
+      const at = /[.:]/.test(inviteLink) ? readAddress(inviteLink, port) : null;
+      if (at) {
+        ({ host, port } = at);
+        touched = true;
+        inviteLink = "";
+        error = "";
+      } else if (inviteLink.trim()) {
+        error = "This is no invite link. One looks like https://server:9987/#channel=…";
+      }
       return;
     }
     host = parsed.host;
@@ -61,6 +71,20 @@
     pendingInvite.set({ ...parsed.invite, server: serverId(parsed.host, parsed.port) });
     inviteLink = "";
     error = "";
+  }
+
+  /** A link or "host:port" in the address field, taken apart: what the form asks a server goes by
+   *  both fields. On leaving the field, not at each key. */
+  async function tidyAddress() {
+    if (/#.*\b(channel|join)=/.test(host)) {
+      inviteLink = host;
+      applyInviteLink();
+      // A sign-up link reaches the form through its store
+      await tick();
+      return;
+    }
+    const at = readAddress(host, port);
+    if (at) ({ host, port } = at);
   }
 
   let host = $state($lastHost);
@@ -93,15 +117,39 @@
   /** This device is remembered for that account there: no password needed. */
   let remembered = $state(false);
 
-  // A reconnect that needs the password again opens the dialog on that account.
+  /** The account whose key from this device its server refused: the list of remembered devices is
+   *  behind there, and only the password signs in. */
+  let refused = $state("");
+  const accountAt = (h: string, p: number, n: string) => `${serverId(h, p)} ${n.trim().toLowerCase()}`;
+
+  /** What a failed sign-in with this device's key says about the key. */
+  function noteRefusal(said: string) {
+    const { code } = failureOf(said);
+    if (code === "not_remembered" || code === "other_connection") refused = accountAt(host, port, name);
+  }
+
+  // A server that refused us in a way only the person can change: the form opens on it, with
+  // what it said, and the last-used server does not write over it
   $effect(() => {
     const again = $signInAgain;
     if (!again) return;
     host = again.host;
     port = again.port;
-    name = again.name;
-    mode = "account";
+    if (again.account) name = again.name;
+    else {
+      const parts = splitName(again.name);
+      name = parts.name;
+      tag = parts.tag || tag;
+    }
+    mode = again.account ? "account" : "guest";
     accountAction = "signin";
+    selfSigned = again.acceptSelfSigned;
+    error = again.error;
+    if (again.account) noteRefusal(again.error);
+    if (failureOf(again.error).code === "needs_account") mode = "account";
+    touched = true;
+    // Typed for the server the form was on before
+    password = password2 = recoveryKey = "";
     signInAgain.set(null);
   });
 
@@ -132,10 +180,10 @@
   });
 
   $effect(() => {
-    const [h, p, n, m] = [host, port, name, mode];
+    const [h, p, n, m, no] = [host, port, name, mode, refused];
     // The list lives in the vault, so a form drawn behind its gate asks too early
     void $chatUnlocked;
-    if (m !== "account" || !h || !n) {
+    if (m !== "account" || !h || !n || no === accountAt(h, p, n)) {
       remembered = false;
       return;
     }
@@ -187,11 +235,13 @@
     }
   }
 
+  let askingProvider = false;
   /** Whether the browser is through; then the sign-in goes on. */
   async function checkProvider() {
     const wait = providerWait;
-    if (!wait || connecting) return;
+    if (!wait || connecting || askingProvider) return;
     let ready = false;
+    askingProvider = true;
     try {
       const r = await invoke<{ ready: boolean }>("account_provider_ask", {
         address: serverId(wait.server.host, wait.server.port),
@@ -199,9 +249,15 @@
       });
       ready = r.ready;
     } catch (e) {
-      providerWait = null;
-      error = String(e);
+      // Only the server's own word ends it. A question that did not get through, on a phone that
+      // changes its network, is asked again: the server holds the sign-in for ten minutes
+      if (failureOf(e).code === "sign_in_ended" && providerWait === wait) {
+        providerWait = null;
+        error = String(e);
+      }
       return;
+    } finally {
+      askingProvider = false;
     }
     if (!ready || providerWait !== wait) return;
     providerWait = null;
@@ -310,6 +366,7 @@
     password2 = "";
     if (!result.ok) {
       error = result.error;
+      if (account?.mode === "device") noteRefusal(result.error);
       // A server that takes no guests: the form turns to signing in.
       if (result.code === "needs_account") mode = "account";
     } else showConnectDialog.set(false);
@@ -324,6 +381,7 @@
   }
 
   async function handleConnect() {
+    await tidyAddress();
     await connectWith(host, port, mode === "account" ? name.trim() : fullName(), selfSigned);
   }
 
@@ -342,6 +400,7 @@
     if (s.account) {
       const server = serverId(s.host, s.port);
       const list = await invoke<{ server: string; name: string }[]>("account_devices").catch(() => []);
+      if (refused === accountAt(s.host, s.port, parts.name)) return;
       if (!list.some((d) => d.server === server && d.name === parts.name.toLowerCase())) return;
       remembered = true;
     }
@@ -369,6 +428,14 @@
     }
   }
 
+  // A certificate of its own, where that is no news: one press trusts it. Where this device knows
+  // a public one the failure is another (`was_public`), without that press.
+  let ownCertificate = $derived(failure.code === "own_certificate" && !isWeb && !selfSigned);
+  async function trustAndConnect() {
+    selfSigned = true;
+    touched = true;
+    await handleConnect();
+  }
   // Offered when the TOFU pin rejected the server's certificate
   let pinRejected = $derived(failure.code === "pin_changed");
   // A refusal for another protocol, for the server in the form
@@ -377,6 +444,8 @@
   const pageServer = isWeb ? serverId(location.hostname, Number(location.port) || 443) : "";
   // Refused for an older protocol: look for an update at once, not tomorrow
   let lookedForUpdate = $state(false);
+  /** Why it could not look, or "". */
+  let lookError = $state("");
   /** Settings sits behind this dialog until a server is connected, so the performance check,
    *  which needs no server, opens from here too, as a report does. */
   let perfOpen = $state(false);
@@ -384,9 +453,15 @@
   $effect(() => {
     if (!update || isWeb || update.server_protocol <= update.our_protocol) return;
     lookedForUpdate = false;
-    void checkForUpdate().then(() => (lookedForUpdate = true));
+    void checkForUpdate().then((e) => {
+      lookError = e;
+      lookedForUpdate = true;
+    });
   });
   let fittingUpdate = $derived(update && updateFits($availableUpdate, update.server_protocol) ? $availableUpdate : null);
+  async function openDownloadPage() {
+    updateError = await invoke("open_download_page").then(() => "", String);
+  }
   async function updateNow() {
     updateError = await installUpdate();
   }
@@ -506,6 +581,8 @@
           bind:value={host}
           placeholder="localhost"
           disabled={connecting}
+          onchange={tidyAddress}
+          onpaste={() => setTimeout(tidyAddress, 0)}
           onkeydown={(e) => e.key === "Enter" && handleConnect()}
         />
       </div>
@@ -676,7 +753,8 @@
         </div>
         <p class="account-note">
           The recovery key you were shown when the account was made opens your encrypted account data, so nothing
-          is lost. Your other devices are signed out and need the new password.
+          is lost. Your other devices are signed out and need the new password. Without the recovery key nobody can
+          open this account, the server's operator included. You can make a new account under another name.
         </p>
       {/if}
       {#if accountAction === "create"}
@@ -711,7 +789,8 @@
 
       {#if selfSigned}
         <div class="security-warning">
-          Self-signed mode uses Trust-On-First-Use (TOFU) pinning. The server certificate is trusted on first connect and must match on subsequent connections. Only use this with servers you control.
+          VoIPC trusts the certificate this server shows first, and refuses any other from then on. Ask whoever runs the
+          server for its fingerprint and compare it with the one shown after you connect.
         </div>
       {/if}
     {:else}
@@ -758,18 +837,24 @@
           {#if updateError}<p>{updateError}</p>{/if}
         {:else}
           {#if $updatesSupported && $checkUpdates && update.server_protocol > update.our_protocol}
-            <p>{$updateBusy === "checking" || !lookedForUpdate ? "Looking for an update…" : "There is no update for this server's version yet."}</p>
+            <p>{$updateBusy === "checking" || !lookedForUpdate ? "Looking for an update…" : lookError || "There is no update for this server's version yet."}</p>
           {/if}
           <p>Update VoIPC to connect. Download it from:</p>
           <div class="update-link">
             <code>{DOWNLOAD_PAGE}</code>
+            <button type="button" class="save-server-btn" onclick={openDownloadPage}>Open</button>
             <button type="button" class="save-server-btn" onclick={() => navigator.clipboard?.writeText(DOWNLOAD_PAGE)}>Copy</button>
           </div>
+          {#if updateError}<p>{updateError}</p>{/if}
         {/if}
       </div>
     {:else if error}
       <div class="error" role="alert" bind:this={errorEl}>
         {failure.text}
+        {#if ownCertificate}
+          Servers people run at home often have one. After connecting you see its fingerprint: compare it with the one
+          whoever runs the server gives you.
+        {/if}
         {#if failure.raw !== failure.text}
           <details>
             <summary>Details</summary>
@@ -777,6 +862,9 @@
           </details>
         {/if}
       </div>
+      {#if ownCertificate}
+        <button type="button" class="save-server-btn" onclick={trustAndConnect} disabled={connecting}>Trust it and connect</button>
+      {/if}
       {#if pinRejected && !isWeb}
         <button
           type="button"

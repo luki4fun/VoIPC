@@ -10,6 +10,7 @@
   import Toast from "./lib/components/Toast.svelte";
   import FailedPane from "./lib/components/FailedPane.svelte";
   import ProblemReportDialog from "./lib/components/ProblemReportDialog.svelte";
+  import AudioResumeBanner from "./lib/components/AudioResumeBanner.svelte";
   import PerfCheckInvite from "./lib/components/PerfCheckInvite.svelte";
   import ConfirmDialog from "./lib/components/ConfirmDialog.svelte";
   import InvitePopup from "./lib/components/InvitePopup.svelte";
@@ -46,10 +47,13 @@
   import { silenceChanges } from "./lib/block-rules.js";
   import { askAboutCrash } from "./lib/crash-ask.js";
   import { addNotification, tellDeveloper } from "./lib/stores/notifications.js";
+  import { askStorageTrouble, storageTroubleAppListeners } from "./lib/stores/storage-trouble.js";
+  import { onNotificationClick, withdrawNotification } from "./lib/desktop-notify.js";
   import { initUpdates } from "./lib/stores/updates.js";
   import { authorsHere, quietBlockedDms } from "./lib/stores/chat.js";
   import {
     activeDmUserId,
+    activeDmUsername,
     activeTextChannelId,
     dmConversations,
     dmKey,
@@ -65,12 +69,14 @@
     listenAppTable,
     listenTable,
     reconnectAll,
+    reconnectInfo,
     withReloadServers,
     autoConnectList,
     serverId,
     showConnectDialog,
   } from "./lib/connect.js";
   import { openServers } from "./lib/stores/servers.js";
+  import { REJOIN_MS, callService, type CallService } from "./lib/call-service-rules.js";
   import {
     inputDevice,
     outputDevice,
@@ -122,6 +128,7 @@
     autoJoinTextChannels,
     forgetLeft,
     openJoinedTextChannel,
+    openPlace,
     previewChannel,
     settingsAsk,
     firstVisit,
@@ -154,7 +161,6 @@
   import { callViewShown } from "./lib/stores/call-view.js";
   import { clearShareStats, sampleShareStats } from "./lib/stores/share-stats.js";
   import { offerWebViewDecoding } from "./lib/native-view.js";
-  import { setWindowFocused } from "./lib/desktop-notify.js";
   import { dropMediaKeyWaitElsewhere } from "./lib/stores/media-key-wait.js";
   import { connectionListeners } from "./lib/events/connection.js";
   import { filesListeners } from "./lib/events/files.js";
@@ -170,7 +176,8 @@
   import { sdkAppListeners } from "./lib/events/sdk.js";
   import { voiceAppListeners } from "./lib/events/voice.js";
   import { lifecycleAppListeners } from "./lib/events/lifecycle.js";
-  import { pageShownAppListeners } from "./lib/stores/page-shown.js";
+  import { closeAllDialogs } from "./lib/stores/close-dialogs.js";
+  import { pageInFront, pageShownAppListeners, setWindowFocused } from "./lib/stores/page-shown.js";
 
   let showSettings = $state(false);
 
@@ -180,9 +187,7 @@
   /** Out of a dialog that cannot be drawn: closed first, or it would fail again. */
   function closeFailedDialogs(reset: () => void) {
     showSettings = false;
-    settingsAsk.set(null);
-    showSourcePicker.set(false);
-    showConnectDialog.set(false);
+    closeAllDialogs();
     reset();
   }
   $effect(() => {
@@ -198,6 +203,7 @@
 
   // Every server's state and list at once, for what runs per server
   const connectionStates = connectionState.all();
+  const reconnects = reconnectInfo.all();
   const channelLists = channels.all();
   // The call's, for what follows voice rather than the view
   const voiceState = connectionState.at(voiceServer);
@@ -347,6 +353,9 @@
     const list = $channelLists.get(server) ?? [];
     if ($connectionStates.get(server) !== "connected" || list.length === 0) return;
     const ch = list.find((c) => c.name === inv.channel);
+    // Its question comes after the first run's own, not on top of them: this runs again when
+    // they close
+    if (ch && !ch.text && (showAudioSetup || showLayoutSetup)) return;
     pendingInvite.set(null);
     if (!ch) {
       addNotification(`The invite's channel "${inv.channel}" does not exist on this server`, "warning");
@@ -459,21 +468,25 @@
   // Clear unread for the channel the pane is actually showing, when returning
   // from DM view. Not `$currentChannelId`: with a text channel open, that one
   // is the voice room next door, whose badge is the user's to keep. Nothing
-  // while the shell shows no chat: then it is read once the chat is back.
+  // while the shell shows no chat, or the person looks at another window: then it is read once
+  // the chat, or they, are back.
   $effect(() => {
-    if (!$chatOnScreen) return;
+    if (!$chatOnScreen || !$pageInFront) return;
     if ($activeDmUserId === null) {
       // Another channel looked at in the pane: ours is behind it, unread
       if ($isPreviewing) return;
       const channel = $channels.find(
         (c) => c.channel_id === ($activeTextChannelId ?? $currentChannelId),
       );
-      if (channel) clearChannelUnread($serverAddress, channel.name);
+      if (!channel) return;
+      clearChannelUnread($serverAddress, channel.name);
+      void withdrawNotification({ server: $serverAddress, kind: "channel", name: channel.name });
     } else if ($serverAddress) {
       // Back on a server whose DM was left open: what arrived there meanwhile
       // counted as unread (chat.ts addDmMessage), and it is on screen now.
       const peer = $activeDmUserId;
       const server = $serverAddress;
+      if ($activeDmUsername) void withdrawNotification({ server, kind: "dm", name: $activeDmUsername });
       dmConversations.of(server).update((cs) => {
         const read = cs.find((c) => c.user_id === peer && c.unread > 0);
         if (!read) return cs;
@@ -490,6 +503,7 @@
   const voiceServiceName = $derived(
     $voiceState === "connected" && $voice !== null ? $voiceChannel?.name || "voice channel" : null,
   );
+  let serviceUp: CallService | null = null;
   $effect(() => {
     if (!$isMobile) return;
     const bridge = (window as any).__VoIPC;
@@ -498,10 +512,29 @@
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     const name = voiceServiceName;
+    const call = name !== null && $voiceServer !== null ? { server: $voiceServer, name } : null;
+    // The connection only counts with no call: another server's drop must not start it again.
+    // Its state by `peek`: just after the drop the view of them all has not got it yet
+    if (!call) void [$connectionStates, $reconnects];
+    // A drop too long ago for the call to be rejoined ends it here, while the tries go on
+    const state =
+      call || !serviceUp || get(reconnectInfo.peek(serviceUp.server)).late
+        ? undefined
+        : get(connectionState.peek(serviceUp.server));
+    const was = serviceUp;
+    serviceUp = callService(was, call, state);
     if (name !== null) {
       timer = setTimeout(() => {
         bridge.startVoiceService(name);
       }, 300);
+    } else if (serviceUp) {
+      if (!was?.lost) bridge.voiceReconnecting();
+      if (state === "connected") {
+        timer = setTimeout(() => {
+          serviceUp = null;
+          bridge.stopVoiceService();
+        }, REJOIN_MS);
+      }
     } else {
       bridge.stopVoiceService();
     }
@@ -647,6 +680,7 @@
       // app, and a window that never paints is not. Saving stays blocked.
       uiPrefsReady.set(true);
     }
+    void askAboutCrash();
 
     // Listen for events from the backend. Everything one connection says
     // arrives through `listenServer` with the server it came from, and is
@@ -662,7 +696,6 @@
       ...listenTable(rosterListeners),
       ...listenTable(channelsListeners),
       ...listenTable(profilesListeners),
-    void askAboutCrash();
       ...listenTable(moderationListeners),
       ...listenTable(e2eListeners),
       // Group-key status lines (protocol 26)
@@ -677,8 +710,13 @@
       ...listenAppTable(voiceAppListeners),
       ...listenAppTable(lifecycleAppListeners),
       ...listenAppTable(pageShownAppListeners),
+      ...listenAppTable(storageTroubleAppListeners),
     ];
     void initUpdates();
+    void askStorageTrouble();
+    void onNotificationClick(({ server, kind, name }) => {
+      if (get(openServers).includes(server)) openPlace(server, kind, name);
+    });
 
     // Periodic ping for latency measurement, on every server that is up
     const pingInterval = setInterval(() => {
@@ -801,6 +839,8 @@
 <AdminDialogs />
 
 <ConfirmDialog />
+<!-- The browser paused the call's sound: a click turns it back on (web only) -->
+<AudioResumeBanner />
 <PerfCheckInvite />
 <InvitePopup />
 <PokePopup />

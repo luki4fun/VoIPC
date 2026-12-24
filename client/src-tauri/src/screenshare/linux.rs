@@ -13,6 +13,7 @@ use voipc_share::pacing::run_encode_loop;
 use voipc_share::sender::FrameProcessor;
 use voipc_share::slot::{CapturedFrame, FrameSlot, PixFmt};
 
+use super::linux_sound::ShareSound;
 use super::{
     AudioProcessor, DisplayInfo, SharePreview, VideoTx, WindowInfo, SCREEN_AUDIO_FRAME_SIZE,
 };
@@ -66,13 +67,49 @@ pub(crate) fn first_ask(stored: Option<&str>, again: bool) -> Ask {
     }
 }
 
-/// After a portal refusal: a refused token is asked once more without it; a fresh ask that
-/// failed (cancelled, no portal) is the answer.
-pub(crate) fn after_refusal(ask: &Ask) -> Option<Ask> {
+/// The portal's dialog was closed without a choice. The page looks for exactly this and says
+/// nothing (failure-rules.ts); the browser's share answers the same (web/backend/share.ts).
+pub(crate) const CHOICE_CANCELLED: &str = "Screen choice cancelled.";
+
+/// After a portal refusal (`why`): a refused token is asked once more without it; a fresh ask
+/// that failed, or a person who closed the dialog, is the answer. A token the portal cannot
+/// restore is no cancel: it shows its dialog then, as for a fresh ask.
+pub(crate) fn after_refusal(ask: &Ask, why: &str) -> Option<Ask> {
     match ask {
-        Ask::Again(_) => Some(Ask::Fresh),
-        Ask::Fresh => None,
+        Ask::Again(_) if why != CHOICE_CANCELLED => Some(Ask::Fresh),
+        _ => None,
     }
+}
+
+/// A portal error in words: `step` is what was asked of it.
+fn portal_error(step: &str, e: ashpd::Error) -> String {
+    use ashpd::desktop::ResponseError;
+    use ashpd::{Error, PortalError};
+    if matches!(
+        e,
+        Error::Response(ResponseError::Cancelled) | Error::Portal(PortalError::Cancelled(_))
+    ) {
+        return CHOICE_CANCELLED.into();
+    }
+    portal_words(step, &e.to_string())
+}
+
+/// `portal_error` for what the bus said: nobody answers for the portal, or it has no part for
+/// this desktop that can share a screen.
+fn portal_words(step: &str, e: &str) -> String {
+    let missing = [
+        "ServiceUnknown",
+        "UnknownMethod",
+        "UnknownInterface",
+        "was not found",
+    ];
+    if missing.iter().any(|m| e.contains(m)) {
+        warn!("screen share portal: {step}: {e}");
+        return "Your desktop has no screen sharing portal. Install xdg-desktop-portal and its \
+                part for your desktop (xdg-desktop-portal-kde, -gnome, -wlr), then log in again."
+            .into();
+    }
+    format!("Could not open your system's share dialog ({step}: {e}).")
 }
 
 /// What the stored token becomes after a share: the portal's new one (each start returns
@@ -120,7 +157,7 @@ pub async fn share_session(
         };
         match request_screencast_restoring(source_type, restore, parent).await {
             Ok((session, returned)) => return Ok((session, token_change(&ask, refused, returned))),
-            Err(e) => match after_refusal(&ask) {
+            Err(e) => match after_refusal(&ask, &e) {
                 Some(next) => {
                     warn!("the portal did not take the remembered choice ({e}): asking afresh");
                     refused = true;
@@ -167,12 +204,12 @@ async fn request_screencast_restoring(
         let setup = async {
             let proxy = Screencast::new()
                 .await
-                .map_err(|e| format!("Failed to create ScreenCast proxy: {e}"))?;
+                .map_err(|e| portal_error("ScreenCast", e))?;
 
             let session = proxy
                 .create_session(CreateSessionOptions::default())
                 .await
-                .map_err(|e| format!("Failed to create session: {e}"))?;
+                .map_err(|e| portal_error("CreateSession", e))?;
 
             // Version 4 keeps a choice for a token; before it there is nothing to remember
             let keeps = proxy.version() >= 4;
@@ -193,15 +230,15 @@ async fn request_screencast_restoring(
                         .set_persist_mode(persist),
                 )
                 .await
-                .map_err(|e| format!("Failed to select sources: {e}"))?;
+                .map_err(|e| portal_error("SelectSources", e))?;
 
             let parent = parent.map(|xid| WindowIdentifier::from_xid(xid as std::os::raw::c_ulong));
             let response = proxy
                 .start(&session, parent.as_ref(), StartCastOptions::default())
                 .await
-                .map_err(|e| format!("Portal start failed (user cancelled?): {e}"))?
+                .map_err(|e| portal_error("Start", e))?
                 .response()
-                .map_err(|e| format!("Portal response error: {e}"))?;
+                .map_err(|e| portal_error("Start", e))?;
 
             let streams = response.streams();
             if streams.is_empty() {
@@ -625,143 +662,43 @@ fn run_pipewire_capture(
 
     info!("PipeWire video stream started (node {})", node_id);
 
-    // ── Audio stream (desktop audio via default sink monitor) ──
-    let audio_props = {
-        use pipewire::properties::properties;
-        properties! {
-            *pipewire::keys::MEDIA_TYPE => "Audio",
-            *pipewire::keys::MEDIA_CATEGORY => "Capture",
-            *pipewire::keys::MEDIA_ROLE => "Screen",
-            "stream.capture.sink" => "true",
-        }
-    };
-
-    let audio_stream =
-        pipewire::stream::StreamRc::new(core.clone(), "voipc-screenshare-audio", audio_props)
-            .map_err(|e| format!("Audio StreamRc::new: {e}"))?;
-
-    let audio_format_pod = build_audio_format_pod()?;
-
-    // Shared with the loop below, which ticks the sound's clock (row 5.2)
-    let audio_state = std::rc::Rc::new(RefCell::new(AudioProcessor {
-        encoder: None,
-        accumulator: Vec::with_capacity(SCREEN_AUDIO_FRAME_SIZE * 2),
-        sequence: 0,
-        session_id,
-        start_time,
-        audio_tx,
-        active: active.clone(),
-        audio_enabled,
-        packet_count: audio_send_count,
-        sample_rate: 0,
-        channels: 0,
-        media_key: media_key.clone(),
-        channel_id: channel_id.clone(),
-        resampler: None,
-        side_buf: Default::default(),
-        out_channels: sound_channels,
-        silence: super::SilenceFill::new(start_time),
-        viewers,
-        weights: Vec::new(),
-        sound_loss_ms,
-        last_sent: None,
-        filled_at: start_time,
-    }));
-
-    let _audio_listener = audio_stream
-        .add_local_listener_with_user_data(audio_state.clone())
-        .param_changed(|_stream, user_data, id, param| {
-            let Some(param) = param else { return };
-            if id != pipewire::spa::param::ParamType::Format.as_raw() {
-                return;
-            }
-            if let Some((rate, channels, layout)) = parse_audio_format(param) {
-                {
-                    let mut state = user_data.borrow_mut();
-                    state.sample_rate = rate;
-                    state.channels = channels;
-                    // The sink's own order (an ALSA 5.1 sink: FL FR RL RR FC LFE)
-                    state.weights = super::downmix::side_weights(&layout);
-                }
-
-                if rate != 48_000 {
-                    warn!(
-                        "PipeWire audio negotiated {}Hz (expected 48000Hz), audio may not work correctly",
-                        rate
-                    );
-                }
-
-                let out = user_data.borrow().out_channels;
-                match super::sound_encoder(out) {
-                    Ok(enc) => {
-                        user_data.borrow_mut().encoder = Some(enc);
-                        info!(
-                            "PipeWire audio negotiated: {}Hz {}ch -> Opus {} 48kHz",
-                            rate,
-                            channels,
-                            if out == 2 { "stereo" } else { "mono" }
-                        );
-                    }
-                    Err(e) => error!("Failed to create screen audio Opus encoder: {}", e),
-                }
-            }
-        })
-        .process(|stream, user_data| {
-            let mut buf = match stream.dequeue_buffer() {
-                None => return,
-                Some(buf) => buf,
-            };
-
-            let datas = buf.datas_mut();
-            if datas.is_empty() {
-                return;
-            }
-            let data = &mut datas[0];
-
-            let chunk = data.chunk();
-            let offset = chunk.offset() as usize;
-            let size = chunk.size() as usize;
-
-            let Some(raw_data) = data.data() else {
-                return;
-            };
-
-            if size == 0 || offset + size > raw_data.len() {
-                return;
-            }
-
-            let audio_bytes = &raw_data[offset..offset + size];
-
-            let Ok(mut state) = user_data.try_borrow_mut() else {
-                return;
-            };
-            state.process(audio_bytes);
-        })
-        .register()
-        .map_err(|e| format!("Audio stream listener: {e}"))?;
-
-    let audio_pod = pipewire::spa::pod::Pod::from_bytes(&audio_format_pod)
-        .ok_or("Failed to parse serialized audio format pod")?;
-    audio_stream
-        .connect(
-            pipewire::spa::utils::Direction::Input,
-            None,
-            pipewire::stream::StreamFlags::AUTOCONNECT | pipewire::stream::StreamFlags::MAP_BUFFERS,
-            &mut [audio_pod],
-        )
-        .map_err(|e| format!("Audio stream connect: {e}"))?;
-
-    info!("PipeWire audio stream started (default sink monitor)");
+    // ── The share's sound (what this computer plays) ─────────────────────
+    let mut sound = ShareSound::new(
+        context,
+        Some(core.clone()),
+        AudioProcessor {
+            encoder: None,
+            accumulator: Vec::with_capacity(SCREEN_AUDIO_FRAME_SIZE * 2),
+            sequence: 0,
+            session_id,
+            start_time,
+            audio_tx,
+            active: active.clone(),
+            audio_enabled: audio_enabled.clone(),
+            packet_count: audio_send_count,
+            sample_rate: 0,
+            channels: 0,
+            media_key: media_key.clone(),
+            channel_id: channel_id.clone(),
+            resampler: None,
+            side_buf: Default::default(),
+            out_channels: sound_channels,
+            silence: super::SilenceFill::new(start_time),
+            viewers,
+            weights: Vec::new(),
+            sound_loss_ms,
+            last_sent: None,
+            filled_at: start_time,
+        },
+    );
 
     let loop_ = mainloop.loop_();
     while active.load(Ordering::Relaxed) && source.get() != Source::Gone {
         loop_.iterate(pipewire::loop_::Timeout::Finite(
             std::time::Duration::from_millis(5),
         ));
-        // The monitor runs through silence, so this owes nothing while it is linked; if
-        // its link goes, the share's sound keeps its clock (row 5.2)
-        if let Ok(mut state) = audio_state.try_borrow_mut() {
-            state.tick(Instant::now());
+        if let Err(why) = sound.turn(Instant::now()) {
+            super::share_sound_failed(&events, &audio_enabled, &why);
         }
     }
     if source.get() == Source::Gone {
@@ -902,62 +839,6 @@ fn parse_video_format(param: &pipewire::spa::pod::Pod) -> Option<(u32, u32, u32,
     Some((width, height, stride, format))
 }
 
-fn build_audio_format_pod() -> Result<Vec<u8>, String> {
-    use pipewire::spa;
-    use pipewire::spa::pod::serialize::PodSerializer;
-
-    let mut audio_info = spa::param::audio::AudioInfoRaw::new();
-    audio_info.set_format(spa::param::audio::AudioFormat::F32LE);
-
-    let obj = pipewire::spa::pod::Object {
-        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
-        id: spa::param::ParamType::EnumFormat.as_raw(),
-        properties: audio_info.into(),
-    };
-
-    Ok(PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(obj),
-    )
-    .map_err(|e| format!("Failed to serialize SPA audio format pod: {e:?}"))?
-    .0
-    .into_inner())
-}
-
-/// The negotiated rate, channel count and the speaker each channel plays on.
-fn parse_audio_format(
-    param: &pipewire::spa::pod::Pod,
-) -> Option<(u32, u32, Vec<super::downmix::Speaker>)> {
-    use pipewire::spa::param::audio::AudioInfoRaw;
-    use pipewire::spa::param::format_utils;
-
-    let (media_type, media_subtype) = format_utils::parse_format(param).ok()?;
-
-    if media_type != pipewire::spa::param::format::MediaType::Audio
-        || media_subtype != pipewire::spa::param::format::MediaSubtype::Raw
-    {
-        return None;
-    }
-
-    let mut audio_info = AudioInfoRaw::new();
-    audio_info.parse(param).ok()?;
-
-    let rate = audio_info.rate();
-    let channels = audio_info.channels();
-
-    if rate == 0 || channels == 0 {
-        return None;
-    }
-    let layout = audio_info
-        .position()
-        .iter()
-        .take(channels as usize)
-        .map(|&p| super::downmix::speaker_of_spa(p))
-        .collect();
-
-    Some((rate, channels, layout))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -976,12 +857,39 @@ mod tests {
 
     #[test]
     fn a_refused_token_is_asked_once_more_without_it() {
-        assert_eq!(after_refusal(&Ask::Again("t1".into())), Some(Ask::Fresh));
+        let again = Ask::Again("t1".into());
+        assert_eq!(after_refusal(&again, "Start: gone"), Some(Ask::Fresh));
         assert_eq!(
-            after_refusal(&Ask::Fresh),
+            after_refusal(&Ask::Fresh, "Start: gone"),
             None,
             "a fresh refusal is the answer"
         );
+    }
+
+    /// FV-5: closing the dialog is an answer, not a failure: not asked a second time, and in
+    /// the one text the page says nothing about.
+    #[test]
+    fn a_closed_dialog_is_not_asked_again() {
+        use ashpd::desktop::ResponseError;
+        let closed = portal_error("Start", ashpd::Error::Response(ResponseError::Cancelled));
+        assert_eq!(closed, CHOICE_CANCELLED);
+        assert_eq!(after_refusal(&Ask::Again("t1".into()), &closed), None);
+        assert_eq!(after_refusal(&Ask::Fresh, &closed), None);
+        let failed = portal_error("Start", ashpd::Error::Response(ResponseError::Other));
+        assert_ne!(failed, CHOICE_CANCELLED);
+    }
+
+    #[test]
+    fn a_missing_portal_says_what_to_install() {
+        for text in [
+            "ZBus Error: org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable",
+            "ZBus Error: org.freedesktop.DBus.Error.UnknownMethod: No such interface \
+             \u{201c}org.freedesktop.portal.ScreenCast\u{201d} on object",
+            "A portal frontend implementing `org.freedesktop.portal.ScreenCast` was not found",
+        ] {
+            assert!(portal_words("CreateSession", text).contains("Install xdg-desktop-portal"));
+        }
+        assert!(portal_words("Start", "IO: broken pipe").contains("broken pipe"));
     }
 
     #[test]

@@ -37,6 +37,7 @@ const { clearServerUnread } = await import("./chat-unread.ts");
 const { blocked } = await import("./blocks.ts");
 const { serverAddress, userId } = await import("./connection.ts");
 const { chatOnScreen } = await import("./platform.ts");
+const { setWindowFocused } = await import("./page-shown.ts");
 
 const S = "h.example:9987";
 const ME = 1;
@@ -115,6 +116,18 @@ test("what someone newly blocked had waiting stops counting", () => {
   quietBlockedDms(S);
   assert.equal(row()?.unread, 0);
   assert.equal(get(dmConversations.peek(S)).find((c: { username: string }) => c.username === "carol")?.unread, 1, "and only theirs");
+});
+
+test("a direct message in the open conversation counts while another window is in front (CHAT-1)", () => {
+  reset(false);
+  addDmMessage(S, ME, 5, "bobby", ME, message("hello", 10));
+  openDm(S, 5, "bobby");
+  setWindowFocused(false);
+  addDmMessage(S, ME, 5, "bobby", ME, message("you there?", 11));
+  fileStoredDm(S, stored("a kept one", 12), own, undefined, 5);
+  setWindowFocused(true);
+  assert.equal(row()?.unread, 2);
+  activeDmUserId.of(S).set(null);
 });
 
 test("a direct message in the open conversation counts only while the chat is hidden, live or stored", () => {

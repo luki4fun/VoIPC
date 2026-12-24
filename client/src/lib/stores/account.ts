@@ -17,8 +17,9 @@ export const relayAccounts = scoped<RelayAccounts | null>(() => null);
 export const shareRight = scoped<boolean>(() => false);
 
 /** The account this connection signed in with, or null for a guest; `cloud`
- *  is its choice to keep messages on the relay (from its vault). */
-export const account = scoped<{ name: string; relayId: string; info: AccountInfo; cloud: boolean } | null>(() => null);
+ *  is its choice to keep messages on the relay (from its vault), `remembered` a sign-in with
+ *  this device's key, where no password was typed. */
+export const account = scoped<{ name: string; relayId: string; info: AccountInfo; cloud: boolean; remembered?: boolean } | null>(() => null);
 
 /** An account id as the backends print it. */
 export const accountHex = (id: number[]) => toHex(id);
@@ -55,6 +56,9 @@ export type AccountPrompt =
   | { kind: "totp-setup"; server: string; secret: string; uri: string; sealed: string; why: "required" | "chosen" }
   /** Codes are on: the recovery codes, shown once. */
   | { kind: "recovery-codes"; server: string; codes: string[] }
+  /** The connection ended with a step sent and no answer: it may or may not have happened, and
+   *  this says how to find out. `key`: the new recovery key, which may be the one that counts. */
+  | { kind: "cut"; server: string; step: SentStep["step"] | "codes"; key?: string }
   /** The safety number with someone, to compare with them out of band. */
   | { kind: "safety"; server: string; name: string; number: string }
   /** Keep copies on the server? Asked once per account (the setup), and
@@ -67,11 +71,14 @@ export type AccountPrompt =
   /** Deleting this account's kept messages, or the account itself. */
   | { kind: "delete"; server: string; what: "kept" | "account" };
 
+/** A step that changes how the account is reached, sent to the relay. */
+export type SentStep = { step: "password" | "delete" } | { step: "recovery-key"; key: string };
+
 /** The prompt on screen; set through `showPrompt` / `closePrompt`. */
 export const accountPrompt = writable<AccountPrompt | null>(null);
 
 /** Shown once and never again: nothing replaces them while they are open. */
-const ONCE: AccountPrompt["kind"][] = ["recovery", "recovery-codes"];
+const ONCE: AccountPrompt["kind"][] = ["recovery", "recovery-codes", "cut"];
 /** A sign-in waiting on the person, which fails unseen when its wait runs out. */
 const WAITS: AccountPrompt["kind"][] = ["totp", "provider-name", "provider-choice", "provider-key", "pair-wait", "pair-same"];
 /** A yes on these must not catch a click meant for what came before them, and the
@@ -137,6 +144,19 @@ export function codesTurnedOn(server: string, codes: string[]): boolean {
   return true;
 }
 
+/** Steps the relay has not answered yet. */
+const sent = new Map<string, SentStep>();
+export function stepSent(server: string, step: SentStep): void {
+  sent.set(server, step);
+}
+/** The relay's yes or no to `step`: what was sent, or null if nothing waited for it. */
+export function stepAnswered(server: string, step: SentStep["step"]): SentStep | null {
+  const was = sent.get(server);
+  if (was?.step !== step) return null;
+  sent.delete(server);
+  return was;
+}
+
 /** The code the new device shows, for its window on screen or waiting behind another prompt. */
 export function pairCodeCame(server: string, code: string): void {
   const withCode = (p: AccountPrompt | null | undefined) => (p?.kind === "pair-wait" && p.server === server ? { ...p, code } : null);
@@ -188,9 +208,12 @@ export function lookOver(server: string): void {
 /** Whether a look was pending, as the connection ends: the person hears it once. */
 export const takeLook = (server: string): boolean => looks.delete(server);
 
-/** A server gone: its prompts go with it, but not a once-only one on screen. */
+/** A server gone: its prompts go with it, but not a once-only one on screen. A step the relay
+ *  had and never answered is said, since only the person can find out what became of it. */
 export function dropPrompts(server: string): void {
-  setups.delete(server);
+  const codes = setups.delete(server);
+  const step = sent.get(server);
+  sent.delete(server);
   providerFlows.delete(server);
   flowNumbers.delete(server);
   for (let i = waiting.length - 1; i >= 0; i--) {
@@ -198,6 +221,8 @@ export function dropPrompts(server: string): void {
   }
   const now = get(accountPrompt);
   if (now && now.server === server && !ONCE.includes(now.kind)) closePrompt();
+  if (codes) showPrompt({ kind: "cut", server, step: "codes" });
+  if (step) showPrompt({ kind: "cut", server, ...step });
 }
 
 /** Our own account on `server` (hex), which names what we wrote across connects. */

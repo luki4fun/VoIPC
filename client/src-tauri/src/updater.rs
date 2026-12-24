@@ -142,9 +142,9 @@ mod desktop {
 
     /// Look at the feed now, if this build updates itself and the user has
     /// not switched checking off. Tells the page when there is something new.
-    pub async fn check(app: &AppHandle) -> Option<UpdateInfo> {
+    pub async fn check(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
         if !supported() || !app.state::<AppState>().config().check_updates {
-            return None;
+            return Ok(None);
         }
         let updates = app.state::<Updates>();
         let _one = updates.busy.lock().await;
@@ -169,16 +169,16 @@ mod desktop {
                 tracing::info!("VoIPC {} is available", info.version);
                 updates.set(Some(update));
                 let _ = app.emit("update-available", &info);
-                Some(info)
+                Ok(Some(info))
             }
             Ok(None) => {
                 updates.set(None);
-                None
+                Ok(None)
             }
-            // Offline, GitHub down, no feed yet: say nothing, try again later
+            // Offline, GitHub down, no feed yet. Only who pressed the button hears of it
             Err(e) => {
                 tracing::warn!("update check failed: {e}");
-                updates.pending().as_ref().map(info_of)
+                Err("Could not reach GitHub to look for an update.".into())
             }
         }
     }
@@ -188,7 +188,7 @@ mod desktop {
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(FIRST_CHECK_AFTER).await;
             loop {
-                check(&app).await;
+                let _ = check(&app).await;
                 tokio::time::sleep(CHECK_EVERY).await;
             }
         });
@@ -212,7 +212,9 @@ mod desktop {
         if state.voice_id().is_some() {
             return Err("Leave the call first: installing the update restarts VoIPC.".into());
         }
-        crate::chat_history::flush_chat_to_disk(&state).await;
+        if let Err(e) = crate::chat_history::flush_chat_to_disk(&state).await {
+            tracing::error!("the chat history was not written before the update: {e}");
+        }
         // The quickest restart there is: every server hears the goodbye first, or the
         // restarted app's sign-in meets its own old session (L-5). Before `install`, which on
         // Windows starts the installer and exits by itself.
@@ -260,14 +262,26 @@ pub fn pending_update(app: tauri::AppHandle) -> Option<UpdateInfo> {
 
 /// Look now: a server refused us for an older protocol, or the user asked.
 #[tauri::command]
-pub async fn check_for_update(app: tauri::AppHandle) -> Option<UpdateInfo> {
+pub async fn check_for_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
     #[cfg(not(target_os = "android"))]
     return desktop::check(&app).await;
     #[cfg(target_os = "android")]
     {
         let _ = app;
-        None
+        Ok(None)
     }
+}
+
+/// Where a build that does not install updates itself gets them (`connect.ts` shows the same).
+const DOWNLOAD_PAGE: &str = "https://github.com/luki4fun/voipc/releases/latest";
+
+/// Opens [`DOWNLOAD_PAGE`] in the browser, and no other page.
+#[tauri::command]
+pub async fn open_download_page(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(DOWNLOAD_PAGE, None::<&str>)
+        .map_err(|e| format!("Could not open the browser: {e}"))
 }
 
 /// Download, verify and install the update the last check found, then
@@ -315,7 +329,7 @@ pub async fn set_check_updates(app: tauri::AppHandle, enabled: bool) -> Result<(
     }
     #[cfg(not(target_os = "android"))]
     if enabled {
-        desktop::check(&app).await;
+        let _ = desktop::check(&app).await;
     }
     Ok(())
 }
@@ -323,6 +337,12 @@ pub async fn set_check_updates(app: tauri::AppHandle, enabled: bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_page_shows_the_address_the_button_opens() {
+        let shown = include_str!("../../src/lib/connect.ts");
+        assert!(shown.contains(&format!("DOWNLOAD_PAGE = \"{DOWNLOAD_PAGE}\"")));
+    }
 
     /// L-5 (review): an update's restart says goodbye to every server first, before
     /// `install` (on Windows it exits by itself), and one that could not install brings the

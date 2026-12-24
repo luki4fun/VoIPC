@@ -12,6 +12,8 @@
     /** Our own messages only. */
     edit?: (m: Message, text: string) => void;
     remove?: (m: Message) => void;
+    /** One of ours marked not sent, once more. */
+    resend?: (m: Message) => void;
     /** For the channel's managers. */
     pin?: (m: Message, on: boolean) => void;
     /** For a holder of `voipc:hide`: on which messages it counts, and whether it
@@ -49,7 +51,7 @@
   import { can, myBadges } from "../../stores/powers.js";
   import { blocked, revealedRows, revealRow } from "../../stores/blocks.js";
   import { foldedLine } from "../../block-rules.js";
-  import { hiddenLine, isHidden, notSentLine } from "../../chat-rules.js";
+  import { hiddenLine, isHidden, notSentLine, tooLongToSend, TOO_LARGE_REASON } from "../../chat-rules.js";
   import { ambiguousTarget, findTarget, indexById, isOwn } from "../../thread-rules.js";
   import { reactionChips, rowKey, sameRow } from "../../chat-rules.js";
   import { channelMessages, chatKey } from "../../stores/chat-state.js";
@@ -57,6 +59,7 @@
   import { REPORT_CHECK, reportCheck, reportLine, reportPlace } from "../../report-rules.js";
   import { confirmAction } from "../../stores/confirm.js";
   import { QUICK_REACTIONS } from "../../emoji.js";
+  import { composing } from "../../ime.js";
   import { shortName } from "../../username.js";
   import Icon from "../Icons.svelte";
   import MemberName from "../MemberName.svelte";
@@ -418,6 +421,8 @@
   /** The message being edited here, and its new text. */
   let editing = $state.raw<ChatMessage | null>(null);
   let draft = $state("");
+  /** Why the edit cannot be saved as it is, said under its box until it can. */
+  const draftTooLong = $derived(editing ? tooLongToSend(draft.trim()) : null);
   let editBox = $state<HTMLTextAreaElement | null>(null);
 
   function startEdit(m: ChatMessage) {
@@ -453,9 +458,9 @@
       e.preventDefault();
       e.stopPropagation();
       finishEdit(false);
-    } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    } else if (e.key === "Enter" && !e.shiftKey && !composing(e)) {
       e.preventDefault();
-      finishEdit(true);
+      if (!draftTooLong) finishEdit(true);
     }
   }
 
@@ -611,23 +616,23 @@
           <span class="attachment-placeholder">[attachment — not shared]</span>
         {:else}
           {#if isEditing}
-            <form class="edit-box" onsubmit={(e) => { e.preventDefault(); finishEdit(true); }}>
+            <form class="edit-box" onsubmit={(e) => { e.preventDefault(); if (!draftTooLong) finishEdit(true); }}>
               <textarea
                 class="edit-input"
                 aria-label="Edit message"
                 bind:this={editBox}
                 bind:value={draft}
                 onkeydown={onEditKeydown}
-                maxlength="2000"
                 rows="2"
               ></textarea>
+              {#if draftTooLong}<div class="too-long" role="alert">{draftTooLong}</div>{/if}
               <div class="edit-actions">
                 <span class="edit-hint">Enter to save · Escape to cancel</span>
                 <!-- A tap here never takes the focus from the box: on a phone the
                      keyboard would drop, the shell reflow and Save move away before
                      the finger lifts (D3-01, as the Composer's keepField) -->
                 <button class="btn-ghost" type="button" onpointerdown={(e) => e.preventDefault()} onclick={() => finishEdit(false)}>Cancel</button>
-                <button class="btn-secondary" type="submit" onpointerdown={(e) => e.preventDefault()} disabled={!draft.trim()}>Save</button>
+                <button class="btn-secondary" type="submit" onpointerdown={(e) => e.preventDefault()} disabled={!draft.trim() || !!draftTooLong}>Save</button>
               </div>
             </form>
           {:else if msg.content}
@@ -651,6 +656,9 @@
           {/if}
           {#if msg.not_sent}
             <span class="not-sent" role="note">{notSentLine(msg.not_sent)}</span>
+            {#if actions.resend && msg.not_sent !== TOO_LARGE_REASON}
+              <button class="folded-show" type="button" tabindex={tabbable ? 0 : -1} onclick={() => actions.resend?.(msg)}>Send again</button>
+            {/if}
           {/if}
           {#if msg.file}
             <FileCard
@@ -1233,6 +1241,10 @@
     color: var(--danger);
   }
 
+  .not-sent + .folded-show {
+    margin-left: 0;
+  }
+
   .edited,
   .pinned-tag {
     display: inline-flex;
@@ -1270,6 +1282,10 @@
     gap: 6px;
   }
 
+  .too-long {
+    color: var(--danger);
+    font-size: var(--fs-sm);
+  }
   .edit-hint {
     margin-right: auto;
     font-size: var(--fs-micro);

@@ -34,15 +34,18 @@
     setupRefused,
     setupSent,
     showPrompt,
+    stepAnswered,
+    stepSent,
     type AccountPrompt,
   } from "../stores/account.js";
   import { privilegeLabel } from "../scopes.js";
   import { applyChannelEvent, applyStoredDmEvent, fileStoredDm } from "../stores/chat.js";
-  import { joinedTextChannelIds } from "../stores/chat-state.js";
+  import { chatUnlocked, joinedTextChannelIds } from "../stores/chat-state.js";
   import { decideLegacyHistory } from "../stores/chat-legacy.js";
   import { loadBrowserMarks, noteReadUpto, releaseBrowserMarks } from "../stores/chat-save.js";
   import { purgeWritten } from "../stores/chat-purge.js";
   import { setHistoryScope } from "../stores/history-scope.js";
+  import { noteAwayNews } from "../stores/away-news.js";
   import { onAccountBlocks } from "../stores/blocks.js";
   import { channels, currentChannelId } from "../stores/channels.js";
   import { shareChannelHistory } from "../stores/settings.js";
@@ -54,7 +57,7 @@
   import { dmMessageTtl, hideCheck, managesChannel } from "../stores/channel-ui.js";
   import { userId } from "../stores/connection.js";
   import { addNotification } from "../stores/notifications.js";
-  import { PROVE_FIRST, community, moves, newRecoveryKey } from "../relay-rules.js";
+  import { PASSWORD_FIRST, PROVE_FIRST, community, moves, newRecoveryKey } from "../relay-rules.js";
   import { makeProfilePicture } from "../image-prep.js";
   import { askProfile, profiles, setDisplayName, setProfilePicture } from "../stores/profiles.js";
   import { saysItsOwnRefusal } from "../stores/imported.js";
@@ -88,6 +91,10 @@
   let setupToProve: Extract<AccountPrompt, { kind: "totp-setup" }> | null = null;
   /** The provider flow `setupToProve` waits on. */
   let setupFlow = 0;
+  /** The relay wants the password for the setup on screen. */
+  let passwordFirst = $state(false);
+  /** Whether that setup asks for it: always where this device signed in with its own key. */
+  const setupPassword = $derived(providers?.hasPassword !== false && (passwordFirst || !!$account?.remembered));
   let qr = $state("");
   let copied = $state(false);
   /** Whether this prompt's yes is live (`armsSlowly`). */
@@ -122,15 +129,12 @@
     kindShown = kind;
   });
 
-  /** A new recovery key on its way: shown once the relay says it is in
-   *  force (`RecoveryKeyChanged`), never before, and dropped on an error. */
-  let pendingKey: { server: string; key: string } | null = null;
-  /** The relay's `RecoveryKeyChanged` came before the key was handed back. */
-  let keyChangedOn: string | null = null;
+  /** The relay's answer to a new recovery key, come before the key was handed back. The key is
+   *  shown once it is in force (`RecoveryKeyChanged`), or once no answer can come (`cut`). */
+  let keyAnswered: { server: string; changed: boolean } | null = null;
 
   function showNewKey(server: string, key: string) {
-    pendingKey = null;
-    keyChangedOn = null;
+    keyAnswered = null;
     reset();
     showPrompt({ kind: "recovery", server, key, renewed: true });
   }
@@ -204,6 +208,7 @@
     confirmName = "";
     useRecovery = false;
     error = "";
+    passwordFirst = false;
     busy = false;
     qr = "";
     copied = false;
@@ -227,10 +232,11 @@
         recovery: string | null;
         prefs: { cloud: boolean; asked: boolean };
         blocks?: [string, string][];
+        remembered: boolean;
       }>(
         "account-signed-in",
         (server, d) => {
-          account.of(server).set({ name: d.name, relayId: d.relay_id, info: d.info, cloud: d.prefs.cloud });
+          account.of(server).set({ name: d.name, relayId: d.relay_id, info: d.info, cloud: d.prefs.cloud, remembered: d.remembered });
           // Its own history from here on, before anything of it is filed (1.12)
           setHistoryScope(server, accountHex(d.info.id));
           onAccountBlocks(server, d.blocks);
@@ -340,13 +346,14 @@
         const me = get(account.peek(server));
         if (!me) return;
         askProfile(server, m.peer_account);
-        fileStoredDm(
+        const news = fileStoredDm(
           server,
           m,
           { name: me.name, account: accountHex(me.info.id) },
           expiryFor(m.timestamp, m.ttl_secs ?? undefined, dmMessageTtl(server, m.peer_name)),
           liveIdOf(m.peer_name, get(users.peek(server)), get(channelRosters.peek(server))),
         );
+        if (news && m.peer_name) noteAwayNews({ server, kind: "dm", name: m.peer_name }, m.peer_name, m.message_id);
       }),
       // A read's posts are filed (they came before this): its cursors may go to disk with them
       listenServer<{ gen: number }>("log-read-upto", (_server, d) => noteReadUpto(d.gen)),
@@ -505,6 +512,7 @@
         addNotification(`${fromServer(server)}${body.entries} kept message${body.entries === 1 ? "" : "s"} deleted from the server`, "info");
         break;
       case "AccountDeleted": {
+        stepAnswered(server, "delete");
         if (prompt?.kind === "delete" && prompt.server === server) closePrompt(prompt);
         reset();
         const name = get(account.peek(server))?.name ?? "";
@@ -517,24 +525,30 @@
         break;
       }
       case "PasswordChanged":
+        stepAnswered(server, "password");
         if (prompt?.kind === "password" && prompt.server === server) closePrompt(prompt);
         reset();
         addNotification(`${fromServer(server)}password changed. Your other devices need the new one.`, "info");
         break;
       case "DeviceAdded":
-        addNotification(`${fromServer(server)}this device is remembered — no password next time`, "info");
+        // The app keeps it in the chat history file, and in memory only while that is not open
+        if (isWeb || get(chatUnlocked)) addNotification(`${fromServer(server)}this device is remembered, no password next time`, "info");
+        else addNotification(`${fromServer(server)}you are signed in until you close VoIPC. It can only remember this device with saved chat history: Settings, Privacy & data.`, "info", 10_000);
         break;
-      case "RecoveryKeyChanged":
+      case "RecoveryKeyChanged": {
         // The old key stopped working: this one must be seen, whatever is on screen
-        if (pendingKey?.server === server) showNewKey(server, pendingKey.key);
-        else if (prompt?.kind === "recovery-new" && prompt.server === server) keyChangedOn = server;
+        const was = stepAnswered(server, "recovery-key");
+        if (was?.step === "recovery-key") showNewKey(server, was.key);
+        else if (prompt?.kind === "recovery-new" && prompt.server === server) keyAnswered = { server, changed: true };
         break;
+      }
       case "Error":
         // The admin panel's own (admin-ui.ts)
         if (body.request === "Admin") break;
         if (saysItsOwnRefusal(body.request)) break;
-        if (body.request === "RecoveryKeyNew" && pendingKey?.server === server) pendingKey = null;
-        if (body.request === "RecoveryKeyNew" && keyChangedOn === server) keyChangedOn = null;
+        if (body.request === "RecoveryKeyNew" && !stepAnswered(server, "recovery-key")) keyAnswered = { server, changed: false };
+        if (body.request === "PasswordChange") stepAnswered(server, "password");
+        if (body.request === "DeleteAccount") stepAnswered(server, "delete");
         if (body.request === "TotpEnable") setupRefused(server);
         if (body.request === "ProviderStart") providerRefused(server);
         if (
@@ -548,6 +562,13 @@
         ) {
           error = body.reason;
           busy = false;
+          if (prompt.kind === "totp-setup" && body.reason === PASSWORD_FIRST) {
+            // Sent and still asked for: an account whose password signed in last before 1.12
+            error = oldPassword
+              ? "This server needs one sign-in with your password first. Press Later, open your account and press Forget, connect again with your password, then set up codes."
+              : "Enter your password, then turn codes on.";
+            passwordFirst = true;
+          }
         } else {
           // The move refused for its connection asks the person to act: it stays until closed
           // (rc.3 device recheck: gone in 5 s, beside two other toasts)
@@ -754,13 +775,19 @@
       error = "Type the 6 digits the app shows.";
       return;
     }
+    if (setupPassword && !oldPassword) {
+      error = "Enter your password.";
+      return;
+    }
     busy = true;
     error = "";
     setupSent(p.server);
     try {
-      await invoke("account_request", {
+      await invoke("account_totp_enable", {
         server: p.server,
-        request: { TotpEnable: { sealed: p.sealed, code: code.trim() } },
+        sealed: p.sealed,
+        code: code.trim(),
+        password: setupPassword ? oldPassword.normalize("NFC") : "",
       });
     } catch (e) {
       setupRefused(p.server);
@@ -787,6 +814,7 @@
       : "";
     if (error) return;
     busy = true;
+    stepSent(server, { step: "delete" });
     try {
       // The answer comes as account-reply (onReply)
       await invoke("account_delete", {
@@ -796,6 +824,7 @@
         recovery: codes && useRecovery ? code.trim() : null,
       });
     } catch (e) {
+      stepAnswered(server, "delete");
       error = String(e);
       busy = false;
     }
@@ -815,6 +844,7 @@
       : "";
     if (error) return;
     busy = true;
+    stepSent(p.server, { step: "password" });
     try {
       // The answer comes as account-reply (onReply)
       await invoke("account_password_change", {
@@ -825,6 +855,7 @@
         recovery: codes && useRecovery ? code.trim() : null,
       });
     } catch (e) {
+      stepAnswered(p.server, "password");
       error = String(e);
       busy = false;
     }
@@ -840,7 +871,7 @@
       : "";
     if (error) return;
     busy = true;
-    keyChangedOn = null;
+    keyAnswered = null;
     try {
       // Held until the relay answers (onReply): a key it refused is no key
       const key = await invoke<string>("account_recovery_key_new", {
@@ -849,8 +880,12 @@
         totp: codes && !useRecovery ? code.trim() : null,
         recovery: codes && useRecovery ? code.trim() : null,
       });
-      if (keyChangedOn === p.server) showNewKey(p.server, key);
-      else pendingKey = { server: p.server, key };
+      const answered = keyAnswered as { server: string; changed: boolean } | null;
+      if (answered?.server === p.server) {
+        if (answered.changed) showNewKey(p.server, key);
+      } else if (get(account.peek(p.server))) stepSent(p.server, { step: "recovery-key", key });
+      // The connection went meanwhile, so no answer comes
+      else showPrompt({ kind: "cut", server: p.server, step: "recovery-key", key });
     } catch (e) {
       error = String(e);
       busy = false;
@@ -867,6 +902,12 @@
   }
 
   function closeRecovery() {
+    closePrompt();
+  }
+
+  /** The step it is about had this dialog waiting, which the end of the connection took. */
+  function closeCut() {
+    reset();
     closePrompt();
   }
 
@@ -1158,6 +1199,12 @@
           <summary>Can't scan? Type the key in</summary>
           <code class="secret">{p.secret}</code>
         </details>
+        {#if setupPassword}
+          <div class="field">
+            <label for="acct-setup-password">Password</label>
+            <input id="acct-setup-password" type="password" autocomplete="current-password" bind:value={oldPassword} disabled={busy} />
+          </div>
+        {/if}
         <div class="field">
           <label for="acct-setup-code">Code</label>
           <input
@@ -1179,6 +1226,37 @@
           <button type="button" class="secondary" onclick={() => closePrompt()} disabled={busy}>Later</button>
           <button type="button" class="submit-btn btn btn-primary" onclick={submitSetup} disabled={busy}>Turn on</button>
         </div>
+      {:else if p.kind === "cut"}
+        {#if p.step === "recovery-key"}
+          <h2>{fromServer(p.server)}Keep both recovery keys</h2>
+          <p class="hint">
+            The connection ended before the server answered. One of them works now: your old recovery key, or this new
+            one. Write it down too. To be sure, make another new one once you are connected again.
+          </p>
+          <code class="secret">{p.key}</code>
+          <button type="button" class="secondary" onclick={() => copy(p.key ?? "")}>{copied ? "Copied" : "Copy"}</button>
+        {:else if p.step === "codes"}
+          <h2>{fromServer(p.server)}Two-factor codes may be on</h2>
+          <p class="hint">
+            The connection ended before the server answered. Keep the entry in your authenticator app. Once you are
+            connected again, open your account here: if it offers to set up two-factor codes, they are off, so set them
+            up again. If it does not, they are on, but you have no recovery codes: ask an admin to reset your codes,
+            then set them up again.
+          </p>
+        {:else if p.step === "password"}
+          <h2>{fromServer(p.server)}Your password may have changed</h2>
+          <p class="hint">
+            The connection ended before the server answered. Sign in with your new password. If the server refuses it,
+            your old one still works.
+          </p>
+        {:else}
+          <h2>{fromServer(p.server)}Your account may be deleted</h2>
+          <p class="hint">
+            The connection ended before the server answered. Connect again: if you can still sign in, the account is
+            still there, and you can delete it again.
+          </p>
+        {/if}
+        <button type="button" class="submit-btn btn btn-primary" onclick={closeCut}>{p.step === "recovery-key" ? "I have written it down" : "Done"}</button>
       {:else if p.kind === "safety"}
         <h2>{fromServer(p.server)}Verify {p.name}</h2>
         <p class="hint">

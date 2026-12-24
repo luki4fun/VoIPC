@@ -81,7 +81,12 @@ function told() {
     subscribe("audio-device-error", (p) => said.push({ name: "error", payload: p })),
     subscribe("audio-device-restored", (p) => said.push({ name: "restored", payload: p })),
   ];
-  return { said, stop: () => off.forEach((f) => f()) };
+  // Each names its device: a toast nobody can take back would stand for good (WEB-4)
+  const stop = () => {
+    for (const f of off) f();
+    for (const s of said) assert.ok(["mic", "speaker"].includes(s.payload?.device), JSON.stringify(s));
+  };
+  return { said, stop };
 }
 
 async function start(e: any, opens: Open[]): Promise<void> {
@@ -457,4 +462,42 @@ test("F10 and F7: the browser closes the microphone at a leave, and at a move it
   assert.match(commands, /join_channel: async[^]*?if \(channel !== 0\) s\.askVoice\(\);[^]*?else if \(voiceSession\(\) === s\) await audio\.closeForLeave\(\);/);
   const roster = read(new URL("./roster.ts", import.meta.url), "utf8");
   assert.match(roster, /if \(seatNeedsAsk\(channelId, voiceOwner === this\.s, this\.s\.channelId\) && !this\.s\.takeVoiceAsk\(\)\) \{\n.*\n\s*if \(voiceOwner === this\.s\) void audio\.closeForLeave\(\);/);
+});
+
+test("a refused start says the same words as its event, which the page's rules know", async () => {
+  const { e, opens } = inRoom([]);
+  const heard = told();
+  const p = e.startTransmit();
+  await flush();
+  opens[0].fail(new DOMException("Permission denied", "NotAllowedError"));
+  await assert.rejects(p, { message: "Microphone access denied" });
+  heard.stop();
+  assert.equal(heard.said[0].payload.error, "Microphone access denied");
+});
+
+test("the permission taken back in a call: the retry stops and says so, instead of asking for ever", async () => {
+  const { e, opens } = inRoom([]);
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const heard = told();
+  try {
+    await start(e, opens);
+    opens[0].cap.onended!();
+    mock.timers.tick(1000);
+    await flush();
+    opens[1].fail(new DOMException("Permission denied", "NotAllowedError"));
+    await flush();
+    mock.timers.tick(60_000);
+    await flush();
+  } finally {
+    mock.timers.reset();
+    heard.stop();
+  }
+  assert.equal(opens.length, 2, "nothing asks again by itself");
+  assert.deepEqual(heard.said.at(-1)!.payload, { device: "mic", error: "Microphone access denied", retrying: false });
+  // Allowed again: the next press opens it, it does not find a call "sending" from nothing
+  const again = e.startTransmit();
+  await flush();
+  opens[2].land();
+  await again;
+  assert.equal(e.capture, opens[2].cap);
 });

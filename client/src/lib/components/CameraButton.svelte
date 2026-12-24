@@ -14,6 +14,7 @@
     turnCameraOff,
     turnCameraOn,
   } from "../stores/camera.js";
+  import { addNotification } from "../stores/notifications.js";
   import CameraDeviceMenu from "./CameraDeviceMenu.svelte";
   import Icon from "./Icons.svelte";
 
@@ -38,7 +39,9 @@
   let menuAt = $state<{ x: number; y: number; up: number } | null>(null);
 
   function click() {
-    if (on) void turnCameraOff();
+    // Why not, said on a press: a phone shows no tooltip
+    if (refused) addNotification(label, "info");
+    else if (on) void turnCameraOff();
     else if (opening) cancelCameraOn();
     else void turnCameraOn();
   }
@@ -62,7 +65,7 @@
       aria-pressed={on}
       aria-busy={opening}
       title={label}
-      disabled={refused}
+      aria-disabled={refused}
       onclick={click}
       data-camera-button
     >
@@ -120,13 +123,13 @@
     border-radius: 0 var(--r-sm) var(--r-sm) 0;
   }
 
-  .camera-btn:hover:not(:disabled),
+  .camera-btn:hover:not([aria-disabled="true"]),
   .camera-caret:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
   }
 
-  .camera-btn:disabled {
+  .camera-btn[aria-disabled="true"] {
     opacity: 0.5;
     cursor: not-allowed;
   }

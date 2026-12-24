@@ -23,6 +23,8 @@ import {
   setupRefused,
   setupSent,
   showPrompt,
+  stepAnswered,
+  stepSent,
   takeLook,
   type AccountPrompt,
 } from "./account.ts";
@@ -181,7 +183,38 @@ test("a refused code, or a server gone, leaves nothing for a later frame to answ
   setupSent("a:1");
   dropPrompts("a:1");
   assert.equal(codesTurnedOn("a:1", ["Type 123456"]), false, "that connection is over");
+  assert.deepEqual(get(accountPrompt), { kind: "cut", server: "a:1", step: "codes" }, "they may be on, with no recovery codes seen");
+  closePrompt();
   assert.equal(kind(), null);
+});
+
+// ACC-5
+test("a new recovery key outlives the connection that ended before the relay's yes", () => {
+  showPrompt({ kind: "recovery-new", server: "a:1" });
+  stepSent("a:1", { step: "recovery-key", key: "NEW KEY" });
+  dropPrompts("b:2");
+  assert.equal(kind(), "recovery-new", "not another server's end");
+  dropPrompts("a:1");
+  const cut: AccountPrompt = { kind: "cut", server: "a:1", step: "recovery-key", key: "NEW KEY" };
+  assert.deepEqual(get(accountPrompt), cut, "it may be the one that counts now");
+  showPrompt({ kind: "totp", server: "a:1", retry: false });
+  assert.deepEqual(get(accountPrompt), cut, "and nothing takes its place: it is nowhere else");
+  closePrompt();
+  closePrompt();
+  dropPrompts("a:1");
+  assert.equal(kind(), null, "said once");
+});
+
+test("a step the relay answered, yes or no, leaves nothing to say at the end", () => {
+  stepSent("a:1", { step: "password" });
+  assert.equal(stepAnswered("a:1", "delete"), null, "another step's answer is not this one's");
+  assert.deepEqual(stepAnswered("a:1", "password"), { step: "password" });
+  dropPrompts("a:1");
+  assert.equal(kind(), null);
+  stepSent("a:1", { step: "delete" });
+  dropPrompts("a:1");
+  assert.deepEqual(get(accountPrompt), { kind: "cut", server: "a:1", step: "delete" });
+  closePrompt();
 });
 
 test("nothing takes the place of the old device's question, from any server", () => {

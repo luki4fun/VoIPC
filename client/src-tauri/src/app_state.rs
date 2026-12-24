@@ -31,7 +31,7 @@ impl Default for PttBinding {
             ctrl: false,
             alt: false,
             shift: false,
-            code: "Space".into(),
+            code: crate::config::DEFAULT_PTT_KEY.into(),
         }
     }
 }
@@ -1108,7 +1108,7 @@ impl ShareHandles {
             viewers: Arc::new(AtomicU32::new(0)),
             preview: Arc::new(AtomicBool::new(false)),
             preview_width: Arc::new(AtomicU32::new(0)),
-            audio_enabled: Arc::new(AtomicBool::new(true)),
+            audio_enabled: Arc::new(AtomicBool::new(crate::screenshare::SHARE_SOUND_DEFAULT)),
             audio_send_count: Arc::new(AtomicU32::new(0)),
             sound_loss_ms: Arc::new(AtomicU64::new(0)),
             sound_channels: 1,

@@ -85,3 +85,18 @@ export function displayConstraints(
   if (!canShareDisplayAudio(ua)) return { video, audio: false };
   return { video, audio: displayAudio(supported), systemAudio: "include" };
 }
+
+/**
+ * What the browser's picker failed with, in words. A person who closed it changed their mind: the
+ * one text the page says nothing about (failure-rules.ts), the desktop app's too
+ * (screenshare/linux.rs `CHOICE_CANCELLED`). The browser says a block by the system in the same
+ * breath, and only its message tells the two apart ("Permission denied by system", on macOS).
+ */
+export function shareRefusal(e: unknown): unknown {
+  if (!(e instanceof DOMException) || e.name !== "NotAllowedError") return e;
+  return new Error(
+    /system/i.test(e.message)
+      ? "Your system blocks screen recording for this browser. Allow it in the system's privacy settings, then share again."
+      : "Screen choice cancelled.",
+  );
+}

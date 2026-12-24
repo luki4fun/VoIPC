@@ -22,6 +22,7 @@ import { DeviceTests } from "./device-tests";
 import { ScreenAudio } from "./screen-audio";
 import { SAMPLE_RATE, FRAME_US, type CaptureFrame, describeError, rampGain, Capture } from "./capture";
 import { Mixer, clamp10 } from "./mixer";
+import { cannotRun } from "./transport";
 
 /** The loss the voice encoder's in-band FEC is tuned for, percent (native: encoder.rs
  *  FEC_EXPECTED_LOSS_PERC, chosen on libopus 1.6.1 by the voice bench). */
@@ -208,7 +209,7 @@ export class AudioEngine implements AudioApi {
       this.spatial.beaconTimer = setInterval(() => this.spatial.sendPositionBeacon(), POSITION_TICK_MS);
     }
     this.ensureGraph().catch((e) => {
-      emit("audio-device-error", { error: describeError(e) });
+      emit("audio-device-error", { device: "speaker", error: describeError(e) });
     });
   }
 
@@ -354,16 +355,17 @@ export class AudioEngine implements AudioApi {
     const change = outputChange(list, out, this.saidMissingOutput);
     if (change === "gone" && out) {
       this.saidMissingOutput = out;
-      emit("audio-device-error", { error: `${out} is not connected: using the default speaker`, retrying: false });
+      emit("audio-device-error", { device: "speaker", error: `${out} is not connected: using the default speaker`, fallback: true });
     } else if (change === "back") {
       this.saidMissingOutput = null;
-      emit("audio-device-restored");
+      emit("audio-device-restored", { device: "speaker" });
     }
     // Re-resolved every time: the default itself may have changed
     if (this.mixerNode) await this.applyOutputDevice();
     if (inputComesBack(list, this.inputDevice, this.transmitting && this.capture !== null, this.captureChosen)) {
       // The same reopen as choosing it in Settings: only while transmitting
       await this.setInputDevice(this.inputDevice as string);
+      if (this.captureChosen) emit("audio-device-restored", { device: "mic" });
     }
   }
 
@@ -415,7 +417,7 @@ export class AudioEngine implements AudioApi {
       if (!orDefault) throw new DeviceGone(`${name} is not connected`);
       if (this.saidMissing !== name) {
         this.saidMissing = name;
-        emit("audio-device-error", { error: `${name} is not connected: using the default microphone`, retrying: false });
+        emit("audio-device-error", { device: "mic", error: `${name} is not connected: using the default microphone`, fallback: true });
       }
     }
     const cap = await this.openDevice(ac, deviceId, (f) => this.onCaptureFrame(f));
@@ -457,7 +459,7 @@ export class AudioEngine implements AudioApi {
       const ac = await this.ensureGraph();
       if (typeof AudioEncoder === "undefined") {
         throw new Error(
-          "This browser has no WebCodecs audio encoder (needs Chrome/Edge 94+ or Firefox 130+)",
+          cannotRun("has no WebCodecs audio encoder (needs Chrome/Edge 94+ or Firefox 130+)"),
         );
       }
       const { cap, chosen } = await this.openVoiceCapture(ac, true);
@@ -474,8 +476,10 @@ export class AudioEngine implements AudioApi {
       // as this start's error, so nothing shows "Talking" (D1-05)
       this.transmitting = false;
       this.stopCapture();
-      emit("audio-device-error", { error: describeError(e), retrying: false });
-      throw e;
+      const error = describeError(e);
+      emit("audio-device-error", { device: "mic", error, retrying: false });
+      // The event's words, as on the desktop: the page tells a refused one by them
+      throw new Error(error);
     }
   }
 
@@ -598,9 +602,11 @@ export class AudioEngine implements AudioApi {
   private onCaptureEnded(): void {
     if (!this.transmitting) return;
     console.warn("capture device error — attempting recovery");
-    emit("audio-device-error", { error: "capture device error", retrying: true });
+    emit("audio-device-error", { device: "mic", error: "The microphone stopped", retrying: true });
     this.capture?.close();
     this.capture = null;
+    // Nobody hears us: the last loud value kept our own speaking light on
+    this.levelDb = -96;
     this.retryCapture(!this.captureChosen);
   }
 
@@ -626,13 +632,21 @@ export class AudioEngine implements AudioApi {
         cap.onended = () => this.onCaptureEnded();
         this.capture = cap;
         this.captureChosen = chosen;
-        emit("audio-device-restored");
+        emit("audio-device-restored", { device: "mic" });
       } catch (e) {
         // Stopped, or started again with a capture of its own, while this one tried
         if (!this.transmitting || gen !== this.captureGen) return;
+        if (e instanceof DOMException && e.name === "NotAllowedError") {
+          // The permission was taken back: asking on could prompt every second. Closed as a
+          // start that failed is, so the next press or "Try again" opens it anew
+          if (this.ctx) this.closeMic(this.ctx);
+          emit("audio-device-error", { device: "mic", error: describeError(e), retrying: false });
+          return;
+        }
         if (e instanceof DeviceGone && !saidGone) {
           saidGone = true;
           emit("audio-device-error", {
+            device: "mic",
             error: `${e.message}: the microphone stays off until it is back, or until you choose another in Settings`,
             retrying: true,
           });
@@ -958,7 +972,7 @@ export class AudioEngine implements AudioApi {
     } catch (e) {
       if (!this.transmitting || gen !== this.captureGen) return;
       // The one before is closed already: without a retry nobody would hear us, live on screen
-      emit("audio-device-error", { error: describeError(e), retrying: true });
+      emit("audio-device-error", { device: "mic", error: describeError(e), retrying: true });
       this.retryCapture(true);
     }
   }

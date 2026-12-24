@@ -29,6 +29,7 @@
   import { viewStats } from "../share-view-stats.js";
   import ShareViewPill from "./ShareViewPill.svelte";
   import { canvasView, setNativeCanvas } from "../native-view.js";
+  import { keepAwake } from "../stores/keep-awake.js";
   import { FIT, type View } from "../zoom-rules.js";
   import Icon from "./Icons.svelte";
 
@@ -41,6 +42,8 @@
     compact?: boolean;
   }
   let { headerExtra, compact = false }: Props = $props();
+
+  $effect(() => keepAwake());
 
   // activeScreenShares only hears of shares that start while we are in the
   // channel; one already running when we joined is known from the user list

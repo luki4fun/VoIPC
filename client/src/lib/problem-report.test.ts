@@ -6,7 +6,8 @@ import { test } from "node:test";
 await import("./stores/node-stores.mjs");
 // What Vite writes in (build-info.ts)
 Object.assign(globalThis, { __APP_VERSION__: "1.18.0", __BUILD_HASH__: "abc", __BUILD_TIME__: "2026-12-23T09:00:00Z" });
-const { bareReport, reportText } = await import("./problem-report.ts");
+const { bareReport, knownThings, reportText } = await import("./problem-report.ts");
+const { redact } = await import("./problem-report-rules.ts");
 
 const g = {
   ...bareReport("a test"),
@@ -27,4 +28,18 @@ test("names are blanked in the words, and the contact stays as it was typed", ()
   assert.match(text, /user-1 is gone/);
   assert.match(text, /== Contact ==\nada@example\.org/);
   assert.doesNotMatch(reportText(g, { ...said, contact: " " }, now), /Contact/);
+});
+
+test("a dropped connection's people and channels are still blanked", async () => {
+  const { resetServer } = await import("./connect.ts");
+  const { username } = await import("./stores/connection.ts");
+  const { channels } = await import("./stores/channels.ts");
+  const { users } = await import("./stores/users.ts");
+  const S = "drop.example:9987";
+  username.of(S).set("Mina#0001");
+  users.of(S).set([{ user_id: 2, username: "Otto#0002" }] as never);
+  channels.of(S).set([{ channel_id: 5, name: "Lagerfeuer" }] as never);
+  resetServer(S);
+  const text = redact("Mina: could not remove Otto from Lagerfeuer", knownThings());
+  assert.doesNotMatch(text, /Mina|Otto|Lagerfeuer/);
 });

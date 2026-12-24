@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tracing::{info, warn};
+use tracing::info;
 use windows::core::{implement, IUnknown, Interface, Ref, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
@@ -58,10 +58,12 @@ impl Drop for ProcessLoopback {
 }
 
 /// Start capturing every process's sound but ours into `processor` (set to 48 kHz stereo).
-/// Err when this Windows has no process loopback (before 10 2004) or it cannot start.
+/// Err when this Windows has no process loopback (before 10 2004) or it cannot start; one that
+/// stops later says why through `stopped`.
 pub(crate) fn start(
     processor: Arc<Mutex<AudioProcessor>>,
     active: Arc<AtomicBool>,
+    stopped: impl FnOnce(&str) + Send + 'static,
 ) -> Result<ProcessLoopback, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
@@ -75,7 +77,7 @@ pub(crate) fn start(
                 Ok((client, capture)) => {
                     let _ = ready_tx.send(Ok(()));
                     if let Err(e) = run(&client, &capture, &processor, &active, &thread_stop) {
-                        warn!("share sound: process loopback stopped: {e}");
+                        stopped(&format!("process loopback stopped: {e}"));
                     }
                     let _ = unsafe { client.Stop() };
                 }

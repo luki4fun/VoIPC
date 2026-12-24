@@ -65,6 +65,8 @@ export function answer(cmd: string, args: Args, session: Session): unknown {
       if (String(args.token).startsWith("held-")) return heldOpen(String(args.token));
       if (args.token !== "fixture-token") throw "the token no longer works";
       return opening();
+    case "import_look":
+      return opening();
     case "import_plan":
       return structuredClone(plan);
     case "import_run": {

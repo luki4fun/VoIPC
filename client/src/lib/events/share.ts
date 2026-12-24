@@ -17,6 +17,7 @@ import {
   isSharingScreen,
   viewerCount,
   pickerSwitchMode,
+  screenAudioEnabled,
   currentFrame,
   previewFrame,
   poppedOut,
@@ -143,10 +144,6 @@ export const shareListeners = {
       invoke("stop_screen_share", { tell }).catch(() => {});
     }
   },
-  // Our share's sound cannot be encoded: its picture goes on without it
-  "share-sound-failed": (server: string, data: { reason: string }) => {
-    addNotification(`${fromServer(server)}Screen audio is not being sent: ${data.reason}`, "error");
-  },
   // What we shared and watched ended with the room we left (a move, a kick)
   "screen-share-force-stopped": (server: string) => {
     if (!inVoice(server)) return;
@@ -163,6 +160,13 @@ export const shareListeners = {
 export const shareAppListeners = {
   // Another tab of this browser moved the switch
   "share-switch": (event: Event<boolean>) => shareChannelHistory.set(event.payload),
+  // Our share's sound did not start or stopped, and counts as off now: its picture goes on. The
+  // note button tries it again, or on Windows says that only a new share does.
+  "share-sound-failed": (event: Event<{ reason: string }>) => {
+    console.warn("share sound:", event.payload.reason);
+    screenAudioEnabled.set(false);
+    addNotification("Your share goes out without its sound.", "warning", 0);
+  },
   "screenshare-frame": (event: Event<SharedFrame | string>) => {
     viewStats.cameShown(event.payload);
     currentFrame.set(frameArrived(event.payload));

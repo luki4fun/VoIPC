@@ -9,6 +9,7 @@ import { roomAtDrop } from "../rejoin-rules.js";
 import {
   disconnectServer,
   fromServer,
+  noteAnswer,
   noteRelayRun,
   relayRun,
   resetServer,
@@ -26,6 +27,7 @@ import { restrictions } from "../stores/restrictions.js";
 import { playDisconnectedSound } from "../sounds.js";
 import { dropMediaKeyWait } from "../stores/media-key-wait.js";
 import { dropUnreadable } from "../stores/key-health.js";
+import { connectionDropped, linkAnswered } from "../stores/chat-outgoing.js";
 
 /** What each of this area's server events does, by name (`listenTable`). */
 export const connectionListeners = {
@@ -57,6 +59,8 @@ export const connectionListeners = {
     if (typeof data?.run === "string") noteRelayRun(server, data.run);
   },
   "latency-update": (server: string, data: { ms: number; tcp?: boolean }) => {
+    noteAnswer(server);
+    linkAnswered(server, data.ms);
     latency.of(server).set(data.ms);
     viaTcp.of(server).set(data.tcp === true);
   },
@@ -97,6 +101,8 @@ export const connectionListeners = {
       .filter((n) => n !== "");
     const shownText = get(activeDmUserId.peek(server)) === null ? get(activeTextChannelId.peek(server)) : null;
     const prevOpen = shownText === null ? "" : channelNameById(server, shownText);
+    // What was written into the dead link says so, while the chats still have their people
+    connectionDropped(server);
     // What the connection held goes now, the call with it if it was this
     // server's: a channel id is a slot in one server's run, and the
     // reconnect may land on a restarted server that hands them out again.
@@ -110,7 +116,7 @@ export const connectionListeners = {
     addNotification(`${fromServer(server)}${data.reason}`, "error", 0);
     // This server only, and closed before the socket is: the
     // connection-lost that follows is then for a server that is not open,
-    // and is dropped before it can start the 5-minute reconnect loop. Not
+    // and is dropped before it can start the reconnect loop. Not
     // written to the open list — like a lost connection, it was not the
     // user's choice, and the next start tries again.
     void disconnectServer(server, { save: false });

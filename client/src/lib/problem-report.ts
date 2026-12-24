@@ -21,19 +21,15 @@ import { pageLogLines } from "./page-log";
 import { probeCodec, type ShareCodec } from "./video-sink";
 import { shareDiagnostics } from "./share-diagnostics";
 import { splitAddress } from "./invite";
-import { shortName } from "./username";
 import type { CallStats } from "./call-stats";
 import { isAndroidApp, isWeb } from "./stores/platform";
 import { savedServers } from "./stores/settings";
 import { openServers, serverId, triedServers } from "./stores/servers";
-import { connectionState, username } from "./stores/connection";
+import { connectionState } from "./stores/connection";
+import { namesOn, person, rememberedNames } from "./stores/known-names";
 import { olderRelay } from "./stores/relay";
-import { account } from "./stores/account";
-import { users } from "./stores/users";
-import { channelRosters } from "./stores/rosters";
-import { channels, previewUsers, voice } from "./stores/channels";
-import { dmConversations } from "./stores/chat-state";
-import { profiles, serverProfile } from "./stores/profiles";
+import { voice } from "./stores/channels";
+import { serverProfile } from "./stores/profiles";
 import { lastPerfCheck } from "./stores/perf-check";
 import {
   isSharingScreen,
@@ -134,25 +130,9 @@ export function knownThings(): KnownThing[] {
       values: [id, h, `${h}:${port}`, bookmark?.name ?? "", bookmark?.host ?? "", relayName ?? ""],
     });
   }
-  const person = (name: string | null | undefined) => {
-    if (name) things.push({ kind: "user", values: [name, shortName(name)] });
-  };
-  for (const s of saved) person(s.username);
-  for (const name of get(username.all()).values()) person(name);
-  for (const a of get(account.all()).values()) person(a?.name);
-  for (const list of get(users.all()).values()) list.forEach((u) => person(u.username));
-  for (const list of get(previewUsers.all()).values()) list.forEach((u) => person(u.username));
-  for (const rosters of get(channelRosters.all()).values()) {
-    for (const list of rosters.values()) list.forEach((u) => person(u.username));
-  }
-  for (const list of get(dmConversations.all()).values()) list.forEach((c) => person(c.username));
-  for (const byAccount of get(profiles.all()).values()) {
-    for (const p of byAccount.values()) person(p.name);
-  }
-  for (const list of get(channels.all()).values()) {
-    for (const c of list) if (c.name) things.push({ kind: "channel", values: [c.name] });
-  }
-  return things;
+  for (const s of saved) if (s.username) things.push(person(s.username));
+  for (const id of ids) things.push(...namesOn(id));
+  return [...things, ...rememberedNames()];
 }
 
 /** A call that fails (no call, an older backend) is a line saying so, never a broken report. */

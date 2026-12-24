@@ -692,6 +692,14 @@ export class AccountDriver {
     this.run(host, session.passwordChange(o, n, totp, recovery));
   }
 
+  /** Turns codes on (account.rs `account_totp_enable`): the password where this device
+   *  signed in with its own key, and "" where it need not be proven again. */
+  async totpEnable(host: AccountHost, sealed: string, code: string, password: string): Promise<void> {
+    const session = this.session;
+    if (!session) throw new Error("Not signed in to an account on that server");
+    this.run(host, session.totpEnable(sealed, code, await this.master(session, password)));
+  }
+
   /** A new recovery key (account.rs `account_recovery_key_new`): the
    *  password, and a code where the account has codes on. Resolves to the
    *  key's text, for the page to show once `RecoveryKeyChanged` answers as

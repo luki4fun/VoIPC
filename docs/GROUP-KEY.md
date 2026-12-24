@@ -1466,8 +1466,9 @@ with the 52-byte prefix under the key) and refuses a post that does not fit befo
 row is marked "Not sent: one message holds at most 16 KiB." and nothing reaches anyone. Direct
 messages keep their own limit. Tests: `a_post_past_the_cap_is_refused_before_it_goes_and_told_as_the_relay_tells_it`,
 `a_key_post_past_16_kib_is_refused_as_a_post_with_or_without_a_blob`,
-`a_voice_rooms_post_is_held_to_16_kib_like_a_text_channels`, test-ui "a message past 16 KiB is
-stopped before it goes, and the composer says why".
+`a_voice_rooms_post_is_held_to_16_kib_like_a_text_channels`, test-ui "a message past 2000
+characters is stopped before it goes, and the composer says why" (since 1.18 the composer stops far
+under the cap).
 
 **Taken.** The relay answers each post it takes with `EpochPostTaken{group, post}` to the writer's
 own connection, where `post` is the first 16 bytes of SHA-256 over the post's ciphertext

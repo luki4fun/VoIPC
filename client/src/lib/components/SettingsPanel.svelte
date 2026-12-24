@@ -127,16 +127,6 @@
     }
   }
 
-  // --- Sound settings helpers ---
-
-  // A browser grants notifications only from a click (H5-13)
-  let notifyPermission = $state(
-    typeof Notification === "undefined" ? "denied" : Notification.permission,
-  );
-  async function askNotifyPermission() {
-    notifyPermission = await Notification.requestPermission();
-  }
-
   // --- Mic test (settings-panel level meter, independent of VAD/calls) ---
 
   // --- Spatial test: a synthetic voice orbits you through the real mixer ---
@@ -232,9 +222,7 @@
   const tabs = $derived<{ id: Tab; label: string }[]>([
     { id: "voice", label: "Voice & video" },
     { id: "appearance", label: "Appearance" },
-    ...(!$isMobile || (isWeb && notifyPermission === "default")
-      ? [{ id: "sounds" as Tab, label: "Sounds & alerts" }]
-      : []),
+    { id: "sounds", label: "Sounds & alerts" },
     { id: "privacy", label: "Privacy & data" },
     { id: "files", label: "Files" },
     ...(!isWeb && sdkAvailable ? [{ id: "games" as Tab, label: "Games" }] : []),
@@ -293,7 +281,7 @@
     {/if}
 
     {#if activeTab === "sounds"}
-      <SoundsTab {notifyPermission} {askNotifyPermission} />
+      <SoundsTab />
     {/if}
 
     {#if activeTab === "privacy"}

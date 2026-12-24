@@ -109,7 +109,10 @@ const PLACEHOLDER = /^(?:server|user|channel)-\d+$/;
 
 /** The log's name fields, as tracing writes them: `name="alice"`, `host=example.org`. A person's
  *  name without quotes can hold spaces (`account=Max Mustermann`): it goes on to the next field. */
-const FIELD = /\b(account|name|username)=("[^"]*"|[^\s,;)\]}]+(?: +(?![\w.]+=)[^\s,;)\]}]+)*)|\b(host|hostname|server|addr|address)=("[^"]*"|[^\s,;)\]}]+)/g;
+const FIELD = /\b(account|name|username)=("[^"]*"|[^\s,;)\]}]+(?: +(?![\w.]+=)[^\s,;)\]}]+)*)|\b(host|hostname|server|addr|address|from|to)=(Some\("[^"]*"\)|"[^"]*"|[^\s,;)\]}]+)/g;
+/** A sound device in a log line, up to its closing quote or the field after it (the voice
+ *  engine's; windows.rs `WASAPI loopback`): only its owner's name goes (`deviceModel`). */
+const DEVICE = /\bdevice=("[^"\n]*"|[^\n]*?(?=, rate=|$))/gm;
 /** A string as Rust's Debug form prints it, escapes and all. */
 const DEBUG_STR = String.raw`"(?:[^"\\]|\\.)*"`;
 /** The same fields, and the ones that end in them (`from_username`, `channel_name`,
@@ -140,8 +143,8 @@ const HOST_PORT = /(?<![\w./\\-])((?:[a-z0-9-]+\.)+([a-z][a-z0-9-]*)):(\d{2,5})(
 /** A host name by its shape: dotted labels, the last of 2-63 letters (`voip.example.org`,
  *  `relay.my-server.de`), wherever it stands. Versions and codec strings end in digits and stay
  *  (`1.17.0`, `Chrome/131.0.0.0`, `avc1.640033`); so does `e.g.`, whose last label is one
- *  letter. */
-const HOST_NAME = /(?<![\w.@-])((?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+([a-z]{2,63}))(?![\w-]|\.[a-z0-9])/gi;
+ *  letter. A wildcard certificate's name too (`*.example.org`). */
+const HOST_NAME = /(?<![\w.@-])((?:\*\.)?(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+([a-z]{2,63}))(?![\w-]|\.[a-z0-9])/gi;
 /** The extensions of the file names the app's own text carries: its program and libraries,
  *  drivers in a crash event, its log and settings, sources in a panic's place, pictures. A
  *  dotted name ending in one is a file, not a host (`voipc-client.exe`, `settings.json`,
@@ -173,6 +176,9 @@ const SHAPE_PLACEHOLDER = /^<[a-z]+>$/;
  *  Signal library's are left out of the desktop's kept log), and none in a report says
  *  anything a reader needs. */
 const HEX_RUN = /(?<![0-9a-f])[0-9a-f]{32,}(?![0-9a-f])/gi;
+/** The same with colons, as a certificate's fingerprint is shown (transport.rs
+ *  `fingerprint_text`): public scan data finds the server by it. */
+const FINGERPRINT = /(?<![0-9a-f:])(?:[0-9a-f]{2}:){15,}[0-9a-f]{2}(?![0-9a-f:])/gi;
 
 /**
  * The report's text with names and addresses blanked. Known values first (so they keep
@@ -190,13 +196,14 @@ export function redact(text: string, known: KnownThing[], anyCase = false): stri
   t = t.replace(EMAIL, "<email>");
   t = t.replace(WINDOWS_HOME, (_all, home: string, rest?: string) => `${home}<user>${belowHome(rest)}`);
   t = t.replace(UNIX_HOME, (_all, home: string, rest?: string) => `${home}<user>${belowHome(rest)}`);
+  t = t.replace(DEVICE, (_all, name: string) => `device=${deviceModel(name)}`);
   t = t.replace(FIELD, (all, who?: string, name?: string, where?: string, place?: string) =>
-    PLACEHOLDER.test((name ?? place ?? "").replace(/^"|"$/g, "")) ? all : `${who ?? where}=<blanked>`,
+    PLACEHOLDER.test((name ?? place ?? "").replace(/^Some\(|\)$/g, "").replace(/^"|"$/g, "")) ? all : `${who ?? where}=<blanked>`,
   );
   t = t.replace(DEBUG_FIELD, (all, key: string, value: string) =>
     PLACEHOLDER.test(value.replace(/^Some\(|\)$/g, "").replace(/^"|"$/g, "")) ? all : `${key}: <blanked>`,
   );
-  t = t.replace(HEX_RUN, "<hex>");
+  t = t.replace(HEX_RUN, "<hex>").replace(FINGERPRINT, "<hex>");
   t = t.replace(IPV4, (all: string, ip: string, at: number, whole: string) => {
     const octets = ip.split(".").map(Number);
     if (octets.some((o) => o > 255)) return all;

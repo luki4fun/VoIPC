@@ -133,6 +133,24 @@ test("a device keeps its model and loses its owner", () => {
   for (const keep of ["USB PnP Audio Device", "Headset (Jabra Evolve 65)", "HD Pro Webcam C920", "Built-in Audio Analog Stereo"]) {
     assert.equal(deviceModel(keep), keep);
   }
+  // In the log lines as in the list of devices, and nowhere else in them
+  assert.equal(
+    shapes(`starting audio capture device="Anna's AirPods Pro" rate=48000`),
+    `starting audio capture device="<user>'s AirPods Pro" rate=48000`,
+  );
+  assert.equal(
+    shapes("WASAPI loopback: device=Speakers (Anna's AirPods Pro), rate=48000Hz, channels=2"),
+    "WASAPI loopback: device=Speakers (<user>'s AirPods Pro), rate=48000Hz, channels=2",
+  );
+  assert.equal(shapes("the server's certificate"), "the server's certificate");
+});
+
+test("a wildcard certificate's name is a host too", () => {
+  assert.equal(
+    shapes('certificate not valid for name "192.0.2.5"; certificate is only valid for DnsName("*.example.org")'),
+    'certificate not valid for name "<ip>"; certificate is only valid for DnsName("<host>")',
+  );
+  assert.equal(shapes("every *.json there"), "every *.json there");
 });
 
 test("the log's name fields are blanked, a placeholder in one kept", () => {
@@ -141,6 +159,8 @@ test("the log's name fields are blanked, a placeholder in one kept", () => {
     "joined name=<blanked> account=<blanked> host=<blanked> server=<blanked> addr=<blanked> username=<blanked>",
   );
   assert.equal(redact('host=voice.example.org name="alice#1234"', KNOWN), 'host=server-1 name="user-1"');
+  // The call moved between two servers, one a single word that no shape tells (seat.rs)
+  assert.equal(shapes('voice moved to another server from=Some("nas:9987") to=nas:9987'), "voice moved to another server from=<blanked> to=<blanked>");
   // A field whose name only ends the same is not one of them
   assert.equal(shapes("file_name=report.txt codec_name=h264"), "file_name=report.txt codec_name=h264");
 });
@@ -174,7 +194,7 @@ test("a host name is blanked by its shape, file names and versions stay", () => 
   );
   assert.equal(
     shapes('voice moved from=Some("relay.my-server.de") to="chat.example.net:4433"'),
-    'voice moved from=Some("<host>") to="<host>:4433"',
+    'voice moved from=<blanked> to=<blanked>',
   );
   assert.equal(shapes("a host VOIP.Example.ORG. And more"), "a host <host>. And more");
   const keep = [
@@ -223,6 +243,9 @@ test("a long hex run is blanked: a key never reaches a report", () => {
     "Identity key <hex> is not trusted for remote address user_5.1",
   );
   assert.equal(shapes(`base key: ${key.toUpperCase()}, counter 3`), "base key: <hex>, counter 3");
+  // A certificate's fingerprint as transport.rs writes it: public scan data finds the server by it
+  const print = "3F:A1:0B:22:".repeat(8).slice(0, -1);
+  assert.equal(shapes(`(remembered SHA-256 ${print}; offered SHA-256 ${print})`), "(remembered SHA-256 <hex>; offered SHA-256 <hex>)");
   // Shorter ones are ids and offsets, and stay
   const short = "offset 0x00000000000a1b2c build a1b2c3d hash 0123456789abcdef0123456789abcde";
   assert.equal(shapes(short), short);

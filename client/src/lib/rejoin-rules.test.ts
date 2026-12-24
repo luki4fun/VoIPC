@@ -5,7 +5,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { connectionLostLine, reconnectDelay, rejoinsVoice, resolveRejoin, roomAtDrop } from "./rejoin-rules.ts";
+import { SHORT_OUTAGE_MS, connectionLostLine, isFinalRefusal, nextTry, reconnectDelay, rejoinsVoice, resolveRejoin, roomAtDrop, slept } from "./rejoin-rules.ts";
 import type { ChannelInfo } from "./types.ts";
 
 function channel(over: Partial<ChannelInfo> & { channel_id: number; name: string }): ChannelInfo {
@@ -152,4 +152,33 @@ test("never a room without a password in place of one that had one, nor without 
   // A text channel or another name is never it
   assert.equal(rejoinsVoice(was, { ...locked, text: true }, RUN, true), false);
   assert.equal(rejoinsVoice(was, { ...locked, name: "Board" }, RUN, true), false);
+});
+
+test("tries come quickly for five minutes, then about once a minute, and never stop", () => {
+  const mid = () => 0.5;
+  assert.equal(nextTry(1, 0, mid), 1000);
+  assert.equal(nextTry(9, SHORT_OUTAGE_MS - 1, mid), 10_000);
+  assert.equal(nextTry(40, SHORT_OUTAGE_MS, mid), 60_000);
+  assert.equal(nextTry(9000, 7 * 24 * 3600_000, mid), 60_000);
+  assert.ok(nextTry(40, SHORT_OUTAGE_MS, () => 0) >= 30_000 && nextTry(40, SHORT_OUTAGE_MS, () => 1) <= 90_000, "spread over many clients");
+});
+
+test("a wait far longer than asked was a sleep", () => {
+  assert.equal(slept(10_000, 10_400), false);
+  // A hidden page's timers fire once a minute
+  assert.equal(slept(10_000, 65_000), false);
+  assert.equal(slept(10_000, 8 * 3600_000), true);
+});
+
+test("only what the person can change ends the tries", () => {
+  for (const code of ["pin_changed", "banned", "needs_account", "name_is_account", "no_accounts", "relay_id_clash"] as const) {
+    assert.equal(isFinalRefusal(code, false), true, code);
+  }
+  // A key the server no longer takes: the password signs in now
+  assert.equal(isFinalRefusal("not_remembered", true), true);
+  assert.equal(isFinalRefusal("other_connection", true), true);
+  // These heal by themselves
+  for (const code of ["no_answer", "no_address", "udp_blocked", "server_full", "name_taken", "own_certificate", "other"] as const) {
+    assert.equal(isFinalRefusal(code, true), false, code);
+  }
 });

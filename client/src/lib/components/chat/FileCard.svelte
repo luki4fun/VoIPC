@@ -12,7 +12,7 @@
   import { FILE_UNAVAILABLE, cancelFile, fetchFile, fileProgress, forgetProgress, newOp, saveFile } from "../../files.js";
   import { formatSize, PREVIEW_SIDE } from "../../file-rules.js";
   import { preview } from "../../actions/preview.js";
-  import { sniff, type Shown } from "../../file-sniff.js";
+  import { askedAs, sniff, type Shown } from "../../file-sniff.js";
   import { fileImage, knownPictures, pictureUrl, playableUrl, playsMedia } from "../../media.js";
   import { uiPrefs } from "../../stores/ui-prefs.js";
   import { settingsAsk } from "../../stores/channel-ui.js";
@@ -82,6 +82,17 @@
       });
     }
   });
+
+  const CANNOT_PLAY = "This device cannot play this file.";
+  /** The player gave up on it. The plain card takes over, which says so and offers the download. */
+  function cannotPlay() {
+    if (!url) return;
+    ongone?.(url);
+    URL.revokeObjectURL(url);
+    url = null;
+    shown = null;
+    withheld = CANNOT_PLAY;
+  }
 
   let autoTried = false;
   $effect(() => {
@@ -192,6 +203,10 @@
             if (destroyed || wanted !== loadedFor) return null;
             withheld = sentence(e);
           }
+        } else if (is && document.createElement(is.kind).canPlayType(askedAs(is.mime)) === "") {
+          // Asked before, not only on the player's error: WebKit without its plugins (the
+          // AppImage) shows a player that never starts and never says why
+          withheld = CANNOT_PLAY;
         } else if (is && !playsMedia($uiPrefs)) {
           withheld = "Videos and sounds play here once Settings → Files allows it.";
           held = is;
@@ -249,9 +264,9 @@
     </button>
   {:else if url && shown?.kind === "video"}
     <!-- svelte-ignore a11y_media_has_caption -->
-    <video class="file-media" src={url} controls preload="metadata" {tabindex} style="aspect-ratio: {aspect}"></video>
+    <video class="file-media" src={url} controls preload="metadata" onerror={cannotPlay} {tabindex} style="aspect-ratio: {aspect}"></video>
   {:else if url && shown?.kind === "audio"}
-    <audio class="file-audio" src={url} controls preload="metadata" {tabindex}></audio>
+    <audio class="file-audio" src={url} controls preload="metadata" onerror={cannotPlay} {tabindex}></audio>
   {:else if media && !bytes}
     <div class="file-media file-preview" class:sound style={sound ? undefined : `aspect-ratio: ${aspect}`}>
       {#if file.px}

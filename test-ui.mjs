@@ -2211,6 +2211,8 @@ check(
   check("an error that stays leaves the header's buttons free in a short window", await guest.evaluate(`innerHeight < 720
     && !!document.querySelector(".toast-error") && [...document.querySelectorAll(".centre-chat .header-btn")].filter((b) => b.offsetParent).every((b) => {
       const at = b.getBoundingClientRect(); return b.contains(document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2)); })`));
+  // Closed, as a person does: it would hold the toasts above it over the member rows clicked below
+  await guest.evaluate(`document.querySelector(".toast-error .toast-close").click()`);
   await realClick(guest, "[data-call-view]");
   await waitFor(guest, `document.querySelector(".call-pane")`);
   await say(host, "still there?");
@@ -2315,9 +2317,12 @@ check(
   await createChannel(host);
   // The link below finds it only once the relay has it
   await waitFor(host, `(${channelNames}).includes(${JSON.stringify(NOTES)})`);
-  // Connected through the dialog of a page opened on the link. The first-run
-  // dialogs are answered after the question, which a new user gets on top
-  const byInvite = async (name, channel) => {
+  // The tabs share their settings: 0 is a device that has not been through the audio setup
+  const setupVersion = (v) => host.evaluate(`(() => { const s = JSON.parse(localStorage.getItem("voipc.settings"));
+    localStorage.setItem("voipc.settings", JSON.stringify({ ...s, audio_setup_version: ${v} })); return s.audio_setup_version; })()`);
+  // Connected through the dialog of a page opened on the link. `firstRun`: as on a new device,
+  // whose own dialogs the link's question waits for (1.18)
+  const byInvite = async (name, channel, firstRun = false) => {
     const tab = await newTab();
     await tab.send("Page.navigate", { url: `${URL}#channel=${encodeURIComponent(channel)}` });
     await waitFor(tab, `document.querySelector(".skip-link") || document.querySelector(".connect-btn")`);
@@ -2330,30 +2335,33 @@ check(
     await tab.evaluate(setInput('input[placeholder="Your name"]', name));
     await tab.evaluate(click(".connect-btn"));
     await waitFor(tab, `!document.querySelector(".connect-btn")`);
+    if (!firstRun) return tab;
+    await waitFor(tab, `document.querySelector(".audio-setup") && (${channelNames}).includes(${JSON.stringify(channel)})`);
+    check("an invite link asks nothing on top of the audio setup", !(await tab.evaluate(`!!document.querySelector(".confirm")`)));
+    await answerFirstRun(tab, name);
     return tab;
   };
   const confirmTitle = `document.querySelector(".confirm .dialog-title")?.textContent ?? ""`;
   const inVoice = `!!document.querySelector(".voice-panel .leave-btn")`;
-  const no = await byInvite(`ui-inv-${n}`, SHOW);
+  const setUp = await setupVersion(0);
+  const no = await byInvite(`ui-inv-${n}`, SHOW, true);
+  // Skip leaves the offer standing, for the next tab too
+  await setupVersion(setUp);
   const asked = await waitFor(no, `${confirmTitle} === ${JSON.stringify(`Join voice in ${SHOW}?`)}`, 10_000).then(() => true, () => false);
   check("an invite link to a voice channel asks before it seats you", asked && !(await no.evaluate(inVoice)), await no.evaluate(confirmTitle));
   check("and shows the channel meanwhile", await no.evaluate(`document.querySelector(".join-voice-btn")?.textContent.includes(${JSON.stringify(SHOW)}) ?? false`),
     await no.evaluate(`document.querySelector(".chat-header")?.textContent.trim().slice(0, 120) ?? "no chat header"`));
   await no.evaluate(`[...document.querySelectorAll(".confirm button")].find((b) => b.textContent.trim() === "Cancel")?.click()`);
-  await answerFirstRun(no, "invited");
   const cancelled = await seen(no, `!document.querySelector(".confirm")`);
-  // Rule 5: the Cancel went over a second ago (answerFirstRun waits that long); past the
-  // barrier a seat it asked for would be answered
+  // Rule 5: past the barrier a seat the Cancel asked for would be answered
   check("past the invited tab's barrier", await barrier(SERVER, no));
   check("Cancel leaves you out of voice", asked && cancelled && !(await no.evaluate(`!!document.querySelector(".confirm")`)) && !(await no.evaluate(inVoice)));
   const yes = await byInvite(`ui-inv2-${n}`, SHOW);
   await probe(yes, `${confirmTitle}.startsWith("Join voice")`, 10_000);
   await yes.evaluate(`[...document.querySelectorAll(".confirm button")].find((b) => b.textContent.trim() === "Join voice")?.click()`);
-  await answerFirstRun(yes, "seated");
   check("Join voice seats you in it", await waitFor(yes, `${inVoice} && [...document.querySelectorAll(".channel.active .channel-name")].some((e) => e.textContent === ${JSON.stringify(SHOW)})`, 10_000)
     .then(() => true, () => false));
   const text = await byInvite(`ui-inv3-${n}`, NOTES);
-  await answerFirstRun(text, "text-invited");
   const opened = await waitFor(text, `document.querySelector(".chat-title")?.textContent.includes(${JSON.stringify(NOTES)}) && !!document.querySelector(".chat-main .input-bar .chat-input")`, 10_000)
     .then(() => true, () => false);
   check("an invite link to a text channel opens it, with nothing to ask", opened && !(await text.evaluate(`!!document.querySelector(".confirm")`)) && !(await text.evaluate(inVoice)),
@@ -2688,6 +2696,8 @@ async function chatLane() {
     `(() => { const el = [...document.querySelectorAll(".channel")].find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(name)});
        if (!el) return false; el.dispatchEvent(new MouseEvent("click", { bubbles: true })); return true; })()`);
   const titleIs = (name) => `document.querySelector(".chat-title")?.textContent.trim() === ${JSON.stringify(name)}`;
+  // In front, as a person who clicks is: behind another tab nothing is read (CHAT-1)
+  await ann.toFront();
   await openChannel(ann, "lobby-chat");
   await waitFor(ann, titleIs("lobby-chat"));
   await say(ben, "while you were reading elsewhere");
@@ -2716,23 +2726,18 @@ async function chatLane() {
     `[...document.querySelectorAll(".search-pane .result")].some((e) => e.querySelector(".result-conv")?.textContent.includes(${JSON.stringify(ROOM)}))`));
   await ann.evaluate(`document.querySelector(".search-pane .search-close")?.click()`);
 
-  // ── A message past 16 KiB is stopped before it goes (owner, 2026-11-19) ──
-  // The relay refuses a post over 16 KiB as it goes, everywhere, voice rooms too, so the
-  // composer counts a post as it would go (chat-rules.ts tooLongToSend: the text as the
-  // envelope's JSON writes it, and POST_WRAP_BYTES around it) and stops one past it, the words
-  // kept in the box. (The box takes 2000 characters as typed; these are set past that, as a
-  // paste around it would be.) Last here: a row that long changes where the others sit
+  // ── A message past 2000 characters is stopped before it goes, never cut (CHAT-4) ──
+  // A hand-over of a channel's past keeps that much of one, so the composer stops anything
+  // longer (chat-rules.ts tooLongToSend), the words kept in the box. Last here: a row that long
+  // changes where the others sit
   await openChannel(ann, ROOM);
   await waitFor(ann, `${titleIs(ROOM)} && !document.querySelector(".search-pane")`);
   const postSent = `(${sentKind("#75")} || ${sentKind("#27")} || ${sentKind("SendEncryptedChannelMessage")})`;
   await ann.evaluate(`window.__voipc_said.splice(0); window.__toasts.length = 0; 0`);
   await say(ann, `long${"z".repeat(20_000)}`);
-  // chat-rules.ts POST_WRAP_BYTES; a plain text's JSON is the text and its two quotes
-  const WRAP = 1280;
-  const asSent = (chars) => Math.ceil(((chars + 2 + WRAP) / 1024) * 10) / 10;
   const tooLong = `document.querySelector(".chat-main .too-long")?.textContent ?? ""`;
-  const stopped = await seen(ann, `(${tooLong}).includes("this is ${asSent(20_004)} KiB") && (${tooLong}).includes("at most 16 KiB")`, 10_000);
-  check("a message past 16 KiB is stopped before it goes, and the composer says why",
+  const stopped = await seen(ann, `(${tooLong}).includes("20,004 of 2,000 characters")`, 10_000);
+  check("a message past 2000 characters is stopped before it goes, and the composer says why",
     stopped && (await ann.evaluate(`document.querySelector(".chat-main .input-bar .chat-input").value.startsWith("longzzz")`)),
     await ann.evaluate(tooLong));
   check("and nothing of it went", (await barrier(SERVER, ann, ben)) && !(await ann.evaluate(postSent)) &&
@@ -2740,9 +2745,9 @@ async function chatLane() {
     JSON.stringify(await ann.evaluate(`window.__voipc_said.map((m) => typeof m === "string" ? m : Object.keys(m ?? {})[0])`)));
   // The longest post it lets by goes and arrives whole, the key on or off: none it lets by is
   // refused after its own row showed it sent. One character more is stopped
-  const edge = `edge${"z".repeat(16 * 1024 - WRAP - 2 - 4)}`;
+  const edge = `edge${"z".repeat(1996)}`;
   await ann.evaluate(setInput(".chat-main .input-bar .chat-input", `${edge}z`));
-  check("one byte past what goes is stopped too",
+  check("one character past what goes is stopped too",
     await seen(ann, `!!document.querySelector(".chat-main .too-long") && !!document.querySelector(".chat-main .send-btn")?.disabled`, 10_000),
     await ann.evaluate(tooLong));
   await ann.evaluate(setInput(".chat-main .input-bar .chat-input", edge));
@@ -3081,9 +3086,26 @@ async function chatLane() {
   await dee.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await dee.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await probe(dee, `!document.querySelector(".fm-row")`, 5_000);
+  // Two files sent, and at once her room's chat opened: the second goes nowhere, and she is told.
+  // A direct message's box is another one than a channel's, and the box that went sent on, into
+  // whatever was open then (1.18)
+  await attach(ann, text("first.txt", "1"));
+  await attach(ann, text("second.txt", "2"));
+  await probe(ann, `document.querySelectorAll(".file-chip").length === 2`, 5_000);
+  await ann.evaluate(`(async () => { const input = document.querySelector(".chat-main .input-bar .chat-input");
+    input.value = "two for dee"; input.dispatchEvent(new Event("input", { bubbles: true })); input.closest("form").requestSubmit();
+    await new Promise((r) => setTimeout(r)); // no click comes in the tick of another
+    [...document.querySelectorAll(".channel")].find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(ROOM)})
+      ?.dispatchEvent(new MouseEvent("click", { bubbles: true })); return true; })()`);
+  const first = await waitFor(dee, `${rowWith("two for dee")}?.querySelector(".file-card")`, 20_000).then(() => true, () => false);
+  await sleep(2000);
+  check("past the second file's time", await barrier(SERVER, ann, dee));
+  const named = (tab) => tab.evaluate(`[...document.querySelectorAll(".chat-main .file-name")].filter((e) => /^(first|second)\\.txt$/.test(e.textContent)).map((e) => e.textContent).join(",")`);
+  check("files sent just before another chat is opened go to their own, or nowhere", first && (await named(ann)) === "" && (await named(dee)) === "first.txt",
+    `ann's room: ${await named(ann)}, dee: ${await named(dee)}`);
+  check("and what did not go is said", await ann.evaluate(`!!window.__toasts?.some((t) => /1 file was not sent to .*ui-fd-/.test(t))`),
+    await ann.evaluate(`window.__toasts?.slice(-3).join(" | ") ?? ""`));
   // A file from ann's room, forwarded into the conversation
-  await ann.evaluate(`[...document.querySelectorAll(".channel")].find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(ROOM)})
-    ?.dispatchEvent(new MouseEvent("click", { bubbles: true }))`);
   await probe(ann, rowWith("the original"), 5_000);
   await ann.toFront();
   const origAt = await ann.evaluate(`(() => { const r = ${rowWith("the original")}; if (!r) return null; r.scrollIntoView({ block: "center" });

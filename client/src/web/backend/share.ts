@@ -18,7 +18,7 @@
 // also what encodes the newest frame again when the screen stands still.
 
 import { wasm } from "./wasm";
-import { displayConstraints } from "../../lib/display-capture";
+import { displayConstraints, shareRefusal } from "../../lib/display-capture";
 import { ShareClock } from "../../lib/share-clock";
 import {
   BOTTOM_LEVEL,
@@ -218,7 +218,7 @@ export class ShareSender implements ShareApi {
       );
     } catch (e) {
       this.starting = false;
-      throw e;
+      throw shareRefusal(e);
     }
 
     try {
@@ -413,7 +413,8 @@ export class ShareSender implements ShareApi {
   }
 
   toggleAudio(): boolean {
-    this.audioEnabled = !this.audioEnabled;
+    // One that failed counts as off: the next press tries it again
+    this.audioEnabled = !this.audioEnabled || audio.screenAudio.failed;
     const track = this.stream?.getAudioTracks()[0];
     if (this.audioEnabled && track && this._sharing && this.clock) {
       audio.screenAudio.startScreenAudio(this.stream!, this.clock);

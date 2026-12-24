@@ -6,7 +6,26 @@ All notable changes to VoIPC are documented here.
 
 No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
 
+### Added
+- **"Tell the developer".** Settings, About, the connect dialog and every error message that offers it open one dialog:
+  your words, a contact if you want an answer, and below them the technical details, which go along only if you tick
+  them. "Show exactly what is sent" shows the text. Send seals it on your device to the developer's key, so the server
+  that takes it in cannot read it, and gives a reference such as `K7Q4-9FMX` to name later. Nothing is ever sent without
+  that press. If sending fails, "Try again" and "Save as file" are there. After a crash the app asks once, at the next
+  start. A build without an inbox set (a fork's, say) offers the file and the GitHub issue only.
+- `tools/inbox`: the small service that takes these reports in, for whoever builds their own VoIPC.
+- **"Send again" for a message that may not have arrived.** When the connection drops as you write, the message says so.
+  Before, it stood there as if it had been sent.
+- **The apps have sounds of their own.** Join, leave, message, poke and the rest play a built-in tone on Windows, Linux
+  and Android, as they did in the browser. Settings, Sounds & alerts turns each one off, plays it, or on a computer takes
+  a file of yours instead.
+- A click on a notification brings VoIPC to the front and opens that conversation.
+- "While you were away": one notification for what came while the connection was down.
+- An invite into a room rings and shows a notification.
+
 ### Changed
+- **New installs talk with the right Ctrl key** instead of Space, which also typed a space into the chat. Your own key stays
+  as it is, and the browser keeps Space.
 - **One click turns the camera on**, as in Discord. The preview dialog that covered the app is gone: your own tile
   shows your picture. The arrow beside the camera button picks the camera, which is remembered, and leads to the
   camera settings; a camera unplugged since gives way to the system's choice. A camera still opens only on that
@@ -22,6 +41,108 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   call view is on screen.
 
 ### Fixed
+- **The app never gives a server up by itself.** After five minutes without a connection it closed the server for good and
+  asked you to connect by hand; a laptop that slept through a wait gave up as it woke, without one try. Now it tries
+  about once a minute for as long as it takes, at once when the network or the window comes back, and there is a "Try
+  now". You are told once. The call is rejoined only after a cut of under five minutes, counted from the server's last
+  answer, so no microphone opens hours later: the app names the room instead. Connecting by hand meanwhile counts at
+  once; it was ignored before.
+- **Linux: a screen share carries the computer's sound again.** With newer PipeWire systems it went out silent, and nobody
+  was told. It is off until you tick "Share this computer's sound (the call is in it)". On every system a share whose
+  sound fails now says so.
+- **A microphone that does not open is tried again every 5 seconds.** It stayed off for the whole call while the bar said
+  "always on". If the system or the browser blocks it, VoIPC says where to allow it and offers "Try again".
+- **"Talking" and "Microphone always on" show only while your microphone is open and heard**, in every mode, never while muted.
+- **A short hiccup of the sound system no longer restarts your microphone or speakers.** Each restart was up to a second
+  of silence in the call.
+- One message for each microphone or speaker problem, gone when the device is back.
+- Linux on Wayland: the settings say when the talk key works only inside the window, and why.
+- Shorter device lists on Linux, without names that are no real device.
+- The screen stays on while you watch a share or a camera.
+- Closing the screen picker no longer shows an error.
+- **Android: a call survives a lost connection with the screen off.** The app stopped its call service at the drop, and
+  Android lets no app start one from the background: the phone slept and the call was gone, or the app crashed. The service
+  now stays up while the call is being got back, and its notification says "Reconnecting to #room".
+- Android: a microphone you allow later in the system settings opens when you come back to VoIPC, without a press.
+- Android: "Volume key as push-to-talk" is remembered after the app was closed.
+- Android: the settings say that messages wait until you open VoIPC when you left it outside a call.
+- **Two-factor codes can be set up on a remembered device.** It answered every code with "Sign in with your password first".
+  The setup now asks for the password where it is needed.
+- **A connection that ends while a new recovery key, password or codes are on their way no longer closes the dialog without
+  a word.** The new key stays on screen, with how to find out which one works.
+- **A ban by address cannot lock out the admin who sets it.** With two people behind one router the ban is refused, with the
+  reason.
+- **An account's history keeps what matters.** Sign-ins pushed bans and group changes out of the newest 100.
+- Admin, Users: a group's box shows what the server holds, also when the change was refused.
+- The move from Discord: "Check again" works after the bot was invited, without pasting the token a second time. The invite
+  link has "Copy" and "Open in browser". A check that takes too long is ended, so the next one starts, and an old error is
+  not shown again as a new one.
+- **Relay in Docker: people with IPv6 keep their own address.** The setup page, the guide and the README now use
+  `--network host` for ports from 1024 up. With `-p`, Docker hands every IPv6 caller over under one address, so one ban or
+  limit hit them all.
+- Relay: an update whose download broke is tried again after an hour. It was given up until the next version.
+- Relay: it names a setting in `channels.json` it does not know, and says so when a `server.toml` lies in the folder but was
+  not given with `--config`.
+- Relay: the minute's log line counts the sessions over the TCP fallback, and the guide says how to test UDP. The health
+  check alone does not.
+- **An answer that no further try changes is asked about at once.** A changed certificate, a ban, a server that now needs
+  an account or a device it no longer remembers was tried again for five minutes, with advice for a button that was not
+  on screen. The connect dialog now opens on that server with the reason and the right buttons.
+- **A changed password no longer locks your other devices out with a warning about links.** They were told that the
+  sign-in "was not made on this connection", again and again. They now ask for the password, on the right server.
+- **A server with its own certificate can be reached in one press.** The first connect ended in TLS words and a box to
+  find. The dialog now says what it is and offers "Trust it and connect". A certificate that ran out, or one for another
+  address, is named as that.
+- **A server this device reached with a public certificate is no longer trusted unseen with another one.** Somebody
+  between you and it could show one of their own. The app now remembers such servers beside the pinned certificates and
+  warns; "Accept self-signed certificates" alone does not get past it.
+- **One VoIPC at a time.** Starting it again brings the running one to the front. Before, closing it to the tray and
+  clicking the icon started a second one, and the two overwrote each other's settings and history. (A second one with a
+  settings folder of its own still starts.)
+- **Linux desktops that show no tray icons** (GNOME without its extension): closing the window no longer makes the app
+  vanish with the call and the microphone on. In a call it is minimized, otherwise it quits.
+- A server whose IPv6 address does not answer is reached over IPv4: the first address used up all the time there was.
+- A click on a server's icon signs in with your account there, not as a guest.
+- The address field takes a pasted link, and the invite field a plain server address.
+- "Continue with Discord" (and other providers) survives a connection lost while you are in the browser.
+- F5 and Ctrl+R in the Windows app no longer end the call and leave every server.
+- Browser: on an iPhone or iPad that cannot run VoIPC, the text no longer sends you off to install another browser there.
+- Stage layout: "· TCP" stands beside the round trip while a server is reached over the TCP fallback, as in Modern.
+- **A half-written message stays in its chat** while you look at another one, and when the connection drops.
+- **A long text is no longer cut at 2,000 characters without a word.** The box says how long it is and waits until it fits.
+- **Chat history or settings that cannot be saved are said**, with the folder and the reason, until it works again.
+  Settings that could not be read are kept beside the new ones.
+- Messages in the open chat count, sound and notify while you look at another window.
+- Notifications show no name and no text while you share your screen.
+- Someone you blocked can no longer make the taskbar flash.
+- **Several files sent at once stay in their chat.** If you opened another conversation while they went, the rest was
+  posted there, a file for one person into a channel for instance. Now the rest stops, and the app says so.
+- A file that failed to upload after you changed the chat says so, and its caption stays in the chat it was for.
+- Enter that picks a word in a Japanese, Chinese or Korean input method no longer sends the message.
+- Your own direct message, sent from another place while a different chat was open, took that other chat's timer.
+- The words for keys that are missing, posts the server refused, a forgotten history password and a reset account say what
+  happens and what to do.
+- Browsers on phones no longer offer notifications they cannot show.
+- **Errors say what happened and what to do next**, in one set of words for the whole app. Before, many showed the
+  program's own text ("os error 111"). A message can now carry a button: try again, open the settings, tell the
+  developer.
+- **A view that breaks no longer leaves a blank window.** It says so, offers to try again and to tell the developer. A
+  desktop app that cannot start at all shows a message box with the reason.
+- **The problem report leaves out more:** Windows user names with a space in them, names without quotes, the address of
+  a failed connect, folder and file names, device names and channel descriptions.
+- **The `.deb` installs on Debian 13 and Ubuntu 26.04.** It asked for a package that those systems call
+  `libturbojpeg0`. Every release is now installed and started on Debian 13, Ubuntu 26.04, Fedora and Arch before it goes
+  out.
+- "Check now" for updates says when the check failed; it used to say you are up to date. When a server needs a newer
+  app and the update cannot be fetched, the connect dialog has a button that opens the download page.
+- Stage layout: the bar that turns a sound the browser paused back on is there too, and so are the reasons why you can
+  only listen.
+- In a channel where you may only listen, the talk button says so and why, on the phone too.
+- An invite link into a voice channel asks its question after the first-run steps, not on top of them. Copying an
+  invite names the text channel you are reading, not the voice room you sit in.
+- A greyed-out camera button says why it is greyed out when you press it.
+- A video or a sound the device cannot play says so. In the Linux AppImage the player stayed empty, without a word.
+- The red of error texts and dangerous buttons is easier to read in the Navy, Slate and AMOLED themes.
 - **Linux AppImage: sound, screen share and cameras work outside Ubuntu and Debian.** It carried Ubuntu's ALSA and
   PipeWire libraries, which look for their plugins in Ubuntu's folders. On Arch or Fedora with PipeWire's default setup
   nothing was heard, the microphone did not open, and no screen or camera could be captured. It now uses the system's

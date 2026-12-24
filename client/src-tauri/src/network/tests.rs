@@ -2162,3 +2162,14 @@ async fn a_cameras_fragments_go_to_its_tile_and_never_count_as_the_shares() {
     assert!(decode_rx.try_recv().is_err());
     assert_eq!(cameras.stats().len(), 1, "no tile for a camera not watched");
 }
+
+/// K2: a message sent again goes under the id it had, so who got it after all has it once.
+#[test]
+fn a_message_sent_again_keeps_its_id() {
+    use super::messaging::id_to_send;
+    let fresh = id_to_send(None).unwrap();
+    assert_eq!(fresh.len(), 32);
+    assert_ne!(fresh, id_to_send(None).unwrap());
+    assert_eq!(id_to_send(Some(fresh.clone())), Ok(fresh));
+    assert!(id_to_send(Some("no id".into())).is_err());
+}

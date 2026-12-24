@@ -11,7 +11,11 @@ export type FailureCode =
   | "name_taken"
   | "version"
   | "needs_account"
+  | "name_is_account"
+  | "no_accounts"
   | "not_remembered"
+  | "other_connection"
+  | "sign_in_ended"
   | "use_password"
   | "reset_done"
   | "relay_id_clash"
@@ -20,13 +24,18 @@ export type FailureCode =
   // The way to the server
   | "pin_changed"
   | "own_certificate"
+  | "bad_certificate"
+  | "was_public"
   | "no_address"
   | "udp_blocked"
   | "no_answer"
   // Afterwards
   | "not_connected"
+  | "server_stopped"
   | "gone"
   | "cancelled"
+  // The microphone
+  | "mic_refused"
   | "other";
 
 export interface Failure {
@@ -68,14 +77,54 @@ export const FAILURE_RULES: readonly FailureRule[] = [
   { code: "name_taken", has: "username already taken", says: "Somebody there already uses this name.", whole: true },
   { code: "needs_account", has: "needs an account" },
   { code: "use_password", has: "Sign in with your password: " },
+  { code: "name_is_account", has: "belongs to an account here" },
+  { code: "no_accounts", has: "this server has no accounts", says: "This server has no accounts. Come as a guest.", whole: true },
   { code: "not_remembered", has: "not remembered on this server" },
+  { code: "not_remembered", has: "not remembered here any more" },
   { code: "not_remembered", has: "device's key is damaged" },
+  // l4f-accounts' own answer (its BAD_DEVICE), which the relay passes on: a key unused too long,
+  // or an account that was disabled
+  {
+    code: "not_remembered",
+    has: "is not remembered any more",
+    says: "This device is not remembered on this server any more. Sign in with your password.",
+    whole: true,
+  },
+  { code: "other_connection", has: "was not made on this connection" },
+  { code: "sign_in_ended", has: "That sign-in has ended." },
   { code: "reset_done", has: "Your password was reset." },
   { code: "relay_id_clash", has: "forget its account id" },
   { code: "banned", has: "banned from this server" },
   { code: "server_full", has: "server is full", says: "This server is full right now. Try again later.", whole: true },
 
   { code: "pin_changed", has: "fingerprint changed" },
+  // Signed by somebody everybody trusts, and still no good: nothing to trust by hand
+  {
+    code: "bad_certificate",
+    has: "certificate expired",
+    says: "This server's certificate has run out, so VoIPC cannot check that it is the right server. Tell whoever runs it: it has to be renewed.",
+    whole: true,
+  },
+  {
+    code: "bad_certificate",
+    has: "certificate not valid yet",
+    says: "This server's certificate is not valid yet by this device's clock. Check the date and time here.",
+    whole: true,
+  },
+  {
+    code: "bad_certificate",
+    has: "certificate not valid for name",
+    says: "This server's certificate is for another address than the one you typed. Use the address its people gave you, by name and not by number.",
+    whole: true,
+  },
+  {
+    code: "was_public",
+    has: "This device knows the server by a public certificate",
+    says:
+      "This server has shown a public certificate before, and now it shows one of its own. " +
+      "Somebody may be between you and it. Ask whoever runs the server before you go on.",
+    whole: true,
+  },
   {
     code: "own_certificate",
     has: "invalid peer certificate",
@@ -99,12 +148,24 @@ export const FAILURE_RULES: readonly FailureRule[] = [
   },
   { code: "no_answer", has: "Timed out in WebTransport handshake", says: noAnswer, whole: true },
 
+  { code: "server_stopped", has: "server shutting down", says: "The server was stopped or is restarting.", whole: true },
+  { code: "server_stopped", has: "updating to VoIPC", says: "The server is updating and will be back in a moment.", whole: true },
   { code: "not_connected", has: "Not connected to", says: NOT_CONNECTED },
   { code: "not_connected", has: "Signal not initialized", says: NOT_CONNECTED },
   { code: "not_connected", has: "E2E encryption not initialized", says: NOT_CONNECTED },
   { code: "not_connected", has: "TCP send channel closed", says: NOT_CONNECTED },
   { code: "gone", has: "channel does not exist", says: "That channel is gone." },
   { code: "cancelled", has: "Sign-in cancelled." },
+  // The share's picker was closed: nothing to say (ScreenShareSourcePicker.svelte)
+  { code: "cancelled", has: "Screen choice cancelled." },
+
+  { code: "mic_refused", has: "is blocking the microphone" },
+  {
+    code: "mic_refused",
+    has: "Microphone access denied",
+    says: "This browser blocks the microphone for this page. Allow it at the left of the address bar, then try again.",
+    whole: true,
+  },
 ];
 
 /** What a failure is and how to say it. Takes what a `catch` gets: a text or an `Error`. */

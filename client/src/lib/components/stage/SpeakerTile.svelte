@@ -44,6 +44,7 @@
     setCameraCanvas,
   } from "../../stores/camera.js";
   import { cameraTile } from "../../stores/camera-watch.js";
+  import { keepAwake } from "../../stores/keep-awake.js";
   import { unreadable } from "../../stores/key-health.js";
   import { UNREADABLE_MARK } from "../../key-health-rules.js";
   import { mediaStream } from "../../actions/media-stream.js";
@@ -99,6 +100,11 @@
         ? ownStream !== null || ownPicture !== null
         : canvasEl !== null && ($cameraFrames.get(user.user_id) ?? 0) > framesBefore),
   );
+
+  // Watching somebody's camera needs no hand on the mouse; our own picture is no reason
+  $effect(() => {
+    if (picture && !self) return keepAwake();
+  });
 
   // A picture is worth showing big; one shown big can always be put back
   const focusable = $derived(picture || focused);

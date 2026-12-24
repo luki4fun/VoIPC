@@ -20,6 +20,7 @@ use std::task::{Context, Poll, Waker};
 use libsignal_protocol::IdentityKeyPair;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use voipc_protocol::conv::hex;
 use voipc_protocol::gk;
 use voipc_protocol::messages::{ClientMessage, ServerMessage};
 use zeroize::Zeroizing;
@@ -519,9 +520,15 @@ pub enum GkState {
     },
     /// A fold held our posts.
     Held(HeldWhy),
-    NoKeyholder,
+    /// Nobody who holds the keys is online; `waiting`: posts of ours wait on them.
+    NoKeyholder {
+        waiting: bool,
+    },
     /// The relay refused: its reason.
     Refused(String),
+    /// The relay's own rules refused a post of ours (too many at once, slow mode, a
+    /// restriction): its words. The keys are fine.
+    PostRefused(String),
 }
 
 /// Why a fold held our posts.
@@ -581,8 +588,10 @@ pub enum GkEvent {
         channel_id: u32,
         state: GkState,
     },
+    /// A post of ours given up; `post_id` is its message id, so its row can say so.
     PostDropped {
         channel_id: u32,
+        post_id: [u8; 16],
         why: Dropped,
     },
     /// New readers a fold showed; `unchecked`: listed with no name to show.
@@ -630,29 +639,37 @@ impl GkEvent {
     /// The front end's event (U1's contract), name and payload, as both backends emit it.
     pub fn to_wire(&self, names: &dyn GkNames) -> (&'static str, Value) {
         let name = |m: &Option<MemberId>| m.as_ref().and_then(|m| names.name(m));
+        let waits = |waiting: bool| if waiting { "waiting" } else { "" }.to_string();
         match self {
             GkEvent::State { channel_id, state } => {
+                let post = matches!(state, GkState::PostRefused(_));
                 let (s, why, who) = match state {
                     GkState::Ok => ("ok", String::new(), None),
-                    GkState::Late { waiting } => {
-                        let why = if *waiting { "waiting" } else { "" };
-                        ("late", why.to_string(), None)
-                    }
+                    GkState::Late { waiting } => ("late", waits(*waiting), None),
                     GkState::Held(HeldWhy::Guest) => ("held", "guest".into(), None),
                     GkState::Held(HeldWhy::Pin) => ("held", "pin".into(), None),
                     GkState::Held(HeldWhy::OldCounter(m)) => {
                         ("held", "old_counter".into(), name(m))
                     }
-                    GkState::NoKeyholder => ("no_keyholder", String::new(), None),
-                    GkState::Refused(reason) => ("refused", reason.clone(), None),
+                    GkState::NoKeyholder { waiting } => ("no_keyholder", waits(*waiting), None),
+                    GkState::Refused(reason) | GkState::PostRefused(reason) => {
+                        ("refused", reason.clone(), None)
+                    }
                 };
                 let mut v = json!({ "channel_id": channel_id, "state": s, "why": why });
                 if let Some(n) = who {
                     v["name"] = n.into();
                 }
+                if post {
+                    v["post"] = true.into();
+                }
                 ("gk-state", v)
             }
-            GkEvent::PostDropped { channel_id, why } => {
+            GkEvent::PostDropped {
+                channel_id,
+                post_id,
+                why,
+            } => {
                 let why = match why {
                     Dropped::NoKeyholder => "no_keyholder",
                     Dropped::Late => "late",
@@ -661,7 +678,11 @@ impl GkEvent {
                 };
                 (
                     "gk-post-dropped",
-                    json!({ "channel_id": channel_id, "why": why }),
+                    json!({
+                        "channel_id": channel_id,
+                        "message_id": hex(post_id),
+                        "why": why,
+                    }),
                 )
             }
             GkEvent::Readers {
@@ -986,6 +1007,7 @@ impl GroupKeying {
                 | GkEvent::PostDropped {
                     channel_id,
                     why: Dropped::Late,
+                    ..
                 } => Some(*channel_id),
                 _ => None,
             })

@@ -36,7 +36,7 @@
   import { olderRelay } from "../stores/relay.js";
   import { pinnedOf, rowKey, sameRow, splitChatKey, type ChatPlace } from "../chat-rules.js";
   import { threadView } from "../thread-rules.js";
-  import type { ChatEvent, ChatMessage, FileConv, FileRef } from "../types.js";
+  import type { ChatEvent, ChatMessage, FileConv } from "../types.js";
   import { fetchFile, fileLimits, sendFile } from "../files.js";
   import { mentionNames as mentionNamesOf, plainText } from "../markdown.js";
   import { powerTokens } from "../mention-rules.js";
@@ -101,7 +101,8 @@
   import type { Hit } from "../search-rules.js";
   import { shortName } from "../username.js";
   import { type NotATaker } from "../report-rules.js";
-  import { fileConvOf, sendTo, type Target } from "../stores/chat-send.js";
+  import { fileConvOf, sendAgain, sendTo, type Target } from "../stores/chat-send.js";
+  import { draftKey } from "../stores/chat-drafts.js";
   import ForwardDialog from "./chat/ForwardDialog.svelte";
   import ReportDialog from "./chat/ReportDialog.svelte";
   import LinkPopup from "./chat/LinkPopup.svelte";
@@ -231,6 +232,10 @@
     !silenced &&
       (isDmMode ? dmReach !== "readonly" : canSendChannelMessage && !listening && block?.kind !== "announce"),
   );
+  /** Whose message box this is (chat-drafts.ts), and that in words. */
+  const draftHere = $derived(isDmMode ? draftKey("dm", $activeDmUsername) : draftKey("channel", channelName));
+  const placeHere = $derived(isDmMode ? shortName($activeDmUsername) : channelLabel);
+
   // Raw: a $state proxy of a message is never === the message itself, and
   // these are looked up in the conversation by identity
   let replyingTo = $state.raw<ChatMessage | null>(null);
@@ -511,7 +516,7 @@
   const ring = $derived(!isDmMode && $channelRings.has($displayChannelId) ? ringLine(askState) : null);
   // The channel's group key (plan 3h): what becomes of our posts here, then what to know
   const gkHere = $derived(isDmMode || isLobby ? undefined : $gkChannels.get($displayChannelId));
-  const gkShown = $derived(gkHere ? gkLines(channelLabel, gkHere) : []);
+  const gkShown = $derived(gkHere ? gkLines(channelLabel, gkHere, !!effectiveChannel?.text) : []);
 
   $effect(() => {
     if (!followedHere || !liveHere || !$chatOnScreen) return;
@@ -639,15 +644,18 @@
    * comes from the thread pane; the main composer's answer is `replyingTo`,
    * which joins the thread of what it answers, if that is in one.
    */
-  async function sendMessage(content: string, refs?: { replyTo: string; thread: string }, file?: FileRef) {
+  async function sendMessage(content: string, refs?: { replyTo: string; thread: string }): Promise<boolean> {
     // Your own message is followed to, from wherever you had scrolled (not
     // one into a thread: the list under the pane stays where it was)
     if (!refs) atEnd = true;
-    const answering = replyingTo;
+    const [answering, from] = [replyingTo, draftHere];
     replyingTo = null;
     const replyTo = refs?.replyTo ?? answering?.id ?? null;
     const thread = refs?.thread ?? answering?.thread ?? null;
-    await sendTo(targetNow(), content, replyTo, thread, file, { onSlowPost: restartCountdown });
+    const went = await sendTo(targetNow(), content, replyTo, thread, undefined, { onSlowPost: restartCountdown });
+    // What it answered comes back with the words (the composer's half)
+    if (!went && draftHere === from) replyingTo ??= answering;
+    return went;
   }
 
   /**
@@ -767,6 +775,7 @@
       },
       edit: (m, text) => sendEvent(t, { kind: "edit", target: m.id! }, m, text),
       remove: (m) => sendEvent(t, { kind: "delete", target: m.id! }, m),
+      resend: (m) => sendAgain(t, m, fileConv, restartCountdown),
       // A pin counts only from a manager, which every reader checks
       pin: !isDmMode && isManager ? (m, on) => sendEvent(t, { kind: "pin", target: m.id!, on }, m) : undefined,
       hide: hideActions(t),
@@ -1103,7 +1112,7 @@
   {/if}
   <div class="messages" bind:this={messagesContainer} onscroll={onMessagesScroll}>
     {#if !isDmMode && isLobby}
-      <div class="empty-state">Open a text channel to chat</div>
+      <div class="empty-state">Pick a channel: # to chat, the speaker to talk</div>
     {:else if nsfwGated}
       <div class="empty-state nsfw-gate">
         <p>{channelLabel} is marked <strong>18+</strong>.</p>
@@ -1191,7 +1200,9 @@
         ? `Message ${shortName($activeDmUsername)} — kept on the server for them`
         : `Message ${shortName($activeDmUsername)}…`}
       mentionables={mentionOthers}
-      conversation={`${$serverAddress}|dm|${dmName}`}
+      server={$serverAddress}
+      conversation={draftHere}
+      place={placeHere}
       onsend={sendMessage}
       onsendfile={canSendFiles ? sendFileMessage : undefined}
       maxBytes={$fileLimits?.max_bytes}
@@ -1217,7 +1228,9 @@
       placeholder={`Message ${channelLabel}…`}
       mentionables={mentionOthers}
       onmentionquery={mentionSearch}
-      conversation={`${$serverAddress}|${$displayChannelId}`}
+      server={$serverAddress}
+      conversation={draftHere}
+      place={placeHere}
       {held}
       onsend={sendMessage}
       onsendfile={canSendFiles ? sendFileMessage : undefined}
@@ -1270,6 +1283,8 @@
       focusComposer={threadWrite}
       answers={openThread.answers}
       all={displayMessages}
+      conversation={draftHere}
+      place={placeHere}
       {held}
       onsend={canAnswer ? sendMessage : undefined}
       onsendfile={canAnswer && canSendFiles ? sendFileMessage : undefined}

@@ -35,6 +35,7 @@ use voipc_crypto::group_state::{
 };
 use voipc_crypto::media_keys::MediaKeyRing;
 use voipc_crypto::SignalStores;
+use voipc_protocol::conv::unhex16;
 use voipc_protocol::messages::{ClientMessage, ServerMessage};
 use voipc_protocol::types::{ChannelInfo, UserInfo};
 
@@ -1058,13 +1059,15 @@ pub(crate) async fn room_changed(conn: &GkLink, old: u32, new: u32) {
 
 // ── Posts and switches ────────────────────────────────────────────────────
 
-/// A post of ours in `channel_id` under the group key. `kept`: its log's copy, filed under
+/// A post of ours in `channel_id` under the group key, `message_id` its envelope's: one given
+/// up is told by it (`GkEvent::PostDropped`). `kept`: its log's copy, filed under
 /// the epoch it goes under once it does (`GkOut::released`, C4), with when it was written
 /// and its timer. A channel whose group is not tracked yet (its join not answered) holds it
 /// until it is (`Early`).
 pub(crate) async fn post(
     conn: &GkLink,
     channel_id: u32,
+    message_id: &str,
     envelope: &[u8],
     kept: Option<(String, u64, Option<u32>)>,
 ) -> Result<(), String> {
@@ -1073,7 +1076,7 @@ pub(crate) async fn post(
         return Ok(());
     }
     let post = EarlyPost {
-        post_id: rand::random(),
+        post_id: unhex16(message_id).ok_or("not a message id")?,
         envelope: envelope.to_vec(),
         copy: kept.map(|(log, sent_at, ttl_secs)| KeptCopy {
             log,
@@ -1572,6 +1575,7 @@ mod tests {
                 },
                 GkEvent::PostDropped {
                     channel_id: 8,
+                    post_id: [2; 16],
                     why: voipc_crypto::group_state::Dropped::Refused
                 }
             ]

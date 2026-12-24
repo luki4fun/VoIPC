@@ -266,7 +266,7 @@
     border: none;
     color: var(--text-secondary);
     cursor: pointer;
-    padding: 2px;
+    padding: 5px;
     border-radius: 3px;
     flex-shrink: 0;
   }

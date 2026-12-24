@@ -4,6 +4,7 @@
   import Icon from "./Icons.svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { addNotification } from "../stores/notifications.js";
+  import { failureOf } from "../failure-rules.js";
   import { canShareDisplayAudio } from "../display-capture.js";
   import {
     showSourcePicker,
@@ -17,6 +18,7 @@
     currentSourceId,
     viewerCount,
     lastShareFrame,
+    screenAudioEnabled,
   } from "../stores/screenshare.js";
 
   interface DisplayInfo {
@@ -46,6 +48,10 @@
   let platform = $state<string>("linux");
   /** Linux: the portal can restore the last screen or window without its dialog. */
   let againKnown = $state(false);
+  /** Linux: the share's sound is everything this computer plays, the call too (nothing leaves
+   *  VoIPC's own playback out yet, row 5.1), so it is off until asked for. A switch of source
+   *  keeps what the running share has. */
+  let withSound = $state($pickerSwitchMode && $screenAudioEnabled);
 
   // ── Windows: a picture on every tile (source_preview: a still, a window's icon) ──
   interface SourcePicture {
@@ -192,6 +198,9 @@
       return;
     }
 
+    // Elsewhere the share's sound leaves the call out: it goes along, as the note button says
+    const sound = platform === "linux" ? withSound : undefined;
+
     starting = true;
     try {
       if ($pickerSwitchMode) {
@@ -202,7 +211,9 @@
           fps,
           again,
           content,
+          sound,
         });
+        if (sound !== undefined) screenAudioEnabled.set(sound);
       } else {
         await invoke("start_screen_share", {
           sourceType,
@@ -210,7 +221,9 @@
           resolution,
           fps,
           again,
+          sound,
         });
+        screenAudioEnabled.set(sound ?? true);
         // A new share starts unwatched: a count left from the last one would
         // start capture (in the browser, encoding) for nobody
         viewerCount.set(0);
@@ -223,8 +236,9 @@
       shareContent.set(content);
       showSourcePicker.set(false);
       pickerSwitchMode.set(false);
-    } catch (e: any) {
-      addNotification(e.toString(), "error");
+    } catch (e) {
+      // They closed the system's picker: this one stays open for another choice
+      if (failureOf(e).code !== "cancelled") addNotification(String(e), "error");
     } finally {
       starting = false;
     }
@@ -312,12 +326,10 @@
           <p class="portal-sub">
             {againKnown ? "Or choose" : "Choose"} a screen or a window in your system's dialog.
           </p>
-          <!-- Row 5.1: on Linux the share's sound is the default output's monitor, the call in it
-               (nothing on the portal's connection can leave VoIPC's own playback out) -->
-          <p class="portal-note">
-            The share's sound is everything this computer plays, the call too: give VoIPC its
-            own output device in Settings, or viewers hear the call back.
-          </p>
+          <label class="sound-choice">
+            <input type="checkbox" bind:checked={withSound} disabled={starting} />
+            Share this computer's sound (the call is in it)
+          </label>
         </div>
       {:else if usesOwnPicker}
         <!-- Linux portal and the browser enumerate sources themselves -->
@@ -596,6 +608,14 @@
     font-weight: 400 !important;
     font-size: 11px !important;
     line-height: 1.5;
+  }
+
+  .sound-choice {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--fs-body);
+    cursor: pointer;
   }
 
   .linux-pick {

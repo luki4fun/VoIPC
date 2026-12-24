@@ -241,7 +241,7 @@ storage, the accounts database, the kept-message log and its crypto labels.
 |---|---|
 | desktop chat history | "written by a newer VoIPC"; the file is not touched, and "create" refuses to replace it |
 | `settings.json` | read, never saved over (`format` above this build's) |
-| TOFU pins | an unreadable file is kept, and self-signed servers are refused until it is reset |
+| TOFU pins | an unreadable file is kept, and self-signed servers are refused until it is reset. An empty fingerprint (1.18) stands for a public certificate; an older app reads it as one that changed |
 | vault items | read-only for the session, with a warning (item `0x02` + `gen`) |
 | browser IndexedDB | refused by its version check |
 | `gk_local.bin` (1.14) | read as empty, and never written over |

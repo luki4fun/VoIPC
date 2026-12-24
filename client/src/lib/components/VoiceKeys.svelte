@@ -1,7 +1,8 @@
 <script lang="ts">
   // Everything that opens the microphone without anybody clicking: the
   // push-to-talk key, Ctrl+M and Ctrl+D, the tray menu, the OS-wide hotkeys,
-  // and the polling that voice activation needs to decide when you are talking.
+  // and voice activation and always on, which open it with the call. Our own
+  // speaking light runs for as long as this does (stores/self-heard.ts).
   //
   // No markup. It lives in App.svelte, *outside* whichever layout is on screen,
   // and that placement is the whole point: switching layout destroys and rebuilds
@@ -10,24 +11,22 @@
   // against stop_transmit. This was part of VoiceControls until the second
   // layout, which has no voice bar to hang it on.
 
-  import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount, onDestroy } from "svelte";
-  import { get } from "svelte/store";
 
-  import { connectionState, isMuted, isTransmitting, voiceUserId } from "../stores/connection.js";
+  import { connectionState, isMuted, isTransmitting } from "../stores/connection.js";
   import { voice, voiceServer } from "../stores/channels.js";
   import { voiceRestriction } from "../stores/restrictions.js";
-  import { speakingUsers } from "../stores/users.js";
+  import { micFailed, micRetryIn, micSeatChanged } from "../stores/mic-failed.js";
+  import { followOwnVoice } from "../stores/self-heard.js";
+  import { askGlobalKeys } from "../stores/global-keys.js";
   import { audioSetupOpen, pttKey, pttHoldMode } from "../stores/settings.js";
   import { keyOwner } from "../keybind.js";
   import {
-    audioLevel,
     startTransmit,
     stopTransmit,
     toggleDeafen,
     toggleMute,
-    vadThreshold,
     voiceMode,
   } from "../stores/voice.js";
 
@@ -48,66 +47,36 @@
   // A new connection starts with no capture task, and voice moving to another
   // server stops the old one: `isTransmitting` goes false with it (voice.ts),
   // which is what re-arms this.
-  $effect(() => {
-    if (
-      $voiceMode !== "ptt" &&
+  const wantsMic = $derived(
+    $voiceMode !== "ptt" &&
       !voiceDisabled &&
       $voiceState === "connected" &&
-      !$isTransmitting &&
       !$isMuted &&
       !$voiceRestriction?.voice &&
-      !$audioSetupOpen
-    ) {
+      !$audioSetupOpen,
+  );
+  // One that did not open (busy, absent) is tried again every few seconds, but
+  // only while all of the above holds: a refused one waits for the person, and
+  // leaving, muting or another mode ends the trying (stores/mic-failed.ts).
+  $effect(() => {
+    if (!wantsMic || $isTransmitting) return;
+    const wait = micRetryIn($micFailed);
+    if (wait === null) return;
+    if (wait === 0) {
       startTransmit();
+      return;
     }
+    const timer = setTimeout(startTransmit, wait);
+    return () => clearTimeout(timer);
   });
-
-  // Poll audio level when in VAD mode and in voice
-  let levelPollInterval: ReturnType<typeof setInterval> | null = null;
-
+  // The call, or the mute or audio setup it failed before, is over: its failure
+  // is no longer what is so. (Another mode: `setVoiceMode`.)
+  const seat = $derived($voice && `${$voice.server} ${$voice.channelId}`);
+  const paused = $derived(seat === null || $audioSetupOpen || ($isMuted && !$isTransmitting));
   $effect(() => {
-    if ($voiceMode === "vad" && $voiceState === "connected" && $isTransmitting) {
-      if (!levelPollInterval) {
-        levelPollInterval = setInterval(() => {
-          invoke<number>("get_audio_level").then((level) => {
-            audioLevel.set(level);
-          }).catch(() => {});
-        }, 66); // ~15 Hz
-      }
-    } else {
-      if (levelPollInterval) {
-        clearInterval(levelPollInterval);
-        levelPollInterval = null;
-      }
-    }
-
-    return () => {
-      if (levelPollInterval) {
-        clearInterval(levelPollInterval);
-        levelPollInterval = null;
-      }
-    };
-  });
-
-  // Update local user's speaking state in VAD mode based on audio level vs threshold.
-  // This makes the local user's indicator in the UserList reflect actual voice activity
-  // (the server doesn't relay our own voice packets back to us).
-  //
-  // Only on a change: the level arrives fifteen times a second, and a new set
-  // each time re-rendered every member list on screen. And off when voice
-  // activation stops or we mute, or our ring stayed lit.
-  $effect(() => {
-    const id = $voiceUserId;
-    if (id <= 0) return;
-    const speaking =
-      $voiceMode === "vad" && $isTransmitting && !$isMuted && $audioLevel >= $vadThreshold;
-    if (speaking === get(speakingUsers).has(id)) return;
-    speakingUsers.update((set) => {
-      const next = new Set(set);
-      if (speaking) next.add(id);
-      else next.delete(id);
-      return next;
-    });
+    void seat;
+    void paused;
+    micSeatChanged();
   });
 
   // Parse the PTT binding string (e.g. "Ctrl+Space", "ControlLeft") into parts
@@ -156,6 +125,10 @@
   let toggleUnlisten: Array<() => void> = [];
 
   onMount(() => {
+    void askGlobalKeys();
+    const stopFollowing = followOwnVoice();
+    toggleUnlisten.push(stopFollowing);
+
     keydownHandler = (e: KeyboardEvent) => {
       // Typing is the field's; Space and Enter on a control the keyboard
       // moved to are that control's (lib/keybind.ts keyOwner)

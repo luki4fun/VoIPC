@@ -26,6 +26,7 @@ import android.provider.DocumentsContract
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
@@ -38,6 +39,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import org.json.JSONObject
 import java.io.File
 
@@ -51,6 +53,7 @@ class MainActivity : TauriActivity() {
         /** Where the call's speaker/earpiece choice is kept between starts. */
         private const val AUDIO_PREFS = "voipc_audio"
         private const val PREF_SPEAKER = "speaker"
+        private const val PREF_VOLUME_KEY = "volume_key_ptt"
 
         /** How often the audio mode is looked at while another app holds the focus. */
         private const val CALL_WATCH_MS = 1000L
@@ -126,8 +129,9 @@ class MainActivity : TauriActivity() {
         return if (stored != null) Color.parseColor(stored.first) to stored.second else null to systemLight
     }
 
-    // Whether volume key PTT is enabled (toggled from WebView via JS bridge)
-    private var volumeKeyPttEnabled = false
+    // Whether volume key PTT is enabled. Kept in AUDIO_PREFS, as the speaker pick below;
+    // the page reads it through getVolumeKeyPtt
+    @Volatile private var volumeKeyPttEnabled = false
     private var volumeKeyPttActive = false
     private var webViewRef: WebView? = null
     private var audioManager: AudioManager? = null
@@ -138,6 +142,8 @@ class MainActivity : TauriActivity() {
     @Volatile private var speakerOn = true
     // The channel the voice service is up for; null while not in a call
     private var voiceChannel: String? = null
+    // Whether the microphone was allowed when the call's service last started
+    private var micAllowed = true
     // What the window opened in (launchLook), for the WebView to keep showing
     // until the page paints
     private var launchBackground: Int? = null
@@ -319,10 +325,21 @@ class MainActivity : TauriActivity() {
             this@MainActivity.stopVoiceService()
         }
 
+        /** The call's connection went and the page is getting it back: the service stays. */
+        @JavascriptInterface
+        fun voiceReconnecting() {
+            this@MainActivity.voiceReconnecting()
+        }
+
         @JavascriptInterface
         fun setVolumeKeyPtt(enabled: Boolean) {
             this@MainActivity.volumeKeyPttEnabled = enabled
+            getSharedPreferences(AUDIO_PREFS, Context.MODE_PRIVATE).edit().putBoolean(PREF_VOLUME_KEY, enabled).apply()
         }
+
+        /** The kept switch, for the page's settings at start. */
+        @JavascriptInterface
+        fun getVolumeKeyPtt(): Boolean = this@MainActivity.volumeKeyPttEnabled
 
         /**
          * Which way round the status- and navigation-bar icons should be
@@ -354,6 +371,21 @@ class MainActivity : TauriActivity() {
         /** The remembered pick, for the page's speaker button at start. */
         @JavascriptInterface
         fun getSpeakerphone(): Boolean = this@MainActivity.speakerOn
+
+        /** A notification's built-in tone, its notes from the page (lib/sounds.ts). */
+        @JavascriptInterface
+        fun playTone(notes: String) {
+            Tones.play(notes, audioManager?.mode == AudioManager.MODE_IN_COMMUNICATION)
+        }
+
+        /** Somebody's share or camera is on screen: the display stays on (stores/keep-awake.ts). */
+        @JavascriptInterface
+        fun setKeepScreenOn(on: Boolean) {
+            this@MainActivity.runOnUiThread {
+                if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
     }
 
     // Listen for actions from VoiceService notification
@@ -390,8 +422,10 @@ class MainActivity : TauriActivity() {
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         launchColour?.let { window.setBackgroundDrawable(ColorDrawable(it)) }
         launchBackground = launchColour
-        // Before the WebView exists, so the page's first read finds it
-        speakerOn = getSharedPreferences(AUDIO_PREFS, Context.MODE_PRIVATE).getBoolean(PREF_SPEAKER, true)
+        // Before the WebView exists, so the page's first read finds them
+        val kept = getSharedPreferences(AUDIO_PREFS, Context.MODE_PRIVATE)
+        speakerOn = kept.getBoolean(PREF_SPEAKER, true)
+        volumeKeyPttEnabled = kept.getBoolean(PREF_VOLUME_KEY, false)
         super.onCreate(savedInstanceState)
 
         // The splash Android draws before any of this runs comes from the theme
@@ -691,6 +725,7 @@ class MainActivity : TauriActivity() {
         audioManager?.unregisterAudioRecordingCallback(recordingCallback)
         audioManager?.unregisterAudioDeviceCallback(deviceCallback)
         stopPhoneCallWatch()
+        mainHandler.removeCallbacks(pageAwake)
         if (scoReceiverRegistered) {
             scoReceiverRegistered = false
             runCatching { unregisterReceiver(scoReceiver) }
@@ -742,21 +777,26 @@ class MainActivity : TauriActivity() {
     // first time a call needs it
     fun startVoiceService(channelName: String) {
         runOnUiThread {
+            letPageSleep()
             voiceChannel = channelName
             applyCallAudio()
             audioManager?.let { requestCallFocus(it) }
             val intent = Intent(this, VoiceService::class.java).apply {
                 putExtra(VoiceService.EXTRA_CHANNEL_NAME, channelName)
             }
-            startForegroundService(intent)
+            VoiceService.refused = false
+            // From the background Android refuses with an exception (12+), which would end
+            // the app: onResume asks again
+            runCatching { startForegroundService(intent) }.onFailure {
+                android.util.Log.w("VoIPC", "the call's service was refused", it)
+                VoiceService.refused = true
+            }
             // The microphone first: onRequestPermissionsResult reads its answer
             // at index 0. Bluetooth rides along only when a Bluetooth device is
             // there, once per app run; the call never waits for either answer.
             val wanted = mutableListOf<String>()
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-                != PackageManager.PERMISSION_GRANTED) {
-                wanted.add(Manifest.permission.RECORD_AUDIO)
-            }
+            micAllowed = mayRecord()
+            if (!micAllowed) wanted.add(Manifest.permission.RECORD_AUDIO)
             if (wantsBluetoothPermission()) {
                 bluetoothAsked = true
                 wanted.add(Manifest.permission.BLUETOOTH_CONNECT)
@@ -768,6 +808,10 @@ class MainActivity : TauriActivity() {
             }
         }
     }
+
+    private fun mayRecord(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
 
     /**
      * Android 12+ guards Bluetooth devices with BLUETOOTH_CONNECT; without it
@@ -788,11 +832,71 @@ class MainActivity : TauriActivity() {
         }
     }
 
+    // Five minutes after it was last seen, a WebView stops its page's timers for good: with the
+    // phone in a pocket the page heard that the connection went and never tried again. While
+    // the call is being got back the page counts as shown, whatever the screen does; said again,
+    // since Android says otherwise when the app leaves the screen meanwhile
+    private var pageHeld = false
+    private val pageAwake = object : Runnable {
+        override fun run() {
+            webViewRef?.let {
+                it.onResume()
+                it.dispatchWindowVisibilityChanged(View.VISIBLE)
+            }
+            mainHandler.postDelayed(this, 20_000)
+        }
+    }
+
+    /** The call is back or given up: the page is as shown as its window again. */
+    private fun letPageSleep() {
+        if (!pageHeld) return
+        pageHeld = false
+        mainHandler.removeCallbacks(pageAwake)
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        webViewRef?.let {
+            it.dispatchWindowVisibilityChanged(View.GONE)
+            it.onPause()
+        }
+    }
+
+    // The service stays up and says so: stopped here, Android would refuse to start it
+    // again once the call is back, with the app in the background
+    fun voiceReconnecting() {
+        runOnUiThread {
+            val channel = voiceChannel ?: return@runOnUiThread
+            if (!pageHeld) {
+                pageHeld = true
+                // Not at once, since the page then tries at once: a relay that restarts still
+                // answers for half a second, and that connection would die without a word
+                mainHandler.postDelayed(pageAwake, 3_000)
+            }
+            val intent = Intent(this, VoiceService::class.java).apply {
+                action = VoiceService.ACTION_RECONNECTING
+                putExtra(VoiceService.EXTRA_CHANNEL_NAME, channel)
+            }
+            runCatching { startService(intent) }.onFailure {
+                android.util.Log.w("VoIPC", "the call's notification stays as it was", it)
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val channel = voiceChannel ?: return
+        // Allowed in the system's settings meanwhile, which tells no app
+        val granted = !micAllowed && mayRecord()
+        // Refused in the background, or up without its microphone type
+        if (VoiceService.refused || granted) startVoiceService(channel)
+        if (granted) evaluateJs("window.__voipc_mic_granted && window.__voipc_mic_granted()")
+    }
+
     // Stop the foreground voice service
     fun stopVoiceService() {
         runOnUiThread {
+            letPageSleep()
             if (voiceChannel != null) releaseCallAudio()
             voiceChannel = null
+            VoiceService.refused = false
             stopService(Intent(this, VoiceService::class.java))
         }
     }

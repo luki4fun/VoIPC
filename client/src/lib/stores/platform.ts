@@ -1,6 +1,8 @@
 import { writable } from 'svelte/store';
 import { addNotification } from './notifications';
+import { micNotOpened, tryMicAgain } from './mic-failed';
 import {
+  deviceTrouble,
   headsetRoute,
   leaveVoice,
   muteForPhoneCall,
@@ -35,8 +37,17 @@ export const hasImporter: boolean =
  *  mobile browser — both get the phone layout. */
 export const isMobile = writable(false);
 
-/** Whether volume key PTT is enabled */
-export const volumeKeyPtt = writable(false);
+/** Whether volume key PTT is enabled. The app keeps it across starts (MainActivity), as it does
+ *  the speaker pick, so the page starts from the app's answer. */
+export const volumeKeyPtt = writable(keptVolumeKey());
+
+function keptVolumeKey(): boolean {
+  try {
+    return (globalThis as any).__VoIPC?.getVolumeKeyPtt?.() === true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * "Show the chat", for whichever shell is on screen. Picking a channel has to
@@ -141,18 +152,22 @@ if (typeof window !== 'undefined') {
     };
 
     // The microphone was granted on joining (MainActivity asks then, not at
-    // start). The capture the join opened before the answer failed; closing
-    // it lets voice activation open it again, now with the permission.
+    // start). The capture the join opened before the answer failed: voice
+    // activation opens it again now (VoiceKeys.svelte), push to talk at the
+    // next press, which one still held from before the question is not.
     (window as any).__voipc_mic_granted = () => {
-      void stopTransmit();
+      void stopTransmit().then(tryMicAgain);
     };
 
     // Permission denial feedback from MainActivity
     (window as any).__voipc_permission_denied = (permission: string) => {
       if (permission === 'RECORD_AUDIO') {
-        addNotification("Microphone permission denied \u2014 voice won't work. Grant in Settings \u2192 Apps \u2192 VoIPC.", "error");
+        // In the one toast the failed open has: nothing opens it until it is allowed
+        const error = "Android is blocking the microphone: allow VoIPC to use it in Settings \u2192 Apps \u2192 VoIPC";
+        deviceTrouble({ device: "mic", error });
+        micNotOpened(error);
       } else if (permission === 'POST_NOTIFICATIONS') {
-        addNotification("Notification permission denied \u2014 active call indicator won't show.", "warning");
+        addNotification("Notifications are off for VoIPC, so a call or a new message shows none. Turn them on in Settings \u2192 Apps \u2192 VoIPC.", "warning");
       }
     };
   }

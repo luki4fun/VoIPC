@@ -333,7 +333,7 @@ fn events_name_people_as_the_relays_lists_do() {
 
     let state = GkEvent::State {
         channel_id: TEXT,
-        state: GkState::NoKeyholder,
+        state: GkState::NoKeyholder { waiting: false },
     };
     assert_eq!(
         state.to_wire(&roster).1,
@@ -395,9 +395,10 @@ fn a_post_before_its_channel_is_tracked_waits_and_goes_to_the_group_key_once_it_
     assert!(core.gk.early.is_empty(), "both went to the group key");
     // The group key holds them: leaving the channel gives both up
     let out = core.gk.untrack(TEXT);
+    let given_up = |id: &str| json!({ "channel_id": TEXT, "message_id": id, "why": "late" });
     assert_eq!(
         named(&out, "gk-post-dropped"),
-        [&json!({ "channel_id": TEXT, "why": "late" }); 2]
+        [&given_up(&"08".repeat(16)), &given_up(&"09".repeat(16))]
     );
 }
 
@@ -419,13 +420,13 @@ fn a_post_to_a_channel_whose_join_is_refused_is_dropped_and_says_why() {
     );
     assert_eq!(
         named(&out, "gk-post-dropped"),
-        [&json!({ "channel_id": TEXT, "why": "refused" })]
+        [&json!({ "channel_id": TEXT, "message_id": "09".repeat(16), "why": "refused" })]
     );
     assert!(core.gk.join_refused(TEXT).emit.is_empty(), "said once");
     core.gk_post(ROOM, [7; 16], b"hi".to_vec(), String::new(), None);
     assert_eq!(
         named(&core.gk.untrack(ROOM), "gk-post-dropped"),
-        [&json!({ "channel_id": ROOM, "why": "late" })]
+        [&json!({ "channel_id": ROOM, "message_id": "07".repeat(16), "why": "late" })]
     );
 }
 

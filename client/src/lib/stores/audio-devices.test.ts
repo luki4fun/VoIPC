@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 await import("./node-stores.mjs");
-const { deviceChoice } = await import("./audio-devices.ts");
+const { deviceChoice, deviceLabel } = await import("./audio-devices.ts");
 
 const list = [
   { name: "Built-in Audio", is_default: true },
@@ -25,6 +25,12 @@ test("a saved microphone that is not connected shows in the picker as such", () 
     value: "Lane Headset Not Here",
     missing: "Lane Headset Not Here",
   });
+});
+
+test("ALSA's default is the system's default in words", () => {
+  assert.equal(deviceLabel({ name: "default", is_default: true }), "System default");
+  assert.equal(deviceLabel({ name: "USB Headset", is_default: true }), "USB Headset (Default)");
+  assert.equal(deviceLabel({ name: "hw:CARD=PCH,DEV=0", is_default: false }), "hw:CARD=PCH,DEV=0");
 });
 
 test("a connected or unsaved device picks as before", () => {

@@ -47,7 +47,8 @@ import { clearProfiles } from "./stores/profiles.js";
 import { forgetRings } from "./stores/marks.js";
 import { reopenAfterDrop } from "./stores/handoff.js";
 import { dropEmotes } from "./stores/emotes.js";
-import { dropKept, dropServer, scoped } from "./stores/scoped.js";
+import { rememberNames } from "./stores/known-names.js";
+import { dropKept, dropServer, dropShortKept, scoped } from "./stores/scoped.js";
 import { lastOp, forgetAsks, removalWithCode } from "./stores/admin-ops.js";
 import {
   buildEntries,
@@ -67,7 +68,20 @@ import {
   savedServers,
   type SavedServer,
 } from "./stores/settings.js";
-import { connectionLostLine, reconnectDelay, rejoinsVoice, resolveRejoin, type RoomAtDrop } from "./rejoin-rules.js";
+import {
+  SESSIONS_KEPT_MS,
+  SHORT_OUTAGE_MS,
+  connectionLostLine,
+  isFinalRefusal,
+  nextTry,
+  rejoinsCall,
+  rejoinsVoice,
+  resolveRejoin,
+  slept,
+  type RoomAtDrop,
+} from "./rejoin-rules.js";
+import { notifyUnfocused } from "./desktop-notify.js";
+import { pageShown } from "./stores/page-shown.js";
 import type { ChannelInfo } from "./types.js";
 
 export { serverId };
@@ -152,9 +166,40 @@ export const serverEntries: Readable<ServerEntry[]> = derived(
 /** "+" in the rail asked for the connect dialog while servers are open. */
 export const showConnectDialog = writable(false);
 
-/** An account the connect dialog should open on, to sign in with the password
- *  (a reconnect found this device no longer remembered there). */
-export const signInAgain = writable<{ host: string; port: number; name: string } | null>(null);
+/** A server the connect dialog opens on, because it refused us in a way only the person can
+ *  change: the password, a new certificate, a guest's name. `error` is what it said. */
+export interface AskAgain {
+  host: string;
+  port: number;
+  name: string;
+  account: boolean;
+  acceptSelfSigned: boolean;
+  error: string;
+}
+export const signInAgain = writable<AskAgain | null>(null);
+
+/** Servers that refused us while the dialog was open on something else. */
+const asksWaiting: AskAgain[] = [];
+
+/** Opens the connect dialog on that server, with what it said and the buttons for it: once it is
+ *  free, so that nothing changes under the hands of somebody typing in it. */
+export function askAgain(ask: AskAgain): void {
+  if (get(showConnectDialog)) {
+    asksWaiting.push(ask);
+    return;
+  }
+  signInAgain.set(ask);
+  showConnectDialog.set(true);
+}
+showConnectDialog.subscribe((shown) => {
+  const next = shown ? undefined : asksWaiting.shift();
+  if (!next) return;
+  // After everybody else heard that it closed
+  queueMicrotask(() => {
+    // Opened by hand meanwhile: nothing left to ask
+    if (!get(openServers).includes(serverId(next.host, next.port))) askAgain(next);
+  });
+});
 
 /** How each open server was reached: what a reconnect retries, and what the
  *  open list is saved as. Not a scoped store: losing a connection forgets
@@ -317,6 +362,8 @@ export async function connectTo(
 
   const server = serverId(host, port);
   triedServers.add(server);
+  // Being got back with the details it had: what was typed now counts, so those tries end
+  if (manual && reconnectRuns.has(server)) await disconnectServer(server, { save: false });
   if (get(openServers).includes(server)) {
     // One connection per server: this one is open, or on its way. Show it.
     if (view) serverAddress.set(server);
@@ -363,7 +410,7 @@ export async function connectTo(
       }
       if (manual) {
         removeServer(server);
-      } else {
+      } else if (!stopsFor(server, e)) {
         addNotification(`${serverName(server, get(savedServers))}: could not connect. ${text}`, "warning");
         void startReconnect(server, { voice: null, text: [] }, text);
       }
@@ -489,13 +536,14 @@ export async function saveOpenServers(): Promise<void> {
 /**
  * Forget what a connection held, keeping the server open: everything in a
  * scoped store but one made `kept`, its unread counts, and the call if it was
- * this server's.
+ * this server's. Its names stay in memory, for a problem report to blank.
  *
  * A channel id or a user id is a slot in one server's run — a reconnect may
  * land on a restarted server where the numbers have been handed out again — so
  * nothing of it is kept for the next connection to inherit.
  */
 export function resetServer(server: string): void {
+  rememberNames(server);
   clearRosters(server);
   clearSweeps(server);
   dropJoinWaits(server);
@@ -525,7 +573,10 @@ export function resetServer(server: string): void {
  *  caller disconnects it itself. */
 function removeServer(server: string, told = false): void {
   const run = reconnectRuns.get(server);
-  if (run) run.cancelled = true;
+  if (run) {
+    run.cancelled = true;
+    run.wake?.();
+  }
   reconnectRuns.delete(server);
   releaseBrowserMarks(server);
   resetServer(server);
@@ -533,10 +584,12 @@ function removeServer(server: string, told = false): void {
   forgetRings(server);
   openAtDrop.delete(server);
   relayRuns.delete(server);
+  lastHeard.delete(server);
+  takeDownLost(server);
   // The bot's token goes with the wizard that holds it. A cut keeps both, for a run to go on
   invoke("import_forget", { server }).catch(() => {});
-  // What its sessions kept for a reconnect goes too, ratchets and all: given up on after the
-  // reconnect budget, or refused for good, nothing else wiped it until the app quit (R3 F10).
+  // What its sessions kept for a reconnect goes too, ratchets and all: given up on, or refused
+  // for good, nothing else wiped it until the app quit (R3 F10).
   if (!told) invoke("disconnect", { server }).catch(() => {});
   details.delete(server);
   // What it sent can no longer be answered: its connection is gone
@@ -578,14 +631,38 @@ export async function disconnectServer(
 
 // ── Losing one, and getting it back ────────────────────────────────────────
 
-/** Where a reconnect loop is: shown by the overlay in that server's pane. */
-export const reconnectInfo = scoped<{ attempt: number; error: string }>(() => ({
+/** Where a reconnect loop is: shown by the overlay in that server's pane. `slow`: about one try
+ *  a minute by now. `late`: the call it dropped is not rejoined any more. */
+export const reconnectInfo = scoped<{ attempt: number; error: string; slow: boolean; late: boolean }>(() => ({
   attempt: 0,
   error: "",
+  slow: false,
+  late: false,
 }));
 
-/** The loop running for each server; `cancelled` is how it is told to stop. */
-const reconnectRuns = new Map<string, { cancelled: boolean; voiceTaken: boolean }>();
+/** One reconnect loop. */
+interface ReconnectRun {
+  /** How it is told to stop. */
+  cancelled: boolean;
+  voiceTaken: boolean;
+  /** While it waits: the next try goes now, at most one a second. */
+  wake: (() => void) | null;
+  /** Woken during a try: the wait after it is skipped. */
+  woken: boolean;
+  /** When the last try began. */
+  tried: number;
+}
+
+/** The loop running for each server. */
+const reconnectRuns = new Map<string, ReconnectRun>();
+
+/** When each open server last answered a ping: a drop noticed late began then. */
+const lastHeard = new Map<string, number>();
+
+/** The `latency-update` handler (events/connection.ts) reports each answer here. */
+export function noteAnswer(server: string): void {
+  lastHeard.set(server, Date.now());
+}
 
 /**
  * Whoever is waiting for the channel list a fresh connection pushes, per
@@ -617,9 +694,17 @@ export function relayRun(server: string): string {
 /** The toast each drop put up, which has said its piece once the server is back. */
 const lostToasts = new Map<string, number>();
 
+/** Take that toast down: the server is back, given up on, or another line takes its place. */
+function takeDownLost(server: string): void {
+  const lost = lostToasts.get(server);
+  if (lost !== undefined) removeNotification(lost);
+  lostToasts.delete(server);
+}
+
 /** A connection dropped: said once, and taken down at the reconnect. */
 export function sayConnectionLost(server: string, reason: string): void {
-  lostToasts.set(server, addNotification(`${fromServer(server)}${connectionLostLine(reason)}`, "error"));
+  // A warning that stays: a server that stops is no error of the app's to report
+  lostToasts.set(server, addNotification(`${fromServer(server)}${connectionLostLine(failureOf(reason).text)}`, "warning", 0));
 }
 
 /** The `channel-list` handler (events/roster.ts) reports every list here. */
@@ -657,8 +742,10 @@ function nextChannelList(server: string, timeoutMs = 15_000): Promise<ChannelInf
 }
 
 /**
- * Keep trying to get a lost server back, with a backoff, for five minutes.
- * The server stays in the list the whole time, and its pane says so.
+ * Keep trying to get a lost server back: quickly for five minutes, then about once a minute, and
+ * at once when the network or the window comes back or somebody presses "Try now". It ends with
+ * Cancel, or with an answer no further try changes. The server stays in the list the whole time,
+ * and its pane says so.
  *
  * `previous` is where the user was: the voice room (only if the call was on this
  * server, `rejoin-rules.ts` `roomAtDrop`), and by name the text channels they had open
@@ -672,8 +759,8 @@ export async function startReconnect(
   const d = details.get(server);
   if (!d || reconnectRuns.has(server)) return;
   if (previous.open) openAtDrop.set(server, previous.open);
-  reconnectInfo.of(server).set({ attempt: 0, error: initialError });
-  const run = { cancelled: false, voiceTaken: false };
+  reconnectInfo.of(server).set({ attempt: 0, error: failureOf(initialError).text, slow: false, late: false });
+  const run: ReconnectRun = { cancelled: false, voiceTaken: false, wake: null, woken: false, tried: 0 };
   reconnectRuns.set(server, run);
   // Voice taken anywhere while this runs — even if left again since — means
   // the user has moved on from the call this server dropped: no rejoin then.
@@ -681,53 +768,117 @@ export async function startReconnect(
   const unwatch = voice.subscribe((v) => {
     if (v) run.voiceTaken = true;
   });
+  const wake = () => wakeRun(run);
+  globalThis.window?.addEventListener("online", wake);
+  // The first word is how things stand, no change
+  let wasShown = true;
+  const unshown = pageShown.subscribe((shown) => {
+    if (shown && !wasShown) wake();
+    wasShown = shown;
+  });
   try {
     await reconnectLoop(server, previous, d, run);
   } finally {
     unwatch();
+    unshown();
+    globalThis.window?.removeEventListener("online", wake);
   }
+}
+
+/** The overlay's "Try now". */
+export function tryNow(server: string): void {
+  const run = reconnectRuns.get(server);
+  if (run) wakeRun(run);
+}
+
+function wakeRun(run: ReconnectRun): void {
+  if (run.wake) run.wake();
+  else run.woken = true;
+}
+
+/** Waits `ms`, or less when woken; says whether it was. */
+function pause(run: ReconnectRun, ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const end = (woken: boolean) => {
+      run.wake = null;
+      resolve(woken);
+    };
+    const timer = setTimeout(end, ms, false);
+    run.wake = () => {
+      run.wake = null;
+      clearTimeout(timer);
+      setTimeout(end, Math.max(0, run.tried + 1000 - Date.now()), true);
+    };
+    if (run.woken) run.wake();
+    run.woken = false;
+  });
+}
+
+/**
+ * Whether what a server answered ends the tries, since no further one changes it: it leaves the
+ * list, and the connect dialog opens on it with the reason and what can be done.
+ */
+function stopsFor(server: string, e: unknown): boolean {
+  const d = details.get(server);
+  const { code, text, raw } = failureOf(e);
+  if (!d || (code !== "version" && !isFinalRefusal(code, d.account === true))) return false;
+  // The dialog's panel says which side has to update; a relay before 1.0 sends only the text
+  if (get(updateNeeded)?.server !== server) addNotification(`${fromServer(server)}${text}`, "error");
+  void notifyUnfocused(serverName(server, get(savedServers)), text);
+  removeServer(server);
+  askAgain({ host: d.host, port: d.port, name: d.username, account: d.account === true, acceptSelfSigned: d.acceptSelfSigned, error: raw });
+  return true;
 }
 
 async function reconnectLoop(
   server: string,
   previous: { voice: RoomAtDrop | null; text: string[]; online?: number },
   d: OpenDetails,
-  run: { cancelled: boolean; voiceTaken: boolean },
+  run: ReconnectRun,
 ): Promise<void> {
   const info = reconnectInfo.of(server);
   connectionState.of(server).set("reconnecting");
 
-  const startTime = Date.now();
-  // Generous budget: a Wi-Fi roam, VPN flap, or laptop lid-close should
-  // not end the session. The overlay has a Cancel button for giving up.
-  const RECONNECT_TIMEOUT_MS = 300_000;
+  // From the last answer, not from the news of the drop: a computer opened in the morning hears
+  // only then of a connection that ended in the evening
+  const lostAt = lastHeard.get(server) ?? Date.now();
+  const outage = () => Date.now() - lostAt;
+  // When the quick tries began
+  let quickFrom = Date.now();
+  // Over five minutes: what only a short cut keeps is gone, and it was said
+  let forgotten = false;
+  let said = false;
+  const nameAtDrop = d.username;
   // How many were online as it dropped: on a big relay the first try waits its turn. The
   // caller reads it before it drops the server's stores (dive 6 F5)
   const online =
     previous.online ?? get(channels.peek(server)).find((c) => c.channel_id === 0)?.user_count ?? 0;
 
   for (let attempt = 1; !run.cancelled; attempt++) {
-    info.update((i) => ({ ...i, attempt }));
-    const delay = reconnectDelay(attempt, Math.random, online);
+    const waitFrom = Date.now();
+    const delay = nextTry(attempt, waitFrom - quickFrom, Math.random, online);
+    info.update((i) => ({ ...i, attempt, slow: waitFrom - quickFrom >= SHORT_OUTAGE_MS, late: !rejoinsCall(outage()) }));
 
     // Wait before retrying
-    await new Promise((resolve) => setTimeout(resolve, delay));
+    const woken = await pause(run, delay);
     if (run.cancelled) return;
+    if (woken || slept(delay, Date.now() - waitFrom)) {
+      quickFrom = Date.now();
+      attempt = 1;
+    }
+    run.tried = Date.now();
 
-    // Give up after the reconnect budget
-    if (Date.now() - startTime > RECONNECT_TIMEOUT_MS) {
-      addNotification(
-        `${fromServer(server)}Reconnection timed out. Please reconnect manually.`,
-        "error",
-      );
-      removeServer(server);
-      return;
+    if (!forgotten && !rejoinsCall(outage())) {
+      forgotten = true;
+      // The move from Discord waits out a short cut only, and the bot's token with it
+      dropShortKept(server);
+      invoke("import_forget", { server }).catch(() => {});
     }
 
     // Clean up stale connection state. Not a person leaving: what its sessions
     // were goes on to the connection this makes.
     try {
-      await invoke("disconnect", { server, keepSessions: true });
+      await invoke("disconnect", { server, keepSessions: outage() < SESSIONS_KEPT_MS });
     } catch {
       // Ignore — may already be cleaned up
     }
@@ -760,12 +911,19 @@ async function reconnectLoop(
       username.of(server).set(d.username);
       acceptSelfSigned.of(server).set(d.acceptSelfSigned);
       connectionState.of(server).set("connected");
-      info.set({ attempt: 0, error: "" });
+      // Read here: the first try after a long sleep may be the one that works
+      const late = !rejoinsCall(outage());
+      info.set({ attempt: 0, error: "", slow: false, late: false });
+      noteAnswer(server);
       claimLegacyKeys(server);
-      const lost = lostToasts.get(server);
-      if (lost !== undefined) removeNotification(lost);
-      lostToasts.delete(server);
-      addNotification(`${fromServer(server)}Reconnected to server`, "info");
+      takeDownLost(server);
+      const was = previous.voice;
+      const left = late && was && !run.voiceTaken ? `. You were in ${was.name}: join it again if you like` : "";
+      // The call that is not got back stays on screen: the phone may be in a pocket
+      addNotification(`${fromServer(server)}Reconnected to server${left}`, "info", left ? 0 : undefined);
+      if (d.username !== nameAtDrop) {
+        addNotification(`${fromServer(server)}${nameAtDrop} is taken there — you are ${d.username}`, "info");
+      }
 
       // Where to go back to is decided against the list *this* connection
       // pushed, by name and by kind — see rejoin-rules.ts. Resolving a
@@ -776,9 +934,9 @@ async function reconnectLoop(
 
       // The room they were standing in — unless voice has gone somewhere
       // else in the meantime. They took it there themselves, and pulling it
-      // back here would end that call.
-      const was = previous.voice;
-      const [room] = resolveRejoin(was ? [was.name] : [], list, "voice");
+      // back here would end that call. And not after a long outage: nobody
+      // expects a microphone to open then.
+      const [room] = resolveRejoin(was && !late ? [was.name] : [], list, "voice");
       // A room that turned 18+ meanwhile waits for the user's own yes.
       if (was && room && !run.voiceTaken && (!room.nsfw || hasNsfwConsent(server))) {
         // With the password, where this session knows one: a password room
@@ -823,29 +981,21 @@ async function reconnectLoop(
       return;
     } catch (e) {
       if (run.cancelled) return;
+      if (stopsFor(server, e)) return;
       const { code, text } = failureOf(e);
       if (code === "name_taken") {
         info.update((i) => ({ ...i, error: "The server still holds your name. Waiting for it…" }));
-      } else if (code === "version") {
-        removeServer(server);
-        // The panel says which side has to update; a relay before 1.0 sends
-        // only the text, which the toast carries
-        if (get(updateNeeded)?.server === server) {
-          showConnectDialog.set(true);
-        } else {
-          addNotification(`${fromServer(server)}${text}`, "error");
-        }
-        return;
-      } else if (d.account && code === "not_remembered") {
-        // Only the password signs this account in now, and a reconnect has
-        // none to give: asked for, instead of retried for five minutes.
-        addNotification(`${fromServer(server)}${text}`, "error");
-        removeServer(server);
-        signInAgain.set({ host: d.host, port: d.port, name: d.username });
-        showConnectDialog.set(true);
-        return;
+        // Our own dropped session is gone by now, so it is somebody else's
+        if (!d.account && !rejoinsCall(outage())) d.username = withTag(splitName(d.username).name, "");
       } else {
         info.update((i) => ({ ...i, error: text }));
+      }
+      if (!said && !rejoinsCall(outage())) {
+        said = true;
+        const line = "No connection for 5 minutes. VoIPC keeps trying.";
+        takeDownLost(server);
+        lostToasts.set(server, addNotification(`${fromServer(server)}${line}`, "warning", 0));
+        void notifyUnfocused(serverName(server, get(savedServers)), line);
       }
     }
   }

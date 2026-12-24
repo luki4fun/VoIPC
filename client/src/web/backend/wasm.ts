@@ -500,6 +500,7 @@ export interface AccountSession {
   passwordChange(oldMaster: Uint8Array, newMaster: Uint8Array, totp?: string | null, recovery?: string | null): AccountActions;
   /** A new recovery key, from the stretched password: the actions, and the
    *  key's text to show once `RecoveryKeyChanged` answers. */
+  totpEnable(sealed: string, code: string, master: Uint8Array | null): AccountActions;
   recoveryKeyNew(master: Uint8Array | null, totp?: string | null, recovery?: string | null): AccountActions & { key: string };
   free(): void;
 }
@@ -564,7 +565,6 @@ export function checkOpenInput(size: number, blob: Uint8Array): void {
   if (blob.length > MAX_FILE_BLOB) throw fileError("Malformed", "the file is malformed");
 }
 
-export interface WasmApi {
 /** Where problem reports go (`voipc_crypto::feedback::Inbox`). */
 export interface FeedbackInbox {
   host: string;
@@ -572,11 +572,12 @@ export interface FeedbackInbox {
   reader: string;
 }
 
-  protocolVersion(): number;
+export interface WasmApi {
   /** The developer's inbox, or null when this build sends no reports. */
   feedbackInbox(): FeedbackInbox | null;
   /** A problem report sealed to the inbox's key, and its reference. */
   sealFeedback(key: string, text: string): { bytes: Uint8Array<ArrayBuffer>; reference: string };
+  protocolVersion(): number;
   guestMayShare(hasAccounts: boolean): boolean;
   appVersion(): string;
   /** postcard bytes of a ClientMessage, WITHOUT the u32 length prefix. */
@@ -750,9 +751,9 @@ export async function loadWasm(): Promise<WasmApi> {
   await mod.default({ module_or_path: module });
   compiled = module;
   api = {
-    protocolVersion: () => mod.protocolVersion(),
     feedbackInbox: () => mod.feedbackInbox(),
     sealFeedback: (key, text) => mod.sealFeedback(key, text),
+    protocolVersion: () => mod.protocolVersion(),
     guestMayShare: (hasAccounts) => mod.guestMayShare(hasAccounts),
     appVersion: () => mod.appVersion(),
     encodeClientMsg: (m) => mod.encodeClientMsg(m),

@@ -3,14 +3,16 @@
 
 import { getConfig, updateConfig } from "../config";
 import { playCue } from "../sounds";
+import type { Note } from "../../../lib/cues";
 import type { SoundSettings } from "../../../lib/stores/settings";
 import { fail, str } from "./args";
 import type { Handler } from "./args";
 
 export const soundsCommands: Record<string, Handler> = {
-  play_notification_sound: ({ name }) => playCue(str(name, "name"), getConfig().sounds),
-  // The settings panel passes the event name where the desktop passes a file path
-  preview_sound: ({ path }) => playCue(str(path, "path"), null),
+  play_notification_sound: ({ name, tone }) => {
+    if (getConfig().sounds[str(name, "name") as keyof SoundSettings]?.enabled) playCue(tone as Note[]);
+  },
+  preview_tone: ({ tone }) => playCue(tone as Note[]),
   browse_sound_file: () => null,
   set_sound_settings: ({ settings }) => {
     if (!settings || typeof settings !== "object") fail("invalid settings");

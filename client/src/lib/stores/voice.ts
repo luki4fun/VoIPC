@@ -3,6 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 
 import { voice, voiceServer } from "./channels.js";
 import { isMuted, isTransmitting, setSelfDeafened, setSelfMuted } from "./connection.js";
+import type { DeviceTrouble } from "../device-notice-rules.js";
+import { failureOf } from "../failure-rules.js";
+import { deviceFailed } from "./device-notice.js";
+import { micFailed, micLost, micNotOpened, micOpened, micSeatChanged, tryMicAgain } from "./mic-failed.js";
 import { clearMixer } from "./mixer.js";
 import { addNotification } from "./notifications.js";
 import { resetRoom } from "./room.js";
@@ -106,6 +110,7 @@ voiceServer.subscribe((server) => {
   if (server === lastVoiceServer) return;
   lastVoiceServer = server;
   isTransmitting.set(false);
+  tryMicAgain();
   resetRoom();
   clearMixer();
   resetScreenShareState();
@@ -119,20 +124,40 @@ const transmit = transmitOrder(
     try {
       await invoke("start_transmit");
       isTransmitting.set(true);
+      micOpened();
     } catch (e) {
       console.error("Failed to start transmit:", e);
+      // Push to talk asks again by itself, at the next press
+      if (get(voiceMode) !== "ptt") micNotOpened(e);
     }
   },
   async () => {
     if (!get(isTransmitting)) return;
     try {
       await invoke("stop_transmit");
+      // With it ends the opening of a lost one again, so nobody would say that it is back.
+      // Only the desktop app holds the microphone, and goes on, between two presses
+      const holds = !__WEB__ && !(globalThis as any).__VoIPC && get(voiceMode) === "ptt";
+      if (get(micFailed)?.why === "lost" && !holds) tryMicAgain();
       isTransmitting.set(false);
     } catch (e) {
       console.error("Failed to stop transmit:", e);
     }
   },
 );
+
+/** A microphone or speaker in trouble, as the backend or the phone says it. */
+export function deviceTrouble(trouble: DeviceTrouble): void {
+  deviceFailed(trouble, get(voiceMode) === "ptt", tryMicAgain);
+  if (trouble.device !== "mic") return;
+  if (trouble.retrying) micLost();
+  else if (get(micFailed)?.why === "lost" && failureOf(trouble.error).code === "mic_refused") {
+    // Taken back in the middle of the call: the backend has given up. Said before the stop,
+    // or voice activation would ask again at once
+    micNotOpened(trouble.error);
+    void stopTransmit();
+  }
+}
 
 export async function startTransmit(): Promise<void> {
   // Muted, both backends treat a start as done without opening anything, and
@@ -219,6 +244,8 @@ export async function setVoiceMode(mode: VoiceMode): Promise<void> {
   } catch (e) {
     console.error("Failed to set voice mode:", e);
   }
+  // A microphone that failed in the mode before starts afresh in this one
+  micSeatChanged();
   // Reset transmit state on a mode change: if the key was held across the
   // switch its release event never arrives, because the handler it would have
   // reached is no longer registered.

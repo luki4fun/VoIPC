@@ -6,7 +6,7 @@ use crate::app_state::AppState;
 use crate::network;
 use crate::network::capture::settle_ptt_mic;
 #[cfg(not(target_os = "android"))]
-use crate::network::capture::{mic_plan, stop_capture, MicPlan};
+use crate::network::capture::{mic_error_text, mic_plan, stop_capture, MicPlan};
 use std::sync::atomic::Ordering;
 use tauri::State;
 
@@ -68,7 +68,11 @@ pub async fn start_mic_test(
             if mic_plan(&state) == MicPlan::Open && !network::PTT_KEYS.held() {
                 stop_capture(&state).await?;
             } else {
-                return Err("Cannot test microphone while transmitting".into());
+                // Muting does not free it: only push-to-talk closes a muted microphone
+                return Err(
+                    "Your microphone is in use by the call. Leave the voice channel to test it."
+                        .into(),
+                );
             }
         }
         if state.mic_test_active.swap(true, Ordering::Relaxed) {
@@ -90,18 +94,22 @@ pub async fn start_mic_test(
             let error_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             // At unity: the input gain is the chain's, as in a call (T2.6)
             let unity = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits()));
-            let (_stream, mut consumer) =
-                match l4f_audio::capture::start_capture(device.as_deref(), error_flag, unity) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        active.store(false, Ordering::Relaxed);
-                        let _ = app.emit(
-                            "mic-test-error",
-                            serde_json::json!({"error": e.to_string()}),
-                        );
-                        return;
-                    }
-                };
+            let (_stream, mut consumer) = match l4f_audio::capture::start_capture(
+                device.as_deref(),
+                error_flag.clone(),
+                unity,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("microphone test: {e}");
+                    active.store(false, Ordering::Relaxed);
+                    let _ = app.emit(
+                        "mic-test-error",
+                        serde_json::json!({"error": mic_error_text(&e.to_string())}),
+                    );
+                    return;
+                }
+            };
 
             // Self-monitoring: the only way to hear your own voice effect
             // before anyone else does. Its own playback stream, because the
@@ -158,6 +166,17 @@ pub async fn start_mic_test(
             // lets the backlog creep up while the monitor's playback starves.
             let mut buf = vec![0.0f32; ringbuf::traits::Observer::capacity(&consumer).get()];
             while active.load(Ordering::Relaxed) {
+                // Unplugged: the meter would just stand still
+                if error_flag.load(Ordering::Relaxed) {
+                    active.store(false, Ordering::Relaxed);
+                    let _ = app.emit(
+                        "mic-test-error",
+                        serde_json::json!({
+                            "error": "The microphone stopped. Is it still plugged in?"
+                        }),
+                    );
+                    break;
+                }
                 let read = ringbuf::traits::Consumer::pop_slice(&mut consumer, &mut buf);
                 if read > 0 {
                     // Clipping happens at the microphone: its raw peak

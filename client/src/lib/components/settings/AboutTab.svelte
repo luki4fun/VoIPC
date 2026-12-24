@@ -91,6 +91,11 @@
       <span class="toggle-hint">Keeps the list of servers you have open, to reopen them.</span>
     {/if}
   </label>
+  {#if isAndroidApp}
+    <span class="toggle-hint">
+      A call goes on when you leave the app. Outside a call, Android may close the connection then: messages wait until you open VoIPC again.
+    </span>
+  {/if}
 </div>
 
 {#if !isWeb && $updatesSupported}
@@ -130,8 +135,8 @@
       <button
         class="mic-test-btn"
         onclick={async () => {
-          await checkForUpdate();
-          upToDate = $availableUpdate === null;
+          updateError = await checkForUpdate();
+          upToDate = !updateError && $availableUpdate === null;
         }}
         disabled={$updateBusy !== null}
       >

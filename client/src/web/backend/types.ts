@@ -181,6 +181,8 @@ export interface ScreenAudioApi {
   /** Send the desktop audio of a share we host (share.ts); no-op without an audio track. */
   startScreenAudio(stream: MediaStream, clock: import("../../lib/share-clock").ShareClock): void;
   stopScreenAudio(): void;
+  /** Its sound failed (the page was told) and has not been started again since. */
+  readonly failed: boolean;
   /** How many watch our share: its sound is sent only to someone (row 5.5). */
   setViewers(viewers: number): void;
   /** A viewer of our share reported loss (page clock): its sound goes out twice a while (row 5.4). */

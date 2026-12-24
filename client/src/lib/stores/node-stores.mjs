@@ -6,7 +6,8 @@
 // Tauri API is a stand-in whose `invoke` writes down what it was asked (the test
 // reads `invoked()`), as `emitTo` does what it sent to another window (`emitted()`),
 // and answers nothing unless a test sets `globalThis.__answer`,
-// and `__WEB__`, which Vite defines, is the desktop's.
+// a system notification is written down the same way (`notified()`) once a test allows them
+// (`globalThis.__mayNotify = true`), and `__WEB__`, which Vite defines, is the desktop's.
 
 import { registerHooks } from "node:module";
 import { existsSync } from "node:fs";
@@ -16,11 +17,15 @@ globalThis.__WEB__ = false;
 globalThis.__SELFTEST__ = false;
 globalThis.__invoked = [];
 globalThis.__emitted = [];
+globalThis.__notified = [];
 
 /** Every `invoke` so far, as `[command, args]`. */
 export const invoked = () => globalThis.__invoked;
 /** Every `emitTo` so far, as `[window, event, payload]`. */
 export const emitted = () => globalThis.__emitted;
+/** Every system notification so far, as `["show", options]`, `["remove", ids]` or `["flash"]`;
+ *  `globalThis.__clicked(notification)` is a click on one. */
+export const notified = () => globalThis.__notified;
 
 const TAURI = `
   export const invoke = async (command, args) => { globalThis.__invoked.push([command, args]); return globalThis.__answer?.(command, args); };
@@ -28,8 +33,13 @@ const TAURI = `
   export const emit = async () => {};
   export const emitTo = async (target, event, payload) => { globalThis.__emitted.push([target, event, payload]); };
   export const convertFileSrc = (path) => path;
-  export const getCurrentWindow = () => ({});
-  export const isPermissionGranted = async () => false;
+  export const getCurrentWindow = () => ({ requestUserAttention: async () => { globalThis.__notified.push(["flash"]); } });
+  export const UserAttentionType = { Critical: 1, Informational: 2 };
+  export const isPermissionGranted = async () => globalThis.__mayNotify === true;
+  export const requestPermission = async () => "denied";
+  export const sendNotification = (options) => { globalThis.__notified.push(["show", options]); };
+  export const removeActive = async (list) => { globalThis.__notified.push(["remove", list.map((n) => n.id)]); };
+  export const onAction = async (cb) => { globalThis.__clicked = (notification) => cb({ actionId: "tap", notification }); };
 `;
 
 registerHooks({

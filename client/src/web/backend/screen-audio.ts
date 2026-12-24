@@ -4,6 +4,7 @@
 import { wasm } from "./wasm";
 import type { ScreenAudioApi } from "./types";
 import type { AudioEngine } from "./audio";
+import { emit } from "./events";
 import { SAMPLE_RATE, FRAME_US, type CaptureFrame, Capture } from "./capture";
 import {
   shareSoundEncoderConfig,
@@ -29,8 +30,9 @@ export class ScreenAudio implements ScreenAudioApi {
   /** Set while the audio graph is coming up for a share (start is async). */
   private screenAudioStarting = false;
 
-  /** An encoder that failed is not rebuilt every 20 ms; reported once instead. */
-  private screenEncoderFailed = false;
+  /** The sound did not start or stopped working: the share goes on without it, said once, until
+   *  it is switched on again. */
+  failed = false;
 
   private screenEncodeTimestampUs = 0;
 
@@ -69,19 +71,19 @@ export class ScreenAudio implements ScreenAudioApi {
     if (this.screenCapture || this.screenAudioStarting) return;
     if (stream.getAudioTracks().length === 0) return;
     this.screenAudioStarting = true;
+    this.failed = false;
     void this.a.ensureGraph()
       .then((ac) => {
         // Sharing may have stopped while the graph was coming up
         if (!this.screenAudioStarting || stream.getAudioTracks().length === 0) return;
         this.screenEncodeTimestampUs = 0;
         this.clock = clock;
-        this.screenEncoderFailed = false;
         // This page's relay is its own protocol: stereo on 28 and later (row 5.3)
         this.channels = shareSoundStereo(wasm().protocolVersion()) ? 2 : 1;
         this.screenCapture = Capture.fromStream(ac, stream, (f) => this.onScreenAudioFrame(f), this.channels);
         this.screenCapture.onended = () => this.stopScreenAudio();
       })
-      .catch((e) => console.warn("screen audio capture failed:", e))
+      .catch((e) => this.fail(`capture: ${e}`))
       .finally(() => {
         this.screenAudioStarting = false;
       });
@@ -135,31 +137,33 @@ export class ScreenAudio implements ScreenAudioApi {
 
   private ensureScreenEncoder(): AudioEncoder | null {
     if (this.screenEncoder && this.screenEncoder.state === "configured") return this.screenEncoder;
-    if (this.screenEncoderFailed || typeof AudioEncoder === "undefined") return null;
+    if (this.failed) return null;
+    if (typeof AudioEncoder === "undefined") {
+      this.fail("this browser has no audio encoder");
+      return null;
+    }
     const enc = new AudioEncoder({
       output: (chunk) => this.onScreenAudioChunk(chunk),
-      error: (e) => this.onScreenEncoderError(e.message),
+      error: (e) => this.fail(`encoder: ${e.message}`),
     });
     try {
       enc.configure(shareSoundEncoderConfig(this.channels === 2));
     } catch (e) {
-      this.onScreenEncoderError(e instanceof Error ? e.message : String(e));
+      this.fail(`encoder: ${e}`);
       return null;
     }
     this.screenEncoder = enc;
     return enc;
   }
 
-  /**
-   * A browser without an Opus encoder would otherwise rebuild one (and warn)
-   * for every 20 ms frame of the whole share. Report once and send video only.
-   */
-  private onScreenEncoderError(message: string): void {
-    this.screenEncoder = null;
-    if (this.screenEncoderFailed) return;
-    this.screenEncoderFailed = true;
-    console.warn("screen audio encoder failed, sharing video only:", message);
-    this.a.ctx?.emit("share-sound-failed", { reason: message });
+  /** The share goes on without its sound: said once, as the desktop app does
+   *  (screenshare/mod.rs `share_sound_failed`), and nothing is captured for nobody. */
+  private fail(reason: string): void {
+    if (this.failed) return;
+    this.failed = true;
+    console.warn("the share goes out without its sound:", reason);
+    this.stopScreenAudio();
+    emit("share-sound-failed", { reason });
   }
 
   private onScreenAudioChunk(chunk: EncodedAudioChunk): void {

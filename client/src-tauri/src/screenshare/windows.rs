@@ -453,19 +453,26 @@ fn run_capture_and_encode(
         .map_err(|e| format!("Failed to spawn capture thread: {e}"))?;
 
     // ── Audio loopback setup (non-fatal if it fails) ─────────────────────
+    let sound_lost = SoundLost {
+        app: app.clone(),
+        active: active.clone(),
+        audio_enabled,
+    };
     let _audio_stream = setup_loopback_audio(
         session_id,
         start_time,
         audio_tx,
         active.clone(),
-        audio_enabled,
+        sound_lost.clone(),
         audio_send_count,
         sound_loss_ms,
         sound_channels,
         media_key.clone(),
         channel_id.clone(),
         viewers.clone(),
-    );
+    )
+    .map_err(|e| sound_lost.say(&e))
+    .ok();
 
     // ── Run encode loop on this thread ───────────────────────────────────
     let processor = FrameProcessor {
@@ -523,7 +530,9 @@ fn run_capture_and_encode(
 
     // ── Cleanup ──────────────────────────────────────────────────────────
     let _ = capture_thread.join();
-    // _audio_stream is dropped here, stopping WASAPI loopback capture.
+    // _audio_stream is dropped here, stopping WASAPI loopback capture; the next capture opens
+    // its own
+    SOUND_GONE.store(false, Ordering::Relaxed);
     info!("{} capture stopped", source_desc);
     Ok(())
 }
@@ -880,6 +889,41 @@ fn create_capture_item(source: &CaptureSource) -> Result<GraphicsCaptureItem, St
 
 // ── Share sound: process loopback, the endpoint loopback as the fallback ──
 
+/// Says that this capture's sound did not start or stopped (`share_sound_failed`), unless the
+/// capture itself has ended.
+#[derive(Clone)]
+struct SoundLost {
+    app: tauri::AppHandle,
+    active: Arc<AtomicBool>,
+    audio_enabled: Arc<AtomicBool>,
+}
+
+/// The running capture's sound is gone: it is opened once, as a capture starts.
+static SOUND_GONE: AtomicBool = AtomicBool::new(false);
+
+/// Whether switching the share's sound on sends any.
+pub(super) fn sound_gone() -> bool {
+    SOUND_GONE.load(Ordering::Relaxed)
+}
+
+impl SoundLost {
+    fn say(&self, why: &str) {
+        if self.active.load(Ordering::Relaxed) {
+            SOUND_GONE.store(true, Ordering::Relaxed);
+            super::share_sound_failed(&self.app, &self.audio_enabled, why);
+        }
+    }
+
+    /// An error of the endpoint loopback's stream: only one that ends it is a lost sound.
+    fn stream_error(&self, err: cpal::Error) {
+        if l4f_audio::stream_error::needs_reopen(err.kind()) {
+            self.say(&format!("WASAPI loopback: {err}"));
+        } else {
+            warn!("WASAPI loopback goes on after: {err}");
+        }
+    }
+}
+
 /// What carries the share's sound until the share ends; dropping it stops the capture.
 enum ShareSound {
     /// Every process's sound but VoIPC's own tree (Windows 10 2004 and later)
@@ -931,29 +975,24 @@ impl Drop for SilenceTicker {
 /// Start the share's sound: process loopback that leaves VoIPC's own playback out (row 5.1),
 /// else the default output's loopback as before.
 ///
-/// Returns what keeps the capture alive, or `None` when neither starts (non-fatal: the
-/// screen share continues without its sound).
+/// Returns what keeps the capture alive, or why neither starts (non-fatal: the screen share
+/// continues without its sound).
 #[allow(clippy::too_many_arguments)]
 fn setup_loopback_audio(
     session_id: u32,
     start_time: Instant,
     audio_tx: mpsc::Sender<Vec<u8>>,
     active: Arc<AtomicBool>,
-    audio_enabled: Arc<AtomicBool>,
+    lost: SoundLost,
     audio_send_count: Arc<AtomicU32>,
     sound_loss_ms: Arc<AtomicU64>,
     sound_channels: usize,
     media_key: Arc<std::sync::Mutex<voipc_crypto::MediaKeyRing>>,
     channel_id: Arc<AtomicU32>,
     viewers: Arc<AtomicU32>,
-) -> Option<ShareSound> {
-    let encoder = match super::sound_encoder(sound_channels) {
-        Ok(encoder) => encoder,
-        Err(e) => {
-            warn!("Failed to create the share sound's Opus encoder: {e}. Sharing without sound.");
-            return None;
-        }
-    };
+) -> Result<ShareSound, String> {
+    let encoder =
+        super::sound_encoder(sound_channels).map_err(|e| format!("the Opus encoder: {e}"))?;
     let audio_processor = Arc::new(std::sync::Mutex::new(AudioProcessor {
         encoder: Some(encoder),
         accumulator: Vec::with_capacity(SCREEN_AUDIO_FRAME_SIZE * 2),
@@ -962,7 +1001,7 @@ fn setup_loopback_audio(
         start_time,
         audio_tx,
         active: active.clone(),
-        audio_enabled,
+        audio_enabled: lost.audio_enabled.clone(),
         packet_count: audio_send_count,
         // Process loopback's format; the endpoint's own replaces it below
         sample_rate: super::windows_loopback::RATE,
@@ -982,28 +1021,22 @@ fn setup_loopback_audio(
         filled_at: start_time,
     }));
 
-    match super::windows_loopback::start(audio_processor.clone(), active.clone()) {
-        Ok(capture) => return Some(ShareSound::Process(capture)),
+    let stopped = {
+        let lost = lost.clone();
+        move |why: &str| lost.say(why)
+    };
+    match super::windows_loopback::start(audio_processor.clone(), active.clone(), stopped) {
+        Ok(capture) => return Ok(ShareSound::Process(capture)),
         Err(e) => warn!(
             "share sound: no process loopback ({e}); the default output's loopback is used, \
              and viewers hear VoIPC's own playback in it"
         ),
     }
-    match setup_loopback_audio_inner(audio_processor.clone(), active.clone()) {
-        Ok(stream) => {
-            info!("WASAPI loopback audio capture started");
-            let ticker = SilenceTicker::start(audio_processor, active);
-            Some(ShareSound::Endpoint(stream, ticker))
-        }
-        Err(e) => {
-            warn!(
-                "Failed to set up WASAPI loopback audio: {}. \
-                 Screen share will continue without desktop audio.",
-                e
-            );
-            None
-        }
-    }
+    let stream = setup_loopback_audio_inner(audio_processor.clone(), active.clone(), lost)
+        .map_err(|e| format!("WASAPI loopback: {e}"))?;
+    info!("WASAPI loopback audio capture started");
+    let ticker = SilenceTicker::start(audio_processor, active);
+    Ok(ShareSound::Endpoint(stream, ticker))
 }
 
 /// The default output's loopback (WASAPI): on the WASAPI backend, `build_input_stream()` on an
@@ -1011,6 +1044,7 @@ fn setup_loopback_audio(
 fn setup_loopback_audio_inner(
     audio_processor: Arc<std::sync::Mutex<AudioProcessor>>,
     active: Arc<AtomicBool>,
+    lost: SoundLost,
 ) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = host
@@ -1077,7 +1111,7 @@ fn setup_loopback_audio_inner(
                             p.process(byte_slice);
                         }
                     },
-                    |err| error!("WASAPI loopback error: {}", err),
+                    move |err| lost.stream_error(err),
                     None,
                 )
                 .map_err(|e| format!("Failed to build loopback stream: {e}"))?
@@ -1105,7 +1139,7 @@ fn setup_loopback_audio_inner(
                             p.process(byte_slice);
                         }
                     },
-                    |err| error!("WASAPI loopback error: {}", err),
+                    move |err| lost.stream_error(err),
                     None,
                 )
                 .map_err(|e| format!("Failed to build loopback stream (i16): {e}"))?

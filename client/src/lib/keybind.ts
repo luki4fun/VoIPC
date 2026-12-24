@@ -98,6 +98,34 @@ export function shadows(binding: string): "mute" | "deafen" | null {
   return null;
 }
 
+/**
+ * Is this talk key one that people type with? The desktop app hears it in every program without
+ * taking it from them, so each space written in a chat elsewhere opened the microphone. A key
+ * held with Ctrl or Alt types nothing.
+ */
+export function typedWith(binding: string): boolean {
+  const parts = binding.split("+");
+  if (parts.includes("Ctrl") || parts.includes("Alt")) return false;
+  return /^(Space|Key[A-Z]|Digit\d|Backquote|Minus|Equal|Bracket(Left|Right)|Backslash|Semicolon|Quote|Comma|Period|Slash)$/.test(
+    parts[parts.length - 1],
+  );
+}
+
+export const TYPED_WITH_HINT =
+  "You also type with this key: it opens your microphone in other programs too, each time you type it.";
+
+/** A binding as a person reads it: "Right Ctrl", "Ctrl+M". */
+export function keyLabel(binding: string): string {
+  return binding
+    .split("+")
+    .map((part) => {
+      const side = /^(Control|Shift|Alt)(Left|Right)$/.exec(part);
+      if (side) return `${side[2]} ${side[1] === "Control" ? "Ctrl" : side[1]}`;
+      return part.replace(/^(?:Key|Digit)(?=.$)/, "");
+    })
+    .join("+");
+}
+
 /** The part of an element `keyOwner` reads; a real element has all of it. */
 export interface KeyTarget {
   tagName: string;

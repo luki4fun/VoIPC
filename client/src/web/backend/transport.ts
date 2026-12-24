@@ -307,6 +307,16 @@ interface BridgeInfo {
   tcp: boolean;
 }
 
+/** "This browser …", and what to use instead. Every browser on an iPhone or an iPad runs on the
+ *  same engine, and an iPad calls itself a Mac with a touch screen: naming others there sends
+ *  people off to install one that fails the same way. */
+export function cannotRun(why: string, nav: { userAgent: string; maxTouchPoints?: number } = navigator): string {
+  const apple = /iPhone|iPad|iPod/.test(nav.userAgent) || (/Macintosh/.test(nav.userAgent) && (nav.maxTouchPoints ?? 0) > 1);
+  return apple
+    ? "This browser cannot run VoIPC, and another browser on an iPhone or iPad will not help. Use a computer or an Android phone."
+    : `This browser ${why}`;
+}
+
 type Opened = { tcp: false; wt: WebTransport } | { tcp: true; ws: WebSocket };
 
 /**
@@ -324,7 +334,7 @@ export async function connect(host: string, port: number, handlers: TransportHan
     if (!info.tcp) {
       throw new Error(
         noWebTransport
-          ? "This browser has no WebTransport support (VoIPC needs Chrome 97+, Edge 98+ or Firefox 130+)"
+          ? cannotRun("has no WebTransport support (VoIPC needs Chrome 97+, Edge 98+ or Firefox 130+)")
           : `${origin} has no TCP fallback (its operator can turn on tcp_fallback)`,
       );
     }

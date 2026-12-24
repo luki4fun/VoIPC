@@ -54,7 +54,9 @@ pub fn enumerate_windows() -> Vec<screenshare::WindowInfo> {
 /// Start sharing the screen — opens the capture session for the selected source.
 /// The actual capture task starts lazily when
 /// the frontend receives `viewer-count-changed` with count > 0.
+/// `sound`: whether this computer's sound goes with it (`SHARE_SOUND_DEFAULT` when not said).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn start_screen_share(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
@@ -63,6 +65,7 @@ pub async fn start_screen_share(
     resolution: u16,
     _fps: u32,
     again: Option<bool>,
+    sound: Option<bool>,
 ) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
@@ -74,6 +77,7 @@ pub async fn start_screen_share(
             resolution,
             _fps,
             again,
+            sound,
         );
         return Err("Screen sharing is not available on Android".into());
     }
@@ -105,6 +109,10 @@ pub async fn start_screen_share(
         connection.screen_share_codec = codec;
         // A new share starts unwatched; the server counts its viewers afresh
         connection.screen.viewers.store(0, Ordering::Relaxed);
+        connection.screen.audio_enabled.store(
+            sound.unwrap_or(screenshare::SHARE_SOUND_DEFAULT),
+            Ordering::Relaxed,
+        );
 
         network::send_tcp_message(
             &connection.tcp_tx,
@@ -233,11 +241,16 @@ pub fn forget_share_again(state: State<'_, AppState>) -> Result<(), String> {
 pub async fn toggle_screen_audio(state: State<'_, AppState>) -> Result<bool, String> {
     let conns = state.connections.read().await;
     let connection = voice(&state, &conns)?;
-    let was_enabled = connection
+    let now_enabled = !connection.screen.audio_enabled.load(Ordering::Relaxed);
+    if now_enabled && screenshare::share_sound_gone() {
+        return Err(
+            "This share's sound stopped. Stop the share and start it again to send sound.".into(),
+        );
+    }
+    connection
         .screen
         .audio_enabled
-        .fetch_xor(true, Ordering::Relaxed);
-    let now_enabled = !was_enabled;
+        .store(now_enabled, Ordering::Relaxed);
     tracing::info!(
         "Screen audio toggled: {}",
         if now_enabled { "on" } else { "off" }
@@ -447,7 +460,8 @@ pub async fn stop_screen_capture(state: State<'_, AppState>) -> Result<(), Strin
 
 /// Switch the screen share source without stopping/restarting the share.
 /// Stops the current capture, replaces the session, and restarts capture
-/// if viewers are present. The server is not notified — the stream continues.
+/// if viewers are present. The server is not notified — the stream continues, with its sound
+/// on or off as `sound` says (as it was when it says nothing).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn switch_screen_share_source(
@@ -460,6 +474,7 @@ pub async fn switch_screen_share_source(
     fps: u32,
     again: Option<bool>,
     content: Option<String>,
+    sound: Option<bool>,
 ) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
@@ -473,6 +488,7 @@ pub async fn switch_screen_share_source(
             fps,
             again,
             content,
+            sound,
         );
         return Err("Screen sharing is not available on Android".into());
     }
@@ -492,6 +508,9 @@ pub async fn switch_screen_share_source(
                 return Err("Not currently screen sharing".into());
             }
             connection.screen.active.store(false, Ordering::Relaxed);
+            if let Some(on) = sound {
+                connection.screen.audio_enabled.store(on, Ordering::Relaxed);
+            }
             let task = connection.screen_capture_task.take();
             (task, connection.capture_session.replace(new_session))
         };

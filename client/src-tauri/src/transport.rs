@@ -153,10 +153,23 @@ pub async fn connect(
     port: u16,
     accept_invalid_certs: bool,
 ) -> Result<(Link, Option<String>), String> {
-    let (link, first_sight) = connect_any(host, port, accept_invalid_certs).await?;
+    let key = tofu_key(host, port);
+    let (link, first_sight) = connect_any(host, port, accept_invalid_certs)
+        .await
+        .map_err(|e| {
+            if !accept_invalid_certs
+                && e.contains("invalid peer certificate")
+                && tofu_was_public(&key)
+            {
+                format!("{e}. {WAS_PUBLIC}")
+            } else {
+                e
+            }
+        })?;
     let pinned = if accept_invalid_certs {
-        tofu_pin(&tofu_key(host, port), &first_sight)
+        tofu_pin(&key, &first_sight)
     } else {
+        tofu_note_public(&key);
         None
     };
     Ok((link, pinned))
@@ -229,6 +242,20 @@ async fn connect_any(
     }
 }
 
+/// The most an address may take while another one is left: one that never answers (an IPv6 path
+/// a router drops silently) took the whole deadline, and the next was never tried.
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long an address may take of what is left until `deadline`; the last one gets all of it.
+fn time_for(deadline: Instant, last: bool, most: Duration) -> Duration {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if last {
+        left
+    } else {
+        left.min(most)
+    }
+}
+
 /// Open the QUIC connection and the control stream.
 ///
 /// Every resolved address is tried in order, not just the first: a name with
@@ -243,7 +270,7 @@ async fn connect_quic(
 ) -> Result<(Link, FirstSight), String> {
     let mut last_err = format!("Could not connect to {host}:{port}");
     let mut established = None;
-    for &server_addr in addrs {
+    for (i, &server_addr) in addrs.iter().enumerate() {
         let (tls, sight) = tls_config(host, port, accept_invalid_certs, b"h3")?;
         let config = ClientConfig::builder()
             .with_bind_address(bind_for(server_addr))
@@ -263,9 +290,8 @@ async fn connect_quic(
         };
 
         info!("connecting to {server_addr} over QUIC");
-        let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(
-            remaining,
+            time_for(deadline, i + 1 == addrs.len(), ADDRESS_TIMEOUT),
             endpoint.connect(format!("https://{NATIVE_SNI}:{port}/voipc")),
         )
         .await
@@ -280,7 +306,7 @@ async fn connect_quic(
             }
             Err(_) => {
                 last_err = format!("Timed out connecting to {host}:{port}");
-                break;
+                warn!("no answer from {server_addr} over QUIC");
             }
         }
     }
@@ -359,6 +385,7 @@ const DATAGRAM_SEND_BUFFER: usize = 4 * 1024;
 /// together. An edge that does not answer within it is reported to the relay at once
 /// (`edge_view`), which has other places to send us.
 pub const EDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const EDGE_ADDRESS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Connect to a media edge (`ServerMessage::WatchAt`, 1.15): QUIC to `host:port` and the
 /// WebTransport session at `pool::VIEW_PATH`, every resolved address in turn as in
@@ -384,7 +411,7 @@ pub async fn connect_edge(host: &str, port: u16, hashes: &[[u8; 32]]) -> Result<
         format!("https://{host}:{port}{VIEW_PATH}")
     };
     let mut last_err = format!("No addresses found for the edge {host}");
-    for addr in addrs {
+    for (i, &addr) in addrs.iter().enumerate() {
         let config = ClientConfig::builder()
             .with_bind_address(bind_for(addr))
             .with_custom_tls_and_transport(edge_tls(hashes)?, media_transport())
@@ -399,8 +426,8 @@ pub async fn connect_edge(host: &str, port: u16, hashes: &[[u8; 32]]) -> Result<
                 continue;
             }
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(remaining, endpoint.connect(&url)).await {
+        let time = time_for(deadline, i + 1 == addrs.len(), EDGE_ADDRESS_TIMEOUT);
+        match tokio::time::timeout(time, endpoint.connect(&url)).await {
             Ok(Ok(connection)) => {
                 return Ok(Quic {
                     endpoint,
@@ -411,7 +438,7 @@ pub async fn connect_edge(host: &str, port: u16, hashes: &[[u8; 32]]) -> Result<
                 last_err = format!("Could not connect to the edge {host}:{port} ({addr}): {e}");
                 warn!("{last_err}");
             }
-            Err(_) => return Err(format!("Timed out connecting to the edge {host}:{port}")),
+            Err(_) => last_err = format!("Timed out connecting to the edge {host}:{port}"),
         }
     }
     Err(last_err)
@@ -638,11 +665,10 @@ async fn connect_tunnel(
         format!("{host}:{port}")
     };
     let mut last_err = format!("Could not connect to {host}:{port} over TCP");
-    for &addr in addrs {
+    for (i, &addr) in addrs.iter().enumerate() {
         info!("connecting to {addr} over the TCP fallback");
-        let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(
-            remaining,
+            time_for(deadline, i + 1 == addrs.len(), ADDRESS_TIMEOUT),
             open_tunnel(&connector, name.clone(), addr, &host_header),
         )
         .await
@@ -654,7 +680,6 @@ async fn connect_tunnel(
             }
             Err(_) => {
                 last_err = format!("Timed out connecting to {host}:{port} over TCP");
-                break;
             }
         }
     }
@@ -1133,6 +1158,9 @@ impl ServerCertVerifier for VerifyAs {
 /// On first connect, the cert is trusted and stored. On subsequent connects,
 /// the cert must match the stored fingerprint or the connection is rejected.
 /// Persisted to `tofu_pins.json` in the VoIPC data directory.
+/// A server reached with a certificate the public CAs accept stands there with no fingerprint
+/// ([`PUBLIC`]): one of its own in place of that is what somebody in between would show, so it
+/// is refused as a changed one until a person forgets the entry.
 static TOFU_STORE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<u8>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(tofu_load_from_disk()));
 
@@ -1141,6 +1169,25 @@ static TOFU_STORE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<u8>>
 /// certificate" starts the list over: with no pins, every server would be a
 /// first sight, and a man in the middle would be pinned unseen.
 static TOFU_BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const PUBLIC: &[u8] = &[];
+
+/// Said after a refused certificate of its own (the page's failure-rules.ts looks for it).
+const WAS_PUBLIC: &str = "This device knows the server by a public certificate";
+
+fn tofu_was_public(key: &str) -> bool {
+    let store = TOFU_STORE.lock().unwrap_or_else(PoisonError::into_inner);
+    store.get(key).is_some_and(|pin| pin == PUBLIC)
+}
+
+/// The public CAs vouched for this server. A pin it has from before stays.
+fn tofu_note_public(key: &str) {
+    let mut store = TOFU_STORE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !store.contains_key(key) {
+        store.insert(key.to_string(), PUBLIC.to_vec());
+        tofu_save_soon(&store);
+    }
+}
 
 /// Pin what the verifier of the connection that carries the session saw, on
 /// first sight. The verifier runs before the handshake proves the server holds
@@ -1380,9 +1427,13 @@ impl ServerCertVerifier for TofuCertVerifier {
                      This could indicate a man-in-the-middle attack. \
                      Only if you know the server's certificate was replaced, \
                      use \"Forget pinned certificate\" and connect again. \
-                     (remembered SHA-256 {}; offered SHA-256 {})",
+                     (remembered {}; offered SHA-256 {})",
                     host_key,
-                    fingerprint_text(pinned),
+                    if pinned == PUBLIC {
+                        "a public certificate".into()
+                    } else {
+                        format!("SHA-256 {}", fingerprint_text(pinned))
+                    },
                     fingerprint_text(&fp_bytes)
                 )));
             }
@@ -1461,6 +1512,36 @@ mod tests {
         assert!(server_name("evil%example").is_err());
     }
 
+    /// An address that takes the connection and never says a word, as a silently dropped IPv6
+    /// path does, leaves time for the next one, over QUIC and over TCP.
+    #[tokio::test]
+    async fn an_address_that_never_answers_leaves_time_for_the_next() {
+        let local = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let deadline = || Instant::now() + CONNECT_TIMEOUT;
+        let tcp = async {
+            let silent = tokio::net::TcpListener::bind(local(0)).await.unwrap();
+            let next = tokio::net::TcpListener::bind(local(0)).await.unwrap();
+            let addrs = [silent.local_addr().unwrap(), next.local_addr().unwrap()];
+            let tried = connect_tunnel("silent.invalid", 1, &addrs, true, deadline());
+            tokio::select! {
+                _ = tried => panic!("given up before the second address"),
+                came = next.accept() => assert!(came.is_ok()),
+            }
+        };
+        let quic = async {
+            let silent = tokio::net::UdpSocket::bind(local(0)).await.unwrap();
+            let next = tokio::net::UdpSocket::bind(local(0)).await.unwrap();
+            let addrs = [silent.local_addr().unwrap(), next.local_addr().unwrap()];
+            let tried = connect_quic("silent.invalid", 1, &addrs, true, deadline());
+            let mut hello = [0u8; 1500];
+            tokio::select! {
+                _ = tried => panic!("given up before the second address"),
+                came = next.recv_from(&mut hello) => assert!(came.is_ok()),
+            }
+        };
+        tokio::join!(tcp, quic);
+    }
+
     /// The real roots: nothing a test makes passes them.
     fn no_public_ca() -> VerifyAs {
         public_verifier("tofu-test.invalid", ring()).unwrap()
@@ -1522,6 +1603,100 @@ mod tests {
             Some(&vec![9; 32]),
             "the pin is left alone"
         );
+    }
+
+    /// The page tells these apart by the TLS library's own words (failure-rules.ts), which an
+    /// update of it may change: a certificate that ran out, one not valid yet, one for another
+    /// name, and one nobody signed.
+    #[test]
+    fn a_bad_certificate_is_refused_in_the_words_the_page_looks_for() {
+        use rcgen::{date_time_ymd, BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        // Not the name every test certificate has: that would read as signed by it, badly
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "a public CA");
+        let ca = ca_params.clone().self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), ring())
+            .build()
+            .unwrap();
+        let name = ServerName::try_from("relay.invalid").unwrap();
+        let ours = VerifyAs {
+            inner,
+            name: name.clone(),
+        };
+        let refusal = |host: &str, from: i32, to: i32, signed: bool| {
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::new(vec![host.to_string()]).unwrap();
+            params.not_before = date_time_ymd(from, 1, 1);
+            params.not_after = date_time_ymd(to, 1, 1);
+            let cert = if signed {
+                params.signed_by(&key, &issuer)
+            } else {
+                params.self_signed(&key)
+            }
+            .unwrap();
+            ours.verify_server_cert(cert.der(), &[], &name, &[], UnixTime::now())
+                .unwrap_err()
+                .to_string()
+        };
+        for (said, words) in [
+            (
+                refusal("relay.invalid", 2020, 2021, true),
+                "certificate expired",
+            ),
+            (
+                refusal("relay.invalid", 2090, 2091, true),
+                "certificate not valid yet",
+            ),
+            (
+                refusal("other.invalid", 2020, 2090, true),
+                "certificate not valid for name",
+            ),
+            (refusal("relay.invalid", 2020, 2090, false), "UnknownIssuer"),
+        ] {
+            assert!(said.starts_with("invalid peer certificate"), "{said}");
+            assert!(said.contains(words), "{said}");
+        }
+    }
+
+    /// R2 (rc.5 review): "accept self-signed" for a server known by a public certificate lets no
+    /// other in before a person forgets what is known of it. A pin from before is kept.
+    #[test]
+    fn a_server_known_by_a_public_certificate_takes_none_of_its_own() {
+        let (host, port) = ("was-public.invalid", 6);
+        let key = tofu_key(host, port);
+        assert!(!tofu_was_public(&key));
+        tofu_note_public(&key);
+        assert!(tofu_was_public(&key));
+        let verifier = TofuCertVerifier {
+            key: key.clone(),
+            seen: FirstSight::default(),
+            public: no_public_ca(),
+        };
+        let name = ServerName::try_from(host).unwrap();
+        let theirs = CertificateDer::from(vec![1u8, 2, 3]);
+        let check = || verifier.verify_server_cert(&theirs, &[], &name, &[], UnixTime::now());
+        let refused = check().unwrap_err().to_string();
+        assert!(refused.contains("fingerprint changed"), "{refused}");
+        assert!(
+            refused.contains("remembered a public certificate"),
+            "{refused}"
+        );
+        pins_written();
+        assert_eq!(pins_on_disk().get(&key), Some(&PUBLIC.to_vec()));
+
+        assert!(tofu_forget(host, port));
+        check().expect("a first sight again");
+        assert!(tofu_pin(&key, &verifier.seen).is_some());
+        tofu_note_public(&key);
+        assert!(!tofu_was_public(&key), "the pin stays");
+        tofu_forget(host, port);
     }
 
     /// W1-24: the app and the relay read the same exporter from one TLS session (the relay

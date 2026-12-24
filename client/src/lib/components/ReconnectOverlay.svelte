@@ -5,7 +5,7 @@
   // usable while this one retries.
 
   import { connectionState, serverAddress } from "../stores/connection.js";
-  import { cancelReconnect, reconnectInfo } from "../connect.js";
+  import { cancelReconnect, reconnectInfo, tryNow } from "../connect.js";
 
   // What it covers is out of reach while it is up, for the keyboard and a
   // screen reader as for the mouse: Tab used to walk into the pane under it.
@@ -38,12 +38,21 @@
         <h2>Connecting</h2>
       {:else}
         <h2>Connection lost</h2>
-        <p class="message">Reconnecting... attempt #{$reconnectInfo.attempt}</p>
+        <p class="message">
+          {$reconnectInfo.slow ? "Trying again about once a minute" : `Reconnecting… attempt #${$reconnectInfo.attempt}`}
+        </p>
       {/if}
       {#if $reconnectInfo.error}
         <p class="error-detail">{$reconnectInfo.error}</p>
       {/if}
-      <button class="cancel-btn" onclick={() => cancelReconnect($serverAddress)}>Cancel</button>
+      <div class="buttons">
+        {#if $connectionState === "reconnecting"}
+          <button class="btn btn-secondary" onclick={() => tryNow($serverAddress)}>Try now</button>
+        {/if}
+        <button class="cancel-btn" onclick={() => cancelReconnect($serverAddress)}>
+          {$connectionState === "reconnecting" ? "Disconnect" : "Cancel"}
+        </button>
+      </div>
     </div>
   </div>
 {/if}
@@ -104,6 +113,13 @@
     color: var(--danger);
     margin: 0;
     text-align: center;
+  }
+
+  .buttons {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
   }
 
   .cancel-btn {

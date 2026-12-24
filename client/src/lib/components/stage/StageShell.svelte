@@ -30,8 +30,8 @@
   import { centreView, currentProximity } from "../../stores/room.js";
   import { streamStage, watchingUserId } from "../../stores/screenshare.js";
   import { backFromWatch, chatDocked } from "../../stores/call-view.js";
-  import { voice, voiceChannel, viewingVoice } from "../../stores/channels.js";
-  import { latency } from "../../stores/connection.js";
+  import { voice, voiceChannel, voiceServer, viewingVoice } from "../../stores/channels.js";
+  import { latency, viaTcp, TCP_HINT } from "../../stores/connection.js";
   import { quality } from "../../stores/connection-quality.js";
   import { callMembers } from "../../stores/roster.js";
   import { voiceMode } from "../../stores/voice.js";
@@ -110,6 +110,8 @@
       else if (!panels.members_open) updateActivePanels((p) => (p.members_open = true));
     });
   });
+
+  const voiceTcp = viaTcp.at(voiceServer);
 
   // A share watched from the channel sheet on a phone shows at once, the next one too, and the
   // same one or our own asked for again
@@ -251,7 +253,11 @@
           <span class="where-name">{$voiceChannel.name}</span>
           <span class="where-count num">{$callMembers.length}</span>
         </span>
-        <span class="quality num quality-{$quality}" title="Round trip to the server">{$latency}&nbsp;ms</span>
+        <span
+          class="quality num quality-{$quality}"
+          title={$voiceTcp ? `${TCP_HINT} Round trip to the server` : "Round trip to the server"}
+          >{$latency}&nbsp;ms{#if $voiceTcp}&nbsp;· TCP{/if}</span
+        >
       {:else}
         <span class="where quiet">Not in a call</span>
       {/if}

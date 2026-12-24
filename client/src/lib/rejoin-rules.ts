@@ -1,4 +1,5 @@
-// Which channels a reconnect is allowed to put you back into.
+// What a reconnect does by itself: when it tries again and when it stops, and which channels it
+// is allowed to put you back into.
 //
 // A drop is remembered by *name*, never by id: the reconnect may land on a
 // server that has been restarted in the meantime, and a channel id is only a
@@ -19,6 +20,7 @@
 // Pure, so rejoin-rules.test.ts can load it under Node's own test runner —
 // App.svelte, which holds the connection, cannot.
 
+import type { FailureCode } from "./failure-rules.ts";
 import type { ChannelInfo } from "./types.ts";
 
 /**
@@ -121,4 +123,50 @@ export function reconnectDelay(attempt: number, random: () => number = Math.rand
   const base = Math.min(1000 * Math.pow(2, attempt - 1), 10000);
   const spread = attempt === 1 ? Math.min(60_000, Math.max(0, online)) : 0;
   return base * (0.5 + random()) + spread * random();
+}
+
+/** How long a drop counts as short: tries come quickly, and the call is rejoined. */
+export const SHORT_OUTAGE_MS = 5 * 60_000;
+
+/** How long what the sessions with a lost server were is kept for the reconnect, as kept.rs
+ *  and the browser's channel state keep it. */
+export const SESSIONS_KEPT_MS = 7 * 24 * 3600_000;
+
+/** How long to wait before the next try, `since` the quick ones began: the backoff for five
+ *  minutes, then about once a minute for as long as it takes. */
+export function nextTry(attempt: number, since: number, random: () => number = Math.random, online = 0): number {
+  return since < SHORT_OUTAGE_MS ? reconnectDelay(attempt, random, online) : 60_000 * (0.5 + random());
+}
+
+/** Whether the computer slept through a wait of `asked` ms that took `took`. */
+export function slept(asked: number, took: number): boolean {
+  return took - asked > 60_000;
+}
+
+/** Whether a reconnect may go back into the call by itself. After a longer outage nobody
+ *  expects a microphone to open: they are told which room it was. */
+export function rejoinsCall(outage: number): boolean {
+  return outage < SHORT_OUTAGE_MS;
+}
+
+/**
+ * Whether trying again cannot help, only the person can: the connect dialog opens on that
+ * server with the reason. `device`: the sign-in was with the key this device was given, where a
+ * key the server no longer takes needs the password.
+ */
+export function isFinalRefusal(code: FailureCode, device: boolean): boolean {
+  switch (code) {
+    case "pin_changed":
+    case "banned":
+    case "needs_account":
+    case "name_is_account":
+    case "no_accounts":
+    case "relay_id_clash":
+      return true;
+    case "not_remembered":
+    case "other_connection":
+      return device;
+    default:
+      return false;
+  }
 }

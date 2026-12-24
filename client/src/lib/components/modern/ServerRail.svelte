@@ -16,7 +16,8 @@
   import { savedServers, type SavedServer } from "../../stores/settings.js";
   import type { ServerEntry } from "../../stores/servers.js";
   import { forgetEmotes } from "../../stores/emotes.js";
-  import { connectTo, disconnectServer, serverEntries, serverId } from "../../connect.js";
+  import { askAgain, connectTo, disconnectServer, serverEntries, serverId } from "../../connect.js";
+  import { isFinalRefusal } from "../../rejoin-rules.js";
   import { playDisconnectedSound } from "../../sounds.js";
   import { pictureKey, pictures, serverProfile } from "../../stores/profiles.js";
   import { cleanServerName } from "../../profile-rules.js";
@@ -48,13 +49,13 @@
     }
     const bookmark = bookmarkOf(entry);
     if (!bookmark) return;
-    const result = await connectTo({
-      host: bookmark.host,
-      port: bookmark.port,
-      username: bookmark.username,
-      acceptSelfSigned: bookmark.accept_self_signed,
-    });
-    if (!result.ok) addNotification(`${entry.name}: ${failureOf(result.error).text}`, "error");
+    const { host, port, username, account, accept_self_signed: acceptSelfSigned } = bookmark;
+    const result = await connectTo({ host, port, username, acceptSelfSigned, account: account ? { mode: "device" } : undefined });
+    if (result.ok) return;
+    // What only the person can change is asked for on that server's own form
+    if (isFinalRefusal(result.code, account === true)) {
+      askAgain({ host, port, name: username, account: account === true, acceptSelfSigned, error: result.error });
+    } else addNotification(`${entry.name}: ${failureOf(result.error).text}`, "error");
   }
 
   /** Another server here goes by the same name (two ports of one host): the

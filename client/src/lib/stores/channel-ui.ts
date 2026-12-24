@@ -703,9 +703,15 @@ export async function submitPasswordJoin(): Promise<void> {
 /** Shown for manual copying when the clipboard is blocked. */
 export const inviteLinkPopup = writable<string | null>(null);
 
+/** The channel an invite names: the text channel being read, else the one we talk in. */
+export const inviteChannelId = derived(
+  [activeTextChannelId, currentChannelId],
+  ([text, talking]) => text ?? talking,
+);
+
 export async function copyInviteLink(): Promise<void> {
   const server = get(serverAddress);
-  const channel = get(channels).find((c) => c.channel_id === get(currentChannelId));
+  const channel = get(channels).find((c) => c.channel_id === get(inviteChannelId));
   if (!channel || channel.channel_id === 0) return;
   const { host, port } = splitAddress(server);
   // The password rides along only when this session knows it — it created the
@@ -904,6 +910,33 @@ export const openVoiceSettings = () => settingsAsk.set({ tab: "voice", place: ""
  *  a later visit there does not jump. */
 export const messageJump = writable<{ msg: ChatMessage; from?: symbol } | null>(null);
 
+/** Open a conversation on `server`, an open one, in the chat pane. False, with a word why, where it
+ *  cannot be opened now. */
+export function openPlace(server: string, kind: ChatPlace["kind"], name: string): boolean {
+  if (server !== get(serverAddress)) serverAddress.set(server);
+  if (kind === "dm") {
+    const peer =
+      get(dmConversations.peek(server)).find((c) => c.username === name) ??
+      get(users.peek(server)).find((u) => u.username === name);
+    if (!peer) {
+      addNotification(`Your conversation with ${shortName(name)} is not open now`, "info");
+      return false;
+    }
+    openDm(server, peer.user_id, peer.username);
+    showChatPane();
+  } else {
+    const channel = get(channels.peek(server)).find((c) => c.name === name);
+    if (!channel) {
+      addNotification(`${name} is not on that server any more`, "info");
+      return false;
+    }
+    void selectChannel(channel);
+  }
+  // A share on screen holds the chat beside it: open it, or nothing shows
+  if (get(streamStage) !== null) updateActiveStreamChat((c) => void (c.open = true));
+  return true;
+}
+
 /**
  * Open the conversation at `place`, on whichever open server it is, and go to
  * `msg` in it: in the chat pane `from`, if given, else in any. False, with a
@@ -915,27 +948,7 @@ export function showMessage(place: ChatPlace, msg: ChatMessage, from?: symbol): 
     addNotification(`${place.server} is not connected: connect to read that conversation`, "info");
     return false;
   }
-  if (server !== get(serverAddress)) serverAddress.set(server);
-  if (place.kind === "dm") {
-    const peer =
-      get(dmConversations.peek(server)).find((c) => c.username === place.name) ??
-      get(users.peek(server)).find((u) => u.username === place.name);
-    if (!peer) {
-      addNotification(`Your conversation with ${shortName(place.name)} is not open now`, "info");
-      return false;
-    }
-    openDm(server, peer.user_id, peer.username);
-    showChatPane();
-  } else {
-    const channel = get(channels.peek(server)).find((c) => c.name === place.name);
-    if (!channel) {
-      addNotification(`${place.name} is not on that server any more`, "info");
-      return false;
-    }
-    void selectChannel(channel);
-  }
-  // A share on screen holds the chat beside it: open it, or nothing shows
-  if (get(streamStage) !== null) updateActiveStreamChat((c) => void (c.open = true));
+  if (!openPlace(server, place.kind, place.name)) return false;
   const jump = { msg, from };
   messageJump.set(jump);
   setTimeout(() => messageJump.update((j) => (j === jump ? null : j)), 3000);

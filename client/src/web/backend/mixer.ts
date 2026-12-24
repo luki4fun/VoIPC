@@ -14,6 +14,7 @@ import { FX_NONE, effectFromId, preset } from "./worklets/mixer-worklet.js";
 import { SAMPLE_RATE, FRAME_US } from "./capture";
 import type { AudioEngine } from "./audio";
 import { traceShareHeardAt } from "./share-trace";
+import { cannotRun } from "./transport";
 
 /** One scalable effect's level, rounded and clamped to its scale. */
 export const clamp10 = (v: number, max: number) => Math.min(Math.max(Math.round(v), 0), max);
@@ -313,7 +314,8 @@ export class Mixer implements MixerApi {
       if (!this.noDecoderEmitted) {
         this.noDecoderEmitted = true;
         emit("audio-device-error", {
-          error: "This browser has no WebCodecs audio decoder (needs Chrome/Edge 94+ or Firefox 130+)",
+          device: "speaker",
+          error: cannotRun("has no WebCodecs audio decoder (needs Chrome/Edge 94+ or Firefox 130+)"),
         });
       }
       return;

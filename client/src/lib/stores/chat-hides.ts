@@ -50,12 +50,18 @@ export function bounded(m: ChatMessage): ChatMessage {
 
 /** Already here: the same message by its sender's account and id, read from
  *  the stored log before it came live (a message queued while its writer was
- *  alone goes out live later). A live copy may not know the account, when its
- *  writer is on no list we see: then by the name (`sameMessage`). */
+ *  alone goes out live later), or sent again after a drop. A live copy may not know the
+ *  account, when its writer is on no list we see, and a guest has none: then by the name
+ *  (`sameMessage`). What a member handed over under a name (`shared`) is only hearsay, and
+ *  never stands in the way of the message itself. */
 export function held(existing: ChatMessage[] | undefined, m: ChatMessage): boolean {
   return (
     !!m.id &&
-    !!existing?.some((h) => h.id === m.id && !!h.account && (m.account ? h.account === m.account : h.username === m.username))
+    !!existing?.some(
+      (h) =>
+        h.id === m.id &&
+        (h.account && m.account ? h.account === m.account : h.username === m.username && (!!h.account || h.kind !== "shared")),
+    )
   );
 }
 

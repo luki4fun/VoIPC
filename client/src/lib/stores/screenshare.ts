@@ -151,7 +151,7 @@ export const pickerSwitchMode = writable<boolean>(false);
 export const currentSourceType = writable<string>("display");
 export const currentSourceId = writable<string>("0");
 
-// Screen audio toggle state (sharer side)
+// Whether our share's sound goes out with it; each share's start says so (ScreenShareSourcePicker)
 export const screenAudioEnabled = writable<boolean>(true);
 
 // Screen audio activity indicators
@@ -196,7 +196,6 @@ export function resetScreenShareState() {
   pickerSwitchMode.set(false);
   currentSourceType.set("display");
   currentSourceId.set("0");
-  screenAudioEnabled.set(true);
   screenAudioSending.set(false);
   screenAudioReceiving.set(false);
   shareFigures.set(null);

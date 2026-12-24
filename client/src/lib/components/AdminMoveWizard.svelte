@@ -5,6 +5,7 @@
   // from Discord to the relay without touching a disk.
 
   import { get } from "svelte/store";
+  import { invoke } from "@tauri-apps/api/core";
   import {
     ACKNOWLEDGEMENT,
     MOVE_POST_CHARS,
@@ -40,6 +41,7 @@
     wizardChoices,
     wizardForget,
     wizardGoOn,
+    wizardLook,
     wizardOpen,
     wizardPost,
     wizardRead,
@@ -49,6 +51,7 @@
   } from "../stores/move.js";
   import { buildJoinLink, splitAddress } from "../invite.js";
   import { privilegeLabel } from "../scopes.js";
+  import Icon from "./Icons.svelte";
   import Markdown from "./chat/Markdown.svelte";
 
   const server = $derived($serverAddress);
@@ -69,6 +72,18 @@
     // Cleared before anything else can happen: nothing of it stays on this page
     token = "";
     if (t) void wizardOpen(server, t);
+  }
+
+  async function copyInvite(link: string) {
+    try {
+      await navigator.clipboard.writeText(link);
+      addNotification("Invite link copied", "info");
+    } catch {
+      addNotification("Could not copy; select the link instead", "warning");
+    }
+  }
+  function openInvite(url: string) {
+    invoke("account_open_page", { url }).catch((e) => addNotification(String(e), "warning"));
   }
 
   function setChoices(change: (c: MoveChoices) => void) {
@@ -203,8 +218,12 @@
       Invite link
       <code class="invite-link">{o.invite}</code>
     </div>
+    <div class="form-actions">
+      <button type="button" class="btn btn-secondary" onclick={() => copyInvite(o.invite)}><Icon name="copy" size={16} /> Copy</button>
+      <button type="button" class="btn btn-secondary" onclick={() => openInvite(o.invite)}>Open in browser</button>
+    </div>
     {#if o.guilds.length === 0}
-      <p class="admin-hint">The bot is on no server yet: invite it with this link, then start again.</p>
+      <p class="admin-hint">The bot is on no server yet: invite it with this link, then press Check again.</p>
     {:else}
       <label class="field">
         Which server
@@ -217,6 +236,7 @@
     {/if}
     <div class="form-actions">
       <button type="button" class="btn btn-ghost" onclick={() => wizardForget(server)}>Cancel</button>
+      <button type="button" class="btn btn-secondary wizard-look" disabled={w.looking} onclick={() => wizardLook(server)}>{w.looking ? "Asking…" : "Check again"}</button>
       <button type="button" class="btn btn-primary wizard-read" disabled={!w.guild} onclick={() => wizardRead(server)}>Read it</button>
     </div>
   {:else if w.step === "reading"}

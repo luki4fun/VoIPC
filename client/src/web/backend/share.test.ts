@@ -40,7 +40,7 @@ const { shareCommands } = await import("./commands/share.ts");
 const { subscribe } = await import("./events.ts");
 const { shareListeners, shareAppListeners } = await import("../../lib/events/share.ts");
 const { voice } = await import("../../lib/stores/channels.ts");
-const { currentFrame, isSharingScreen, watchingUserId } = await import("../../lib/stores/screenshare.ts");
+const { currentFrame, isSharingScreen, screenAudioEnabled, watchingUserId } = await import("../../lib/stores/screenshare.ts");
 const { notifications } = await import("../../lib/stores/notifications.ts");
 const { get } = await import("svelte/store");
 
@@ -175,5 +175,30 @@ test("a share whose sound cannot be encoded goes on with its picture", async () 
   assert.equal(get(isSharingScreen), true);
   assert.equal(share.sharing, true);
   assert.equal(invoked().some(([c]: [string]) => c === "stop_screen_capture"), false);
-  assert.match(toasts().join(), /audio is not being sent/);
+  assert.deepEqual(toasts(), ["Your share goes out without its sound."]);
+  // Said once, off on the note button, and the next frame builds no new encoder
+  assert.equal(get(screenAudioEnabled), false);
+  assert.equal(sound.ensureScreenEncoder(), null);
+  assert.equal(toasts().length, 1);
+  // The note button's next press tries it again rather than switching off what is off already
+  const engine = (await import("./audio.ts")).audio as unknown as { screenAudio: { failed?: boolean } };
+  engine.screenAudio.failed = true;
+  assert.equal(share.toggleAudio(), true);
+  engine.screenAudio.failed = false;
+  assert.equal(share.toggleAudio(), false);
+});
+
+test("closing the browser's picker is no error, a block by the system is", async () => {
+  const { failureOf } = await import("../../lib/failure-rules.ts");
+  const refuse = (message: string) =>
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getDisplayMedia: () => Promise.reject(new DOMException(message, "NotAllowedError")) },
+      configurable: true,
+    });
+  const refused = () => share.start(720, 30).then(() => assert.fail("it started"), failureOf);
+  refuse("Permission denied by user");
+  assert.equal((await refused()).code, "cancelled");
+  refuse("Permission denied by system");
+  assert.match((await refused()).text, /privacy settings/);
+  assert.equal(share.sharing, false);
 });

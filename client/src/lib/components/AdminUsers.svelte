@@ -120,9 +120,12 @@
     void adminOp({ User: { id: u.id } });
   }
 
-  function toggle(group: string, on: boolean) {
+  function toggle(box: HTMLInputElement, group: string) {
     const d = $adminUser;
     if (!d) return;
+    const on = box.checked;
+    // The box shows what the relay holds: a refusal, or a code not given, changes nothing
+    box.checked = d.groups.includes(group);
     void adminOp(on ? { Grant: { id: d.user.id, group } } : { Revoke: { id: d.user.id, group } });
   }
 
@@ -230,7 +233,7 @@
               data-group={g.name}
               checked={d.groups.includes(g.name)}
               disabled={!$can("users:admin")}
-              onchange={(e) => toggle(g.name, e.currentTarget.checked)}
+              onchange={(e) => toggle(e.currentTarget, g.name)}
             />
             <span class="check-text">
               <span>{g.name}{#if g.badge}<span class="pill">{g.badge}</span>{/if}</span>

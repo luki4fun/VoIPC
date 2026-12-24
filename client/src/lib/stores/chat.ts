@@ -60,6 +60,8 @@ import {
 } from "./chat-unread.js";
 import { purged } from "./chat-purged.js";
 import { chatOnScreen } from "./platform.js";
+import { pageInFront } from "./page-shown.js";
+import { moveDrafts } from "./chat-drafts.js";
 
 /** The next id an archived conversation stands under: below the ones a
  *  stored-log row takes from its account (`fileStoredDm`), so never the same. */
@@ -166,25 +168,48 @@ const NOT_SENT_EARLY_MOST = 32;
  */
 export function markNotSent(server: string, channelName: string, id: string, userId: number, reason: string): void {
   const key = chatKey(server, channelName);
-  const rows = get(channelMessages).get(key) ?? [];
-  if (!rows.some((m) => m.id === id && m.user_id === userId)) {
-    notSentEarly.set(`${key}\u0000${id}`, { userId, reason });
-    while (notSentEarly.size > NOT_SENT_EARLY_MOST) notSentEarly.delete(notSentEarly.keys().next().value!);
-    return;
-  }
-  channelMessages.update((map) => {
-    const list = map.get(key);
-    if (!list) return map;
-    map.set(key, list.map((m) => (m.id === id && m.user_id === userId ? { ...m, not_sent: reason } : m)));
+  if (setNotSent(channelMessages, key, (m) => m.id === id && m.user_id === userId, reason)) return;
+  notSentEarly.set(`${key}\u0000${id}`, { userId, reason });
+  while (notSentEarly.size > NOT_SENT_EARLY_MOST) notSentEarly.delete(notSentEarly.keys().next().value!);
+}
+
+/** As `markNotSent`, for a direct message of ours, whose row stands already. */
+export function markDmNotSent(server: string, peerName: string, id: string, userId: number, reason: string): void {
+  setNotSent(dmMessages, dmKey(server, peerName), (m) => m.id === id && m.user_id === userId, reason);
+}
+
+/** `reason` on the rows `which` names, or with none their mark taken off. Whether there was one. */
+function setNotSent(chats: typeof channelMessages, key: string, which: (m: ChatMessage) => boolean, reason?: string): boolean {
+  if (!get(chats).get(key)?.some(which)) return false;
+  chats.update((map) => {
+    map.set(
+      key,
+      map.get(key)!.map((m) => {
+        if (!which(m)) return m;
+        const { not_sent: _, ...sent } = m;
+        return reason === undefined ? sent : { ...sent, not_sent: reason };
+      }),
+    );
     return new Map(map);
   });
   scheduleSave();
+  return true;
+}
+
+/** Our own message, sent again under its id: the row marked not sent goes, the new one stands
+ *  in its place. Only for ours: the id is the writer's to choose. */
+function dropResent(server: string, chats: typeof channelMessages, key: string, msg: ChatMessage): void {
+  if (!msg.id || msg.user_id !== get(userId.peek(server))) return;
+  const resent = (m: ChatMessage) => m.id === msg.id && m.not_sent !== undefined;
+  if (!get(chats).get(key)?.some(resent)) return;
+  chats.update((map) => new Map(map).set(key, map.get(key)!.filter((m) => !resent(m))));
 }
 
 /** Returns whether it was new, and is there to be told of. `held`: it waited for its key,
  *  so it goes in at its own time, no further back than the wait, and not at the end. */
 export function addChannelMessage(server: string, channelName: string, msg: ChatMessage, held_ = false): boolean {
   const key = chatKey(server, channelName);
+  dropResent(server, channelMessages, key, msg);
   if (held(get(channelMessages).get(key), msg)) return false;
   msg = marked(bounded(msg), postsMarks.get(server));
   const early = msg.id === undefined ? undefined : notSentEarly.get(`${key}\u0000${msg.id}`);
@@ -388,10 +413,11 @@ export function addDmMessage(
   // Read only if it is on screen: a conversation left open on a server the
   // user has since switched away from is not being looked at, and its unread
   // count is the only thing that puts a badge on that server's rail icon.
-  // Nor is one the call hides (`chatOnScreen`).
+  // Nor is one the call hides (`chatOnScreen`), nor one in a window they are not looking at.
   const onScreen =
-    server === get(serverAddress) && get(chatOnScreen) && (activeId === peerId || (!isEcho && activeId !== null && activeName === fromName));
+    server === get(serverAddress) && get(chatOnScreen) && get(pageInFront) && (activeId === peerId || (!isEcho && activeId !== null && activeName === fromName));
   const key = dmKeyOf(server, myId, fromId, fromName, toId);
+  dropResent(server, dmMessages, key, msg);
   if (held(get(dmMessages).get(key), msg)) return;
   msg = bounded(msg);
   noteReceived(server, msg);
@@ -457,6 +483,7 @@ export function addDmMessage(
  * relay while one of us was away), filed under the peer's name and merged the
  * way a member's history is: a copy of one already here — live, or fetched
  * on another occasion — is the same message, by its sender's account and id.
+ * Whether it is news to this person, who did not have it and does not see it now.
  */
 export function fileStoredDm(
   server: string,
@@ -479,7 +506,7 @@ export function fileStoredDm(
   own: { name: string; account: string },
   expires_at: number | undefined,
   peerUserId: number | undefined,
-) {
+): boolean {
   // A name the relay did not give: filed under the account instead of lost,
   // since the read cursor has already moved past it.
   const peerName = m.peer_name || `account ${m.peer_account.slice(0, 8)}`;
@@ -495,8 +522,8 @@ export function fileStoredDm(
     ...(typeof m.server_at === "number" ? { relay_at: m.server_at } : {}),
     ...messageRefs(m),
   };
-  if (expires_at !== undefined && expires_at <= Date.now()) return;
-  if (purged(key, msg)) return;
+  if (expires_at !== undefined && expires_at <= Date.now()) return false;
+  if (purged(key, msg)) return false;
   // What the user cleared stays cleared, as in a channel (1.0 audit H2-06)
   const watermark = get(clearedBefore).get(key) ?? 0;
   let added = false;
@@ -519,7 +546,7 @@ export function fileStoredDm(
   if (peerUserId !== undefined && peerUserId > rowId) attachDm(server, peerName, peerUserId);
   if (changed) scheduleSave();
   const onScreen =
-    server === get(serverAddress) && get(chatOnScreen) && get(activeDmUserId.peek(server)) !== null && get(activeDmUsername.peek(server)) === peerName;
+    server === get(serverAddress) && get(chatOnScreen) && get(pageInFront) && get(activeDmUserId.peek(server)) !== null && get(activeDmUsername.peek(server)) === peerName;
   const fromBlocked = isBlocked(get(blocked.peek(server)), { account: m.peer_account, username: peerName }, false);
   const news = added && !m.from_me && !m.replay && !onScreen && !fromBlocked;
   dmConversations.of(server).update((convos) => {
@@ -540,6 +567,7 @@ export function fileStoredDm(
     if (news) noteUnread(key, m.timestamp);
     return [...convos, { user_id: id, username: peerName, unread: news ? 1 : 0, account: m.peer_account }];
   });
+  return news;
 }
 
 /** The accounts whose names rows on this device for this server show (`headerAccount`). */
@@ -651,6 +679,7 @@ export function renameChannelChat(server: string, from: string, to: string) {
     return out;
   };
   channelMessages.update((map) => move(map, mergedChat));
+  moveDrafts(server, from, to);
   unreadPerChannel.update((map) => move(map, (a, b) => a + b));
   unseenChannels.update((set) => {
     if (!set.has(old)) return set;

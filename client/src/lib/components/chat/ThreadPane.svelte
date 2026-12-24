@@ -2,7 +2,8 @@
   import { onDestroy, tick } from "svelte";
   import type { ChatMessage, FileConv } from "../../types.js";
   import { pushLayer } from "../../stores/back-stack.js";
-  import { rowKey } from "../../chat-rules.js";
+  import { rowKey, sameRow } from "../../chat-rules.js";
+  import { threadKey } from "../../stores/chat-drafts.js";
   import { stickerText } from "../../emote-rules.js";
   import { emoteSets } from "../../stores/emotes.js";
   import { shortName } from "../../username.js";
@@ -18,8 +19,12 @@
     answers: ChatMessage[];
     /** The whole conversation, where what an answer answers is looked up. */
     all: ChatMessage[];
-    /** Absent where nothing can be written here (a preview, an announcement channel). */
-    onsend?: (content: string, refs: { replyTo: string; thread: string }) => void;
+    /** The conversation's own draft (chat-drafts.ts `draftKey`), and its name in words. */
+    conversation: string;
+    place: string;
+    /** Absent where nothing can be written here (a preview, an announcement channel). Whether
+     *  it went. */
+    onsend?: (content: string, refs: { replyTo: string; thread: string }) => Promise<boolean>;
     /** Absent where files cannot go here; as the composer's, with this thread's refs. */
     onsendfile?: (file: File, original: boolean, caption: string, op: string, refs: { replyTo: string; thread: string }) => Promise<void>;
     onlink: (url: string) => void;
@@ -46,6 +51,8 @@
     root,
     answers,
     all,
+    conversation,
+    place,
     onsend,
     onsendfile,
     onlink,
@@ -100,10 +107,12 @@
     if (scroller) atEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40;
   }
 
-  function send(content: string) {
-    const target = replyingTo ?? root;
+  async function send(content: string): Promise<boolean> {
+    const [was, answering] = [root, replyingTo];
     replyingTo = null;
-    onsend?.(content, { replyTo: target.id!, thread: root.id! });
+    const went = await onsend!(content, { replyTo: (answering ?? root).id!, thread: root.id! });
+    if (!went && sameRow(was, root)) replyingTo ??= answering;
+    return went;
   }
 
   /** A file into the thread: the first one that goes answers what was being
@@ -142,7 +151,9 @@
     <Composer
       bind:this={composer}
       placeholder="Reply in thread…"
-      conversation={root.id ?? ""}
+      {server}
+      conversation={threadKey(conversation, root.id ?? "")}
+      place="a thread in {place}"
       {held}
       {mentionables}
       onsend={send}

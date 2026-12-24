@@ -3,32 +3,24 @@
 import type { Event } from "@tauri-apps/api/event";
 import { get } from "svelte/store";
 import { isTransmitting } from "../stores/connection.js";
-import { addNotification } from "../stores/notifications.js";
+import type { DeviceTrouble } from "../device-notice-rules.js";
+import { deviceBack } from "../stores/device-notice.js";
+import { keysDoNotWork } from "../stores/global-keys.js";
+import { micFailed } from "../stores/mic-failed.js";
 import { voiceRestriction } from "../stores/restrictions.js";
-import { stopTransmit } from "../stores/voice.js";
-
-/** The background-keys warning is sticky; one is enough per run. */
-let keysToastShown = false;
+import { deviceTrouble, stopTransmit } from "../stores/voice.js";
 
 /** The app-wide events of this area, by name (`listenAppTable`). */
 export const voiceAppListeners = {
-  "audio-device-error": (event: Event<{ error: string; retrying?: boolean }>) => {
-    addNotification(
-      `Audio device error: ${event.payload.error}${event.payload.retrying ? " — retrying…" : ""}`,
-      "error",
-    );
-  },
-  "audio-device-restored": () => {
-    addNotification("Audio device restored", "info");
+  "audio-device-error": (event: Event<DeviceTrouble>) => deviceTrouble(event.payload),
+  "audio-device-restored": (event: Event<Pick<DeviceTrouble, "device">>) => {
+    if (event.payload.device === "mic") micFailed.set(null);
+    deviceBack(event.payload.device);
   },
   // Push-to-talk that only works while the window is focused is the kind of
   // thing you find out about in a call. Sticky, because it is the setting
   // they have to change, and it is said once per run.
-  "global-keys-unavailable": (event: Event<{ reason: string }>) => {
-    if (keysToastShown) return;
-    keysToastShown = true;
-    addNotification(`Push-to-talk outside the window: ${event.payload.reason}`, "warning", 0);
-  },
+  "global-keys-unavailable": (event: Event<{ reason: string }>) => keysDoNotWork(event.payload.reason),
   // Global PTT shortcut events from Rust backend
   "ptt-global-pressed": () => {
     isTransmitting.set(true);

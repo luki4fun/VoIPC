@@ -25,8 +25,8 @@
 
   let words = $state("");
   let contact = $state("");
-  /** The person's own choice; until they made one, what suits the way it goes. */
-  let detailsPicked = $state<boolean | null>(null);
+  /** Only by the person's own tick, whichever way the report goes. */
+  let details = $state(false);
   let gathered = $state<GatheredReport | null>(null);
   /** The developer's inbox (`problem_report_inbox`): null when this build sends no reports. */
   let inbox = $state<{ host: string; reader: string } | null>(null);
@@ -40,10 +40,9 @@
   let note = $state("");
   let reportBox = $state<HTMLTextAreaElement | null>(null);
   let sentBox = $state<HTMLInputElement | null>(null);
+  // Send went with the form, and the focus with it: Escape no longer reached the dialog
+  $effect(() => sentBox?.focus());
   let advisoryBox = $state<HTMLInputElement | null>(null);
-
-  // A file is attached to a public issue to be worked with, so it carries them unless they say no
-  const details = $derived(detailsPicked ?? (asked && !inbox));
 
   /** The report as it stands, made again as the words change. Its time is when it was made.
    *  The contact goes to the inbox only: a file ends up in a public issue. */
@@ -161,7 +160,7 @@
       </label>
 
       <label class="check">
-        <input type="checkbox" checked={details} onchange={(e) => (detailsPicked = e.currentTarget.checked)} />
+        <input type="checkbox" bind:checked={details} />
         <span>
           Add technical details
           <span class="quiet">

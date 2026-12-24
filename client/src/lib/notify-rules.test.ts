@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { QUIET_ABOVE_MEMBERS, arrival, holdsToast, levelOf, nextLevel, pageInView } from "./notify-rules.ts";
+import { QUIET_ABOVE_MEMBERS, arrival, holdsToast, levelOf, nextLevel, noteId, pageInView } from "./notify-rules.ts";
 
 test("a channel the server asks everyone to follow asks only for what is for you, whatever its size", () => {
   assert.equal(levelOf(undefined, 3, true), "mentions");
@@ -55,13 +55,21 @@ test("the page counts as in view only if it is both shown and focused", () => {
   assert.equal(pageInView(page(true, true)), false, "a WebView behind HOME says it has focus");
   assert.equal(pageInView(page(false, false)), false, "another window has it");
   assert.equal(pageInView(page(true, false)), false);
-  // Android's shade over the app in front: shown and focused, says the page; not the window
-  assert.equal(pageInView(page(false, true), false), false, "the window lost focus under the shade");
-  assert.equal(pageInView(page(false, true), true), true, "the control: the window has it");
 });
 
 test("only a mouse holds a toast's clock", () => {
   assert.equal(holdsToast("mouse"), true);
   assert.equal(holdsToast("touch"), false, "a tap gives no leave");
   assert.equal(holdsToast("pen"), false);
+});
+
+test("a conversation's notifications go by one number, a positive i32, and another's by another", () => {
+  const anna = { server: "relay.example:9987", kind: "dm", name: "anna#1234" } as const;
+  assert.equal(noteId(anna), noteId({ ...anna }));
+  const others = [{ ...anna, name: "ben#1234" }, { ...anna, kind: "channel" as const }, { ...anna, server: "b.example:9987" }];
+  for (const other of others) assert.notEqual(noteId(other), noteId(anna));
+  for (const place of [anna, ...others]) {
+    const id = noteId(place);
+    assert.ok(Number.isInteger(id) && id > 0 && id <= 0x7fffffff, `${id}`);
+  }
 });

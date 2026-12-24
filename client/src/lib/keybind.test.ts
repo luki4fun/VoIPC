@@ -66,6 +66,22 @@ test("a push-to-talk key that also mutes you is named before it is chosen", () =
   assert.equal(shadows("Alt+KeyD"), null);
 });
 
+test("a talk key people type with is told apart from one they do not", async () => {
+  const { typedWith } = await import("./keybind.ts");
+  for (const key of ["Space", "KeyV", "Digit4", "Comma", "Shift+KeyV"]) assert.ok(typedWith(key), key);
+  for (const key of ["ControlRight", "F8", "CapsLock", "Ctrl+Space", "Alt+KeyV"]) assert.ok(!typedWith(key), key);
+});
+
+test("a key reads as it is printed", async () => {
+  const { keyLabel } = await import("./keybind.ts");
+  assert.equal(keyLabel("ControlRight"), "Right Ctrl");
+  assert.equal(keyLabel("ShiftLeft"), "Left Shift");
+  assert.equal(keyLabel("Ctrl+Shift+KeyM"), "Ctrl+Shift+M");
+  assert.equal(keyLabel("Digit4"), "4");
+  assert.equal(keyLabel("Space"), "Space");
+  assert.equal(keyLabel("F8"), "F8");
+});
+
 test("a field being typed in owns every key", async () => {
   const { keyOwner } = await import("./keybind.ts");
   assert.equal(keyOwner({ tagName: "INPUT", type: "text" }), "text");

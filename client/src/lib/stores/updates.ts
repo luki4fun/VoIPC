@@ -30,17 +30,16 @@ export async function initUpdates(): Promise<void> {
   }
 }
 
-/** Look at the feed now. Nothing when this build cannot update itself or
- *  checking is switched off. */
-export async function checkForUpdate(): Promise<UpdateInfo | null> {
-  if (!get(updatesSupported) || !get(checkUpdates) || get(updateBusy)) return get(availableUpdate);
+/** Look at the feed now, into `availableUpdate`. Nothing when this build cannot update itself or
+ *  checking is switched off. Answers why it could not look, or "". */
+export async function checkForUpdate(): Promise<string> {
+  if (!get(updatesSupported) || !get(checkUpdates) || get(updateBusy)) return "";
   updateBusy.set("checking");
   try {
-    const found = await invoke<UpdateInfo | null>("check_for_update");
-    availableUpdate.set(found);
-    return found;
-  } catch {
-    return get(availableUpdate);
+    availableUpdate.set(await invoke<UpdateInfo | null>("check_for_update"));
+    return "";
+  } catch (e) {
+    return String(e);
   } finally {
     updateBusy.set(null);
   }

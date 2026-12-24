@@ -20,6 +20,10 @@ import {
   fileStoredChannelMessage,
   mergeChannelHistory,
 } from "../stores/chat.js";
+import { cameLive, noteAwayNews } from "../stores/away-news.js";
+import { noteOutgoing } from "../stores/chat-outgoing.js";
+import { gkChannels } from "../stores/gk.js";
+import { postWaits } from "../gk-rules.js";
 import { peerName, activeDmUsername, chatKey, channelMessages } from "../stores/chat-state.js";
 import { receivedNow } from "../stores/chat-hides.js";
 import { incrementChannelUnread, noteChannelUnseen } from "../stores/chat-unread.js";
@@ -50,6 +54,7 @@ import { notifyUnfocused } from "../desktop-notify.js";
 import {
   arrivedWithPower,
   blockedSender,
+  channelOnScreen,
   mentionsUs,
   noteArrival,
   viewingChannel,
@@ -96,7 +101,7 @@ export const messagingListeners = {
       }
       return next;
     });
-    for (const m of data.marks) if (!viewingChannel(server, m.channel_id)) noteLastPost(server, m.channel_id, m.last_post_ms);
+    for (const m of data.marks) if (!channelOnScreen(server, m.channel_id)) noteLastPost(server, m.channel_id, m.last_post_ms);
   },
   // A post that will never open here: all a row can honestly say is that someone wrote
   "channel-ring": (server: string, data: { channel_id: number; timestamp: number }) => {
@@ -115,7 +120,8 @@ export const messagingListeners = {
     // A sender poking again only refreshes their popup
     if (!fresh) return;
     playPokeSound();
-    notifyUnfocused(`${fromServer(server)}Poke from ${shortName(data.from_username)}`, data.message || "");
+    const from = { server, kind: "dm", name: data.from_username } as const;
+    notifyUnfocused(`${fromServer(server)}Poke from ${shortName(data.from_username)}`, data.message || "", from);
   },
   // Chat events
   "channel-chat-message": (server: string, data: {
@@ -138,6 +144,8 @@ export const messagingListeners = {
     held?: boolean;
     /** Our own post, which never went: why (the relay's words). */
     not_sent?: string;
+    /** Our own, waiting for its keys on a relay without the group key. */
+    pending?: boolean;
   }) => {
     const { channel_id, user_id: uid, username, timestamp, message_id } = data;
     // Cut where it arrives (D-7): what follows parses it, for a mention
@@ -154,6 +162,10 @@ export const messagingListeners = {
       // sees, so use the one the channel knows us by.
       const self = get(userId.peek(server));
       const uname = uid === self ? ownDisplayName(server, username, channel_id) : username;
+      if (uid === self && !data.not_sent) {
+        const waits = !!data.pending || postWaits(get(gkChannels.peek(server)).get(channel_id));
+        noteOutgoing(server, { channel: chName }, data.event != null ? undefined : (message_id ?? undefined), waits);
+      }
       // Tagged with the writer's account, so the same message read from
       // the channel's stored log is recognised (sameMessage).
       const post: PostFlags | undefined =
@@ -233,6 +245,7 @@ export const messagingListeners = {
           notifyUnfocused(
             `${fromServer(server)}${shortName(uname)} ${answered ? "replied to you" : "mentioned you"}`,
             notificationBody({ ...messageRefs(data), content, expires_at }),
+            { server, kind: "channel", name: chName },
           );
         }
       }
@@ -284,6 +297,7 @@ export const messagingListeners = {
       const does = arrival(channelNotify(server, ch), { mine: false, onScreen: false, forMe });
       if (does.count) incrementChannelUnread(server, ch.name, m.timestamp);
       else noteChannelUnseen(server, ch.name, m.timestamp);
+      if (does.os) noteAwayNews({ server, kind: "channel", name: ch.name }, m.sender_name, m.message_id);
     }
   },
   // What a read could not bring, in a quiet line above what it did: no toast, no mark
@@ -308,6 +322,8 @@ export const messagingListeners = {
     event?: unknown;
     /** As a roster row would show it (protocol 25); none on an older relay. */
     from_account?: number[] | null;
+    /** Our own, waiting for a session with them. */
+    pending?: boolean;
   }) => {
     const { from_user_id, to_user_id, timestamp } = data;
     const content = receivedText(data.content);
@@ -317,8 +333,13 @@ export const messagingListeners = {
     // A direct message has no channel to take a policy from, so the two
     // answers are the sender's timer and this user's own for that person,
     // and the shorter wins. Their name is how the conversation is filed.
-    const peer = from_user_id === myId ? get(activeDmUsername.peek(server)) : from_username;
+    const peer = from_user_id === myId ? peerName(server, to_user_id, get(activeDmUsername.peek(server))) : from_username;
     const expires_at = expiryFor(timestamp, data.ttl_secs, dmMessageTtl(server, peer));
+    // A poke's copy carries no id: nothing to mark
+    if (from_user_id === myId && (data.message_id || data.event != null)) {
+      const id = data.event != null ? undefined : data.message_id!;
+      noteOutgoing(server, { dm: peer, peer: to_user_id }, id, !!data.pending);
+    }
     // Tagged with the sender's account, so the same message read back from
     // the stored log later is recognised (sameMessage).
     const sender = from_user_id === myId
@@ -344,10 +365,12 @@ export const messagingListeners = {
       ...messageRefs(data),
     });
     if (from_user_id !== myId && !isBlocked(get(blocked.peek(server)), { account: sender, username: from_username }, false)) {
+      if (data.message_id) cameLive(from_username, data.message_id);
       playDirectMessageSound();
       // Never the text of a message with a timer (R2-14), nor of a report
       const body = notificationBody({ ...messageRefs(data), content, expires_at });
-      notifyUnfocused(`${fromServer(server)}${shortName(from_username)}`, body || "New message");
+      const from = { server, kind: "dm", name: from_username } as const;
+      notifyUnfocused(`${fromServer(server)}${shortName(from_username)}`, body || "New message", from);
     }
   },
   // A direct message found nobody: the person it was for has left. Said

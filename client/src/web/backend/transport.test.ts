@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { connect, LINK_BREAK_MS, MEDIA_MAX_AGE_MS, openEdgeView, type EdgeViewCodec, type Transport } from "./transport.ts";
+import { cannotRun, connect, LINK_BREAK_MS, MEDIA_MAX_AGE_MS, openEdgeView, type EdgeViewCodec, type Transport } from "./transport.ts";
 import { CUT_FACTOR, PACE_GATE_MS, PROBE_LOST_MS } from "../../lib/video-pacer.ts";
 
 const USUAL = 150_000;
@@ -1243,4 +1243,17 @@ test("an edge view the app closes reports nothing", async () => {
   t.edge().end();
   await settle();
   assert.deepEqual(t.told.closed, []);
+});
+
+test("nobody on an iPhone or iPad is sent off to another browser", () => {
+  const says = (userAgent: string, maxTouchPoints = 0) => cannotRun("lacks X (needs Chrome 97+)", { userAgent, maxTouchPoints });
+  for (const text of [
+    says("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 CriOS/126.0"),
+    says("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/17.5 Safari/605.1.15", 5),
+  ]) {
+    assert.match(text, /Use a computer or an Android phone/);
+    assert.doesNotMatch(text, /Chrome/);
+  }
+  assert.equal(says("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/17.5 Safari/605.1.15"), "This browser lacks X (needs Chrome 97+)");
+  assert.equal(says("Mozilla/5.0 (X11; Linux x86_64) Firefox/120.0"), "This browser lacks X (needs Chrome 97+)");
 });

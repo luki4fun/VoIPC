@@ -9,6 +9,7 @@ const { serverAddress } = await import("./connection.ts");
 const { currentChannelId, previewChannelId } = await import("./channels.ts");
 const { activeDmUserId, activeTextChannelId } = await import("./chat-state.ts");
 const { chatOnScreen } = await import("./platform.ts");
+const { setWindowFocused } = await import("./page-shown.ts");
 const { viewingChannel } = await import("./chat-arrival.ts");
 
 const S = "h.example:9987";
@@ -22,6 +23,15 @@ beforeEach(() => {
   activeDmUserId.of(S).set(null);
   previewChannelId.of(S).set(null);
   chatOnScreen.set(true);
+  setWindowFocused(true);
+});
+
+test("nothing is being read while another window is in front (CHAT-1)", () => {
+  assert.equal(viewingChannel(S, ROOM), true);
+  setWindowFocused(false);
+  assert.equal(viewingChannel(S, ROOM), false, "it counts and sounds as any other channel's");
+  setWindowFocused(true);
+  assert.equal(viewingChannel(S, ROOM), true);
 });
 
 test("the open conversation is the one being read", () => {
