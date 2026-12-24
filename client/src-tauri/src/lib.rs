@@ -630,7 +630,10 @@ pub fn run() {
             problem_report::problem_report_open_issue,
         ])
         .build(tauri::generate_context!())
+            problem_report::problem_report_crash,
         .map(|app| {
+            problem_report::send::problem_report_inbox,
+            problem_report::send::problem_report_send,
             app.run(|app, event| {
                 // The 5 s flush loop dies with the runtime: write what it has
                 // not written yet, or the last seconds of chat are lost (H4-09)

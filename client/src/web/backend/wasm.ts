@@ -565,7 +565,18 @@ export function checkOpenInput(size: number, blob: Uint8Array): void {
 }
 
 export interface WasmApi {
+/** Where problem reports go (`voipc_crypto::feedback::Inbox`). */
+export interface FeedbackInbox {
+  host: string;
+  key: string;
+  reader: string;
+}
+
   protocolVersion(): number;
+  /** The developer's inbox, or null when this build sends no reports. */
+  feedbackInbox(): FeedbackInbox | null;
+  /** A problem report sealed to the inbox's key, and its reference. */
+  sealFeedback(key: string, text: string): { bytes: Uint8Array<ArrayBuffer>; reference: string };
   guestMayShare(hasAccounts: boolean): boolean;
   appVersion(): string;
   /** postcard bytes of a ClientMessage, WITHOUT the u32 length prefix. */
@@ -740,6 +751,8 @@ export async function loadWasm(): Promise<WasmApi> {
   compiled = module;
   api = {
     protocolVersion: () => mod.protocolVersion(),
+    feedbackInbox: () => mod.feedbackInbox(),
+    sealFeedback: (key, text) => mod.sealFeedback(key, text),
     guestMayShare: (hasAccounts) => mod.guestMayShare(hasAccounts),
     appVersion: () => mod.appVersion(),
     encodeClientMsg: (m) => mod.encodeClientMsg(m),

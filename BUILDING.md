@@ -66,6 +66,12 @@ in the desktop app and at the page's own origin in the browser. The release
 workflow takes the same value as the optional `default_server` input when you
 run it by hand from the Actions tab; tag builds never set it.
 
+### Where problem reports go
+
+"Tell the developer" sends to the address in `INBOX` (`crates/voipc-crypto/src/feedback.rs`), sealed to the key beside
+it. If you build VoIPC for others under your own name, put your own inbox there (`tools/inbox/README.md`) or set it to
+`None`. With `None` the dialog offers to save the report instead, and nothing is sent.
+
 ### Debug builds
 
 | Command | Notes |

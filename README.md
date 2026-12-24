@@ -20,7 +20,7 @@
 
 ---
 
-**VoIPC** is an encrypted, self-hosted voice/video/chat application. Think Discord or TeamSpeak, but with end-to-end encryption, zero data collection, and a server that keeps nothing it can read: only, for a day by default, the encrypted copies of files posted in chat, unless its operator also turns on accounts. The one exception: an operator who moves a Discord server here can import its old messages. Those were never encrypted, this server can read them, and the app labels them so.
+**VoIPC** is an encrypted, self-hosted voice/video/chat application. Think Discord or TeamSpeak, but with end-to-end encryption, no telemetry, and a server that keeps nothing it can read: only, for a day by default, the encrypted copies of files posted in chat, unless its operator also turns on accounts. The one exception: an operator who moves a Discord server here can import its old messages. Those were never encrypted, this server can read them, and the app labels them so.
 
 No accounts required. No telemetry. No compromises.
 
@@ -274,7 +274,7 @@ Client-side data at rest:
 | Self-Hosted | Yes | No | Yes |
 | Open Source | MIT | No | No |
 | Account Required | No | Yes | No |
-| Data Collection | None (with accounts: sign-in records, hashed IPs) | Extensive | Some |
+| Data Collection | None by itself; a problem report only when you press Send (with accounts: sign-in records, hashed IPs) | Extensive | Some |
 | Server Persistence | None by default; opt-in accounts database (messages only end-to-end encrypted) | Everything | Everything |
 | Screen Share Codec | H.264 or H.265, HW-accel | H.264/VP8 | Limited |
 
@@ -581,7 +581,8 @@ Off unless the operator sets `[accounts] mode`. Then the server keeps a database
 
 ### What is never stored anywhere
 
-- No analytics or telemetry
+- No analytics or telemetry. A problem report you choose to send to the developer is kept sealed for 30 days, on a
+  server that cannot read it
 - No user accounts or profiles, unless the server's operator turns accounts on
 - No server-side message logs — only the end-to-end-encrypted copies of members who choose them, and the old messages of a Discord import, which the server can read and the app labels so
 - No tracking of any kind
@@ -589,11 +590,15 @@ Off unless the operator sets `[accounts] mode`. Then the server keeps a database
 
 ## Reporting a problem
 
-In the app: **Settings → About → Report a problem**. It makes a plain-text report on your device: the app's version,
-your system (OS, graphics card, WebView or browser), the call's figures if you are in one, and the app's recent log,
-with names and server addresses blanked. Read it, save it, then **Open GitHub issue** and attach the file. VoIPC
-sends nothing by itself. The desktop app keeps its log for this run and the one before in its data folder
-(`logs/`), which is what the report reads after a crash.
+In the app: **Settings → About → Tell the developer**, or the button of that name on an error. Say what happened in your
+own words. With them go the app's version and one line about your system. The technical details go only if you tick them:
+your devices, the call's figures, and the app's recent log, with names and server addresses blanked. You can read all of
+it first, and nothing leaves your device before you press **Send**.
+
+A sent report is encrypted on your device for the developer alone and waits, at most 30 days, on a server that cannot
+read it. You get a short reference such as `K7Q4-9FMX` to ask about it or have it deleted. You can also save the report
+and attach it to a GitHub issue, which is the only way in a build without the developer's inbox. The desktop app keeps
+its log for this run and the one before in its data folder (`logs/`), which is what the report reads after a crash.
 
 **Windows with a graphics card?** **Settings → About → Performance check** (about two minutes, no server) measures
 a 1080p60 share with four camera tiles beside it, the share and camera encoders, and optionally your webcam. Please

@@ -19,7 +19,7 @@
     type SavedServer,
   } from "../stores/settings.js";
   import { isAndroidApp, isWeb } from "../stores/platform.js";
-  import ProblemReportDialog from "./ProblemReportDialog.svelte";
+  import { tellDeveloper } from "../stores/notifications.js";
   import PerfCheckDialog from "./settings/PerfCheckDialog.svelte";
   import { pendingInvite, pendingJoin, serverAddress } from "../stores/connection.js";
   import { parseInviteLink, parseJoinLink } from "../invite.js";
@@ -377,9 +377,8 @@
   const pageServer = isWeb ? serverId(location.hostname, Number(location.port) || 443) : "";
   // Refused for an older protocol: look for an update at once, not tomorrow
   let lookedForUpdate = $state(false);
-  /** Settings sits behind this dialog until a server is connected, so a report (most often:
-   *  "I cannot connect") and the performance check, which needs no server, open from here too. */
-  let reportOpen = $state(false);
+  /** Settings sits behind this dialog until a server is connected, so the performance check,
+   *  which needs no server, opens from here too, as a report does. */
   let perfOpen = $state(false);
   let updateError = $state("");
   $effect(() => {
@@ -813,7 +812,7 @@
     </div>
 
     <div class="help-row">
-      <button type="button" class="help-link" onclick={() => (reportOpen = true)}>Report a problem…</button>
+      <button type="button" class="help-link" onclick={() => tellDeveloper.set("")}>Tell the developer…</button>
       {#if !isAndroidApp}
         <button type="button" class="help-link" onclick={() => (perfOpen = true)}>Performance check…</button>
       {/if}
@@ -821,7 +820,6 @@
   </div>
 </div>
 
-{#if reportOpen}<ProblemReportDialog onclose={() => (reportOpen = false)} />{/if}
 {#if perfOpen}<PerfCheckDialog onclose={() => (perfOpen = false)} />{/if}
 
 <style>

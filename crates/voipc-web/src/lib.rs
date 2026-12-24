@@ -1086,6 +1086,28 @@ pub fn seal_file(plain: &[u8], compress: bool) -> Result<JsValue, JsValue> {
     ]))
 }
 
+/// `{ host, key, reader }` of the developer's inbox, or `null` when this build sends no reports.
+#[wasm_bindgen(js_name = feedbackInbox)]
+pub fn feedback_inbox() -> JsValue {
+    voipc_crypto::feedback::INBOX.map_or(JsValue::NULL, |inbox| {
+        js_object(&[
+            ("host", JsValue::from_str(inbox.host)),
+            ("key", JsValue::from_str(inbox.key)),
+            ("reader", JsValue::from_str(inbox.reader)),
+        ])
+    })
+}
+
+/// `{ bytes, reference }`: a problem report sealed to the inbox's `key`.
+#[wasm_bindgen(js_name = sealFeedback)]
+pub fn seal_feedback(key: &str, text: &str) -> Result<JsValue, JsError> {
+    let sealed = voipc_crypto::feedback::seal(key, text)?;
+    Ok(js_object(&[
+        ("bytes", uint8array(&sealed.bytes)),
+        ("reference", JsValue::from_str(&sealed.reference)),
+    ]))
+}
+
 /// The file out of `blob`, checked against what its message claims. Throws
 /// an Error named after the `FileError`: `NotThisFile` when the blob is not
 /// the one `hash` names, and the others when the sender's file itself will

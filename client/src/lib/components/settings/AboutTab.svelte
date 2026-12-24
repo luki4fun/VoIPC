@@ -19,7 +19,7 @@
   import { olderRelay } from "../../stores/relay.js";
   import { serverName } from "../../stores/servers.js";
   import { isAndroidApp, isWindowsApp } from "../../stores/platform.js";
-  import ProblemReportDialog from "../ProblemReportDialog.svelte";
+  import { tellDeveloper } from "../../stores/notifications.js";
   import PerfCheckDialog from "./PerfCheckDialog.svelte";
   // Settings, About tab: connecting at start-up, updates, problems and testing, and the third-party licences.
 
@@ -42,8 +42,6 @@
     void saveOpenServers();
   }
 
-  /** The problem report's dialog is open. */
-  let reportOpen = $state(false);
   /** The performance check's dialog is open. */
   let perfOpen = $state(false);
 
@@ -148,10 +146,10 @@
 <div class="section">
   <h4>Problems and testing</h4>
   <span class="toggle-hint">
-    Something wrong? Make a report on this device, read it, and attach it to a GitHub issue. VoIPC sends nothing by
-    itself.
+    Something wrong, or missing? Say it in your own words. You see all of it first, and nothing leaves this
+    device until you say so.
   </span>
-  <button class="mic-test-btn" onclick={() => (reportOpen = true)}>Report a problem…</button>
+  <button class="mic-test-btn" onclick={() => tellDeveloper.set("")}>Tell the developer…</button>
   {#if !isAndroidApp}
     <span class="toggle-hint">
       {#if isWindowsApp}
@@ -166,7 +164,6 @@
   {/if}
 </div>
 
-{#if reportOpen}<ProblemReportDialog onclose={() => (reportOpen = false)} />{/if}
 {#if perfOpen}<PerfCheckDialog onclose={() => (perfOpen = false)} />{/if}
 
 <div class="section">

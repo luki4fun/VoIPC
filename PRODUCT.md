@@ -66,7 +66,8 @@ TeamSpeak plugins RP servers install today.
   in the product (owner rule, 2026-09-17).
 - Voice: plain, specific and honest — states limits ("not audited", "macOS is not supported"),
   no hype. "Built with Rust, Svelte, and paranoia."
-- No analytics, no telemetry, no cookies — on the site as in the app.
+- No analytics, no telemetry, no cookies — on the site as in the app. A problem report goes out only when somebody
+  presses Send.
 
 ## Evidence on Hand
 

@@ -169,3 +169,31 @@ fn it_asks_for_more_than_it_keeps() {
     // Every program's crashes come back, ours are picked out: twenty of anyone's would hide ours
     assert!(ASK as usize >= 10 * KEEP);
 }
+
+#[test]
+fn a_crash_is_the_run_befores_only_within_it() {
+    let from = "2026-12-17T10:00:00.000Z  INFO voipc_client_lib: VoIPC starts";
+    let to = "2026-12-17T12:00:00.500Z  INFO voipc_client_lib: VoIPC starts";
+    let crash =
+        |time: &str, app: &str| format!("{time}Z {app} version 1.18.0 crashed in ntdll.dll 10");
+    let found = |line: String| between(&[line], from, to).is_some();
+    assert!(found(crash("2026-12-17T11:59:59", "voipc-client.exe")));
+    assert!(
+        !found(crash("2026-12-17T09:59:59", "voipc-client.exe")),
+        "an older run's"
+    );
+    assert!(
+        !found(crash("2026-12-17T12:00:01", "voipc-client.exe")),
+        "not that run's"
+    );
+    assert!(
+        !found(crash("2026-12-17T11:00:00", "msedgewebview2.exe")),
+        "any app's WebView"
+    );
+    assert!(between(
+        &["The event log did not answer within 10 s.".into()],
+        from,
+        to
+    )
+    .is_none());
+}

@@ -1,6 +1,7 @@
 // The problem report as text: what this device knows of the app, the machine, the call it is
 // in and its logs, and the person's own words, blanked by the one rule
-// (problem-report-rules.ts `redact`) before anyone sees it. Nothing here sends anything.
+// (problem-report-rules.ts `redact`) before anyone sees it. Where it goes, and that it goes only
+// on a press, is ProblemReportDialog.svelte's.
 
 import { invoke } from "@tauri-apps/api/core";
 import { get } from "svelte/store";
@@ -101,8 +102,10 @@ async function desktopDevices(): Promise<ReportDevices> {
 
 /** A report gathered, all but the person's words. */
 export interface GatheredReport {
-  /** Everything below the words, blanked. */
-  body: string;
+  /** The build and the machine in a few lines, blanked: in every report. */
+  basics: string;
+  /** The technical details, blanked: the machine with its devices, the call, the logs. */
+  details: string;
   /** The names blanked, as the stores held them when it was gathered. */
   known: KnownThing[];
   /** The issue form's fields, blanked. */
@@ -310,7 +313,6 @@ export async function gatherReport(): Promise<GatheredReport> {
   // Only the logs carry the names this device knows; the facts, figures, the check's result
   // and the crash events get the shapes only (problem-report-rules.ts `ReportSection`)
   const parts: ReportSection[] = [
-    { title: "Build", lines: build, names: false },
     { title: "System", lines: system, names: false },
     { title: "Call", lines: call, names: false },
     { title: "Last performance check", lines: [perf ? perf.text : "None run since the app started."], names: false },
@@ -333,26 +335,49 @@ export async function gatherReport(): Promise<GatheredReport> {
   }
 
   const webview = facts?.webview ?? page.browser;
+  const machine = systemLine({ os: facts?.os, gpu: facts?.gpus[0] ?? page.gpu, webview });
   return {
-    body: redactSections(parts, known),
+    basics: redactSections([{ title: "Build", lines: [...build, machine], names: false }], known),
+    details: redactSections(parts, known),
     known,
     version: redact(`${appVersion} (${buildHash})`, []),
-    system: redact(systemLine({ os: facts?.os, gpu: facts?.gpus[0] ?? page.gpu, webview }), []),
+    system: redact(machine, []),
   };
 }
 
-/** The whole report: a header, the person's words (blanked by the same rule), what VoIPC said
- *  (`about`, for a report asked for from an error), the rest. */
-export function reportText(g: GatheredReport, words: string, about: string, now: Date): string {
-  const said = words.trim() ? redact(words.trim(), g.known, true) : "(not filled in)";
+/** A report where gathering one failed (`why`): the build alone, for the words to go with. */
+export function bareReport(why: string): GatheredReport {
+  const lines = [buildLine(), `The rest could not be gathered: ${why}`];
+  const version = `${appVersion} (${buildHash})`;
+  return { basics: redactSections([{ title: "Build", lines, names: false }], []), details: "", known: [], version, system: "" };
+}
+
+/** What the person puts into a report. */
+export interface ReportWords {
+  words: string;
+  /** What VoIPC said, for a report asked for from an error. */
+  about: string;
+  /** How to reach them, as they typed it: the one part that is not blanked. */
+  contact: string;
+  /** Whether the technical details go along. */
+  details: boolean;
+}
+
+/** The whole report: a header, the person's words (blanked by the same rule), what VoIPC said,
+ *  the build, and the details where they were asked for. */
+export function reportText(g: GatheredReport, said: ReportWords, now: Date): string {
+  const words = said.words.trim();
+  const contact = said.contact.trim();
   return [
     "VoIPC problem report",
-    `Made ${now.toISOString()}. VoIPC sent none of this anywhere: it is the file you attach.`,
+    `Made ${now.toISOString()}. It leaves this device only if you send or attach it.`,
     "Names and addresses are blanked: server-1, user-2, channel-3, <ip>, <host>, <url>, <email>, <user>, <path>, <hex>.",
     "",
-    sectionText("What happened", [said]),
-    ...(about ? [sectionText("What VoIPC said", [redact(about, g.known)])] : []),
-    g.body,
+    sectionText("What happened", [words ? redact(words, g.known, true) : "(not filled in)"]),
+    ...(contact ? [sectionText("Contact", [contact])] : []),
+    ...(said.about ? [sectionText("What VoIPC said", [redact(said.about, g.known)])] : []),
+    g.basics,
+    ...(said.details ? [g.details] : []),
   ].join("\n");
 }
 

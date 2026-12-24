@@ -44,6 +44,7 @@
   } from "./lib/stores/channels.js";
   import { blocked } from "./lib/stores/blocks.js";
   import { silenceChanges } from "./lib/block-rules.js";
+  import { askAboutCrash } from "./lib/crash-ask.js";
   import { addNotification, tellDeveloper } from "./lib/stores/notifications.js";
   import { initUpdates } from "./lib/stores/updates.js";
   import { authorsHere, quietBlockedDms } from "./lib/stores/chat.js";
@@ -661,6 +662,7 @@
       ...listenTable(rosterListeners),
       ...listenTable(channelsListeners),
       ...listenTable(profilesListeners),
+    void askAboutCrash();
       ...listenTable(moderationListeners),
       ...listenTable(e2eListeners),
       // Group-key status lines (protocol 26)

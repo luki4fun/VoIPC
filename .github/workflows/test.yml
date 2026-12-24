@@ -109,6 +109,10 @@ jobs:
       - name: Setup page in step with its schema
         run: node tools/voipc.mjs site-config --check
 
+      # The developer's inbox for problem reports: Python's standard library, no install
+      - name: Problem report inbox
+        run: python3 -m unittest discover tools/inbox
+
       # Through tools/ci-run.sh so a failure repeats its tail as an annotation:
       # Actions logs need admin rights to read through the API, annotations do
       # not, so this is the only part of a red run anyone can actually see.

@@ -978,6 +978,40 @@ check(
   const notices = await waitFor(alice, `document.querySelector(".notices-text")?.textContent.length > 1000`, 10_000).then(() => true, () => false);
   check("About shows the third-party notices", notices,
     await alice.evaluate(`document.querySelector("details.notices")?.innerText.slice(0, 200) ?? "no notices section"`));
+
+  // "Tell the developer" (1.18): nothing leaves before Send, what goes is what the box shows, and
+  // a failed send offers another try and the file. The inbox is this page's own stand-in: it fails
+  // once, then answers as inbox.py does, with the reference it works out from the bytes.
+  await alice.evaluate(`(() => {
+    window.__voipc_inbox = { host: "inbox.example", key: "09" + "00".repeat(31), reader: "the lane" };
+    window.__posts = 0;
+    const real = window.fetch;
+    window.fetch = async (url, options) => {
+      if (!String(url).startsWith("https://inbox.example/")) return real(url, options);
+      if (++window.__posts === 1) return new Response("", { status: 502 });
+      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", options.body));
+      const bits = [...hash.slice(0, 5)].map((b) => b.toString(2).padStart(8, "0")).join("");
+      const name = bits.match(/.{5}/g).map((five) => "0123456789ABCDEFGHJKMNPQRSTVWXYZ"[parseInt(five, 2)]).join("");
+      return new Response(name.slice(0, 4) + "-" + name.slice(4));
+    };
+  })()`);
+  const report = `document.querySelector(".report")`;
+  const reportBtn = (label) => `[...(${report}?.querySelectorAll("button") ?? [])].find((b) => b.textContent.trim() === ${JSON.stringify(label)})`;
+  await alice.evaluate(`[...document.querySelectorAll(".panel button")].find((b) => /tell the developer/i.test(b.textContent)).click()`);
+  await waitFor(alice, `${reportBtn("Send")} && ${report}.querySelector("textarea[readonly]")?.value.includes("== Build ==")`);
+  await alice.evaluate(setInput(".report textarea", "The lane was here"));
+  check("the technical details are the person's to add",
+    await alice.evaluate(`!${report}.querySelector('input[type="checkbox"]').checked && !${report}.querySelector("textarea[readonly]").value.includes("== System ==")`));
+  check("the box shows the words that go", await seen(alice, `${report}.querySelector("textarea[readonly]").value.includes("The lane was here")`));
+  check("nothing went to the inbox before Send", (await alice.evaluate(`window.__posts`)) === 0);
+  await alice.evaluate(`${reportBtn("Send")}.click()`);
+  check("a report that did not go offers another try and the file",
+    await seen(alice, `!!${reportBtn("Try again")} && !!${report}.querySelector('[role="alert"]') && !!${reportBtn("Save as file…")}`));
+  await alice.evaluate(`${reportBtn("Try again")}?.click()`);
+  check("a sent report shows its reference",
+    await seen(alice, `/^[0-9A-Z]{4}-[0-9A-Z]{4}$/.test(document.querySelector("[data-report-sent]")?.value ?? "") && window.__posts === 2`));
+  await press("Escape", "Escape", 27);
+  await alice.evaluate(`delete window.__voipc_inbox`);
   await alice.evaluate(`${tab("About")}.focus()`);
   await press("ArrowLeft", "ArrowLeft", 37);
   const moved = await alice.evaluate(`document.querySelector('[role="tab"][aria-selected="true"]')?.textContent.trim()`);
@@ -3989,6 +4023,10 @@ async function accountsLane() {
   await waitFor(three, `document.querySelector('.account-dialog[data-kind="recovery"]')`, 60_000);
   await realClick(three, '.account-dialog[data-kind="recovery"] .submit-btn');
   await settle(three, false);
+  // Signed in with this browser's own key, as on every day but the first: the relay wants the
+  // password shortly before codes go on, so the setup asks for it
+  await waitFor(three, `(window.__toasts ?? []).some((t) => /this device is remembered/.test(t))`, 15_000);
+  check("the account to get codes signs back in with this browser's key", await reload(three), await three.evaluate(`document.body.innerText.slice(0, 200)`));
   // The account panel: in the server menu, once the account is this connection's
   await serverMenu(three, "Your account", { timeoutMs: 10_000 });
   await waitFor(three, `document.querySelector('.account-dialog[data-kind="account"]')`);
@@ -3998,6 +4036,14 @@ async function accountsLane() {
   let step = Math.floor(Date.now() / 30_000);
   await three.evaluate(setInput("#acct-setup-code", totpAt(secret, step)));
   await realClick(three, '.account-dialog[data-kind="totp-setup"] .submit-btn');
+  const wantsPassword = await waitFor(three, `/Enter your password/.test(document.querySelector(".account-dialog .error")?.textContent ?? "")`, 5_000).then(() => true, () => false);
+  check("the setup asks a remembered browser for the password", wantsPassword, await three.evaluate(`document.querySelector(".account-dialog")?.innerText ?? ""`));
+  if (wantsPassword) {
+    await three.evaluate(setInput("#acct-setup-password", pw));
+    step = Math.floor(Date.now() / 30_000);
+    await three.evaluate(setInput("#acct-setup-code", totpAt(secret, step)));
+    await realClick(three, '.account-dialog[data-kind="totp-setup"] .submit-btn');
+  }
   const codesShown = await waitFor(three, `document.querySelector('.account-dialog[data-kind="recovery-codes"]')`, 10_000).then(() => true, () => false);
   check("two-factor codes go on from the account panel", codesShown, await three.evaluate(`document.querySelector(".account-dialog .error")?.textContent ?? ""`));
   if (codesShown) await realClick(three, '.account-dialog[data-kind="recovery-codes"] .submit-btn');
