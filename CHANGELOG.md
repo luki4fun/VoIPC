@@ -47,6 +47,8 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   now". You are told once. The call is rejoined only after a cut of under five minutes, counted from the server's last
   answer, so no microphone opens hours later: the app names the room instead. Connecting by hand meanwhile counts at
   once; it was ignored before.
+- **A restart of the server no longer throws browsers out of the call.** They reconnected but stayed outside the voice
+  room; the apps went back in. Now both do.
 - **Linux: a screen share carries the computer's sound again.** With newer PipeWire systems it went out silent, and nobody
   was told. It is off until you tick "Share this computer's sound (the call is in it)". On every system a share whose
   sound fails now says so.

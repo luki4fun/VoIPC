@@ -83,12 +83,14 @@ pub fn encode_client_msg(msg: JsValue) -> Result<Vec<u8>, JsError> {
 
 /// Decodes postcard bytes (no length prefix) into a `ServerMessage` object:
 /// struct variants as `{ Variant: {...} }`, unit variants as strings, `u64`
-/// as bigint, `Vec<u8>` as number[], `None` as undefined.
+/// as bigint, `Vec<u8>` as number[], `None` as null, as the desktop app's page gets it
+/// (the reconnect goes back into a room by its `created_by === null`).
 #[wasm_bindgen(js_name = decodeServerMsg)]
 pub fn decode_server_msg(bytes: &[u8]) -> Result<JsValue, JsError> {
     let msg = voipc_protocol::codec::decode_server_msg(bytes)?;
-    let serializer =
-        serde_wasm_bindgen::Serializer::new().serialize_large_number_types_as_bigints(true);
+    let serializer = serde_wasm_bindgen::Serializer::new()
+        .serialize_missing_as_null(true)
+        .serialize_large_number_types_as_bigints(true);
     Ok(msg.serialize(&serializer)?)
 }
 

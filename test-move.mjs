@@ -552,7 +552,8 @@ async function searchHas(tab, words, row) {
   await sleep(150);
   await type(tab, ".archive-input", words);
   await key(tab, "Enter", 13);
-  await waitFor(tab, `/Looked at [\\d,]+ message/.test(document.querySelector(".archive-status")?.textContent ?? "")`);
+  // The line ends in "…" for as long as the search runs
+  await waitFor(tab, `/Looked at [\\d,]+ message[^…]*$/.test(document.querySelector(".archive-status")?.textContent ?? "")`);
   return tab.evaluate(`!!document.querySelector(".archive-results ${row}")`);
 }
 const noErrors = (who, tab) => check(`no page error on ${who}'s side`, tab.errors.length === 0, tab.errors.join(" | "));
