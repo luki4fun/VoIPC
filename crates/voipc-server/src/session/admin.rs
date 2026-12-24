@@ -227,6 +227,15 @@ pub(super) async fn handle_admin_kick(
         admin_error(tx, "user not found").await;
         return;
     };
+    let admin_ip = state.sessions.get(&admin_user_id).map(|s| s.peer_ip);
+    if admin_ip.is_some_and(|admin| crate::bans::shuts_out(state, ip, admin)) {
+        admin_error(
+            tx,
+            "They connect from the same address as you, so a ban would lock you out too. Kick them instead.",
+        )
+        .await;
+        return;
+    }
     // The name this banner may see: the ban list must not tie a pseudonym to
     // the person it hides for whoever reads the list next.
     let (real, alias) = state.names_of(target_sid).await;

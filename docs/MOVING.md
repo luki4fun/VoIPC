@@ -59,7 +59,8 @@ In this order. The intents have to be on before the bot is invited.
    The same application does both jobs: the sign-in and the reading.
 4. Invite the bot with the link the wizard shows (`scope=bot&permissions=8`). It asks for Administrator because from
    2026-11-16 Discord leaves channels the bot cannot view out of the channel list, and nothing tells you which. It
-   only reads, apart from the one post you may ask for.
+   only reads, apart from the one post you may ask for. Then press **Check again**: the wizard still holds the token,
+   which Discord shows only once.
 
 **Over 10,000 people who can see the app.** Since 2026-06-10, Discord's docs say: "If your app has fewer than 10,000
 users, you can continue accessing Privileged Intents by toggling them on", counted as "unique users who can see your
@@ -154,7 +155,7 @@ still there. Waiting on the code, it goes back to the choices. A run lands on it
 copy, with *Go on*. Each new connection asks for a code again, and **an account has five tries in fifteen minutes, right
 or wrong**, so someone whose connection keeps dropping during a move can meet "Too many attempts. Wait a few minutes."
 A code holds ten minutes on a connection, so a steady run does not. **Past five minutes without a connection** the app
-gives up, and the wizard, its ticks, the end screen's notes and the token go. What the run stored is safe on the relay:
+keeps trying to reconnect, but the wizard, its ticks, the end screen's notes and the token go. What the run stored is safe on the relay:
 connect, enter the token, and make a new dry-run, whose warning covers the channels the run had not reached.
 
 **A run can stop itself on what Discord sends.** If a channel's first page comes back with blank messages, the run stops

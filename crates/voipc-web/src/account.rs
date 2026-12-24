@@ -1070,6 +1070,20 @@ impl AccountSession {
         ))
     }
 
+    /// Turns codes on, with `master` (the stretched password) where the session signed in
+    /// without one: `TotpEnabled` answers as `account-reply`.
+    #[wasm_bindgen(js_name = totpEnable)]
+    pub fn totp_enable(
+        &mut self,
+        sealed: String,
+        code: String,
+        master: Option<Vec<u8>>,
+    ) -> Result<JsValue, JsError> {
+        let master = master32(master)?;
+        let a = self.s().totp_enable(sealed, code, master.as_ref());
+        self.out(a)
+    }
+
     /// A new recovery key, from the stretched password (`kdfSalt`) and a code
     /// where the account has codes on: the actions to run, and `key`, the
     /// text to show once `RecoveryKeyChanged` answers (S-006).

@@ -16,7 +16,7 @@ pub(super) const CSP: &str = "default-src 'self'; connect-src 'self' https: wss:
     img-src 'self' data: blob:; media-src blob:; style-src 'self' 'unsafe-inline'; \
     frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-/// The built web client (`./build-web.sh`), embedded at compile time.
+/// The built web client (`npm run web`), embedded at compile time.
 #[derive(Embed)]
 #[folder = "../../client/dist-web/"]
 pub(super) struct WebAssets;
@@ -277,7 +277,7 @@ pub(super) fn route(path: &str, br: bool, wt: &WtInfo) -> Response<Full<Bytes>> 
         }
         None if rel == "index.html" && WebAssets::iter().next().is_none() => plain(
             StatusCode::NOT_FOUND,
-            "web client not built: run ./build-web.sh",
+            "web client not built: run npm run web",
         ),
         None => plain(StatusCode::NOT_FOUND, "not found"),
     }

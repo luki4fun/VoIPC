@@ -95,6 +95,14 @@ pub fn refused_at_accept(state: &ServerState, ip: IpAddr) -> bool {
         && active(state, &Key::Addr(addr_key(state, ip))).is_some()
 }
 
+/// Whether an address ban of someone at `target` would also shut out the admin at `admin`. Without
+/// accounts nobody holds a role that gets past one, so the admin would be dropped at every
+/// connection from then on, with only the server's shell to lift it.
+pub fn shuts_out(state: &ServerState, target: IpAddr, admin: IpAddr) -> bool {
+    use voipc_relay_rate::limit_key;
+    state.accounts.is_none() && limit_key(target) == limit_key(admin)
+}
+
 /// Why a connection may not stay: its account's ban, else its address's,
 /// unless the account (`account`: its id, and whether it holds a role here)
 /// holds a role.

@@ -1672,6 +1672,77 @@ async fn a_device_signed_in_session_proves_the_password_either_way() {
     }
 }
 
+/// ACC-2: the relay wants a password proven shortly before codes go on, and a remembered
+/// device's key is none. The setup's dialog takes the password with the code.
+#[tokio::test]
+async fn a_remembered_device_turns_codes_on_with_the_password() {
+    use voipc_crypto::account::{stretch, DeviceEnrol, Method, SignIn};
+    use voipc_crypto::account_session::AccountSession;
+    let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    let (mut c, _, signed) = register_with(&state, "kai").await;
+    let (enrol, ask) = DeviceEnrol::start(signed.relay_id);
+    c.send(&ask).await;
+    let ServerMessage::Account(r) = c.expect("challenge", |m| reply(m).is_some()).await else {
+        unreachable!()
+    };
+    c.send(&enrol.on_reply(&r).unwrap()).await;
+    c.expect("added", |m| reply(m).is_some()).await;
+    drop(c);
+
+    let (mut m, first) = SignIn::start(
+        "kai",
+        Method::Device {
+            key: enrol.key,
+            relay_id: signed.relay_id,
+            dek: signed.vault.dek(),
+        },
+        PROTOCOL_VERSION,
+        APP_VERSION,
+    );
+    m.bind(Binding::Tls(TEST_BIND));
+    let mut c = open_raw(&state, &first).await;
+    let info = drive(&mut c, &mut m).await.unwrap();
+    let (mut session, _) = AccountSession::start(
+        m.finish().unwrap(),
+        &info,
+        Default::default(),
+        false,
+        false,
+        PROTOCOL_VERSION,
+    );
+    c.send(&ClientMessage::Account(AccountRequest::TotpSetup))
+        .await;
+    let ServerMessage::Account(AccountReply::TotpSetup { secret, sealed, .. }) =
+        c.expect("TotpSetup", |m| reply(m).is_some()).await
+    else {
+        panic!("TotpSetup")
+    };
+    let secret = l4f_accounts::totp::base32_decode(&secret).unwrap();
+    let code = format!(
+        "{:06}",
+        l4f_accounts::totp::code_at(&secret, l4f_accounts::util::now() / 30)
+    );
+    // Neither the device's key nor a wrong password will do, and the page hears it as the setup's
+    for (typed, said) in [
+        (None, "Sign in with your password again to turn codes on."),
+        (Some("not the password"), "Wrong password."),
+    ] {
+        let master = typed.map(|p| stretch(p, &signed.relay_id, "kai"));
+        let a = session.totp_enable(sealed.clone(), code.clone(), master.as_deref());
+        let (_, page, _) = through(&mut c, &mut session, a).await;
+        assert_eq!(page["Error"]["request"], "TotpEnable", "{page}");
+        assert_eq!(page["Error"]["reason"], said);
+    }
+    // The same setup, and the same code, with the password
+    let master = stretch("correct horse battery", &signed.relay_id, "kai");
+    let a = session.totp_enable(sealed, code, Some(&master));
+    let (r, page, _) = through(&mut c, &mut session, a).await;
+    assert!(
+        matches!(r, AccountReply::TotpEnabled { ref recovery_codes } if recovery_codes.len() == 10),
+        "{r:?} {page}"
+    );
+}
+
 /// S-006: a new recovery key, with the password, replaces the old one:
 /// the old stops working, the new resets. It is how an account made
 /// before 1.3 gets its reset key.
@@ -1977,12 +2048,11 @@ async fn a_password_change_keeps_this_connection_and_forgets_the_device_keys() {
         APP_VERSION,
     );
     m.bind(Binding::Tls(TEST_BIND));
-    assert!(
-        drive(&mut open_raw(&state, &first).await, &mut m)
-            .await
-            .is_err(),
-        "the old device key is forgotten"
-    );
+    let forgotten = drive(&mut open_raw(&state, &first).await, &mut m)
+        .await
+        .expect_err("the old device key is forgotten");
+    // Not "not made on this connection": the app opens the password form on these words
+    assert!(forgotten.contains("not remembered"), "{forgotten}");
     assert!(password_sign_in(&state, "max", "correct horse battery")
         .await
         .err()

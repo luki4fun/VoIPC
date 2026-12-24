@@ -2,6 +2,7 @@
 //! admin token, the accounts, and the state they fill, in the order a start needs them.
 
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -51,6 +52,9 @@ pub(super) fn config(args: &Args) -> Result<ServerConfig> {
         config::parse(&content)
             .with_context(|| format!("{config_path} is not a valid server.toml"))?
     } else {
+        if let Some(said) = unread_config(args, Path::new(".")) {
+            warn!("{said}");
+        }
         ServerConfig::default()
     };
 
@@ -81,6 +85,13 @@ pub(super) fn config(args: &Args) -> Result<ServerConfig> {
         config.accounts.database = url;
     }
     Ok(config)
+}
+
+/// A server.toml in `dir` that a start without `--config` leaves unread, though channels.json and
+/// server_settings.json there are taken. For the relay itself only: a command's output may go to a script.
+fn unread_config(args: &Args, dir: &Path) -> Option<&'static str> {
+    (args.config.is_none() && args.command.is_none() && dir.join("server.toml").exists())
+        .then_some("server.toml is here but was not read: start with --config server.toml")
 }
 
 /// Everything up to the listeners, in the order a start needs it: a step that fails stops the

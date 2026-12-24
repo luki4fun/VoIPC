@@ -593,7 +593,7 @@ jobs:
       - name: Accounts tests on Postgres
         if: matrix.part == 'postgres'
         timeout-minutes: 15
-        run: bash tools/ci-run.sh "accounts tests on Postgres" cargo test --release --locked -p voipc-server --bin voipc-server -- moderator_group accounts::placeholder_tables_tests gk
+        run: bash tools/ci-run.sh "accounts tests on Postgres" cargo test --release --locked -p voipc-server --bin voipc-server -- moderator_group accounts::placeholder_tables_tests accounts::tests::history gk
         env: { VOIPC_SELFTEST: '1', VOIPC_TEST_POSTGRES: 'postgres://voipc:voipc@127.0.0.1:5432/tests' }
       - name: Community lane on Postgres
         if: ${{ !cancelled() && matrix.part == 'postgres' }}

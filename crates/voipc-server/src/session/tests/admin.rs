@@ -152,6 +152,58 @@ async fn admin_login_ban_and_unban() {
     assert!(!crate::bans::refused_at_accept(&state, far));
 }
 
+/// Without accounts nobody holds a role that gets past an address ban: one on the admin's own
+/// address, or their own IPv6 /64, would drop the admin too, at every connection after it.
+#[tokio::test]
+async fn a_ban_that_would_lock_the_admin_out_is_refused() {
+    for (admin, target) in [
+        ("10.0.0.7", "10.0.0.7"),
+        ("2001:db8:1:2::1", "2001:db8:1:2:aaaa::9"),
+        // One IPv4 address, once as the dual-stack listener shows it
+        ("10.0.0.7", "::ffff:10.0.0.7"),
+    ] {
+        let state = admin_state();
+        let mut alice = connect(&state, "alice", admin.parse().unwrap()).await; // user 1
+        let bob = connect(&state, "bob", target.parse().unwrap()).await; // user 2
+        alice
+            .send(&ClientMessage::AdminLogin {
+                token: "test-admin-token".into(),
+            })
+            .await;
+        alice
+            .expect("AdminStatus", |m| {
+                matches!(m, ServerMessage::AdminStatus { is_admin: true, .. })
+            })
+            .await;
+        alice
+            .send(&ClientMessage::AdminBan {
+                user_id: 2,
+                reason: "a try".into(),
+                duration_secs: 60,
+                account: false,
+            })
+            .await;
+        let answer = alice
+            .expect("refused", |m| {
+                matches!(
+                    m,
+                    ServerMessage::AdminError { .. } | ServerMessage::AdminBansPaged { .. }
+                )
+            })
+            .await;
+        let ServerMessage::AdminError { reason } = answer else {
+            panic!("{admin} banned {target}")
+        };
+        assert!(
+            reason.contains("same address as you") && reason.contains("Kick"),
+            "{reason}"
+        );
+        assert!(state.bans.is_empty(), "{target}");
+        assert_eq!(state.sessions.len(), 2, "both stay");
+        drop(bob);
+    }
+}
+
 /// Everyone holding the ban list asks with this, and any answer is a frame that arrived.
 async fn bans_page(c: &mut Client, search: &str, offset: u32) -> (String, u32, u32, Vec<BanInfo>) {
     c.send(&ClientMessage::AdminBansPage {

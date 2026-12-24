@@ -256,6 +256,24 @@ fn options_survive_the_password_rewrite() {
     assert_eq!(back[0].uid.as_deref(), Some("ingame-1"));
 }
 
+/// A typo is named with its channel, and never with its value: that may be the password.
+#[test]
+fn a_key_no_channel_setting_goes_by_is_named() {
+    let file = r#"[
+        {"name": "Staff", "pasword": "hunter2"},
+        {"name": "News", "text": true, "anounce": true, "nsfw": false}
+    ]"#;
+    let entries: Vec<ChannelEntry> = serde_json::from_str(file).unwrap();
+    assert_eq!(
+        unknown_keys(&entries),
+        [("Staff", "pasword"), ("News", "anounce")]
+    );
+    // The control: every key of the example file and of the presets is one
+    let example = include_str!("../../../../channels.example.json");
+    let entries: Vec<ChannelEntry> = serde_json::from_str(example).unwrap();
+    assert!(!entries.is_empty() && unknown_keys(&entries).is_empty());
+}
+
 #[test]
 fn a_log_is_named_by_uid_or_else_by_the_channel_name() {
     let named = |json: &str| serde_json::from_str::<Vec<ChannelEntry>>(json).unwrap();

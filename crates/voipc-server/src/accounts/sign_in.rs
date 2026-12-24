@@ -112,6 +112,11 @@ pub(super) const DEVKEY_KIND: &str = "devkey";
 /// relay passed it on (W1-24), or the device's key is gone.
 pub(crate) const NOT_THIS_CONNECTION: &str = voipc_crypto::bind::NOT_THIS_CONNECTION;
 
+/// A device key this relay does not have (any more: a new password, codes turned on or reset,
+/// 90 days unused). The apps open the password form on "not remembered".
+const NOT_REMEMBERED: &str =
+    "This device is not remembered here any more. Sign in with your password.";
+
 /// Runs an account sign-in on a connection whose `Authenticate` named one, up
 /// to the keys. `Err` is the reason for the client (`AuthError`). A session
 /// made on the way is ended again when a later step fails.
@@ -378,10 +383,12 @@ async fn device_key<S: AsyncRead + AsyncWrite + Unpin>(
         .await
         .map_err(|e| e.to_string())?
         .and_then(|c| c.public_key);
+    // Nothing to hold the answer to, which says nothing about the connection
+    let Some(key) = key else {
+        return Err(NOT_REMEMBERED.into());
+    };
     let bound = Binding::claimed(web, binding).is_some_and(|b| {
-        key.as_deref().is_some_and(|k| {
-            voipc_crypto::bind::devkey_ok(k, &relay.relay_id, &device_id, &challenge, &b, &bind)
-        })
+        voipc_crypto::bind::devkey_ok(&key, &relay.relay_id, &device_id, &challenge, &b, &bind)
     });
     if !bound {
         // An operator's one sign of a proxy that ends TLS in front of the relay, or of

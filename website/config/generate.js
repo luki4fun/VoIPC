@@ -592,6 +592,25 @@
     ].join("\n");
   }
 
+  /** Whether the container shares the server's network. With `-p`, everyone who comes over IPv6 reaches
+      the relay as one address. The image's user may open no port below 1024 there, so those keep `-p`. */
+  function hostNetwork(v) {
+    return v.tcp_port >= 1024 && v.udp_port >= 1024;
+  }
+
+  /** Prose the script prints from inside an `if`, wrapped as its comments are. */
+  function echoes(text) {
+    return wrap(text, 10).map((l) => '  echo "' + l.trim() + '"');
+  }
+
+  /** What the script says once `health` passed, which asks over TCP. */
+  function answersOnTcp(v) {
+    return [
+      '  echo "The relay answers on port ' + v.tcp_port + '."',
+      ...echoes("This checked TCP only. Join once from another network. If the page loads and joining fails, UDP port " + v.udp_port + " is closed at your provider."),
+    ];
+  }
+
   function firewall(v, a, root) {
     const t = v.tcp_port;
     const u = v.udp_port;
@@ -612,7 +631,7 @@
         ports.map((p) => "  firewall-cmd --permanent " + p),
         ["  firewall-cmd --reload", "fi"]
       );
-    if (a.target === "docker") {
+    if (a.target === "docker" && !hostNetwork(v)) {
       lines.push("# Docker opens the ports it publishes itself, past ufw and firewalld.");
       if (le) lines.push(...ufw(["80/tcp"]), ...fwd(["--add-port=80/tcp"]));
     } else {
@@ -639,9 +658,17 @@
       "",
     ]);
     if (root) lines.push('[ "$(id -u)" = 0 ] || { echo "Run it as root: sudo sh setup.sh"; exit 1; }');
+    lines.push("if [ -e " + guard + " ]; then");
+    if (root) {
+      lines.push(
+        ...echoes(
+          guard + " exists. If an earlier run of this script stopped before its end, delete that file and run it again: it makes new secrets. If a relay already runs from it, leave it."
+        )
+      );
+    } else {
+      lines.push('  echo "' + guard + ' is here already: run this in an empty folder."');
+    }
     lines.push(
-      "if [ -e " + guard + " ]; then",
-      root ? '  echo "' + guard + ' exists: move it away to start over."' : '  echo "' + guard + ' is here already: run this in an empty folder."',
       "  exit 1",
       "fi",
       "for tool in " + need.join(" ") + "; do",
@@ -753,7 +780,7 @@
       'say "8. Checks"',
       "sleep 3",
       "if voipc-server -c /etc/voipc/server.toml health; then",
-      '  echo "The relay answers on port ' + v.tcp_port + '."',
+      ...answersOnTcp(v),
       "else",
       '  echo "It does not answer yet: journalctl -u voipc -e says why."',
       "fi"
@@ -839,12 +866,20 @@
         "fi"
       );
     }
+    out.push("", 'say "7. Start it"');
+    if (hostNetwork(v)) {
+      out.push(...comment("On the server's own network: through `-p`, everyone who comes over IPv6 would reach the relay as one address, with one limit and one ban for all of them."));
+    } else {
+      out.push(
+        ...comment(
+          "Published ports, as the container's user may not open one below 1024 on the server's own network. People who come over IPv6 then all count as one address, unless the container is on a network made with `docker network create --ipv6` (Docker 27 or newer)."
+        )
+      );
+    }
     out.push(
-      "",
-      'say "7. Start it"',
       "docker run -d --name voipc --restart unless-stopped \\",
       "  -v /srv/voipc:/data \\",
-      "  -p " + v.tcp_port + ":" + v.tcp_port + "/tcp -p " + v.udp_port + ":" + v.udp_port + "/udp \\"
+      hostNetwork(v) ? "  --network host \\" : "  -p " + v.tcp_port + ":" + v.tcp_port + "/tcp -p " + v.udp_port + ":" + v.udp_port + "/udp \\"
     );
     if (files.env) out.push("  --env-file " + where.env + " \\");
     out.push(
@@ -853,7 +888,7 @@
       'say "8. Checks"',
       "sleep 3",
       "if docker exec voipc /voipc-server -c /data/server.toml health; then",
-      '  echo "The relay answers on port ' + v.tcp_port + '."',
+      ...answersOnTcp(v),
       "else",
       '  echo "It does not answer yet: docker logs voipc says why."',
       "fi"

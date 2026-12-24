@@ -122,10 +122,14 @@ WantedBy=multi-user.target
 
 - Open TCP **and** UDP on the port (9987 by default). TCP serves the page, the file transfers
   (`/f/`, §11) and the fallback; UDP carries QUIC.
-- **If UDP is blocked** in front of the server, the page loads but nobody connects.
-  `sudo tools/udp-diag.sh` shows where the packets are dropped. If you cannot open UDP, set
+- **If UDP is blocked** in front of the server, the page loads but nobody connects. The usual
+  cause is the provider's own firewall, set in its console. The relay cannot see this, and
+  `voipc-server health` asks over TCP only: join once from another network after setting it up.
+  [`udp-diag.sh`](https://github.com/luki4fun/voipc/blob/main/tools/udp-diag.sh), run with sudo on
+  the server, shows where the packets are dropped. If you cannot open UDP, set
   `tcp_fallback = true`; clients then carry everything over the TCP port. Keep `tcp_port` equal
-  to `udp_port`.
+  to `udp_port`. With the fallback on, the relay's minute line counts who came that way
+  (`tcp fallback: session 3`, §10a): on a server that means to serve UDP, that says it is closed.
 - IPv6 and hosts with several addresses: see the notes under the config sample in §13.
 
 ## 6. Accounts
@@ -431,7 +435,8 @@ migrated, by design. Release candidates (`-rc.N`) are for testing on a relay you
 ## 10. Monitoring and the container
 
 `voipc-server --config … health` exits 0 when the relay answers on its TCP port, and 1 when it
-does not. Use it from a monitoring check. The container image uses it as its HEALTHCHECK.
+does not. Use it from a monitoring check. It says nothing about UDP (§5). The container image
+uses it as its HEALTHCHECK.
 
 The container image is static and runs as the non-root user 65532. Its working directory and
 volume is `/data`. `/data` holds `server.toml`, the certificate and the key, with paths
@@ -444,8 +449,15 @@ The simplest way is a host directory that user 65532 owns:
     install -d -o 65532 -g 65532 -m 0700 /srv/voipc
     install -o 65532 -g 65532 -m 0600 server.toml cert.pem key.pem /srv/voipc/
     docker run -d --name voipc -v /srv/voipc:/data \
-      -p 9987:9987/tcp -p 9987:9987/udp ghcr.io/luki4fun/voipc-server:1.18.0-rc.4
+      --network host ghcr.io/luki4fun/voipc-server:1.18.0-rc.4
     docker exec voipc /voipc-server --config /data/server.toml admin grant <name> admin
+
+`--network host` because, through `-p`, everyone who comes over IPv6 reaches the relay as one
+address, so one limit, one mute and one ban hold for all of them. The host's firewall then has to
+let the relay's TCP and UDP port in, as Docker no longer opens them. For a port below 1024 use
+`-p 443:443/tcp -p 443:443/udp` instead: the image's user may not open such a port on the host.
+IPv6 users then count as one address, unless the container is on a network made with
+`docker network create --ipv6` (Docker 27 or newer).
 
 With a named volume instead, copy the files in with a throwaway container first, then run the
 relay with `-v voipc:/data`:
@@ -1087,12 +1099,13 @@ release_candidates = false # also take release candidates
 
 > **UDP blocked?** Some hosts drop UDP in front of the server (a provider firewall, an
 > anti-DDoS filter): the page loads, but every client times out connecting over QUIC.
-> `sudo tools/udp-diag.sh` finds where the packets die. Where UDP cannot be opened, set
+> [`udp-diag.sh`](https://github.com/luki4fun/voipc/blob/main/tools/udp-diag.sh), run with
+> sudo on the server, finds where the packets die. Where UDP cannot be opened, set
 > `tcp_fallback = true` (or pass `--tcp-fallback`): a client that does not get through over
 > QUIC within two seconds then carries the whole session — control, voice, video — through
 > a WebSocket on `tcp_port`, the port the page already uses. TCP waits for every lost packet,
-> so on a lossy network voice lags more than over QUIC; the status bar says **· TCP** while
-> it is in use. Desktop and Android clients dial the fallback on the port they were given,
+> so on a lossy network voice lags more than over QUIC; the app says **· TCP** next to the
+> round trip of a call while it is in use. Desktop and Android clients dial the fallback on the port they were given,
 > so keep `tcp_port` equal to `udp_port`.
 
 > **VPN / multi-homed setups:** If clients connect via a domain name that resolves to a specific IP, set `host` to that IP. Otherwise the server may send QUIC packets from the wrong interface and the handshake never completes. Some options can also be passed as CLI flags (`--host`, `--tcp-port`, `--udp-port`, etc.; `voipc-server --help` lists them).
@@ -1278,8 +1291,10 @@ release_candidates = false # true: also take release candidates (rc.N), and thei
    drop; the apps reconnect within seconds.
 
 A release that changes the protocol is taken like any other: apps older than the new protocol
-are refused until they update (§8). A step that fails is logged, that version is listed in
-`voipc-server.failed` and not tried again, and the relay keeps running.
+are refused until they update (§8). When a step fails, the relay logs it and keeps running. A
+download that broke or a full disk is tried again an hour later. A release whose signature is
+wrong, or that does not run on this host, is listed in `voipc-server.failed` and not tried
+again. Delete its line there to have it tried once more.
 
 **What it needs.**
 - The linux-x86_64 build (the release binary), not the container (§10).

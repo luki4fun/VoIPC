@@ -130,7 +130,8 @@ taken away afterwards stays away.
   history is the one exception: it gives no power over anyone, so it applies at once, and a
   group holding only that counts at once.
   On a new device, an account with privileges signs in with its password and a
-  code; a device the server remembers signs in without either.
+  code; a device the server remembers signs in without either, so setting up codes
+  on such a device asks for the password.
 - **Nobody hands out more than they hold.** Giving or taking a group, or editing
   one, needs every privilege it hands out, and the account it is done to may hold
   nothing the one doing it lacks. So whoever manages accounts or groups needs Share history

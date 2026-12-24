@@ -395,6 +395,25 @@ function selfTest(G, schema) {
   assert.equal(JSON.parse(esc.files.find((f) => f.id === 'settings').text).server_name, tricky);
   assert.match(esc.files.find((f) => f.id === 'toml').text, /^database = "sqlite:\/\/Quote \\" back\\\\slash é 🎧\.db"$/m);
 
+  // Docker: on the server's network, whose firewall then has to let the ports in; a port under
+  // 1024 is published instead, as the image's user may not open it
+  const docker = (port) =>
+    build((a) => Object.assign(a, { target: 'docker' }) && Object.assign(a.values, { tcp_port: port, udp_port: port })).files.find((f) => f.id === 'script').text;
+  const [own, published] = [docker(9987), docker(443)];
+  assert.match(own, /^ {2}--network host \\$/m);
+  assert.doesNotMatch(own, /^ {2}-p /m);
+  assert.match(own, /^ {2}ufw allow 9987\/udp$/m);
+  assert.match(published, /^ {2}-p 443:443\/tcp -p 443:443\/udp \\$/m);
+  assert.doesNotMatch(published, /--network host|ufw allow 443/);
+  // `health` asks over TCP, and says so
+  for (const target of ['systemd', 'docker']) {
+    const script = build((a) => Object.assign(a, { target }) && (a.values.udp_port = 9988)).files.find((f) => f.id === 'script').text;
+    const said = [...script.matchAll(/^ {2}echo "(.*)"$/gm)].map((m) => m[1]).join(' ');
+    assert.match(said, /This checked TCP only\..* UDP port 9988 is closed at your provider\./);
+    // A run that stopped halfway leaves the file this guard looks for
+    assert.match(said, /exists\. If an earlier run of this script stopped before its end, delete that file/);
+  }
+
   // Every setup.sh, for every way of running it and every certificate, parses as sh and bash,
   // and no file in it can end its heredoc early
   const shells = ['sh', 'bash', 'dash'].filter((s) => spawnSync('sh', ['-c', `command -v ${s}`]).status === 0);
