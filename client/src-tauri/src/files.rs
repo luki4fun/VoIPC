@@ -45,7 +45,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify};
 use tracing::{debug, warn};
 use voipc_crypto::file::{FileError, FileMeta, MAX_FILE_BLOB, MAX_FILE_PLAIN};
@@ -54,9 +53,9 @@ use voipc_protocol::messages::{
     ClientMessage, ServerMessage, FILE_BUSY, FILE_EXPIRED, FILE_RATE, FILE_STALLED,
 };
 use voipc_protocol::types::{Emote, EmoteAccess, FileConv, FileLimits};
-use voipc_protocol::ws;
 
 use crate::app_state::{conn, AppState};
+use crate::http1::{Http, Reply};
 use crate::network::send_tcp_message_sync;
 
 const KIB: u64 = 1024;
@@ -112,8 +111,6 @@ const SEEK_WAIT: Duration = Duration::from_secs(65 * 60);
 /// A cached blob no message refers to stays this long after it was last used,
 /// so one just sent outlives the moment before its message is filed.
 const RETAIN_GRACE: Duration = Duration::from_secs(10 * 60);
-/// The longest answer head the relay writes is well under this.
-const MAX_HEAD: usize = 8 * 1024;
 
 const CLOSED: &str = "the connection to the server ended";
 const CANCELLED: &str = "cancelled";
@@ -954,118 +951,6 @@ impl Files {
             *link = Some(http);
         }
         Ok(reply)
-    }
-}
-
-/// One answer.
-struct Reply {
-    status: u16,
-    head: String,
-    body: Vec<u8>,
-    /// The relay closes the connection after it.
-    close: bool,
-}
-
-impl Reply {
-    fn header(&self, name: &str) -> Option<&str> {
-        ws::header(&self.head, name)
-    }
-}
-
-/// HTTP/1.1 requests one after another on `stream`, each with its body in
-/// hand, as the relay's `/f/` serves them (`files.rs serve_http1`).
-struct Http<S> {
-    stream: S,
-    buf: Vec<u8>,
-    /// When its last answer ended.
-    used: Instant,
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin> Http<S> {
-    fn new(stream: S) -> Self {
-        Http {
-            stream,
-            buf: Vec::new(),
-            used: Instant::now(),
-        }
-    }
-
-    async fn request(&mut self, head: &str, body: &[u8]) -> std::io::Result<Reply> {
-        let wrote = async {
-            self.stream.write_all(head.as_bytes()).await?;
-            self.stream.write_all(body).await?;
-            self.stream.flush().await
-        }
-        .await;
-        // The relay may answer before the body (a ticket that has gone) and
-        // close: that answer is still worth reading
-        match (wrote, self.answer().await) {
-            (Ok(()), Ok(reply)) => Ok(reply),
-            // Not all of the body went out: nothing more goes on this one
-            (Err(_), Ok(reply)) => Ok(Reply {
-                close: true,
-                ..reply
-            }),
-            (Err(e), Err(_)) | (Ok(()), Err(e)) => Err(e),
-        }
-    }
-
-    async fn answer(&mut self) -> std::io::Result<Reply> {
-        let bad =
-            |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_string());
-        let end = loop {
-            if let Some(end) = ws::find_header_end(&self.buf) {
-                break end;
-            }
-            if self.buf.len() > MAX_HEAD {
-                return Err(bad("an answer head that does not end"));
-            }
-            self.fill().await?;
-        };
-        let head = String::from_utf8_lossy(&self.buf[..end]).into_owned();
-        self.buf.drain(..end);
-        let status = head
-            .lines()
-            .next()
-            .and_then(|line| line.strip_prefix("HTTP/1.1 "))
-            .and_then(|rest| rest.get(..3))
-            .and_then(|code| code.parse::<u16>().ok())
-            .ok_or_else(|| bad("not an HTTP/1.1 answer"))?;
-        let len = match ws::header(&head, "content-length").map(str::parse::<u64>) {
-            Some(Ok(n)) => n,
-            None if status == 204 => 0,
-            _ => return Err(bad("an answer without its length")),
-        };
-        if len > MAX_CHUNK + 64 * KIB {
-            return Err(bad("an answer longer than a chunk"));
-        }
-        let len = len as usize;
-        while self.buf.len() < len {
-            self.fill().await?;
-        }
-        let rest = self.buf.split_off(len);
-        let body = std::mem::replace(&mut self.buf, rest);
-        self.used = Instant::now();
-        let close =
-            ws::header(&head, "connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
-        Ok(Reply {
-            status,
-            head,
-            body,
-            close,
-        })
-    }
-
-    async fn fill(&mut self) -> std::io::Result<()> {
-        // Straight into the heap buffer: a stack array here is held across the
-        // await and lands in every command future, which Android starts on the
-        // WebView's small JavaBridge stack (D2-02, a crash on Load)
-        self.buf.reserve(16 * 1024);
-        let n = self.stream.read_buf(&mut self.buf).await?;
-        if n == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(())
     }
 }
 

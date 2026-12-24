@@ -34,6 +34,7 @@ mod files;
 mod gk_local;
 mod gk_net;
 mod global_keys;
+mod http1;
 mod import;
 #[cfg(not(target_os = "android"))]
 mod main_window;
