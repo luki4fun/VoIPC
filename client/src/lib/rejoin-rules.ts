@@ -46,6 +46,14 @@ export function resolveRejoin(
   return found;
 }
 
+/** What a cut switched off and no reconnect turns on again by itself, after "Reconnected to
+ *  server": whoever was presenting would go on talking to nobody. */
+export function offAfterCut(camera: boolean, share: boolean): string {
+  if (camera && share) return ". Your camera and screen share are off now: turn them on again if you like";
+  if (!camera && !share) return "";
+  return `. Your ${camera ? "camera" : "screen share"} is off now: turn it on again if you like`;
+}
+
 /**
  * The voice room the user stood in as the link dropped, as the app knew it then.
  *

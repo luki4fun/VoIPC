@@ -748,12 +748,12 @@ function nextChannelList(server: string, timeoutMs = 15_000): Promise<ChannelInf
  * and its pane says so.
  *
  * `previous` is where the user was: the voice room (only if the call was on this
- * server, `rejoin-rules.ts` `roomAtDrop`), and by name the text channels they had open
- * and the one on screen.
+ * server, `rejoin-rules.ts` `roomAtDrop`), what of theirs went off with it (`offAfterCut`), and
+ * by name the text channels they had open and the one on screen.
  */
 export async function startReconnect(
   server: string,
-  previous: { voice: RoomAtDrop | null; text: string[]; open?: string; online?: number },
+  previous: { voice: RoomAtDrop | null; off?: string; text: string[]; open?: string; online?: number },
   initialError = "",
 ): Promise<void> {
   const d = details.get(server);
@@ -832,7 +832,7 @@ function stopsFor(server: string, e: unknown): boolean {
 
 async function reconnectLoop(
   server: string,
-  previous: { voice: RoomAtDrop | null; text: string[]; online?: number },
+  previous: { voice: RoomAtDrop | null; off?: string; text: string[]; online?: number },
   d: OpenDetails,
   run: ReconnectRun,
 ): Promise<void> {
@@ -918,9 +918,11 @@ async function reconnectLoop(
       claimLegacyKeys(server);
       takeDownLost(server);
       const was = previous.voice;
-      const left = late && was && !run.voiceTaken ? `. You were in ${was.name}: join it again if you like` : "";
-      // The call that is not got back stays on screen: the phone may be in a pocket
+      // After a long cut the call is gone, and the camera and the share with it
+      const left = !was || run.voiceTaken ? "" : late ? `. You were in ${was.name}: join it again if you like` : (previous.off ?? "");
+      // What is not got back stays on screen: the phone may be in a pocket, a presenter in another window
       addNotification(`${fromServer(server)}Reconnected to server${left}`, "info", left ? 0 : undefined);
+      if (left) void notifyUnfocused(serverName(server, get(savedServers)), `Reconnected${left}`);
       if (d.username !== nameAtDrop) {
         addNotification(`${fromServer(server)}${nameAtDrop} is taken there — you are ${d.username}`, "info");
       }

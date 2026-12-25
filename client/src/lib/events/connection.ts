@@ -5,7 +5,9 @@ import { connectionState, latency, viaTcp } from "../stores/connection.js";
 import { channels, voice, channelNameById } from "../stores/channels.js";
 import { addNotification } from "../stores/notifications.js";
 import { activeDmUserId, activeTextChannelId, joinedTextChannelIds } from "../stores/chat-state.js";
-import { roomAtDrop } from "../rejoin-rules.js";
+import { cameraOnAtDrop } from "../stores/camera.js";
+import { isSharingScreen } from "../stores/screenshare.js";
+import { offAfterCut, roomAtDrop } from "../rejoin-rules.js";
 import {
   disconnectServer,
   fromServer,
@@ -96,6 +98,7 @@ export const connectionListeners = {
     const seat = get(voice);
     const seatRoom = seat?.server === server ? get(channels.peek(server)).find((c) => c.channel_id === seat.channelId) : undefined;
     const prevVoice = seatRoom ? roomAtDrop(seatRoom, relayRun(server)) : null;
+    const off = seat?.server === server ? offAfterCut(cameraOnAtDrop(server), get(isSharingScreen)) : "";
     const prevText = [...get(joinedTextChannelIds.peek(server))]
       .map((id) => channelNameById(server, id))
       .filter((n) => n !== "");
@@ -110,7 +113,7 @@ export const connectionListeners = {
     // waits its turn (dive 6 F5)
     const online = get(channels.peek(server)).find((c) => c.channel_id === 0)?.user_count ?? 0;
     resetServer(server);
-    void startReconnect(server, { voice: prevVoice, text: prevText, open: prevOpen, online }, reason);
+    void startReconnect(server, { voice: prevVoice, off, text: prevText, open: prevOpen, online }, reason);
   },
   "server-disconnected": (server: string, data: { reason: string }) => {
     addNotification(`${fromServer(server)}${data.reason}`, "error", 0);

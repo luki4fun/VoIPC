@@ -45,6 +45,22 @@ const OFF: OwnCamera = { preview: false, on: false, viewers: 0, level: 0, paused
 
 /** Our own camera per server (only the one carrying voice has one); gone with its connection. */
 export const ownCameraOf = scoped<OwnCamera>(() => OFF);
+/** When our own camera last went off, per server. */
+const wentOff = new Map<string, number>();
+
+/** What the connection says of our own camera now. */
+export function setOwnCamera(server: string, state: OwnCamera): void {
+  const own = ownCameraOf.of(server);
+  if (get(own).on && !state.on) wentOff.set(server, Date.now());
+  own.set(state);
+}
+
+/** Whether our camera was on as this connection dropped: a relay that says goodbye has it closed
+ *  just before the drop is told. */
+export function cameraOnAtDrop(server: string): boolean {
+  return get(ownCameraOf.peek(server)).on || Date.now() - (wentOff.get(server) ?? -Infinity) < 1000;
+}
+
 /** Our own camera, on the server that carries the call. */
 export const ownCamera: Readable<OwnCamera> = ownCameraOf.at(voiceServer);
 

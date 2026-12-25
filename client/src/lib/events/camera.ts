@@ -14,8 +14,8 @@ import {
   cameraStarted,
   cameraStopped,
   noCamerasOf,
-  ownCameraOf,
   ownCameraPictureOf,
+  setOwnCamera,
   type OwnCamera,
 } from "../stores/camera.js";
 
@@ -23,7 +23,7 @@ import {
 export const cameraListeners = {
   // Our own camera: its device, on or off, its viewers and whether the link paused it
   "camera-own": (server: string, data: OwnCamera) => {
-    ownCameraOf.of(server).set({
+    setOwnCamera(server, {
       preview: data.preview === true,
       on: data.on === true,
       viewers: Number(data.viewers) || 0,
