@@ -449,7 +449,7 @@ The simplest way is a host directory that user 65532 owns:
     install -d -o 65532 -g 65532 -m 0700 /srv/voipc
     install -o 65532 -g 65532 -m 0600 server.toml cert.pem key.pem /srv/voipc/
     docker run -d --name voipc -v /srv/voipc:/data \
-      --network host ghcr.io/luki4fun/voipc-server:1.18.0-rc.6
+      --network host ghcr.io/luki4fun/voipc-server:1.18.0-rc.7
     docker exec voipc /voipc-server --config /data/server.toml admin grant <name> admin
 
 `--network host` because, through `-p`, everyone who comes over IPv6 reaches the relay as one
