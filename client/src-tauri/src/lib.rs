@@ -17,9 +17,7 @@ const _: () = {
 mod account;
 mod app_log;
 mod app_state;
-#[cfg(not(target_os = "android"))]
 mod camera_capture;
-#[cfg(not(target_os = "android"))]
 mod camera_preview;
 mod camera_test;
 mod chat_history;
@@ -527,8 +525,9 @@ pub fn run() {
             network::camera::camera_devices,
             network::camera::open_camera_preview,
             network::camera::close_camera_preview,
-            #[cfg(not(target_os = "android"))]
             camera_preview::set_own_picture_shown,
+            #[cfg(target_os = "android")]
+            camera_capture::set_screen_turn,
             camera_test::open_camera_test,
             camera_test::close_camera_test,
             network::camera::start_camera,

@@ -916,6 +916,17 @@ check(
   check("the camera test shows the camera outside a call", await seen(alice,
     `${testLive} && !!document.querySelector("[data-camera-test-picture] video") && !!document.querySelector("[data-camera-test-stop]")`,
   ));
+  // A phone's upright picture: whole in its frame, which it once outgrew, showing a strip
+  await alice.evaluate(`(() => {
+    const c = Object.assign(document.createElement("canvas"), { width: 36, height: 64 }), g = c.getContext("2d");
+    g.fillRect(0, 0, 36, 64);
+    document.querySelector("[data-camera-test-picture] video").srcObject = c.captureStream();
+    requestAnimationFrame(() => g.fillRect(0, 0, 36, 64));
+  })()`);
+  check("a tall picture stays whole in the test's frame", await seen(alice, `(() => {
+    const v = document.querySelector("[data-camera-test-picture] video");
+    return v.hasAttribute("data-tall") && v.clientHeight <= v.parentElement.clientHeight && getComputedStyle(v).objectFit === "contain";
+  })()`));
   await alice.evaluate(`window.__testTrack = window.__voipc_web.cameraTestStream().getVideoTracks()[0]`);
   await realClick(alice, "[data-camera-test-stop]");
   check("its Stop closes the device", await seen(alice,
@@ -1437,7 +1448,7 @@ check(
     `${cameraPressed("true")} && ${cameraLive} && !document.querySelector(".overlay, [role=dialog]")`,
   ));
   check("our own tile shows our camera while it is on", await seen(alice,
-    `!!document.querySelector("[data-stage-grid] [data-stage-tile].picture video.own")`,
+    `!!document.querySelector("[data-stage-grid] [data-stage-tile].picture video.mirrored")`,
   ));
   // The call view (1.18): a click on a camera shows it big, as Discord's, and it is the same
   // tile (no new one, its picture goes on); Escape gives the grid back, and the tile's Show big
@@ -1446,7 +1457,7 @@ check(
   await realClick(alice, "[data-stage-grid] [data-stage-tile].picture");
   check("a click on a camera tile shows it big: the same tile, its picture going on", await seen(alice,
     `window.__ownTile.isConnected && window.__ownTile.classList.contains("focused")
-      && !!document.querySelector("[data-stage-grid].focus .slot.big [data-stage-tile].focused video.own") && ${cameraLive}`,
+      && !!document.querySelector("[data-stage-grid].focus .slot.big [data-stage-tile].focused video.mirrored") && ${cameraLive}`,
   ));
   check("the big tile takes the stage's width", await alice.evaluate(`(() => {
     const t = window.__ownTile.getBoundingClientRect(), v = document.querySelector("[data-stage-grid]").getBoundingClientRect();

@@ -56,7 +56,7 @@ g.requestAnimationFrame = (f: () => void) => {
   return 0;
 };
 
-const canvas = { width: 0, height: 0, getContext: () => ({ drawImage() {}, clearRect() {} }) };
+const canvas = { width: 0, height: 0, toggleAttribute() {}, getContext: () => ({ drawImage() {}, clearRect() {} }) };
 
 /** A sink whose drawn pictures, by the number their feeder handed in, are collected. */
 function sink(): { sink: VideoSink; drawn: number[]; asks: () => number } {

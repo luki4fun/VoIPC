@@ -1,4 +1,4 @@
-//! Our own camera's preview on the desktop app (1.17): the device's picture at the size it goes
+//! Our own camera's preview in the app (1.17): the device's picture at the size it goes
 //! out at the top rung, as a JPEG for our own main window (our tile, the camera test), at
 //! most every [`PREVIEW_INTERVAL`], and none while the page draws it nowhere (`set_own_picture_shown`).
 //! A picture it cannot make is said once, not every tick. The browser shows its stream instead.
@@ -7,13 +7,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use l4f_video::convert::Pixel;
 use tracing::warn;
 use voipc_share::camera;
 use voipc_share::camera_send::{CameraConverter, CameraFrame, CameraPixels};
+use voipc_share::codec::{Picture, Pixel};
 
 /// Our preview at most this often: a check of the picture, every frame a JPEG over IPC.
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(66);
+
+/// What a picture is converted to before it is a JPEG: what this host's converter makes and
+/// [`compress`] takes.
+#[cfg(not(target_os = "android"))]
+const FORMAT: Pixel = Pixel::RGB24;
+#[cfg(target_os = "android")]
+const FORMAT: Pixel = Pixel::YUVJ420P;
 
 /// Whether the page draws our own picture somewhere, as it last said: our tile or the camera's
 /// settings on screen. True until it says, so a page that never does still gets its picture. One
@@ -65,7 +72,7 @@ impl OwnPreview {
         if !self
             .converter
             .as_ref()
-            .is_some_and(|c| c.fits(frame, size, Pixel::RGB24))
+            .is_some_and(|c| c.fits(frame, size, FORMAT))
         {
             let shape = Shape {
                 pixels: frame.pixels,
@@ -81,7 +88,7 @@ impl OwnPreview {
                 shape.full_range,
                 shape.from,
                 shape.to,
-                Pixel::RGB24,
+                FORMAT,
             ) {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -91,8 +98,8 @@ impl OwnPreview {
                 }
             };
         }
-        let rgb = match self.converter.as_mut()?.convert(frame) {
-            Ok(rgb) => rgb,
+        let picture = match self.converter.as_mut()?.convert(frame) {
+            Ok(picture) => picture,
             Err(e) => {
                 warn_once(
                     &mut self.warned,
@@ -113,14 +120,7 @@ impl OwnPreview {
             let _ = c.set_quality(80);
             self.jpeg = Some(c);
         }
-        let image = turbojpeg::Image {
-            pixels: rgb.data(0),
-            width: size.0 as usize,
-            pitch: rgb.stride(0),
-            height: size.1 as usize,
-            format: turbojpeg::PixelFormat::RGB,
-        };
-        let data = match self.jpeg.as_mut()?.compress_to_vec(image) {
+        let data = match compress(self.jpeg.as_mut()?, picture) {
             Ok(data) => data,
             Err(e) => {
                 warn_once(
@@ -133,6 +133,28 @@ impl OwnPreview {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
         Some(format!("data:image/jpeg;base64,{b64}"))
     }
+}
+
+#[cfg(not(target_os = "android"))]
+fn compress(jpeg: &mut turbojpeg::Compressor, rgb: &Picture) -> turbojpeg::Result<Vec<u8>> {
+    jpeg.compress_to_vec(turbojpeg::Image {
+        pixels: rgb.data(0),
+        width: rgb.width() as usize,
+        pitch: rgb.stride(0),
+        height: rgb.height() as usize,
+        format: turbojpeg::PixelFormat::RGB,
+    })
+}
+
+#[cfg(target_os = "android")]
+fn compress(jpeg: &mut turbojpeg::Compressor, yuv: &Picture) -> turbojpeg::Result<Vec<u8>> {
+    jpeg.compress_yuv_to_vec(turbojpeg::YuvImage {
+        pixels: yuv.data(),
+        width: yuv.width() as usize,
+        align: 1,
+        height: yuv.height() as usize,
+        subsamp: turbojpeg::Subsamp::Sub2x2,
+    })
 }
 
 /// Says `what` unless `warned` says it was said.

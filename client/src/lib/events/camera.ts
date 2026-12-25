@@ -18,6 +18,7 @@ import {
   setOwnCamera,
   type OwnCamera,
 } from "../stores/camera.js";
+import { facingOf } from "../camera-stage-rules.js";
 
 /** What each of this area's server events does, by name (`listenTable`). */
 export const cameraListeners = {
@@ -29,9 +30,10 @@ export const cameraListeners = {
       viewers: Number(data.viewers) || 0,
       level: Number(data.level) || 0,
       paused: data.paused === true,
+      facing: facingOf(data.facing),
     });
   },
-  // Our own picture on the desktop app (our tile), none once the device closed
+  // Our own picture in the app (our tile), none once the device closed
   "camera-own-picture": (server: string, data: { url: string | null }) => {
     ownCameraPictureOf.of(server).set(typeof data.url === "string" ? data.url : null);
   },

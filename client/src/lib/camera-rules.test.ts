@@ -166,6 +166,11 @@ test("a camera sends its source's shape within the rung, never scaled up, in eve
   // A 4:3 webcam keeps 4:3 inside the 16:9 box
   assert.deepEqual(cameraSize(640, 480, 0), [480, 360]);
   assert.deepEqual(cameraSize(320, 240, 0), [320, 240]);
+  // A phone held upright: the box stands too, so a face has the pixels it has lying down
+  assert.deepEqual(cameraSize(360, 640, 0), [360, 640]);
+  assert.deepEqual(cameraSize(480, 640, 0), [360, 480]);
+  assert.deepEqual(cameraSize(720, 1280, 2), [180, 320]);
+  assert.deepEqual(cameraSize(480, 480, 0), [360, 360]);
   // Odd results are rounded to even
   assert.deepEqual(cameraSize(1000, 563, 2), [320, 180]);
   assert.deepEqual(cameraSize(640, 360, CAMERA_PAUSED), [0, 0]);

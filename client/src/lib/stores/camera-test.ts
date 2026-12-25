@@ -9,17 +9,22 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { isWeb } from "./platform.js";
 import { openPickedCamera, ownCamera } from "./camera.js";
-import { cameraErrorWords } from "../camera-stage-rules.js";
+import { CameraBlocked } from "../android-camera.js";
+import { cameraErrorWords, facingOf } from "../camera-stage-rules.js";
 
 /** The test's device is open. */
 export const cameraTesting = writable(false);
 /** The test is opening its device. */
 export const cameraTestOpening = writable(false);
-/** Its picture on the desktop app, a JPEG data URL (`camera-test-picture`); the browser shows
+/** Its camera looks away from the person (a phone's back camera): its picture is no mirror. */
+export const cameraTestAway = writable(false);
+/** Its picture in the app, a JPEG data URL (`camera-test-picture`); the browser shows
  *  its stream instead (`cameraTestStream`). */
 export const cameraTestPicture = writable<string | null>(null);
 /** Why the last test did not open or ended early, in plain words. */
 export const cameraTestError = writable<string | null>(null);
+/** Only the phone's settings allow the camera now: a button beside the error goes there. */
+export const cameraTestBlocked = writable(false);
 
 let unlisten: Array<() => void> = [];
 /** Bumped by every start and stop: a start they overtook says nothing. */
@@ -29,6 +34,7 @@ let gen = 0;
 export async function startCameraTest(): Promise<void> {
   const mine = ++gen;
   cameraTestError.set(null);
+  cameraTestBlocked.set(false);
   cameraTestOpening.set(true);
   try {
     if (unlisten.length === 0) {
@@ -47,11 +53,15 @@ export async function startCameraTest(): Promise<void> {
       }
       unlisten = mineOnly;
     }
-    await openPickedCamera("open_camera_test", () => mine !== gen);
-    if (mine === gen) cameraTesting.set(true);
+    const facing = await openPickedCamera("open_camera_test", () => mine !== gen);
+    if (mine === gen) {
+      cameraTestAway.set(facingOf(facing) === "environment");
+      cameraTesting.set(true);
+    }
   } catch (e) {
     if (mine !== gen) return;
     cameraTestError.set(cameraErrorWords(e, isWeb));
+    cameraTestBlocked.set(e instanceof CameraBlocked);
     await stopCameraTest();
   } finally {
     if (mine === gen) cameraTestOpening.set(false);

@@ -14,6 +14,13 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   that press. If sending fails, "Try again" and "Save as file" are there. After a crash the app asks once, at the next
   start. A build without an inbox set (a fork's, say) offers the file and the GitHub issue only.
 - `tools/inbox`: the small service that takes these reports in, for whoever builds their own VoIPC.
+- **The Android app sends your camera**, front or back. The button sits beside "Hold to talk"; while the camera is on, a
+  second one turns it round. The picture stands upright however you hold the phone, and only your own view of the
+  front camera is mirrored. Android asks for the permission at the first press, and if it blocks the camera the
+  message leads to the right page of its settings. The camera goes off while the app is not on screen or the phone
+  is locked, and comes on again when you return to the same call; after a lost connection it stays off, and the app
+  says so. The screen stays on while your camera is on. The test in Settings works there as well.
+- Phone browsers have the same button to turn the camera round, and start with the front camera.
 - **"Send again" for a message that may not have arrived.** When the connection drops as you write, the message says so.
   Before, it stood there as if it had been sent.
 - **The apps have sounds of their own.** Join, leave, message, poke and the rest play a built-in tone on Windows, Linux
@@ -41,6 +48,8 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   call view is on screen.
 
 ### Fixed
+- A phone held upright sends its camera in full size: 360 pixels wide, not 202. In a wide tile all of it shows, where only a
+  strip across the middle did.
 - **The app never gives a server up by itself.** After five minutes without a connection it closed the server for good and
   asked you to connect by hand; a laptop that slept through a wait gave up as it woke, without one try. Now it tries
   about once a minute for as long as it takes, at once when the network or the window comes back, and there is a "Try

@@ -125,6 +125,7 @@ pub fn init() {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             "warn,\
              voipc_client_lib=info,\
+             voipc_share=info,\
              l4f_audio=info,\
              voipc_crypto=info,\
              voipc_protocol=info,\

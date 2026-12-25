@@ -5,8 +5,9 @@
 //!
 //! A picture is converted straight from the device's YUV to the encoder's (no RGB round trip),
 //! a full-range one compressed to limited range on the way, which is what l4f-video tags every
-//! stream as. It is encoded by the software encoder (640x360 is cheap, and a camera then never
-//! opens or closes a hardware session beside the share's, camera-c0 "NVIDIA"), sealed on the
+//! stream as (`sws.rs`; `crate::plain` on Android). It is encoded by the software encoder (640x360
+//! is cheap, and a camera then never opens or closes a hardware session beside the share's,
+//! camera-c0 "NVIDIA"), on Android by the phone's own, sealed on the
 //! camera's packet types (0x16/0x17, its own nonce domain) under a frame counter of its own, and
 //! handed over whole, only when the sink has room: a camera yields to the share (rule 6).
 
@@ -14,9 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use ffmpeg_next::software::scaling;
-use ffmpeg_next::util::frame::video::Video;
-use l4f_video::convert::Pixel;
 use l4f_video::encoder::EncodedFrame;
 use tracing::{info, warn};
 use voipc_protocol::types::VideoCodec;
@@ -26,8 +24,17 @@ use voipc_protocol::video::{
 };
 
 use crate::camera::{self, Rung, PAUSED, YIELDS_FOR_TROUBLE};
-use crate::codec::{coder_for, ShareEncoder};
+#[cfg(not(target_os = "android"))]
+use crate::codec::coder_for;
+use crate::codec::{Picture, ShareEncoder};
 
+#[cfg(target_os = "android")]
+pub use crate::plain::CameraConverter;
+#[cfg(not(target_os = "android"))]
+pub use sws::CameraConverter;
+
+#[cfg(not(target_os = "android"))]
+mod sws;
 #[cfg(test)]
 mod tests;
 
@@ -64,32 +71,6 @@ impl CameraPixels {
             Self::I420 => w * h + 2 * cw * ch,
             Self::Bgrx | Self::Rgbx => 4 * w * h,
         }
-    }
-
-    fn ffmpeg(self) -> Pixel {
-        match self {
-            Self::Yuyv => Pixel::YUYV422,
-            Self::Nv12 => Pixel::NV12,
-            Self::I420 => Pixel::YUV420P,
-            Self::Bgrx => Pixel::BGRZ,
-            Self::Rgbx => Pixel::RGBZ,
-        }
-    }
-
-    /// Each plane's bytes per row and rows, packed tight.
-    fn planes(self, width: u32, height: u32) -> Vec<(usize, usize)> {
-        let (w, h) = (width as usize, height as usize);
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        match self {
-            Self::Yuyv => vec![(2 * 2 * cw, h)],
-            Self::Nv12 => vec![(w, h), (2 * cw, ch)],
-            Self::I420 => vec![(w, h), (cw, ch), (cw, ch)],
-            Self::Bgrx | Self::Rgbx => vec![(4 * w, h)],
-        }
-    }
-
-    fn is_yuv(self) -> bool {
-        matches!(self, Self::Yuyv | Self::Nv12 | Self::I420)
     }
 }
 
@@ -130,8 +111,59 @@ pub trait CameraEncoder: ShareEncoder {
     ) -> anyhow::Result<Self> {
         Self::open(codec, width, height, kbps, fps)
     }
+
+    /// Encodes the picture taken at `ts_us`: every frame that came out, `pts` when its own picture
+    /// was taken. One that keeps nothing back gives this picture's.
+    fn encode_camera(
+        &mut self,
+        picture: &mut Picture,
+        ts_us: i64,
+        key: bool,
+    ) -> anyhow::Result<Vec<EncodedFrame>> {
+        let mut frames = self.encode_video_frame(picture, key)?;
+        for frame in &mut frames {
+            frame.pts = ts_us;
+        }
+        Ok(frames)
+    }
+
+    /// The size it takes for a picture meant to go out at `size`, from a `source` this large.
+    fn takes(size: (u32, u32), source: (u32, u32)) -> (u32, u32) {
+        let _ = source;
+        size
+    }
 }
 
+/// The phone's encoder, whose pictures are whole blocks of 16, and which may give a picture's frame
+/// only with the next one's.
+#[cfg(target_os = "android")]
+impl CameraEncoder for l4f_video::encoder::Encoder {
+    fn encode_camera(
+        &mut self,
+        picture: &mut Picture,
+        ts_us: i64,
+        key: bool,
+    ) -> anyhow::Result<Vec<EncodedFrame>> {
+        self.encode(picture.data(), ts_us, key)
+    }
+
+    fn takes(size: (u32, u32), source: (u32, u32)) -> (u32, u32) {
+        in_blocks(size, source)
+    }
+}
+
+/// `size` with each side at its nearest multiple of 16, none larger than the `source`'s: at most
+/// one part in 40 wider or narrower, which nobody sees in a face.
+#[cfg(any(target_os = "android", test))]
+fn in_blocks(size: (u32, u32), source: (u32, u32)) -> (u32, u32) {
+    let side = |want: u32, most: u32| {
+        let near = (want + 7) / 16 * 16;
+        near.min(most / 16 * 16).max(16)
+    };
+    (side(size.0, source.0), side(size.1, source.1))
+}
+
+#[cfg(not(target_os = "android"))]
 impl CameraEncoder for l4f_video::encoder::Encoder {
     /// The software encoder by name: a face at 640x360 costs a few percent of one core, and no
     /// hardware session opens or closes beside the share's (camera-c0, NVIDIA).
@@ -207,7 +239,7 @@ fn pace(due_us: Option<i64>, ts_us: i64, interval_us: i64) -> Option<i64> {
 }
 
 /// 16 + 219/255 of a full-range luma, 128 + 224/255 of a chroma's swing: limited range.
-fn limited_tables() -> ([u8; 256], [u8; 256]) {
+pub(crate) fn limited_tables() -> ([u8; 256], [u8; 256]) {
     let mut luma = [0u8; 256];
     let mut chroma = [0u8; 256];
     for v in 0..256i32 {
@@ -217,146 +249,6 @@ fn limited_tables() -> ([u8; 256], [u8; 256]) {
         chroma[v as usize] = (128 + scaled).clamp(16, 240) as u8;
     }
     (luma, chroma)
-}
-
-/// Whether `format` is one of the encoder's YUV layouts (else the preview's RGB).
-fn is_encoder_yuv(format: Pixel) -> bool {
-    matches!(format, Pixel::YUV420P | Pixel::NV12)
-}
-
-/// The device's picture to another layout and size in one pass of FFmpeg's scaler: the
-/// encoder's YUV, a full-range picture compressed to limited range after it; or RGB for our own
-/// preview, the scaler told the picture's range.
-pub struct CameraConverter {
-    scaler: scaling::Context,
-    input: Video,
-    output: Video,
-    src: (u32, u32),
-    pixels: CameraPixels,
-    full_range: bool,
-    dst: (u32, u32),
-    out_format: Pixel,
-    tables: ([u8; 256], [u8; 256]),
-}
-
-// SAFETY: as l4f-video's FrameConverter: used from the camera's one thread only.
-unsafe impl Send for CameraConverter {}
-
-/// Tells the scaler its source spans the full range (JPEG's), for an RGB output.
-fn source_full_range(scaler: &mut scaling::Context) {
-    use ffmpeg_next::ffi::{sws_getColorspaceDetails, sws_setColorspaceDetails};
-    // SAFETY: the context is valid for the scaler's life; get fills every pointer it is given,
-    // and set takes back the tables get handed out, as FFmpeg documents
-    unsafe {
-        let ctx = scaler.as_mut_ptr();
-        let mut inv_table: *mut std::ffi::c_int = std::ptr::null_mut();
-        let mut table: *mut std::ffi::c_int = std::ptr::null_mut();
-        let (mut src_range, mut dst_range) = (0, 0);
-        let (mut brightness, mut contrast, mut saturation) = (0, 0, 0);
-        if sws_getColorspaceDetails(
-            ctx,
-            &mut inv_table,
-            &mut src_range,
-            &mut table,
-            &mut dst_range,
-            &mut brightness,
-            &mut contrast,
-            &mut saturation,
-        ) >= 0
-        {
-            sws_setColorspaceDetails(
-                ctx, inv_table, 1, table, dst_range, brightness, contrast, saturation,
-            );
-        }
-    }
-}
-
-impl CameraConverter {
-    /// A converter of `pixels` pictures of `src` to `out_format` at `dst`; `full_range`: the
-    /// pictures span 0-255.
-    pub fn new(
-        pixels: CameraPixels,
-        full_range: bool,
-        src: (u32, u32),
-        dst: (u32, u32),
-        out_format: Pixel,
-    ) -> anyhow::Result<Self> {
-        let flags = if src == dst {
-            scaling::Flags::AREA
-        } else {
-            scaling::Flags::BICUBIC
-        };
-        let mut scaler = scaling::Context::get(
-            pixels.ffmpeg(),
-            src.0,
-            src.1,
-            out_format,
-            dst.0,
-            dst.1,
-            flags,
-        )?;
-        if full_range && pixels.is_yuv() && !is_encoder_yuv(out_format) {
-            source_full_range(&mut scaler);
-        }
-        Ok(CameraConverter {
-            scaler,
-            input: Video::new(pixels.ffmpeg(), src.0, src.1),
-            output: Video::new(out_format, dst.0, dst.1),
-            src,
-            pixels,
-            full_range,
-            dst,
-            out_format,
-            tables: limited_tables(),
-        })
-    }
-
-    /// Whether it converts `frame` to `out_format` at `dst`.
-    pub fn fits(&self, frame: &CameraFrame, dst: (u32, u32), out_format: Pixel) -> bool {
-        self.src == (frame.width, frame.height)
-            && self.pixels == frame.pixels
-            && self.full_range == frame.full_range
-            && self.dst == dst
-            && self.out_format == out_format
-    }
-
-    /// `frame` converted: the output picture, valid until the next call.
-    pub fn convert(&mut self, frame: &CameraFrame) -> anyhow::Result<&mut Video> {
-        let need = frame.pixels.len(frame.width, frame.height);
-        anyhow::ensure!(
-            frame.data.len() >= need,
-            "camera picture too short ({} < {need})",
-            frame.data.len()
-        );
-        let mut at = 0;
-        for (plane, (row, rows)) in frame
-            .pixels
-            .planes(frame.width, frame.height)
-            .into_iter()
-            .enumerate()
-        {
-            let stride = self.input.stride(plane);
-            let dst = self.input.data_mut(plane);
-            for r in 0..rows {
-                dst[r * stride..r * stride + row]
-                    .copy_from_slice(&frame.data[at + r * row..at + (r + 1) * row]);
-            }
-            at += row * rows;
-        }
-        self.scaler.run(&self.input, &mut self.output)?;
-        if frame.full_range && frame.pixels.is_yuv() && is_encoder_yuv(self.out_format) {
-            let (luma, chroma) = &self.tables;
-            for (plane, table) in [luma, chroma, chroma].into_iter().enumerate() {
-                if plane >= self.output.planes() {
-                    break;
-                }
-                for v in self.output.data_mut(plane) {
-                    *v = table[*v as usize];
-                }
-            }
-        }
-        Ok(&mut self.output)
-    }
 }
 
 /// Our camera's sender: the face ladder, the keys, and each picture made into sealed frames for
@@ -538,7 +430,8 @@ impl<S: CameraSink, E: CameraEncoder> CameraSender<S, E> {
         {
             return;
         }
-        let size = camera::size((frame.width, frame.height), self.level);
+        let source = (frame.width, frame.height);
+        let size = E::takes(camera::size(source, self.level), source);
         if self.encoder.is_none() || size != self.enc_size || self.enc_level != self.level {
             self.encoder = None;
             match E::open_camera(self.codec, size.0, size.1, rung.kbps, rung.fps) {
@@ -613,7 +506,7 @@ impl<S: CameraSink, E: CameraEncoder> CameraSender<S, E> {
                 return;
             }
         };
-        let packets = match encoder.encode_video_frame(picture, key) {
+        let packets = match encoder.encode_camera(picture, ts_us, key) {
             Ok(p) => p,
             Err(e) => {
                 warn!("camera encode: {e}");
@@ -626,15 +519,15 @@ impl<S: CameraSink, E: CameraEncoder> CameraSender<S, E> {
             self.signals.key_asked.store(false, Ordering::Relaxed);
             self.last_forced_ms = Some(now_ms);
         }
-        let timestamp = (ts_us / 1000).max(0) as u32;
         for packet in packets {
-            self.send(packet, timestamp, now_ms);
+            self.send(packet, now_ms);
         }
     }
 
     /// One encoded frame: sealed on 0x16/0x17 and sent, or dropped with the deltas after it.
-    fn send(&mut self, frame: EncodedFrame, timestamp: u32, now_ms: u64) {
+    fn send(&mut self, frame: EncodedFrame, now_ms: u64) {
         self.failures = 0;
+        let timestamp = (frame.pts / 1000).max(0) as u32;
         let key = frame.is_keyframe;
         if self.drop_deltas_until_key && !key {
             return;

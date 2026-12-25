@@ -96,6 +96,7 @@ pub(super) fn devices(cameras: &[Camera]) -> Vec<CameraDevice> {
         .map(|c| CameraDevice {
             id: c.name.clone(),
             label: c.label.clone(),
+            facing: None,
         })
         .collect()
 }

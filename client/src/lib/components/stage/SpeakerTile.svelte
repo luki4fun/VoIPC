@@ -48,6 +48,7 @@
   import { unreadable } from "../../stores/key-health.js";
   import { UNREADABLE_MARK } from "../../key-health-rules.js";
   import { mediaStream } from "../../actions/media-stream.js";
+  import { tallPicture } from "../../picture-shape.js";
 
   interface Props {
     user: UserInfo;
@@ -72,7 +73,8 @@
     void $ownCamera.preview;
     return self && camera ? ownCameraStream() : null;
   });
-  // Ours on the desktop app: its pictures as JPEGs (no stream there)
+  const mirrored = $derived($ownCamera.facing !== "environment");
+  // Ours in the app: its pictures as JPEGs (no stream there)
   const drawsOwn = $derived(self && camera && $ownCamera.preview);
   const ownPicture = $derived(drawsOwn ? $ownCameraPicture : null);
   $effect(() => {
@@ -138,9 +140,10 @@
   {#if camera}
     <div class="picture-layer" aria-hidden="true">
       {#if self}
-        <!-- Mirrored, as a mirror shows you; the room sees it the right way round -->
-        {#if ownStream}<video class="own" use:mediaStream={ownStream} autoplay muted playsinline></video>
-        {:else if ownPicture}<img class="own" src={ownPicture} alt="" />{/if}
+        <!-- Mirrored, as a mirror shows you, unless it looks away from you; the room sees it the
+             right way round -->
+        {#if ownStream}<video class:mirrored use:mediaStream={ownStream} use:tallPicture autoplay muted playsinline></video>
+        {:else if ownPicture}<img class:mirrored use:tallPicture src={ownPicture} alt="" />{/if}
       {:else}
         <canvas bind:this={canvasEl} data-camera-canvas={user.user_id}></canvas>
       {/if}
@@ -156,6 +159,7 @@
     <span class="avatar" style={avatarStyle(user.username)} aria-hidden="true"
       >{user.username.charAt(0).toUpperCase()}<AvatarPicture account={user.account} /></span
     >
+    {#if self && picture && $ownCamera.paused}<span class="paused-note" data-camera-paused>Paused: weak connection</span>{/if}
     <span class="name" title={user.username}>
       <MemberName username={user.username} account={user.account} />{#if self}<span class="you">(you)</span>{/if}
     </span>
@@ -319,6 +323,7 @@
     inset: 0;
     z-index: -1;
     pointer-events: none;
+    container-type: size;
   }
 
   .tile.picture .picture-layer {
@@ -334,9 +339,15 @@
     display: block;
   }
 
-  .picture-layer video.own,
-  .picture-layer img.own {
+  .picture-layer .mirrored {
     transform: scaleX(-1);
+  }
+
+  /* A phone held upright in a wide tile: all of it shows, where filling the tile left a strip */
+  @container (min-aspect-ratio: 1 / 1) {
+    .picture-layer :global([data-tall]) {
+      object-fit: contain;
+    }
   }
 
   .tile.picture {
@@ -358,6 +369,16 @@
     border-radius: var(--r-pill);
     background: color-mix(in srgb, var(--bg-primary) 75%, transparent);
     font-size: var(--fs-sm);
+  }
+
+  /* Ours goes on moving here while nobody gets it */
+  .paused-note {
+    padding: 2px 8px;
+    border-radius: var(--r-pill);
+    background: var(--warning);
+    color: var(--on-success);
+    font-size: var(--fs-sm);
+    font-weight: 600;
   }
 
   .tile.picture .marks {

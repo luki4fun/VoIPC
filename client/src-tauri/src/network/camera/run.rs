@@ -12,7 +12,7 @@ use voipc_share::camera::PAUSED;
 use voipc_share::camera_send::{CameraCounts, CameraSender, CameraSignals};
 
 use super::lane::CameraLane;
-use crate::camera_capture::{Capture, PictureSlot};
+use crate::camera_capture::{Capture, Facing, PictureSlot};
 use crate::camera_preview::OwnPreview;
 
 /// How long the thread waits for a picture before it looks at its flags again.
@@ -67,6 +67,11 @@ impl Device {
     /// Why the device stopped delivering, in the person's words, when its capture said.
     pub(crate) fn why_ended(&self) -> Option<String> {
         self.capture.as_ref().and_then(Capture::why_ended)
+    }
+
+    /// Which way its camera looks, where that is known.
+    pub(crate) fn facing(&self) -> Option<Facing> {
+        self.capture.as_ref().and_then(Capture::facing)
     }
 
     /// Ends the camera's thread, which takes no new picture once its slot closed: at most the

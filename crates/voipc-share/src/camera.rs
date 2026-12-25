@@ -79,9 +79,9 @@ pub fn rung(level: usize) -> Option<Rung> {
     LEVELS.get(level).copied()
 }
 
-/// The size a camera sends at `level`: the source's shape within the rung's box, never larger
-/// than the source, in even numbers (H.264's 4:2:0 needs them); (0, 0) while paused
-/// (`cameraSize` on the page).
+/// The size a camera sends at `level`: the source's shape within the rung's box, which stands
+/// for a picture that does (a phone held upright), never larger than the source, in even numbers
+/// (H.264's 4:2:0 needs them); (0, 0) while paused (`cameraSize` on the page).
 pub fn size(source: (u32, u32), level: usize) -> (u32, u32) {
     let Some(rung) = rung(level) else {
         return (0, 0);
@@ -90,9 +90,14 @@ pub fn size(source: (u32, u32), level: usize) -> (u32, u32) {
     if sw == 0 || sh == 0 {
         return (0, 0);
     }
+    let (box_w, box_h) = if sh > sw {
+        (rung.height, rung.width)
+    } else {
+        (rung.width, rung.height)
+    };
     let scale = 1f64
-        .min(f64::from(rung.width) / f64::from(sw))
-        .min(f64::from(rung.height) / f64::from(sh));
+        .min(f64::from(box_w) / f64::from(sw))
+        .min(f64::from(box_h) / f64::from(sh));
     // Math.round on the page: halves up
     let even =
         |n: u32| -> u32 { (2.0 * (f64::from(n) * scale / 2.0 + 0.5).floor()).max(2.0) as u32 };

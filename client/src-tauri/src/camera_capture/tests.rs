@@ -218,10 +218,20 @@ fn a_device_list_serializes_as_the_pages() {
     let d = CameraDevice {
         id: "v4l2_input.usb".into(),
         label: "Webcam".into(),
+        facing: None,
     };
     assert_eq!(
         serde_json::to_value(&d).unwrap(),
         serde_json::json!({"deviceId": "v4l2_input.usb", "label": "Webcam"})
+    );
+    let back = CameraDevice {
+        id: "0".into(),
+        label: "Back camera".into(),
+        facing: Some(Facing::Environment),
+    };
+    assert_eq!(
+        serde_json::to_value(&back).unwrap(),
+        serde_json::json!({"deviceId": "0", "label": "Back camera", "facing": "environment"})
     );
 }
 
@@ -339,4 +349,27 @@ fn a_camera_whose_pictures_stop_is_not_alive_and_says_so() {
     let (fresh, _) = silent(PictureSlot::new());
     assert!(fresh.alive());
     assert_eq!(fresh.why_ended(), None);
+}
+
+#[test]
+fn a_camera_asked_for_by_where_it_looks_is_the_picked_one_if_it_does() {
+    let list = [
+        ("1", Some(Facing::User)),
+        ("0", Some(Facing::Environment)),
+        ("2", Some(Facing::Environment)),
+        ("9", None),
+    ]
+    .map(|(id, facing)| CameraDevice {
+        id: id.into(),
+        label: String::new(),
+        facing,
+    });
+    let asked = |facing, picked| looking(&list, facing, picked);
+    assert_eq!(asked(Facing::Environment, None).as_deref(), Some("0"));
+    assert_eq!(asked(Facing::Environment, Some("2")).as_deref(), Some("2"));
+    // Picked, but it looks the other way, or is gone
+    assert_eq!(asked(Facing::User, Some("2")).as_deref(), Some("1"));
+    assert_eq!(asked(Facing::User, Some("7")).as_deref(), Some("1"));
+    // A computer's cameras do not say
+    assert_eq!(looking(&list[3..], Facing::User, Some("9")), None);
 }

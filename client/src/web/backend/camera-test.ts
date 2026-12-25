@@ -6,14 +6,15 @@
 
 import { emit } from "./events";
 import { voiceSession } from "./call";
-import { CAMERA_GONE } from "../../lib/camera-stage-rules";
+import { CAMERA_GONE, facingOf, type Facing } from "../../lib/camera-stage-rules";
 
 let stream: MediaStream | null = null;
 /** Bumped by every open and close: an open overtaken by either drops its stream. */
 let gen = 0;
 
-/** Opens `deviceId` (null: the browser's choice) for the test, in place of a test running. */
-export async function openCameraTest(deviceId: string | null): Promise<void> {
+/** Opens `deviceId` (null: the browser's choice, looking `facing` where the page asks for it) for the
+ *  test, in place of a test running. Answers which way it looks, where the browser says. */
+export async function openCameraTest(deviceId: string | null, facing: Facing | null = null): Promise<Facing | null> {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("This browser cannot open a camera");
   if (voiceSession()?.camera.previewStream) {
     throw new Error("Your camera is on in the call: its picture is your own tile.");
@@ -23,7 +24,7 @@ export async function openCameraTest(deviceId: string | null): Promise<void> {
     .getUserMedia({
       audio: false,
       video: {
-        ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+        ...(deviceId ? { deviceId: { exact: deviceId } } : facing ? { facingMode: facing } : {}),
         width: { ideal: 640 },
         height: { ideal: 360 },
         frameRate: { ideal: 30 },
@@ -50,6 +51,7 @@ export async function openCameraTest(deviceId: string | null): Promise<void> {
   });
   if (stream) stop(stream);
   stream = opened;
+  return facingOf(track.getSettings().facingMode);
 }
 
 /** The test ends: its device closes. */

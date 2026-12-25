@@ -3460,8 +3460,8 @@ dependencies = [
 
 [[package]]
 name = "l4f-video"
-version = "0.1.0"
-source = "git+https://github.com/luki4fun/l4f-video.git?tag=v0.1.1#9fb30c6e03caf10abd1b3bbef5a6ef772f27f8fc"
+version = "0.1.2"
+source = "git+https://github.com/luki4fun/l4f-video.git?tag=v0.1.2#a30617fdc674d87c57c21c0ab60108f5fa5708a3"
 dependencies = [
  "anyhow",
  "ffmpeg-next",

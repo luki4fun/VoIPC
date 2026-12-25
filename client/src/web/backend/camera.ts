@@ -33,7 +33,7 @@ import {
   stopStream,
 } from "./video-encode";
 import type { VideoCodec } from "./types";
-import { CAMERA_GONE } from "../../lib/camera-stage-rules";
+import { CAMERA_GONE, facingOf, type Facing } from "../../lib/camera-stage-rules";
 import { closeCameraTest } from "./camera-test";
 
 /** Encoder errors in a row, with no chunk in between, before the camera is turned off. */
@@ -54,6 +54,8 @@ export interface CameraState {
   /** The face ladder's level (camera-rules.ts); CAMERA_PAUSED: "paused: weak link". */
   level: number;
   paused: boolean;
+  /** Which way it looks, where the browser says (a phone's). */
+  facing: Facing | null;
 }
 
 export class Camera {
@@ -114,6 +116,7 @@ export class Camera {
       viewers: this.viewers,
       level: this.level,
       paused: this.on && this.level >= CAMERA_PAUSED,
+      facing: facingOf(this.stream?.getVideoTracks()[0]?.getSettings().facingMode),
     };
   }
 
@@ -134,11 +137,11 @@ export class Camera {
   }
 
   /**
-   * Opens the camera (`deviceId`, or the browser's choice) for the local preview: nothing goes
-   * out until `turnOn`. Another device while on replaces the picture the viewers get; the one
+   * Opens the camera (`deviceId`, or the browser's choice, looking `facing` where the page asks
+   * for it) for the local preview: nothing goes out until `turnOn`. Another device while on replaces the picture the viewers get; the one
    * before closes once the new one is open, or first where the browser opens only one at a time.
    */
-  async openPreview(deviceId: string | null): Promise<void> {
+  async openPreview(deviceId: string | null, facing: Facing | null = null): Promise<void> {
     const s = this.s;
     if (!navigator.mediaDevices?.getUserMedia) throw new Error("This browser cannot open a camera");
     if (!s.carriesVoice() || s.channelId === 0) throw new Error("Join a voice channel first");
@@ -149,7 +152,7 @@ export class Camera {
       navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
-          ...(id ? { deviceId: { exact: id } } : {}),
+          ...(id ? { deviceId: { exact: id } } : facing ? { facingMode: facing } : {}),
           width: { ideal: 640 },
           height: { ideal: 360 },
           frameRate: { ideal: 30 },

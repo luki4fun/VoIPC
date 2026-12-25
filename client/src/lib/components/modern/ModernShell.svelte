@@ -32,12 +32,13 @@
   import { chatDocked } from "../../stores/call-view.js";
   import { micLane } from "../../stores/mixer.js";
   import { viewingVoice, voice } from "../../stores/channels.js";
-  import { ownCamera } from "../../stores/camera.js";
+  import { showOwnCameraRequested } from "../../stores/camera.js";
   import { serverEntries, showConnectDialog } from "../../connect.js";
   import { pushLayer } from "../../stores/back-stack.js";
   import { shellContextMenu } from "../../context-menu.js";
 
   import ChatPanel from "../ChatPanel.svelte";
+  import CameraButton from "../CameraButton.svelte";
   import MobilePTT from "../MobilePTT.svelte";
   import ReconnectOverlay from "../ReconnectOverlay.svelte";
   import VoiceControls from "../VoiceControls.svelte";
@@ -180,17 +181,31 @@
   const panels = $derived($activePanels);
   const defaults = defaultPanels("modern");
 
-  // The talk button is for the call: out of voice there is nothing it could
-  // open, and the space it takes goes back to the chat.
+  // The talk button is for the call, and our camera's beside it: out of voice
+  // there is nothing they could open, and the space goes back to the chat.
   const showPtt = $derived($isMobile && $voice !== null);
 
   // Turning our camera on shows the call, so our own tile shows what goes out
   // (privacy rule 3: visible while on)
-  let ownWasOn = false;
+  let handledCamera = get(showOwnCameraRequested);
   $effect(() => {
-    const on = $ownCamera.on;
-    if (on && !ownWasOn && $viewingVoice) centreView.set("call");
-    ownWasOn = on;
+    const n = $showOwnCameraRequested;
+    if (n === handledCamera) return;
+    handledCamera = n;
+    untrack(() => {
+      if (!$viewingVoice) return;
+      centreView.set("call");
+      if (isNarrow()) pane = 1;
+    });
+  });
+
+  // The toasts keep above the phone's bar, as above the Stage layout's dock (Toast.svelte):
+  // over it, one covered the camera button it was about
+  $effect(() => {
+    if (!showPtt || pttHeight <= 0) return;
+    const root = document.documentElement;
+    root.style.setProperty("--dock-room", `calc(${pttHeight}px + max(8px, env(safe-area-inset-bottom)))`);
+    return () => root.style.removeProperty("--dock-room");
   });
   $effect(() => {
     if ($centreView === "call" && !$viewingVoice) centreView.set("chat");
@@ -288,7 +303,7 @@
   </div>
 
   {#if showPtt}
-    <div class="mobile-ptt-bar" bind:clientHeight={pttHeight}><MobilePTT /></div>
+    <div class="mobile-ptt-bar" bind:clientHeight={pttHeight}><MobilePTT /><CameraButton /></div>
   {/if}
 </div>
 
@@ -514,6 +529,45 @@
        talk while watching a share — but under every dialog: a talk button
        drawn over a dialog is a dialog you cannot finish (app.css, layers). */
     z-index: var(--z-ptt);
+    display: flex;
+    gap: 8px;
+    justify-content: center;
+    /* Between and beside its buttons the panes under it take the touch */
+    pointer-events: none;
+  }
+
+  .mobile-ptt-bar > :global(*) {
+    pointer-events: auto;
+  }
+
+  .mobile-ptt-bar > :global(.mobile-ptt) {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+
+  /* As its neighbour looks: it lies over the panes as well */
+  .mobile-ptt-bar > :global(.camera-split) {
+    border: 2px solid var(--border);
+    border-radius: 12px;
+    background: var(--bg-secondary);
+    overflow: hidden;
+  }
+
+  .mobile-ptt-bar :global(.camera-btn svg),
+  .mobile-ptt-bar :global(.camera-flip svg) {
+    width: 24px;
+    height: 24px;
+  }
+
+  .mobile-ptt-bar > :global(.camera-split.on) {
+    border-color: var(--speaking);
+    background: var(--speaking);
+  }
+
+  .mobile-ptt-bar > :global(.camera-split.on.paused) {
+    border-color: var(--warning);
+    background: var(--warning);
   }
 
   /* ── The voice popover ── */

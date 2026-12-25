@@ -3,14 +3,18 @@
   // the camera on and our tile shows it (privacy rule 1: only this click opens the device; rule 3:
   // our tile shows it while it is on); on, it turns the camera off; while it opens, a click
   // cancels. Its caret opens the device menu (CameraDeviceMenu.svelte). Its state is the
-  // camera's: lit while on, with how many watch, and "paused" when the link has no room for it.
+  // camera's: lit while on, with how many watch, and "paused" when the link has no room for it. A
+  // phone's camera turns round beside it while it is on, front to back and again.
   // Whether it shows and why it is off: camera-stage-rules.ts `cameraButton`.
 
   import {
     cameraButtonState,
+    cameraFlips,
     cameraOpening,
     cancelCameraOn,
+    flipCamera,
     ownCamera,
+    showOwnCameraRequested,
     turnCameraOff,
     turnCameraOn,
   } from "../stores/camera.js";
@@ -36,6 +40,8 @@
           : "Turn your camera on",
   );
 
+  const flipLabel = $derived($ownCamera.facing === "environment" ? "Use the front camera" : "Use the back camera");
+
   let menuAt = $state<{ x: number; y: number; up: number } | null>(null);
 
   function click() {
@@ -43,7 +49,7 @@
     if (refused) addNotification(label, "info");
     else if (on) void turnCameraOff();
     else if (opening) cancelCameraOn();
-    else void turnCameraOn();
+    else void turnCameraOn().then((is) => is && showOwnCameraRequested.update((n) => n + 1));
   }
 
   function toggleMenu(ev: MouseEvent) {
@@ -59,6 +65,18 @@
 
 {#if button.shown}
   <div class="camera-split" class:on class:paused={on && $ownCamera.paused}>
+    <!-- Before the camera's button, which stays under the thumb that pressed it -->
+    {#if $cameraFlips}
+      <button
+        class="camera-flip"
+        aria-label={flipLabel}
+        title={flipLabel}
+        onclick={() => void flipCamera()}
+        data-camera-flip
+      >
+        <Icon name="camera-flip" size={16} />
+      </button>
+    {/if}
     <button
       class="camera-btn"
       aria-label={on ? "Camera on" : "Camera"}
@@ -101,6 +119,7 @@
   }
 
   .camera-btn,
+  .camera-flip,
   .camera-caret {
     display: inline-flex;
     align-items: center;
@@ -112,18 +131,36 @@
   }
 
   .camera-btn {
+    justify-content: center;
     gap: 6px;
     padding: 4px 8px 4px 10px;
+  }
+
+  .camera-split > :first-child {
     border-radius: var(--r-sm) 0 0 var(--r-sm);
   }
 
+  .camera-flip + .camera-btn {
+    border-left: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+  }
+
+  .camera-flip,
   .camera-caret {
+    justify-content: center;
     padding: 4px 6px;
+  }
+
+  .camera-flip {
+    min-width: 32px;
+  }
+
+  .camera-caret {
     border-left: 1px solid color-mix(in srgb, currentColor 20%, transparent);
     border-radius: 0 var(--r-sm) var(--r-sm) 0;
   }
 
   .camera-btn:hover:not([aria-disabled="true"]),
+  .camera-flip:hover,
   .camera-caret:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
@@ -141,6 +178,7 @@
   }
 
   .camera-split.on .camera-btn:hover,
+  .camera-split.on .camera-flip:hover,
   .camera-split.on .camera-caret:hover {
     background: color-mix(in srgb, black 12%, transparent);
     color: inherit;
@@ -187,7 +225,9 @@
 
   @media (pointer: coarse) {
     .camera-btn,
+    .camera-flip,
     .camera-caret {
+      min-width: var(--hit);
       min-height: var(--hit);
     }
   }

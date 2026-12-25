@@ -5,55 +5,43 @@
 //! Settings stops it, when its device dies (`camera-test-error`, in the capture's words) or when
 //! the window goes to the tray. The browser's twin is `web/backend/camera-test.ts`.
 
-#[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(not(target_os = "android"))]
 use std::sync::{Arc, Mutex, PoisonError};
-#[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
 use tauri::State;
 
 use crate::app_state::AppState;
-#[cfg(not(target_os = "android"))]
-use crate::camera_capture::{self, Capture, PictureSlot, CLOSE_WITHIN};
-#[cfg(not(target_os = "android"))]
+use crate::camera_capture::{self, Capture, Facing, PictureSlot, CLOSE_WITHIN};
 use crate::camera_preview::OwnPreview;
 
 /// The words for a test asked for while the call's camera holds a device.
 pub(crate) const IN_CALL: &str = "Your camera is on in the call: its picture is your own tile.";
 
 /// The words for a device that stopped without saying why.
-#[cfg(not(target_os = "android"))]
 const DIED: &str = "The camera stopped (it was unplugged or taken by another app).";
 
 /// How long the picture thread waits for a picture before it looks again whether to stop.
-#[cfg(not(target_os = "android"))]
 const WAIT: Duration = Duration::from_millis(250);
 
 /// What the test tells the main window: its picture (`camera-test-picture`, None once it ends),
 /// or why its device stopped (`camera-test-error`).
-#[cfg(not(target_os = "android"))]
 pub(crate) enum Told {
     Picture(Option<String>),
     Stopped(String),
 }
 
-#[cfg(not(target_os = "android"))]
 pub(crate) type Tell = Arc<dyn Fn(Told) + Send + Sync>;
 
 /// The one camera test (Tauri state).
 #[derive(Default)]
 pub(crate) struct CameraTest {
     /// Bumped by every open and close: an open they overtook drops its device.
-    #[cfg(not(target_os = "android"))]
     gen: AtomicU64,
-    #[cfg(not(target_os = "android"))]
     running: Mutex<Option<Running>>,
 }
 
 /// A test that runs: its device, and the thread that turns its pictures into the window's.
-#[cfg(not(target_os = "android"))]
 struct Running {
     capture: Capture,
     slot: Arc<PictureSlot>,
@@ -63,15 +51,21 @@ struct Running {
     tell: Tell,
 }
 
-#[cfg(not(target_os = "android"))]
 impl CameraTest {
     /// Opens `device` (None: the system's choice) for the test, in place of one that runs, and
-    /// answers once its first picture came. Err in the person's words.
-    pub(crate) async fn open(&self, device: Option<String>, tell: Tell) -> Result<(), String> {
+    /// answers once its first picture came: which way its camera looks, where that is known. Err in
+    /// the person's words.
+    pub(crate) async fn open(
+        &self,
+        device: Option<String>,
+        tell: Tell,
+    ) -> Result<Option<Facing>, String> {
         let gen = self.begin().await;
         let slot = PictureSlot::new();
         let capture = camera_capture::open(device, slot.clone()).await?;
-        self.start(gen, capture, slot, tell)
+        let facing = capture.facing();
+        self.start(gen, capture, slot, tell)?;
+        Ok(facing)
     }
 
     /// A new open's turn: the test that runs ends first.
@@ -150,13 +144,7 @@ impl CameraTest {
     }
 }
 
-#[cfg(target_os = "android")]
-impl CameraTest {
-    pub(crate) async fn close(&self) {}
-}
-
 /// Ends `running`: its picture thread first, then its device, on a thread of its own.
-#[cfg(not(target_os = "android"))]
 async fn finish(running: Running) {
     let Running {
         capture,
@@ -180,7 +168,6 @@ async fn finish(running: Running) {
 }
 
 /// The test's pictures to the window until it stops; a device that stops by itself is said.
-#[cfg(not(target_os = "android"))]
 fn pictures(slot: &PictureSlot, stopping: &AtomicBool, tell: &Tell) {
     let mut preview = OwnPreview::default();
     loop {
@@ -203,7 +190,6 @@ fn pictures(slot: &PictureSlot, stopping: &AtomicBool, tell: &Tell) {
 }
 
 /// What the test tells, to the main window.
-#[cfg(not(target_os = "android"))]
 fn to_window(app: &tauri::AppHandle) -> Tell {
     use tauri::Emitter;
     let app = app.clone();
@@ -223,27 +209,20 @@ fn to_window(app: &tauri::AppHandle) -> Tell {
     })
 }
 
-/// Opens the camera test on `device_id` (none or empty: the system's choice).
+/// Opens the camera test on `device_id` (none or empty: the system's choice). Answers which way
+/// the camera looks: a front one's picture is shown mirrored, a back one's as it is.
 #[tauri::command]
 pub async fn open_camera_test(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     test: State<'_, CameraTest>,
     device_id: Option<String>,
-) -> Result<(), String> {
-    #[cfg(not(target_os = "android"))]
-    {
-        let device = crate::network::camera::device_id(device_id)?;
-        if crate::network::camera::call_holds_device(&state).await {
-            return Err(IN_CALL.into());
-        }
-        test.open(device, to_window(&app)).await
+) -> Result<Option<Facing>, String> {
+    let device = crate::network::camera::device_id(device_id)?;
+    if crate::network::camera::call_holds_device(&state).await {
+        return Err(IN_CALL.into());
     }
-    #[cfg(target_os = "android")]
-    {
-        let _ = (app, state, test, device_id);
-        Err("This device cannot test a camera.".into())
-    }
+    test.open(device, to_window(&app)).await
 }
 
 /// Ends the camera test: its device closes.
@@ -264,5 +243,5 @@ pub(crate) fn window_hidden(app: &tauri::AppHandle) {
     });
 }
 
-#[cfg(all(test, not(target_os = "android")))]
+#[cfg(test)]
 mod tests;

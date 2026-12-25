@@ -355,7 +355,6 @@ pub async fn connect_to_server(
     let tunnel_probes = Arc::new(super::camera::probe::TunnelProbes::default());
     // Our own camera (1.17): its frames on their own lane under the share's, and the watch on
     // its device
-    #[cfg(not(target_os = "android"))]
     let (camera, camera_handles) = {
         use super::camera::{camera_stream_task, camera_tunnel_task, CameraLane, Tunnel, Way};
         let (camera_tx, camera_rx) = mpsc::channel(super::camera::FRAMES_QUEUED);
@@ -400,16 +399,6 @@ pub async fn connect_to_server(
         let watch = tokio::spawn(super::camera::device_task(camera.clone()));
         (camera, [send, watch])
     };
-    #[cfg(target_os = "android")]
-    let (camera, camera_handles) = (
-        super::camera::OwnCamera::new(
-            super::camera_view::emit_of(&app_handle, &server),
-            tcp_tx.clone(),
-            is_voice.clone(),
-            current_channel_id.clone(),
-        ),
-        [],
-    );
     let cx = ConnCtx {
         app: app_handle.clone(),
         server: server.clone(),

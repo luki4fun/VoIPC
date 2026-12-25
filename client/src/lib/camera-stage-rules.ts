@@ -5,8 +5,7 @@
 
 import { camerasToWatch } from "./camera-rules.ts";
 
-/** What a host can do with a camera (`camera_support`): the browser both, the desktop app views
- *  until its own capture (C3b), the Android app neither until it views in its WebView (C4). */
+/** What a host can do with a camera (`camera_support`): every host both, unless it says otherwise. */
 export interface CameraSupport {
   send: boolean;
   view: boolean;
@@ -163,6 +162,14 @@ export const CAMERA_GONE = "That camera is not there any more.";
  *  the system's choice instead. */
 export function cameraDeviceGone(e: unknown): boolean {
   return (e instanceof Error ? e.message : String(e)).includes(CAMERA_GONE);
+}
+
+/** Which way a phone's camera looks, in the browser's words: at the person, or away from them. */
+export type Facing = "user" | "environment";
+
+/** A backend's word on it; null where it does not say (a desktop's camera). */
+export function facingOf(v: unknown): Facing | null {
+  return v === "user" || v === "environment" ? v : null;
 }
 
 /** One entry of the camera button's device menu: a camera (null: the system's choice). */

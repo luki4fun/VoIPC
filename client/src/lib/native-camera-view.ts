@@ -9,6 +9,7 @@
 // page and what it drew, for its `camera view:` line, and what it drew of each tile it decodes,
 // for that tile's stats.
 
+import { markTall } from "./picture-shape.js";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { probeCodec, VideoSink, type ShareCodec, type SinkHost } from "./video-sink.js";
@@ -122,6 +123,7 @@ async function draw(user: number, t: Tile, url: string): Promise<void> {
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
+      markTall(canvas, w, h);
     }
     canvas.getContext("2d")?.drawImage(img, 0, 0, w, h);
     drawn++;

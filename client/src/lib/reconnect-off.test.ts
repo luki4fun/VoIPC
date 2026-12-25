@@ -22,7 +22,7 @@ const room = {
   channel_id: 7, name: "Lounge", description: "", max_users: 0, user_count: 0, has_password: false, created_by: null,
   proximity: "off", hidden: false, anonymous: false, screen_share: true, hide_members: false, routed: false, text: false,
 } as any;
-const camera = (on: boolean) => ({ preview: on, on, viewers: 0, level: 0, paused: false });
+const camera = (on: boolean) => ({ preview: on, on, viewers: 0, level: 0, paused: false, facing: null });
 const settle = async () => {
   for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
 };

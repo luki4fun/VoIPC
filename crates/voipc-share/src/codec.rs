@@ -1,8 +1,17 @@
 //! The video codec and encoder a share runs: the protocol's codec in l4f-video's terms, what the
 //! frame path asks of an encoder (l4f-video's, or a test's stand-in), and how one opens.
 
+use l4f_video::encoder::EncodedFrame;
+
+/// A converted picture and its format, as this host's encoder takes it: FFmpeg's, or
+/// `plain.rs`'s on Android.
 #[cfg(not(target_os = "android"))]
-use l4f_video::{convert::Pixel, encoder::EncodedFrame};
+pub use ffmpeg_next::util::frame::video::Video as Picture;
+#[cfg(not(target_os = "android"))]
+pub use l4f_video::convert::Pixel;
+
+#[cfg(target_os = "android")]
+pub use crate::plain::{Picture, Pixel};
 
 /// The video crate's copy of a share's codec; `None` for AV1 (protocol 28), which l4f-video
 /// neither encodes nor decodes, so the desktop app never says it decodes it.
@@ -34,7 +43,6 @@ pub fn forced_encoder() -> Option<String> {
 /// What the frame path asks of a share's encoder: l4f-video's [`Encoder`], or a test's stand-in.
 ///
 /// [`Encoder`]: l4f_video::encoder::Encoder
-#[cfg(not(target_os = "android"))]
 pub trait ShareEncoder: Sized {
     /// Opens one for `codec` at `width` x `height`, `kbps` and `fps`.
     fn open(
@@ -51,7 +59,7 @@ pub trait ShareEncoder: Sized {
     /// Encodes a converted frame: every packet the encoder gives back for this call.
     fn encode_video_frame(
         &mut self,
-        frame: &mut ffmpeg_next::util::frame::video::Video,
+        frame: &mut Picture,
         force_keyframe: bool,
     ) -> anyhow::Result<Vec<EncodedFrame>>;
     /// Encodes an I420 frame (the scalar fallback) at `pts`: every packet it gives back.
@@ -93,10 +101,49 @@ impl ShareEncoder for l4f_video::encoder::Encoder {
 
     fn encode_video_frame(
         &mut self,
-        frame: &mut ffmpeg_next::util::frame::video::Video,
+        frame: &mut Picture,
         force_keyframe: bool,
     ) -> anyhow::Result<Vec<EncodedFrame>> {
         l4f_video::encoder::Encoder::encode_video_frame(self, frame, force_keyframe)
+    }
+
+    fn encode(
+        &mut self,
+        i420: &[u8],
+        pts: i64,
+        force_keyframe: bool,
+    ) -> anyhow::Result<Vec<EncodedFrame>> {
+        l4f_video::encoder::Encoder::encode(self, i420, pts, force_keyframe)
+    }
+}
+
+/// Android's encoder is the phone's own, and only a camera's: the app shares no screen there.
+#[cfg(target_os = "android")]
+impl ShareEncoder for l4f_video::encoder::Encoder {
+    fn open(
+        codec: voipc_protocol::types::VideoCodec,
+        width: u32,
+        height: u32,
+        kbps: u32,
+        fps: u32,
+    ) -> anyhow::Result<Self> {
+        Self::new(coder_for(codec)?, width, height, kbps, fps, None)
+    }
+
+    fn pixel_format(&self) -> Pixel {
+        Pixel::YUV420P
+    }
+
+    fn set_rate(&mut self, _kbps: u32, _fps: u32) -> bool {
+        false
+    }
+
+    fn encode_video_frame(
+        &mut self,
+        frame: &mut Picture,
+        force_keyframe: bool,
+    ) -> anyhow::Result<Vec<EncodedFrame>> {
+        l4f_video::encoder::Encoder::encode(self, frame.data(), 0, force_keyframe)
     }
 
     fn encode(

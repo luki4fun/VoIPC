@@ -186,6 +186,7 @@ fn devices() -> Result<Vec<(IMFActivate, CameraDevice)>, String> {
                             &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
                         ),
                         label: string(&activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME),
+                        facing: None,
                     };
                     out.push((activate, device));
                 }

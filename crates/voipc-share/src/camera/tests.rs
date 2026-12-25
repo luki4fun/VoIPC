@@ -97,6 +97,11 @@ fn a_camera_keeps_its_shape_within_the_rung_in_even_numbers_and_never_grows() {
         (320, 240),
         "never larger than the source"
     );
+    // A phone held upright: the box stands too, so a face has the pixels it has lying down
+    assert_eq!(size((360, 640), 0), (360, 640));
+    assert_eq!(size((480, 640), 0), (360, 480));
+    assert_eq!(size((720, 1280), 2), (180, 320));
+    assert_eq!(size((480, 480), 0), (360, 360), "square");
     assert_eq!(size((641, 361), 0), (640, 360), "even");
     assert_eq!(size((640, 360), PAUSED), (0, 0));
     assert_eq!(size((0, 0), 0), (0, 0));

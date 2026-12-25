@@ -18,9 +18,15 @@
          grant BLUETOOTH at install, for the headset's voice link (SCO) -->
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <!-- Our camera in a call, asked for by its button (MainActivity askCamera) -->
+    <uses-permission android:name="android.permission.CAMERA" />
     <!-- Bluetooth is used when there, never required: without this line the
          permissions above would hide the app from phones that have none -->
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <!-- Nor is a camera -->
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />

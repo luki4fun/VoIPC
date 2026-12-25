@@ -77,10 +77,13 @@
         <Icon name="hourglass" size={14} /> {heldLine($voiceRestriction, "voice", Date.now())}
       </div>
     {/if}
-    <div class="share-row">
-      {#if !$isMobile}<ScreenShareControls />{/if}
-      <CameraButton />
-    </div>
+    <!-- A phone has its camera beside the talk button (ModernShell.svelte) -->
+    {#if !$isMobile}
+      <div class="share-row">
+        <ScreenShareControls />
+        <CameraButton />
+      </div>
+    {/if}
   </div>
 {/if}
 

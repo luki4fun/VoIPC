@@ -43,13 +43,15 @@ export function cameraRung(level: number): (typeof CAMERA_LEVELS)[number] | null
 }
 
 /**
- * The size a camera sends at `level`: the source's shape within the rung's box, never larger
- * than the source, in even numbers (H.264's 4:2:0 needs them); [0, 0] while paused.
+ * The size a camera sends at `level`: the source's shape within the rung's box, which stands for
+ * a picture that does (a phone held upright), never larger than the source, in even numbers
+ * (H.264's 4:2:0 needs them); [0, 0] while paused.
  */
 export function cameraSize(sourceWidth: number, sourceHeight: number, level: number): [number, number] {
   const rung = cameraRung(level);
   if (!rung || sourceWidth <= 0 || sourceHeight <= 0) return [0, 0];
-  const scale = Math.min(1, rung.width / sourceWidth, rung.height / sourceHeight);
+  const [boxWidth, boxHeight] = sourceHeight > sourceWidth ? [rung.height, rung.width] : [rung.width, rung.height];
+  const scale = Math.min(1, boxWidth / sourceWidth, boxHeight / sourceHeight);
   const even = (n: number) => Math.max(2, 2 * Math.round((n * scale) / 2));
   return [even(sourceWidth), even(sourceHeight)];
 }

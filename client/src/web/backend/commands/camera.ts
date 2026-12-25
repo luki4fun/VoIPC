@@ -4,6 +4,7 @@
 import { Camera } from "../camera";
 import { closeCameraTest, openCameraTest } from "../camera-test";
 import { fail, ids, voice } from "./args";
+import { facingOf } from "../../../lib/camera-stage-rules";
 import type { Handler } from "./args";
 
 /** A device id from the list `camera_devices` gave, or null for the browser's choice. */
@@ -18,10 +19,11 @@ export const cameraCommands: Record<string, Handler> = {
   camera_support: () => Camera.support(),
   camera_devices: () => Camera.devices(),
   // The device opens for our own tile (or switches while on); nothing goes out until start_camera
-  open_camera_preview: ({ deviceId: id }) => voice().camera.openPreview(deviceId(id)),
+  open_camera_preview: ({ deviceId: id, facing }) =>
+    voice().camera.openPreview(deviceId(id), facingOf(facing)),
   close_camera_preview: () => voice().camera.closePreview(),
   // The test in Settings, in or out of a call: its picture stays on this page
-  open_camera_test: ({ deviceId: id }) => openCameraTest(deviceId(id)),
+  open_camera_test: ({ deviceId: id, facing }) => openCameraTest(deviceId(id), facingOf(facing)),
   close_camera_test: () => closeCameraTest(),
   // "Turn on": the room is told, frames go once someone watches
   start_camera: () => voice().camera.turnOn(),

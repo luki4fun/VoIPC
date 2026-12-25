@@ -22,7 +22,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.DocumentsContract
+import android.provider.Settings
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -49,6 +51,7 @@ class MainActivity : TauriActivity() {
         private const val REQUEST_RECORD_AUDIO = 1001
         private const val REQUEST_POST_NOTIFICATIONS = 1002
         private const val REQUEST_BLUETOOTH_CONNECT = 1003
+        private const val REQUEST_CAMERA = 1004
 
         /** Where the call's speaker/earpiece choice is kept between starts. */
         private const val AUDIO_PREFS = "voipc_audio"
@@ -133,6 +136,10 @@ class MainActivity : TauriActivity() {
     // the page reads it through getVolumeKeyPtt
     @Volatile private var volumeKeyPttEnabled = false
     private var volumeKeyPttActive = false
+
+    /** As the camera was asked for: whether it had been refused once, and when (the answer says "never" by them). */
+    private var cameraRationale = false
+    private var cameraAskedAt = 0L
     private var webViewRef: WebView? = null
     private var audioManager: AudioManager? = null
     // The loudspeaker rather than the earpiece, the default for a VoIP app.
@@ -376,6 +383,35 @@ class MainActivity : TauriActivity() {
         @JavascriptInterface
         fun playTone(notes: String) {
             Tones.play(notes, audioManager?.mode == AudioManager.MODE_IN_COMMUNICATION)
+        }
+
+        /**
+         * The camera, asked for on its first use (lib/android-camera.ts). The page hears "yes",
+         * "no", or "never" once Android asks no more.
+         */
+        @JavascriptInterface
+        fun askCamera() {
+            this@MainActivity.runOnUiThread {
+                val may = ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA)
+                if (may == PackageManager.PERMISSION_GRANTED) {
+                    this@MainActivity.answerCamera("yes")
+                } else {
+                    cameraRationale = shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
+                    cameraAskedAt = SystemClock.elapsedRealtime()
+                    ActivityCompat.requestPermissions(
+                        this@MainActivity, arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA
+                    )
+                }
+            }
+        }
+
+        /** VoIPC's own page in the phone's settings, for a permission Android asks for no more. */
+        @JavascriptInterface
+        fun openAppSettings() {
+            this@MainActivity.runOnUiThread {
+                val page = Uri.fromParts("package", packageName, null)
+                runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, page)) }
+            }
         }
 
         /** Somebody's share or camera is on screen: the display stays on (stores/keep-awake.ts). */
@@ -717,7 +753,22 @@ class MainActivity : TauriActivity() {
                     evaluateJs("window.__voipc_permission_denied && window.__voipc_permission_denied('POST_NOTIFICATIONS')")
                 }
             }
+            REQUEST_CAMERA -> answerCamera(
+                when {
+                    granted -> "yes"
+                    // Refused at once: Android showed no question and shows none any more. One
+                    // closed with Back counts for nothing there, and is asked again
+                    grantResults.isNotEmpty() && !cameraRationale &&
+                        !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA) &&
+                        SystemClock.elapsedRealtime() - cameraAskedAt < 500 -> "never"
+                    else -> "no"
+                }
+            )
         }
+    }
+
+    private fun answerCamera(answer: String) {
+        evaluateJs("window.__voipc_camera_answer && window.__voipc_camera_answer('$answer')")
     }
 
     override fun onDestroy() {

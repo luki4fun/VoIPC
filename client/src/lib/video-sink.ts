@@ -15,6 +15,7 @@
 // Playout: a decoded frame is drawn when the playout clock says (playout-rules.ts), at the
 // spacing the sharer captured the frames at, a little later than it is ready.
 
+import { markTall } from "./picture-shape.ts";
 import { PLAYOUT_READY_FRAMES, PlayoutClock, heldToSound } from "./playout-rules.ts";
 import { DecodeBacklog, frameTooLarge } from "./share-rules.ts";
 
@@ -307,6 +308,7 @@ export class VideoSink {
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
+        markTall(canvas, w, h);
       }
       canvas.getContext("2d")?.drawImage(frame, 0, 0, w, h);
       this.host.drawn(timestamp, w, h);

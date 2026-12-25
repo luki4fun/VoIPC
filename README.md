@@ -96,7 +96,8 @@ No accounts required. No telemetry. No compromises.
   the share, then the voice
 - Shares and cameras are tiles in one call view, in both layouts: a click shows one big, with the
   rest in a strip under it
-- Windows, Linux and browsers send and watch; Android watches
+- Windows, Linux, Android and browsers send and watch. A phone has its front and back camera, one tap to turn
+  round, and its camera goes off while the app is not on screen
 
 **Interface**
 - **Two layouts, switchable at any time.** **Modern**: server rail, channel sidebar showing who is

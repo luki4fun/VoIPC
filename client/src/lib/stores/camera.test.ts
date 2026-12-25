@@ -52,7 +52,7 @@ beforeEach(() => {
   kept.clear();
   answer(undefined);
   notifications.set([]);
-  camera.ownCameraOf.of(SERVER).set({ preview: false, on: false, viewers: 0, level: 0, paused: false });
+  camera.ownCameraOf.of(SERVER).set({ preview: false, on: false, viewers: 0, level: 0, paused: false, facing: null });
   voice.set({ server: SERVER, channelId: 5 });
   from = invoked().length;
 });
@@ -135,7 +135,7 @@ test("a pick in the device menu is remembered, and switches a camera that is on"
   await camera.pickCameraDevice("back");
   assert.equal(camera.rememberedCameraDevice(), "back");
   assert.deepEqual(asked(), [], "off: nothing opens");
-  camera.ownCameraOf.of(SERVER).set({ preview: true, on: true, viewers: 0, level: 0, paused: false });
+  camera.ownCameraOf.of(SERVER).set({ preview: true, on: true, viewers: 0, level: 0, paused: false, facing: null });
   await camera.pickCameraDevice(null);
   assert.equal(camera.rememberedCameraDevice(), null);
   assert.deepEqual(asked(), ["open_camera_preview(null)"]);
@@ -174,4 +174,81 @@ test("the desktop app makes our own picture only while the page draws it, on a s
   assert.deepEqual(await told(), [true]);
   back();
   assert.deepEqual(await told(), [false]);
+});
+
+test("a flip overtaken by turning the camera off, or by leaving the call, says nothing", async () => {
+  for (const overtake of [() => void camera.turnCameraOff(), () => voice.set({ server: SERVER, channelId: 6 })]) {
+    voice.set({ server: SERVER, channelId: 5 });
+    camera.ownCameraOf.of(SERVER).set({ preview: true, on: true, viewers: 0, level: 0, paused: false, facing: "user" });
+    const open = held();
+    answer(async (c) => {
+      if (c !== "open_camera_preview") return;
+      await open.done;
+      throw new Error("The camera was closed meanwhile");
+    });
+    const flip = camera.flipCamera();
+    overtake();
+    open.release();
+    await flip;
+    assert.deepEqual(toasts(), []);
+  }
+  // One that failed by itself is said
+  answer(() => Promise.reject("Another app is using the camera."));
+  await camera.flipCamera();
+  assert.deepEqual(toasts(), ["Could not switch the camera: Another app is using the camera."]);
+});
+
+test("a camera picked while another one still opens: only the last one can fail out loud", async () => {
+  camera.ownCameraOf.of(SERVER).set({ preview: true, on: true, viewers: 0, level: 0, paused: false, facing: "user" });
+  const first = held();
+  answer(async (c, a) => {
+    if (c !== "open_camera_preview" || a.deviceId !== null) return;
+    await first.done;
+    throw new Error("The camera was closed meanwhile");
+  });
+  const flip = camera.flipCamera();
+  await camera.pickCameraDevice("cam-2");
+  first.release();
+  await flip;
+  assert.deepEqual(toasts(), []);
+  answer(() => Promise.reject("Another app is using the camera."));
+  await camera.pickCameraDevice("cam-3");
+  assert.deepEqual(toasts(), ["Could not switch the camera: Another app is using the camera."]);
+});
+
+test("a permission refused is the person's word: said as news, and the next press asks again", async () => {
+  const phone = globalThis as { __VoIPC?: { askCamera: () => void }; __voipc_camera_answer?: (a: string) => void };
+  phone.__VoIPC = { askCamera: () => queueMicrotask(() => phone.__voipc_camera_answer!("no")) };
+  try {
+    assert.equal(await camera.turnCameraOn(), false);
+    assert.deepEqual(
+      get(notifications).map((n) => [n.type, n.message]),
+      [["info", "Your camera stays off. Press the camera button again to allow it."]],
+    );
+    assert.equal(camera.cameraWanted(), false);
+  } finally {
+    delete phone.__VoIPC;
+  }
+});
+
+test("a camera asked for by where it looks takes the picked one along; a phone starts with its front one", async () => {
+  const { isMobile } = await import("./platform.ts");
+  const sent: unknown[] = [];
+  answer((c, a) => void (c === "open_camera_preview" && sent.push(a)));
+  await camera.openPickedCamera("open_camera_preview", () => false);
+  isMobile.set(true);
+  try {
+    await camera.openPickedCamera("open_camera_preview", () => false);
+    kept.set("voipc.cameraDevice", "2");
+    await camera.openPickedCamera("open_camera_preview", () => false);
+    await camera.openPickedCamera("open_camera_preview", () => false, "environment");
+  } finally {
+    isMobile.set(false);
+  }
+  assert.deepEqual(sent, [
+    { deviceId: null },
+    { deviceId: null, facing: "user" },
+    { deviceId: "2" },
+    { deviceId: "2", facing: "environment" },
+  ]);
 });

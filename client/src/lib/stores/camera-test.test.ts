@@ -37,7 +37,7 @@ beforeEach(async () => {
   await t.stopCameraTest();
   t.cameraTestError.set(null);
   kept.clear();
-  camera.ownCameraOf.of(SERVER).set({ preview: false, on: false, viewers: 0, level: 0, paused: false });
+  camera.ownCameraOf.of(SERVER).set({ preview: false, on: false, viewers: 0, level: 0, paused: false, facing: null });
   voice.set({ server: SERVER, channelId: 5 });
   from = invoked().length;
 });
@@ -89,7 +89,7 @@ test("a stop while the test is still starting opens nothing", async () => {
 test("the call's camera taking the device ends the test", async () => {
   await t.startCameraTest();
   assert.equal(get(t.cameraTesting), true);
-  camera.ownCameraOf.of(SERVER).set({ preview: true, on: false, viewers: 0, level: 0, paused: false });
+  camera.ownCameraOf.of(SERVER).set({ preview: true, on: false, viewers: 0, level: 0, paused: false, facing: null });
   assert.equal(get(t.cameraTesting), false);
   // The backend closed it already: not asked again
   assert.deepEqual(asked(), ["open_camera_test(null)"]);

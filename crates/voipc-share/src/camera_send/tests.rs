@@ -2,6 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
+use ffmpeg_next::util::frame::video::Video;
+use l4f_video::convert::Pixel;
 use voipc_crypto::{MediaKey, MediaKeyRing};
 
 use super::*;
@@ -106,6 +108,12 @@ fn sender(
     Arc<CameraSignals>,
     Arc<CameraCounts>,
 ) {
+    sender_on(lane)
+}
+
+fn sender_on<E: CameraEncoder>(
+    lane: Lane,
+) -> (CameraSender<Lane, E>, Arc<CameraSignals>, Arc<CameraCounts>) {
     OPENS.take();
     ENCODES.set(0);
     let signals = Arc::new(CameraSignals::default());
@@ -132,6 +140,64 @@ fn yuyv(origin: Instant, ms: u64, w: u32, h: u32) -> CameraFrame {
         pixels: CameraPixels::Yuyv,
         full_range: false,
         at: origin + Duration::from_millis(ms),
+    }
+}
+
+/// A phone's encoder that gives each picture's frame with the next one's call, and two at once
+/// after it missed a turn.
+struct Late {
+    inner: Stand,
+    waiting: Vec<(i64, bool)>,
+    calls: u32,
+}
+
+impl ShareEncoder for Late {
+    fn open(c: VideoCodec, w: u32, h: u32, kbps: u32, fps: u32) -> anyhow::Result<Self> {
+        Ok(Late {
+            inner: Stand::open(c, w, h, kbps, fps)?,
+            waiting: Vec::new(),
+            calls: 0,
+        })
+    }
+
+    fn pixel_format(&self) -> Pixel {
+        self.inner.pixel_format()
+    }
+
+    fn set_rate(&mut self, _: u32, _: u32) -> bool {
+        false
+    }
+
+    fn encode_video_frame(&mut self, _: &mut Video, _: bool) -> anyhow::Result<Vec<EncodedFrame>> {
+        unreachable!("the camera says when each picture was taken")
+    }
+
+    fn encode(&mut self, _: &[u8], _: i64, _: bool) -> anyhow::Result<Vec<EncodedFrame>> {
+        unreachable!("the camera converts with sws only")
+    }
+}
+
+impl CameraEncoder for Late {
+    fn encode_camera(
+        &mut self,
+        _: &mut Video,
+        ts_us: i64,
+        key: bool,
+    ) -> anyhow::Result<Vec<EncodedFrame>> {
+        self.calls += 1;
+        let out = match self.calls {
+            2 => Vec::new(),
+            _ => self.waiting.split_off(0),
+        };
+        self.waiting.push((ts_us, key));
+        Ok(out
+            .into_iter()
+            .map(|(pts, is_keyframe)| EncodedFrame {
+                data: vec![0x42; 300],
+                is_keyframe,
+                pts,
+            })
+            .collect())
     }
 }
 
@@ -186,6 +252,30 @@ fn a_viewer_opens_a_camera_fragment_under_the_cameras_type_and_never_as_the_shar
         open(VideoPacketType::EncryptedVideoKeyframeFragment).is_err(),
         "the type byte is in the AAD: a camera fragment never opens as a share's"
     );
+}
+
+#[test]
+fn a_frame_that_comes_late_says_when_its_own_picture_was_taken() {
+    let lane = Lane::default();
+    let (mut s, _, _) = sender_on::<Late>(lane.clone());
+    let t0 = Instant::now();
+    let stamps = |frames: Vec<Vec<Vec<u8>>>| -> Vec<u32> {
+        frames
+            .iter()
+            .map(|f| VideoPacket::from_bytes(&f[0]).unwrap().timestamp)
+            .collect()
+    };
+    let mut came = Vec::new();
+    for n in 0..5u64 {
+        s.process(&yuyv(t0, n * 40, 640, 360), 1_000 + n * 40);
+        came.push(stamps(lane.frames.take()));
+    }
+    let from = came[2][0];
+    let after: Vec<Vec<u32>> = came
+        .iter()
+        .map(|c| c.iter().map(|t| t - from).collect())
+        .collect();
+    assert_eq!(after, [vec![], vec![], vec![0, 40], vec![80], vec![120]]);
 }
 
 #[test]
@@ -464,6 +554,21 @@ fn a_short_picture_is_refused_not_read_past() {
         at: Instant::now(),
     };
     assert!(conv.convert(&frame).is_err());
+}
+
+#[test]
+fn a_phones_encoder_gets_whole_blocks_never_more_than_the_camera_gave() {
+    // Upright and lying down, 16:9 and 4:3, down the ladder
+    for (size, source, want) in [
+        ((360, 640), (360, 640), (352, 640)),
+        ((640, 360), (640, 360), (640, 352)),
+        ((360, 480), (480, 640), (352, 480)),
+        ((270, 480), (360, 640), (272, 480)),
+        ((180, 320), (360, 640), (176, 320)),
+        ((8, 8), (8, 8), (16, 16)),
+    ] {
+        assert_eq!(in_blocks(size, source), want, "{size:?} of {source:?}");
+    }
 }
 
 #[test]

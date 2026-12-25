@@ -173,6 +173,7 @@
   import { invitesListeners } from "./lib/events/invites.js";
   import { shareAppListeners, shareListeners } from "./lib/events/share.js";
   import { cameraListeners } from "./lib/events/camera.js";
+  import "./lib/stores/camera-away.js";
   import { sdkAppListeners } from "./lib/events/sdk.js";
   import { voiceAppListeners } from "./lib/events/voice.js";
   import { lifecycleAppListeners } from "./lib/events/lifecycle.js";

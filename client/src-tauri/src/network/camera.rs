@@ -6,12 +6,8 @@
 //! a new channel never turns it on again by itself. The page's commands for it are here; the
 //! cameras we watch are `camera_view.rs`, the device `crate::camera_capture`.
 
-#[cfg(not(target_os = "android"))]
 mod lane;
-// The datagram receiver hands it the pongs on every host; only the desktop sends a camera
-#[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) mod probe;
-#[cfg(not(target_os = "android"))]
 mod run;
 
 #[cfg(test)]
@@ -26,17 +22,13 @@ use voipc_protocol::messages::ClientMessage;
 use voipc_protocol::types::VideoCodec;
 use voipc_share::camera;
 
-#[cfg(not(target_os = "android"))]
 pub(crate) use self::lane::{
     camera_stream_task, camera_tunnel_task, CameraLane, Tunnel, Way, FRAMES_QUEUED,
 };
 use super::camera_view::Emit;
 use super::{ConnCtx, ControlTx};
 use crate::app_state::{voice, AppState};
-
-// How long a device's close is waited for before the camera is said off with it left behind
-#[cfg(not(target_os = "android"))]
-use crate::camera_capture::CLOSE_WITHIN;
+use crate::camera_capture::{Facing, CLOSE_WITHIN};
 
 /// The refusal a relay without cameras gives (1.16: `session/camera.rs` NO_CAMERAS_YET): the
 /// button goes for that server (`relayHasNoCameras` on the page).
@@ -49,15 +41,14 @@ pub(crate) struct Support {
     pub view: bool,
 }
 
-/// The desktop app sends its camera (Linux, Windows) and views cameras through its own decoder;
-/// the Android app views them in its WebView (`camera_view.rs`, `view_queue.rs`) and opens no
-/// camera of its own (no camera permission).
+/// What this machine shows.
 pub(crate) fn support() -> Support {
-    support_where(can_capture())
+    support_where(crate::camera_capture::ready().is_ok())
 }
 
 /// What a host shows: the camera button only where a camera can open there (not on a Windows
-/// without Media Foundation, `camera_capture::ready`), others' cameras everywhere.
+/// without Media Foundation, nor on a phone without a camera, `camera_capture::ready`), others'
+/// cameras everywhere.
 fn support_where(can_capture: bool) -> Support {
     Support {
         send: can_capture,
@@ -65,25 +56,7 @@ fn support_where(can_capture: bool) -> Support {
     }
 }
 
-/// Whether this machine opens a camera (Linux; Windows with Media Foundation).
-#[cfg(not(target_os = "android"))]
-fn can_capture() -> bool {
-    crate::camera_capture::ready().is_ok()
-}
-#[cfg(target_os = "android")]
-fn can_capture() -> bool {
-    false
-}
-
-/// The device open, on this platform.
-#[cfg(not(target_os = "android"))]
-type Device = run::Device;
-/// None on Android: it opens no camera.
-#[cfg(target_os = "android")]
-pub(crate) enum Device {}
-
 /// What the camera's thread needs of its connection beyond the camera's own state.
-#[cfg(not(target_os = "android"))]
 pub(crate) struct Sending {
     pub(crate) session_id: u32,
     pub(crate) media_key: Arc<Mutex<voipc_crypto::MediaKeyRing>>,
@@ -100,16 +73,14 @@ pub(crate) struct OwnCamera {
     /// Only the connection that carries the call has a camera.
     is_voice: Arc<AtomicBool>,
     channel_id: Arc<AtomicU32>,
-    #[cfg(not(target_os = "android"))]
     shared: Arc<run::Shared>,
-    #[cfg(not(target_os = "android"))]
     sending: Sending,
     inner: Mutex<Inner>,
 }
 
 #[derive(Default)]
 struct Inner {
-    device: Option<Device>,
+    device: Option<run::Device>,
     /// Bumped by every open and stop: an open that waited meanwhile (the portal's question) is
     /// void.
     gen: u64,
@@ -122,7 +93,7 @@ impl OwnCamera {
         tcp_tx: ControlTx,
         is_voice: Arc<AtomicBool>,
         channel_id: Arc<AtomicU32>,
-        #[cfg(not(target_os = "android"))] sending: Sending,
+        sending: Sending,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| OwnCamera {
             me: me.clone(),
@@ -130,9 +101,7 @@ impl OwnCamera {
             tcp_tx,
             is_voice,
             channel_id,
-            #[cfg(not(target_os = "android"))]
             shared: Arc::default(),
-            #[cfg(not(target_os = "android"))]
             sending,
             inner: Mutex::new(Inner::default()),
         })
@@ -157,10 +126,10 @@ impl OwnCamera {
             "viewers": if inner.on { viewers } else { 0 },
             "level": level,
             "paused": inner.on && paused,
+            "facing": inner.device.as_ref().and_then(run::Device::facing),
         })
     }
 
-    #[cfg(not(target_os = "android"))]
     fn ladder(&self) -> (u32, u32, bool) {
         let s = &self.shared;
         (
@@ -168,11 +137,6 @@ impl OwnCamera {
             s.counts.level.load(Ordering::Relaxed),
             s.paused.load(Ordering::Relaxed),
         )
-    }
-
-    #[cfg(target_os = "android")]
-    fn ladder(&self) -> (u32, u32, bool) {
-        (0, 0, false)
     }
 
     fn emit_state(&self) {
@@ -186,8 +150,8 @@ impl OwnCamera {
 
     /// Opens the camera `device` (None: the system's choice) for the local preview: nothing
     /// goes out until [`Self::turn_on`]. Another device while on replaces the picture the
-    /// viewers get.
-    #[cfg(not(target_os = "android"))]
+    /// viewers get. A phone opens one of its cameras at a time, so there the open one closes
+    /// first, and a camera on whose other one does not open goes off.
     pub(crate) async fn open_preview(&self, device: Option<String>) -> Result<(), String> {
         if !self.in_voice() {
             return Err("Join a voice channel first".into());
@@ -197,14 +161,42 @@ impl OwnCamera {
             inner.gen += 1;
             inner.gen
         };
+        if cfg!(target_os = "android") {
+            self.close_for_the_next();
+        }
         let slot = crate::camera_capture::PictureSlot::new();
-        let capture = crate::camera_capture::open(device, slot.clone()).await?;
-        self.adopt(gen, capture, slot)
+        match crate::camera_capture::open(device, slot.clone()).await {
+            Ok(capture) => self.adopt(gen, capture, slot),
+            Err(e) => {
+                self.did_not_open(gen);
+                Err(e)
+            }
+        }
+    }
+
+    /// The device open now closes, on a thread of its own, which the next one's open waits for
+    /// (`camera_capture/android.rs`); the camera stays on, its viewers waiting for that one's
+    /// picture.
+    fn close_for_the_next(&self) {
+        let open = self.inner().device.take();
+        if let Some(capture) = open.and_then(run::Device::finish) {
+            crate::camera_capture::close_apart(capture, CLOSE_WITHIN, |_| {});
+        }
+    }
+
+    /// The open numbered `gen` failed: a camera on that has no device left goes off.
+    fn did_not_open(&self, gen: u64) {
+        let nothing_to_show = {
+            let inner = self.inner();
+            inner.gen == gen && inner.on && inner.device.is_none()
+        };
+        if nothing_to_show {
+            self.stop(true);
+        }
     }
 
     /// A device opened by the open numbered `gen` becomes the camera's, unless a stop or
     /// another open came meanwhile or the call left this connection: then it closes at once.
-    #[cfg(not(target_os = "android"))]
     fn adopt(
         &self,
         gen: u64,
@@ -227,6 +219,8 @@ impl OwnCamera {
         if let Some(capture) = old.and_then(run::Device::finish) {
             self.close_apart(capture);
         }
+        // The new one starts at the top rung, whatever the link did to the one before
+        self.shared.paused.store(false, Ordering::Relaxed);
         info!("camera preview open");
         self.emit_state();
         Ok(())
@@ -237,7 +231,6 @@ impl OwnCamera {
     /// it closed, or once [`CLOSE_WITHIN`] passed with it left behind (cam-b review F1).
     ///
     /// [`close_apart`]: crate::camera_capture::close_apart
-    #[cfg(not(target_os = "android"))]
     fn close_apart(&self, capture: crate::camera_capture::Capture) {
         let me = self.me.clone();
         let preview = self.sending.preview.clone();
@@ -258,13 +251,7 @@ impl OwnCamera {
         });
     }
 
-    #[cfg(target_os = "android")]
-    pub(crate) async fn open_preview(&self, _device: Option<String>) -> Result<(), String> {
-        Err("This device cannot send a camera.".into())
-    }
-
     /// What a new device's thread gets: the connection's parts, and how it tells us.
-    #[cfg(not(target_os = "android"))]
     fn thread_ctx(&self) -> run::Ctx {
         let changed = self.me.clone();
         let failed = self.me.clone();
@@ -329,16 +316,13 @@ impl OwnCamera {
             });
         }
         inner.on = true;
-        #[cfg(not(target_os = "android"))]
-        {
-            let s = &self.shared;
-            s.viewers.store(0, Ordering::Relaxed);
-            s.paused.store(false, Ordering::Relaxed);
-            s.counts.frames_sent.store(0, Ordering::Relaxed);
-            s.counts.bytes_sent.store(0, Ordering::Relaxed);
-            s.counts.yields.store(0, Ordering::Relaxed);
-            s.on.store(true, Ordering::Relaxed);
-        }
+        let s = &self.shared;
+        s.viewers.store(0, Ordering::Relaxed);
+        s.paused.store(false, Ordering::Relaxed);
+        s.counts.frames_sent.store(0, Ordering::Relaxed);
+        s.counts.bytes_sent.store(0, Ordering::Relaxed);
+        s.counts.yields.store(0, Ordering::Relaxed);
+        s.on.store(true, Ordering::Relaxed);
         drop(inner);
         info!(width, height, "camera on");
         self.emit_state();
@@ -348,13 +332,10 @@ impl OwnCamera {
     /// The size it starts at: the device's picture in the top rung's box (640x360 before the
     /// first picture came).
     fn start_size(&self) -> (u16, u16) {
-        #[cfg(not(target_os = "android"))]
         let source = match self.shared.source.load(Ordering::Relaxed) {
             0 => (640, 360),
             s => (s >> 16, s & 0xffff),
         };
-        #[cfg(target_os = "android")]
-        let source = (640, 360);
         let (w, h) = camera::size(source, 0);
         (w as u16, h as u16)
     }
@@ -371,16 +352,10 @@ impl OwnCamera {
             let was_on = std::mem::take(&mut inner.on);
             (was_on, inner.device.take())
         };
-        #[cfg(not(target_os = "android"))]
-        {
-            self.shared.on.store(false, Ordering::Relaxed);
-            self.shared.viewers.store(0, Ordering::Relaxed);
-        }
+        self.shared.on.store(false, Ordering::Relaxed);
+        self.shared.viewers.store(0, Ordering::Relaxed);
         // Its thread ends before anything is said: no frame of ours follows the stop
-        #[cfg(not(target_os = "android"))]
         let capture = device.and_then(run::Device::finish);
-        #[cfg(target_os = "android")]
-        let capture: Option<std::convert::Infallible> = device.map(|d| match d {});
         if was_on && tell {
             let _ = self.tcp_tx.send(&ClientMessage::StopCamera);
         }
@@ -388,10 +363,7 @@ impl OwnCamera {
             info!(was_on, "camera off");
         }
         match capture {
-            #[cfg(not(target_os = "android"))]
             Some(capture) => self.close_apart(capture),
-            #[cfg(target_os = "android")]
-            Some(never) => match never {},
             None if was_on => self.emit_state(),
             None => {}
         }
@@ -450,23 +422,18 @@ impl OwnCamera {
         if !self.is_on() {
             return;
         }
-        #[cfg(not(target_os = "android"))]
         self.shared.viewers.store(count, Ordering::Relaxed);
-        #[cfg(target_os = "android")]
-        let _ = count;
         self.emit_state();
     }
 
     /// `CameraKeyframeRequested`: a viewer needs one (the relay spaces them per camera).
     pub(crate) fn on_keyframe_requested(&self) {
-        #[cfg(not(target_os = "android"))]
         self.shared.signals.key_asked.store(true, Ordering::Relaxed);
     }
 
     /// `CameraLinkSummary`: most viewers dropping or behind is trouble for the ladder.
     pub(crate) fn on_link_summary(&self, viewers: u32, reporters: u32, dropped: u32, behind: u32) {
         if camera::link_trouble(viewers, reporters, dropped, behind) {
-            #[cfg(not(target_os = "android"))]
             self.shared.signals.trouble(
                 crate::screenshare::epoch_ms(),
                 format!(
@@ -477,19 +444,16 @@ impl OwnCamera {
     }
 
     /// Whether a device is open for the call (opening, or on).
-    #[cfg(not(target_os = "android"))]
     pub(crate) fn holds_device(&self) -> bool {
         self.inner().device.is_some()
     }
 
     /// Whether the open device died under us (unplugged, taken by the OS, stalled).
-    #[cfg(not(target_os = "android"))]
     pub(crate) fn device_dead(&self) -> bool {
         self.death().is_some()
     }
 
     /// Why the open device died under us, when it did: its capture's words, or [`DIED`].
-    #[cfg(not(target_os = "android"))]
     fn death(&self) -> Option<String> {
         let inner = self.inner();
         let device = inner.device.as_ref()?;
@@ -497,7 +461,6 @@ impl OwnCamera {
     }
 
     /// The device died: closed and said, as the browser's track `ended`.
-    #[cfg(not(target_os = "android"))]
     pub(crate) fn device_died(&self) {
         let Some(reason) = self.death() else {
             return;
@@ -509,36 +472,24 @@ impl OwnCamera {
     /// Ours and its counts, as the page's `Camera.getStats`.
     pub(crate) fn stats(&self) -> serde_json::Value {
         let mut out = self.state();
-        #[cfg(not(target_os = "android"))]
-        {
-            let c = &self.shared.counts;
-            let size = c.size.load(Ordering::Relaxed);
-            out["frames_sent"] = c.frames_sent.load(Ordering::Relaxed).into();
-            out["bytes_sent"] = c.bytes_sent.load(Ordering::Relaxed).into();
-            out["yields"] = c.yields.load(Ordering::Relaxed).into();
-            out["width"] = (size >> 16).into();
-            out["height"] = (size & 0xffff).into();
-        }
-        #[cfg(target_os = "android")]
-        {
-            for k in ["frames_sent", "bytes_sent", "yields", "width", "height"] {
-                out[k] = 0.into();
-            }
-        }
+        let c = &self.shared.counts;
+        let size = c.size.load(Ordering::Relaxed);
+        out["frames_sent"] = c.frames_sent.load(Ordering::Relaxed).into();
+        out["bytes_sent"] = c.bytes_sent.load(Ordering::Relaxed).into();
+        out["yields"] = c.yields.load(Ordering::Relaxed).into();
+        out["width"] = (size >> 16).into();
+        out["height"] = (size & 0xffff).into();
         out
     }
 }
 
 /// The words for a device that died without saying why (its capture gave no reason).
-#[cfg(not(target_os = "android"))]
 const DIED: &str = "The camera stopped (it was unplugged or taken by another app).";
 
 /// How often a connection looks whether its open camera died under it.
-#[cfg(not(target_os = "android"))]
 const DEVICE_CHECK: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// One connection's watch on its camera device: an unplugged camera turns it off.
-#[cfg(not(target_os = "android"))]
 pub(crate) async fn device_task(camera: Arc<OwnCamera>) {
     let mut tick = tokio::time::interval(DEVICE_CHECK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -571,7 +522,6 @@ pub(crate) fn main_window_hidden(app: &tauri::AppHandle) {
 
 /// Our preview's pictures to the main window, where the preview and our tile are (None: the
 /// device closed).
-#[cfg(not(target_os = "android"))]
 pub(crate) fn own_picture_out(
     app: &tauri::AppHandle,
     server: &Arc<str>,
@@ -644,29 +594,27 @@ pub async fn camera_support() -> Support {
 /// The cameras this device has (their names once a camera was allowed, as a browser's).
 #[tauri::command]
 pub async fn camera_devices() -> Vec<serde_json::Value> {
-    #[cfg(not(target_os = "android"))]
-    {
-        crate::camera_capture::known_devices()
-            .into_iter()
-            .filter_map(|d| serde_json::to_value(d).ok())
-            .collect()
-    }
-    #[cfg(target_os = "android")]
-    {
-        Vec::new()
-    }
+    crate::camera_capture::known_devices()
+        .into_iter()
+        .filter_map(|d| serde_json::to_value(d).ok())
+        .collect()
 }
 
 /// The device opens for our own tile (or switches while on): nothing goes out until
-/// `start_camera`, which the camera button asks for at once. A camera test in Settings gives the
-/// device up first.
+/// `start_camera`, which the camera button asks for at once. `facing` asks for a camera that
+/// looks that way (a phone's): `device_id` if it does. A camera test in Settings gives the device up
+/// first.
 #[tauri::command]
 pub async fn open_camera_preview(
     state: State<'_, AppState>,
     test: State<'_, crate::camera_test::CameraTest>,
     device_id: Option<String>,
+    facing: Option<Facing>,
 ) -> Result<(), String> {
-    let device = self::device_id(device_id)?;
+    let picked = self::device_id(device_id)?;
+    let device = facing
+        .and_then(|f| crate::camera_capture::device_facing(f, picked.as_deref()))
+        .or(picked);
     let camera = own(&state).await?;
     test.close().await;
     camera.open_preview(device).await
@@ -674,7 +622,6 @@ pub async fn open_camera_preview(
 
 /// Whether the call's camera holds a device now (opening, or on): the camera test is refused
 /// then.
-#[cfg(not(target_os = "android"))]
 pub(crate) async fn call_holds_device(state: &AppState) -> bool {
     let conns = state.connections.read().await;
     voice(state, &conns)

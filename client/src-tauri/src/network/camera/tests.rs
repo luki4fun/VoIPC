@@ -141,12 +141,9 @@ impl Scene {
 }
 
 #[test]
-fn the_desktop_sends_and_views_cameras_android_only_views() {
+fn a_machine_that_opens_cameras_sends_and_every_one_views() {
     let s = support();
-    assert_eq!(
-        s.send,
-        cfg!(any(target_os = "linux", target_os = "windows"))
-    );
+    assert_eq!(s.send, crate::camera_capture::ready().is_ok());
     assert!(s.view, "every app views cameras");
 }
 
@@ -339,6 +336,58 @@ async fn a_preview_closed_while_on_keeps_the_camera_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_phones_open_camera_closes_before_the_next_and_the_camera_stays_on() {
+    let mut s = scene();
+    let closed = s.open();
+    s.camera.turn_on().unwrap();
+    s.sent();
+    s.camera.close_for_the_next();
+    assert!(came_within(Duration::from_secs(1), || closed.load(Ordering::Relaxed)));
+    assert_eq!(s.own()["on"], true);
+    assert!(s.sent().is_empty(), "the room was told of a switch");
+    // The next one opens in its place
+    let next = s.open();
+    assert_eq!(s.own()["preview"], true);
+    assert!(!next.load(Ordering::Relaxed));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_device_starts_at_full_quality_and_is_not_said_to_be_paused() {
+    let s = scene();
+    s.open();
+    s.camera.turn_on().unwrap();
+    // The link was too weak for the one that is on
+    s.camera.shared.paused.store(true, Ordering::Relaxed);
+    assert_eq!(s.own()["paused"], true);
+    s.open();
+    assert_eq!(s.own()["paused"], false);
+    assert_eq!(s.last_event("camera-own").unwrap()["paused"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_whose_next_device_does_not_open_goes_off_and_says_so() {
+    let mut s = scene();
+    s.open();
+    s.camera.turn_on().unwrap();
+    s.sent();
+    // On a desktop the first one stays open beside the try: it goes on
+    let gen = s.camera.inner().gen;
+    s.camera.did_not_open(gen);
+    assert_eq!(s.own()["on"], true);
+    // On a phone nothing is left to show
+    s.camera.close_for_the_next();
+    s.camera.did_not_open(gen - 1);
+    assert_eq!(
+        s.own()["on"],
+        true,
+        "an open that was overtaken decides nothing"
+    );
+    s.camera.did_not_open(gen);
+    assert_eq!(s.own()["on"], false);
+    assert!(matches!(s.sent()[..], [ClientMessage::StopCamera]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_device_opened_after_a_stop_closes_at_once() {
     // The portal asked while the camera was turned off: the late device is not kept
     let s = scene();
@@ -519,6 +568,30 @@ fn the_camera_lane_yields_to_the_share_and_to_its_cap() {
     assert!(!lane2.room(8));
 }
 
+/// A phone's encoder that was late gives two frames with one call, and one that takes a picture's
+/// whole time asks for the next before the sender task ran: refused, either stepped the camera
+/// down on a good link.
+#[test]
+fn frames_not_yet_taken_by_the_sender_count_as_on_their_way() {
+    use voipc_share::camera_send::CameraSink;
+    let (tx, mut rx) = mpsc::channel(FRAMES_QUEUED);
+    let (share_tx, _share_rx) = mpsc::channel(4);
+    let lane = CameraLane {
+        tx,
+        share_tx,
+        share_in_flight: Arc::new(VideoInFlight::default()),
+        in_flight: Arc::new(VideoInFlight::default()),
+        way: Way::Streams,
+    };
+    assert!(lane.send(vec![vec![1]]));
+    assert!(lane.send(vec![vec![2]]));
+    assert!(lane.room(3));
+    lane.in_flight.written(Instant::now());
+    assert!(!lane.room(3), "two in our queue and one on the link");
+    rx.try_recv().unwrap();
+    assert!(lane.room(3));
+}
+
 /// The tunnel's side of a camera lane, and what a test reads of it: its video lane, its probes,
 /// where its pings went.
 struct TunnelSide {
@@ -548,7 +621,7 @@ fn tunnel_side() -> TunnelSide {
 #[test]
 fn on_the_tcp_fallback_a_camera_frame_goes_only_into_an_empty_lane() {
     use voipc_share::camera_send::CameraSink;
-    let (tx, _rx) = mpsc::channel(FRAMES_QUEUED);
+    let (tx, mut rx) = mpsc::channel(FRAMES_QUEUED);
     let (share_tx, _share_rx) = mpsc::channel(4);
     let TunnelSide {
         way,
@@ -572,6 +645,15 @@ fn on_the_tcp_fallback_a_camera_frame_goes_only_into_an_empty_lane() {
     // Its frame waiting for the sender task: no second one
     assert!(lane.send(vec![vec![0x17]]));
     assert!(!lane.room(3));
+    rx.try_recv().unwrap();
+    assert!(lane.room(3));
+    // Taken a moment later, by a sender task that had not run yet
+    let looks = std::cell::Cell::new(0);
+    assert!(lane::soon(|| {
+        looks.set(looks.get() + 1);
+        looks.get() == 3
+    }));
+    assert!(!lane::soon(|| false));
 }
 
 #[test]
