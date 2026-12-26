@@ -2,7 +2,7 @@
 //! admin token, the accounts, and the state they fill, in the order a start needs them.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -114,7 +114,7 @@ pub(super) async fn boot(config: &mut ServerConfig, args: &Args) -> Result<Boot>
         config.admin_token = Some(token);
     }
     let server_settings = load_settings(args)?;
-    let persistent_channels = load_channels(args)?;
+    let (channels_path, persistent_channels) = load_channels(args)?;
 
     // Self-update needs to replace this binary: refused now if it cannot
     let update_paths = if config.update.enabled {
@@ -132,14 +132,16 @@ pub(super) async fn boot(config: &mut ServerConfig, args: &Args) -> Result<Boot>
     if generated_token {
         show_token(&relay, &admin_token).await?;
     }
-    let state = build_state(
+    let mut state = build_state(
         config,
         server_settings,
+        channels_path,
         persistent_channels,
         admin_token,
         relay,
     )
     .await?;
+    state.cert_end = tls.end;
     let state = load(state).await?;
     Ok(Boot {
         state,
@@ -162,18 +164,19 @@ fn load_settings(args: &Args) -> Result<settings::ServerSettings> {
     Ok(server_settings)
 }
 
-/// The persistent channels (JSON): the file named, else `channels.json` when there is one.
-fn load_channels(args: &Args) -> Result<Vec<channels::ChannelEntry>> {
-    let persistent_channels = if let Some(channels_path) = &args.channels {
-        channels::load_and_prepare_channels(std::path::Path::new(channels_path))
-            .with_context(|| format!("failed to load channels: {}", channels_path))?
-    } else if std::path::Path::new("channels.json").exists() {
-        channels::load_and_prepare_channels(std::path::Path::new("channels.json"))
-            .context("failed to load channels.json")?
-    } else {
-        Vec::new()
+/// The persistent channels (JSON): the file named, else `channels.json` when there is one. And
+/// which file that was.
+fn load_channels(args: &Args) -> Result<(Option<PathBuf>, Vec<channels::ChannelEntry>)> {
+    let path = match &args.channels {
+        Some(named) => PathBuf::from(named),
+        None => PathBuf::from("channels.json"),
     };
-    Ok(persistent_channels)
+    if args.channels.is_none() && !path.exists() {
+        return Ok((None, Vec::new()));
+    }
+    let entries = channels::load_and_prepare_channels(&path)
+        .with_context(|| format!("failed to load channels: {}", path.display()))?;
+    Ok((Some(path), entries))
 }
 
 /// What this start runs with, in the log.
@@ -276,6 +279,7 @@ async fn show_token(relay: &Option<Arc<accounts::Relay>>, admin_token: &str) -> 
 async fn build_state(
     config: &ServerConfig,
     server_settings: settings::ServerSettings,
+    channels_path: Option<PathBuf>,
     persistent_channels: Vec<channels::ChannelEntry>,
     admin_token: String,
     relay: Option<Arc<accounts::Relay>>,
@@ -298,6 +302,9 @@ async fn build_state(
         state.gk.set_kept_seats(config.accounts.kept_seats);
     }
     layout::load(&state, kept, &apps).await;
+    if let Some(path) = channels_path {
+        layout::keep_in(&mut state, path).await;
+    }
     if state.accounts.is_none() {
         state.bans_file = Some(std::path::PathBuf::from(BANS_FILE));
     }
@@ -364,6 +371,7 @@ async fn load(state: ServerState) -> Result<Arc<ServerState>> {
         accounts::refresh_chat_mods(&state).await;
     }
     tickers::upkeep(&state);
+    tickers::certificate_end(&state);
     Ok(state)
 }
 

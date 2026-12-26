@@ -8,6 +8,8 @@ use subtle::ConstantTimeEq;
 use tracing::{info, warn};
 use voipc_protocol::types::ProximityMode;
 
+pub mod keep;
+
 const SHA256_PREFIX: &str = "sha256:";
 const ARGON2_PREFIX: &str = "$argon2id$";
 

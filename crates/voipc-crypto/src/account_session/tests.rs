@@ -1387,6 +1387,26 @@ fn a_device_key_sign_in_never_enrols() {
     );
 }
 
+/// Codes turned on from a remembered device (MOV-1): the relay dropped every device key with
+/// them, this one's too, so it is remembered again, whatever it signed in with.
+#[test]
+fn a_remembered_device_that_turns_codes_on_is_remembered_again() {
+    let (mut s, _) = session(false, true);
+    assert_eq!(sends(&s.after_connect(), "DeviceChallenge"), 0);
+    s.on_reply(&AccountReply::TotpEnabled {
+        recovery_codes: Vec::new(),
+    });
+    let codes_on = AccountReply::Info(info(false));
+    assert_eq!(sends(&s.on_reply(&codes_on), "DeviceChallenge"), 1);
+    assert_eq!(sends(&s.on_reply(&codes_on), "DeviceChallenge"), 0, "once");
+    s.on_reply(&AccountReply::DeviceChallenge {
+        challenge: "c".into(),
+    });
+    let a = s.on_reply(&AccountReply::DeviceAdded);
+    assert!(a.remember.is_some(), "the new key to keep");
+    assert_eq!(sends(&a, "DeviceForget"), 0, "the old one is gone already");
+}
+
 #[test]
 fn identities_of_report_takers_are_checked() {
     let (mut s, _) = session(false, false);

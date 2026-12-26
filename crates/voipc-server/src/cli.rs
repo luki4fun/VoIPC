@@ -239,33 +239,30 @@ pub(super) async fn run_ban(config: &ServerConfig, command: BanCommand) -> Resul
             );
         }
         BanCommand::Remove { id } => {
-            let ban = state.bans.iter().find(|e| e.value().id == id).map(|e| {
-                let covers = match e.key() {
-                    bans::Key::Account(_) => "account",
-                    bans::Key::Addr(_) => "address",
-                };
-                (e.value().log_name().to_string(), covers)
-            });
-            if let (Some(relay), Some((name, covers))) = (&state.accounts, ban) {
+            let halves = bans::with_its_half(&state, id);
+            let Some((_, ban)) = halves.first() else {
+                anyhow::bail!("no ban {id}");
+            };
+            if let Some(relay) = &state.accounts {
                 relay
                     .modlog_put(&accounts::db::modlog::Entry {
                         action: "unban",
                         actor_name: SHELL,
-                        target_name: &name,
-                        detail: covers,
+                        target_name: ban.log_name(),
+                        detail: bans::covers(&halves),
                         ..Default::default()
                     })
                     .await
                     .context("writing the moderation log")?;
             }
-            if bans::remove(&state, id).await? {
-                println!(
-                    "ban {id} lifted; a running server lets them in again within {} minutes",
-                    accounts::REVALIDATE_MINUTES
-                );
-            } else {
-                anyhow::bail!("no ban {id}");
+            for (_, half) in &halves {
+                bans::remove(&state, half.id).await?;
+                println!("ban {} lifted", half.id);
             }
+            println!(
+                "a running server lets them in again within {} minutes",
+                accounts::REVALIDATE_MINUTES
+            );
         }
     }
     Ok(())
@@ -313,7 +310,9 @@ pub(super) enum DbCommand {
     /// For Postgres use pg_dump. Keep the key file with the copy.
     Backup { path: String },
     /// After restoring the database, with the server stopped: every group with a key
-    /// starts a new generation when it next starts (its exits since reached no keyholder).
+    /// starts a new generation when it next starts (its exits since reached no keyholder),
+    /// and new messages are numbered past those the restore lost, or devices that had read
+    /// them would skip the new ones.
     NewIncarnation,
 }
 
@@ -449,7 +448,8 @@ pub(super) async fn run_command(config: &ServerConfig, command: Command) -> Resu
         }
         Command::Db(DbCommand::NewIncarnation) => {
             crate::gk::tables::new_incarnation(store).await?;
-            println!("every group with a key starts anew at its next start");
+            accounts::log::number_past_restore(store).await?;
+            println!("every group with a key starts anew at its next start, and new messages are numbered past the lost ones");
         }
     }
     Ok(())

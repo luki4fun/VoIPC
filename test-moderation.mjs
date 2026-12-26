@@ -1407,7 +1407,9 @@ async function lane() {
   // The control: the password keeps fay out
   await askToJoin(fay, "locked-room");
   await givePassword(fay, "not-the-password");
-  check("without the password fay is turned away", await seen(fay, `window.__toasts.some((t) => t.includes("incorrect channel password"))`), await fay.evaluate(`window.__toasts.join(" | ")`));
+  check("without the password fay is turned away", await seen(fay, `document.querySelector(".password-dialog [role=alert]")?.textContent.includes("incorrect channel password")`), await pageText(fay));
+  // The prompt waits for another try
+  await fay.evaluate(`document.querySelector(".password-dialog .cancel-btn").click()`);
   check("and stays where she was", await fay.evaluate(standsIn("crew-room")), await pageText(fay));
   await openChat(fay, "lobby-chat");
 

@@ -387,28 +387,24 @@ pub(super) async fn handle_admin_unban(
     id: u64,
     tx: &ControlTx,
 ) {
-    let ban = state.bans.iter().find(|e| e.value().id == id).map(|e| {
-        let covers = match e.key() {
-            crate::bans::Key::Account(_) => "account",
-            crate::bans::Key::Addr(_) => "address",
-        };
-        (e.value().log_name().to_string(), covers)
-    });
-    if let Some((name, covers)) = ban {
+    let halves = crate::bans::with_its_half(state, id);
+    if let Some((_, ban)) = halves.first() {
         let row = crate::accounts::db::modlog::Entry {
             action: "unban",
-            target_name: &name,
-            detail: covers,
+            target_name: ban.log_name(),
+            detail: crate::bans::covers(&halves),
             ..Default::default()
         };
         if let Err(e) = modlog::put(state, session_id, row).await {
             warn!("keeping an unban: {e:#}");
             return admin_error(tx, "the unban could not be kept").await;
         }
-        match crate::bans::remove(state, id).await {
-            Ok(true) => info!(session_id, id, "admin unban"),
-            Ok(false) => {}
-            Err(e) => warn!("lifting a ban: {e:#}"),
+        for (_, half) in &halves {
+            match crate::bans::remove(state, half.id).await {
+                Ok(true) => info!(session_id, id = half.id, "admin unban"),
+                Ok(false) => {}
+                Err(e) => warn!("lifting a ban: {e:#}"),
+            }
         }
     }
     let admin = state.is_admin(session_id);

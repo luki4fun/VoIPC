@@ -630,13 +630,15 @@
           <tr id="browser-client"><th scope="row">Browser</th><td class="cap" data-label="Voice &amp; chat">Yes</td><td class="cap" data-label="Share">getDisplayMedia</td><td class="cap" data-label="Watch">Yes</td><td class="cap" data-label="Desktop audio">where the browser offers it</td>
             <td><span class="cap">Nothing to install: <a href="https://ivy.l4f.cc:9987/">try the demo</a>, or open any server's address</span></td></tr>
           <tr><th scope="row">macOS</th><td class="cap" data-label="Voice &amp; chat">—</td><td class="cap" data-label="Share">—</td><td class="cap" data-label="Watch">—</td><td class="cap" data-label="Desktop audio">—</td>
-            <td><span class="cap">Not supported yet; the browser client works</span></td></tr>
+            <td><span class="cap">No app yet. Use the browser client in Chrome or Edge; Safari is not tested</span></td></tr>
+          <tr id="iphone"><th scope="row">iPhone, iPad</th><td class="cap" data-label="Voice &amp; chat">—</td><td class="cap" data-label="Share">—</td><td class="cap" data-label="Watch">—</td><td class="cap" data-label="Desktop audio">—</td>
+            <td><span class="cap">Not supported yet, neither as an app nor in a browser</span></td></tr>
         </tbody>
       </table>
       <p class="note"><strong>Server not updated yet?</strong> Since 1.6 the apps still talk to servers back to 1.0, with a note saying what is off there until they update. The browser loads the page of its server, so it always matches; Android and the .deb install over the old one.</p>
       <p class="note"><strong>Linux</strong> needs Ubuntu 24.04, Debian 13, Fedora 40 or newer. The .deb is for Ubuntu and Debian. Make the AppImage executable before you open it: right-click it, Properties, allow it to run as a program (or <code>chmod +x</code>).</p>
       <p class="note"><strong>Windows</strong> does not know VoIPC's publisher yet and shows a blue window first: choose <em>More info</em>, then <em>Run anyway</em>. If Smart App Control blocks it, use VoIPC in the browser.</p>
-      <p class="note">Browsers need Chrome 97, Edge 98 or Firefox 130 (WebTransport and WebCodecs). Every file is listed in <a href="https://github.com/luki4fun/voipc/releases/download/v1.18.0-rc.7/SHA256SUMS">SHA256SUMS</a>; how to check one is in the <a href="https://github.com/luki4fun/voipc/blob/main/CHANGELOG.md">changelog</a>.</p>
+      <p class="note">Browsers need Chrome 97, Edge 98 or Firefox 130 (WebTransport and WebCodecs); Safari is not tested. Every file is listed in <a href="https://github.com/luki4fun/voipc/releases/download/v1.18.0-rc.7/SHA256SUMS">SHA256SUMS</a>; how to check one is in the <a href="https://github.com/luki4fun/voipc/blob/main/CHANGELOG.md">changelog</a>.</p>
     </section>
 
     <section id="host" aria-labelledby="host-title">
@@ -682,9 +684,10 @@
 <script>
   document.documentElement.classList.add("js");
 
-  // Join is the download for this visitor's system. Where there is none
-  // (macOS, iOS), it points at the browser client instead of a releases page
-  // with nothing on it for them.
+  // Join is the download for this visitor's system. Where there is none, it
+  // points at what the table below says of it, instead of a releases page with
+  // nothing on it for them: a Mac at the browser client, an iPhone or an iPad
+  // (which calls itself a Mac, with a touch screen) at not supported yet.
   (function () {
     var base = "https://github.com/luki4fun/voipc/releases/download/v1.18.0-rc.7/";
     var ua = navigator.userAgent;
@@ -693,11 +696,12 @@
     var pick =
       /Android/i.test(ua) ? ["Android", "VoIPC-android-1.18.0-rc.7.apk"] :
       /Windows/i.test(ua) ? ["Windows", "VoIPC_1.18.0-rc.7_x64-setup.exe"] :
-      /iPhone|iPad|Macintosh|Mac OS/i.test(ua) ? ["in the browser", null] :
+      /iPhone|iPad/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1) ? ["not on iPhone yet", "#iphone"] :
+      /Macintosh|Mac OS/i.test(ua) ? ["in Chrome or Edge", "#browser-client"] :
       /Linux|X11/i.test(ua) ? ["Linux", "VoIPC_1.18.0-rc.7_amd64.AppImage"] :
       null;
     if (!pick) return;
-    join.href = pick[1] ? base + pick[1] : "#browser-client";
+    join.href = pick[1].charAt(0) === "#" ? pick[1] : base + pick[1];
     os.textContent = "· " + pick[0];
   })();
 

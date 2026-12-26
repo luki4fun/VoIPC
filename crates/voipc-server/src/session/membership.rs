@@ -114,11 +114,8 @@ pub(super) async fn handle_join_channel(
         .join_channel(user_id, session_id, channel_id, password)
         .await
     {
-        // Shouldn't happen, but handle gracefully
         warn!(user_id, "join failed after validation: {}", e);
-        let _ = state.join_channel(user_id, session_id, 0, None).await;
-        let users = vec![user_info_for(state, user_id, session_id, 0)];
-        send_roster(tx, 0, users, user_list);
+        back_in_general(state, user_id, session_id, &e.to_string(), tx).await;
         return Ok(());
     }
 
@@ -142,6 +139,23 @@ pub(super) async fn handle_join_channel(
     broadcast_user_joined(state, user_info).await;
 
     Ok(())
+}
+
+/// Someone who had left their room for another, which refused them after all (its last seat went
+/// meanwhile, or it was closed): they stand in General now, are told `why`, and everyone else
+/// sees them there.
+pub(super) async fn back_in_general(
+    state: &Arc<ServerState>,
+    user_id: UserId,
+    session_id: SessionId,
+    why: &str,
+    tx: &ControlTx,
+) {
+    let _ = state.join_channel(user_id, session_id, 0, None).await;
+    let me = user_info_for(state, user_id, session_id, 0);
+    send_roster(tx, 0, vec![me.clone()], user_list);
+    channel_error(tx, why).await;
+    broadcast_user_joined(state, me).await;
 }
 
 pub(super) fn user_list(channel_id: ChannelId, users: Vec<UserInfo>) -> ServerMessage {

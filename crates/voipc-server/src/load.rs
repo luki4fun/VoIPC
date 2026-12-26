@@ -133,6 +133,13 @@ pub async fn report(state: &ServerState) -> LoadReport {
                 .into(),
         );
     }
+    let udp_dropped = crate::web::udp_drops(state.udp_port);
+    if udp_dropped.is_none() && cfg!(target_os = "linux") {
+        warnings.push(
+            "The server cannot read how many UDP datagrams the kernel dropped, so that count stays at 0."
+                .into(),
+        );
+    }
     let edges = match &state.pool {
         Some(pool) => {
             let (edges, said) = pool.report();
@@ -164,6 +171,11 @@ pub async fn report(state: &ServerState) -> LoadReport {
             "{more} more group key warnings: the server's log has each."
         ));
     }
+    warnings.extend(
+        state
+            .cert_end
+            .and_then(|end| end.warning(crate::bans::now_secs())),
+    );
     if state.sqlite_accounts && state.max_users > 10_000 {
         warnings.push(
             "Accounts are on SQLite, which signs people in one at a time: above 10,000 use Postgres."
@@ -181,7 +193,7 @@ pub async fn report(state: &ServerState) -> LoadReport {
         video_budget_kbps,
         rss_mib,
         cpu_secs,
-        udp_dropped: crate::web::udp_drops(state.udp_port).unwrap_or(0),
+        udp_dropped: udp_dropped.unwrap_or(0),
         last_minute,
         warnings,
         edges,

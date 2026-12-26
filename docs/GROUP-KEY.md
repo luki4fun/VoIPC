@@ -1751,6 +1751,11 @@ pins of writers at their fold, and of keyholders, only where they hold one, and 
   key on, or once the last rotation's old keys go (within 7 days) if they are still kept. The mark is
   held in memory only, so it is lost if the sign-in after the reset fails and the app restarts first;
 - removal of a device;
+- the vault's copy being older than this device saw, or gone: a relay put back from a backup. At that
+  sign-in, before anything is published, and under a counter above every one the lost writes can have
+  used, within the 4 steps below (test
+  `seat_keys_older_than_this_device_saw_rotate_above_what_was_lost`). A copy the device cannot read is
+  left alone;
 - every 30 days. An app signing in with keys older than that rotates before anything else
   (`gk_begin`, the hosts' one way in, rotates before it publishes or hands over any key; test
   `a_rotation_after_a_reset_comes_before_anything_else`), unless the last rotation's old keys are

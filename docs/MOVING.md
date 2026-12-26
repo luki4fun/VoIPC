@@ -197,6 +197,9 @@ The dashboard says "412 of 1,530 signed in".
 
 - **A role's plain groups** come with their badge, colour and order, and hold no privileges. They do not lift the wait
   for new members.
+- **Roles Discord hands out itself** (Server Booster, the subscribers of a linked Twitch, YouTube or Patreon) come as
+  groups like any other. Only a bot's own role does not. Before 1.18 none of them came: on a server moved before that,
+  a later run makes the group but leaves the gates as they are, so add it there by hand.
 - **What a role could do on Discord waits for your OK.** Each role with permissions gets a second group, named
   `<role>-power`, with the matching privileges, and nobody holds it until you press **OK** on *Waiting for your OK*,
   with a code. That list greys out anyone who has not signed in yet, and a row can only be answered once they have.
@@ -207,6 +210,11 @@ The dashboard says "412 of 1,530 signed in".
 - **Two-factor codes:** a privilege takes effect once its holder has codes on, and the app asks them. Someone with no
   password, back on a remembered device, confirms with their provider first: the question has the button.
 - **An account nobody opens** goes after `unclaimed_days` (90 by default, 0 is never), and its name with it.
+- **Someone who left Discord or was kicked since the last run:** with Members on, the next run takes the groups they had
+  from there, so what their roles opened closes, as long as nobody has opened the account. The account and its name stay
+  until `unclaimed_days`. An account someone has opened keeps its groups, since they may have moved here for good: the end
+  screen says how many there are, and you take groups away on the Users tab. All of this needs the whole member list. If
+  Discord cuts it short, nobody loses anything, and the end screen says so.
 - **Someone who joins during a run,** with Anonymise on, goes in under their name, though the member list was read
   before they came: the app asks Discord once about anyone who wrote since then and is not on it. Their account comes
   with the next run. If Discord will not say, their posts go in as a former member's for good, and the end screen says so
@@ -237,7 +245,7 @@ join link for newcomers, without touching what you wrote.
 
 ## What members see
 
-Their first sign-in is *Continue with Discord*. The name screen starts with the name they had, as far as names here
+Their first sign-in is *Continue with Discord*, under *Account*. The name screen starts with the name they had, as far as names here
 allow. A dot becomes `_`, and `a.b` and `a_b` are then one name, which whoever the import reaches first holds. If
 cleaning took anything else away, or someone holds the name, the end of their Discord id follows it, so `_alice` never
 takes `alice`. It cannot be changed later, and they get a recovery key. Their badges and gates are there at once.

@@ -2130,3 +2130,13 @@ async fn a_queue_that_lasts_stops_cameras_with_no_share_too() {
     let (_, cameras) = pumped_with_cameras(&state, camera(4), link).await;
     assert_eq!(cameras, [(8, 4)]);
 }
+
+/// REL-2: a socket that dropped nothing counts 0. `None` is a count that cannot be read, which
+/// the log and the Load tab say.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_port_without_drops_counts_none_of_them() {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_eq!(udp_drops(socket.local_addr().unwrap().port()), Some(0));
+    assert_eq!(udp_drops(1), Some(0), "nothing is bound there");
+}

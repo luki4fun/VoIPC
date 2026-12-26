@@ -143,7 +143,7 @@ pub(super) fn check_admission(
     // Worded as for a channel that is not there: to someone outside its
     // groups, it is not (`gates`). No invite opens it either.
     if !passes_gate {
-        anyhow::bail!("channel {} does not exist", channel.info.channel_id);
+        anyhow::bail!("channel does not exist");
     }
     let is_invited = channel.invited_users.contains(&user_id);
 

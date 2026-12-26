@@ -286,8 +286,7 @@ impl AccountSync {
                 ct,
                 ttl_secs: o.ttl_secs,
             }));
-            self.in_flight
-                .push_back((conv, epoch, o.peer.is_none().then_some(o)));
+            self.in_flight.push_back((conv, epoch, Some(o)));
         }
         self.outbox = keep;
         for conv in blocked {
@@ -498,8 +497,8 @@ impl AccountSync {
         out: &mut Vec<ClientMessage>,
         events: &mut Vec<Event>,
     ) {
-        // Somebody joined or left since our key: ask who is there now,
-        // start a new key for them, and send it again.
+        // Somebody joined or left since our key, or the other person in a DM has a new
+        // log key: ask who is there now, start a new key for them, and send it again.
         let (_, epoch, again) = self.in_flight.pop_front().unwrap_or_default();
         self.append_idle = 0;
         // Counted once per refused key: the messages sent under it
@@ -508,6 +507,10 @@ impl AccountSync {
             self.own_epochs.remove(conv);
             self.members.remove(conv);
             self.asked_members.remove(conv);
+            // The key we know of theirs may be the one from before they were reclaimed
+            if let Some(other) = self.other_party(conv) {
+                self.forget_keys(&BTreeSet::from([other]));
+            }
             *self.rekeys.entry(conv.to_string()).or_insert(0) += 1;
         }
         if self.rekeys.get(conv).is_some_and(|n| *n > MAX_REKEYS) {

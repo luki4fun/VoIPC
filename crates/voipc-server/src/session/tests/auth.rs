@@ -105,7 +105,7 @@ async fn authenticates_over_duplex() {
 
 /// A name is unique together with its tag, not on its own: two people can
 /// both be alice as long as their tags differ. The tag rides on top of the
-/// 32 bytes a name may have, and only a real tag does.
+/// 32 characters a name may have, and only a real tag does.
 #[tokio::test]
 async fn a_tag_lets_two_people_share_a_name() {
     let state = admin_state();
@@ -121,4 +121,7 @@ async fn a_tag_lets_two_people_share_a_name() {
         .await
         .contains("1-32"));
     assert!(refusal(&state, "#0001").await.contains("1-32"));
+    // Characters, as it says: 17 Cyrillic letters are 34 bytes, and were refused (REL-4)
+    let _long = connect(&state, &format!("{}#1234", "Ж".repeat(32)), lo).await;
+    assert!(refusal(&state, &"Ж".repeat(33)).await.contains("1-32"));
 }

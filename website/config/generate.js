@@ -611,6 +611,21 @@
     ];
   }
 
+  /** Fedora and RHEL relatives install certbot with its timer off, so nothing would renew. */
+  function renewalTimer() {
+    return [
+      ...comment("Some packages leave certbot's renewal timer off: this turns it on."),
+      "timer=",
+      "for t in certbot-renew.timer certbot.timer \\",
+      "  snap.certbot.renew.timer; do",
+      '  if systemctl enable --now "$t" 2>/dev/null; then timer=$t; break; fi',
+      "done",
+      'if [ -z "$timer" ]; then',
+      ...echoes("No renewal timer found. Run certbot renew twice a day from cron, or the certificate ends in 90 days."),
+      "fi",
+    ];
+  }
+
   function firewall(v, a, root) {
     const t = v.tcp_port;
     const u = v.udp_port;
@@ -733,7 +748,18 @@
         "install -d -o voipc -g voipc -m 0700 /var/lib/voipc/bin",
         "install -o voipc -g voipc -m 0755 voipc-server-linux-x86_64 \\",
         "  /var/lib/voipc/bin/voipc-server",
-        "ln -sf /var/lib/voipc/bin/voipc-server /usr/local/bin/voipc-server"
+        "ln -sf /var/lib/voipc/bin/voipc-server /usr/local/bin/voipc-server",
+        ...comment("SELinux (Fedora, RHEL and relatives) lets systemd start no program from there without this. A version the relay fetches takes the label of its directory."),
+        'if [ "$(getenforce 2>/dev/null || echo Disabled)" != Disabled ]; then',
+        "  if command -v semanage >/dev/null; then",
+        "    files='/var/lib/voipc/bin(/.*)?'",
+        '    semanage fcontext -a -t bin_t "$files" 2>/dev/null ||',
+        '      semanage fcontext -m -t bin_t "$files"',
+        "    restorecon -R /var/lib/voipc/bin",
+        "  else",
+        "    chcon -R -t bin_t /var/lib/voipc/bin",
+        "  fi",
+        "fi"
       );
     } else {
       out.push("install -m 0755 voipc-server-linux-x86_64 /usr/local/bin/voipc-server");
@@ -748,7 +774,8 @@
           "Port 80 must be free for a moment; with a web server on it, use `certbot certonly --webroot` instead. certbot renews the certificate by itself, and the hook restarts the relay, which drops calls in progress."
         ),
         "certbot certonly --standalone -d " + host + " \\",
-        "  --deploy-hook 'systemctl try-restart voipc.service || true'"
+        "  --deploy-hook 'systemctl try-restart voipc.service || true'",
+        ...renewalTimer()
       );
     } else if (a.cert === "selfsigned") {
       out.push(selfSigned(host, kind, where.key, where.cert));
@@ -783,6 +810,7 @@
       ...answersOnTcp(v),
       "else",
       '  echo "It does not answer yet: journalctl -u voipc -e says why."',
+      '  echo "What follows holds once it does."',
       "fi"
     );
     if (a.cert === "selfsigned") {
@@ -814,6 +842,7 @@
       'docker pull "$image"',
       "",
       'say "2. Its directory: /srv/voipc, which the container sees as /data"',
+      ...comment("`:Z`, below, is for SELinux (Fedora, RHEL and relatives): without that label the container may not read it."),
       "install -d -o 65532 -g 65532 -m 0700 /srv/voipc"
     );
     if (files.env || le) out.push("install -d -m 0755 /etc/voipc");
@@ -840,6 +869,7 @@
         ...comment("Port 80 must be free for a moment; with a web server on it, use `certbot certonly --webroot` instead."),
         "certbot certonly --standalone -d " + host + " \\",
         "  --deploy-hook /etc/voipc/cert-hook.sh",
+        ...renewalTimer(),
         "/etc/voipc/cert-hook.sh"
       );
     } else if (a.cert === "selfsigned") {
@@ -862,7 +892,7 @@
           "Locked channels get passwords, printed once below: note them. It leaves server_settings.json as written above, which already holds what the preset needs."
         ),
         "if [ ! -e /srv/voipc/channels.json ]; then",
-        '  docker run --rm -v /srv/voipc:/data "$image" channels init ' + preset,
+        '  docker run --rm -v /srv/voipc:/data:Z "$image" channels init ' + preset,
         "fi"
       );
     }
@@ -878,7 +908,7 @@
     }
     out.push(
       "docker run -d --name voipc --restart unless-stopped \\",
-      "  -v /srv/voipc:/data \\",
+      "  -v /srv/voipc:/data:Z \\",
       hostNetwork(v) ? "  --network host \\" : "  -p " + v.tcp_port + ":" + v.tcp_port + "/tcp -p " + v.udp_port + ":" + v.udp_port + "/udp \\"
     );
     if (files.env) out.push("  --env-file " + where.env + " \\");
@@ -891,6 +921,7 @@
       ...answersOnTcp(v),
       "else",
       '  echo "It does not answer yet: docker logs voipc says why."',
+      '  echo "What follows holds once it does."',
       "fi"
     );
     if (a.cert === "selfsigned") {
@@ -965,7 +996,7 @@
       out.push(...wrap(text));
       if (cmd) for (const l of [].concat(cmd)) out.push("  " + l);
     };
-    say("Done. People join at https://" + hostPort(host, v.tcp_port) + "/ in a browser, or with " + hostPort(host, v.udp_port) + " in the app.");
+    say("People join at https://" + hostPort(host, v.tcp_port) + "/ in a browser, or with " + hostPort(host, v.udp_port) + " in the app.");
     if (a.cert === "selfsigned") say("With a self-signed certificate the browser warns once; the apps pin it at first connect.");
     if (v.admin_token === GENERATE) say("Admin token:", how.token);
     else say("Admin token: a new one in the log at every start (" + how.log + ").");

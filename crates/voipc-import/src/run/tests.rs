@@ -4,7 +4,9 @@ use crate::fixture;
 use crate::mock::{Mock, Scripted};
 use crate::plan::{default_choices, read as read_all};
 use voipc_protocol::discord::{READ_MESSAGE_HISTORY, VIEW_CHANNEL};
-use voipc_protocol::types::{ArchiveWish, ImportGate, MoveAccount, MoveRun, Registration};
+use voipc_protocol::types::{
+    ArchiveWish, ImportGate, ImportMember, MoveAccount, MoveRun, MoveState, Registration,
+};
 
 /// The relay's words for a channel of its own that Discord closed (`layout.rs`).
 const PRIVATE_NOW: &str = "Private on Discord now and open here. Give it a gate, then run again.";
@@ -21,6 +23,9 @@ struct FakeRelay {
     excluded: Vec<(String, bool, bool, i64)>,
     wishes: Vec<ArchiveWish>,
     banned_here: Vec<String>,
+    /// Made by an earlier run, and not opened, or opened since.
+    waiting_here: Vec<u64>,
+    opened_here: Vec<u64>,
     banned_who_came: Vec<String>,
     banned_kept_a_name: Vec<String>,
     /// Refuse this channel's messages.
@@ -229,19 +234,26 @@ impl FakeRelay {
                 claimed: self.banned_who_came.clone(),
                 names_kept: self.banned_kept_a_name.clone(),
             },
+            // Two a page, as `ArchiveWishes`
             AdminOp::MoveAccounts { offset, filter, .. } => {
-                assert_eq!(filter, MoveFilter::Banned);
-                let rows: Vec<MoveAccount> = if offset == 0 {
-                    self.banned_here.iter().map(|id| banned_row(id)).collect()
-                } else {
-                    vec![]
+                let ids = |list: &[u64]| list.iter().map(u64::to_string).collect();
+                let (all, state): (Vec<String>, _) = match filter {
+                    MoveFilter::Banned => (self.banned_here.clone(), MoveState::Banned),
+                    MoveFilter::Waiting => (ids(&self.waiting_here), MoveState::Waiting),
+                    MoveFilter::Claimed => (ids(&self.opened_here), MoveState::Claimed),
+                    MoveFilter::All => panic!("the driver has no business asking for all"),
                 };
                 AdminReply::MoveAccounts {
                     search: String::new(),
                     offset,
                     filter,
-                    total: self.banned_here.len() as u32,
-                    rows,
+                    total: all.len() as u32,
+                    rows: all
+                        .iter()
+                        .skip(offset as usize)
+                        .take(2)
+                        .map(|id| account_row(id, state))
+                        .collect(),
                 }
             }
             AdminOp::ImportEmote { .. } => AdminReply::ImportAcked {
@@ -275,7 +287,7 @@ impl FakeRelay {
     }
 }
 
-fn banned_row(dc_id: &str) -> MoveAccount {
+fn account_row(dc_id: &str, state: MoveState) -> MoveAccount {
     MoveAccount {
         user: voipc_protocol::types::AdminUser {
             id: [1; 16],
@@ -283,7 +295,7 @@ fn banned_row(dc_id: &str) -> MoveAccount {
             totp: false,
             created_at: 0,
         },
-        state: voipc_protocol::types::MoveState::Banned,
+        state,
         dc_id: dc_id.to_string(),
         expires_at: 0,
     }
@@ -370,16 +382,19 @@ fn job(choices: Choices) -> (Job, watch::Sender<bool>, watch::Receiver<Progress>
 }
 
 async fn run_it(s: &mut Scene) -> Outcome {
+    run_with(s, fixture::here()).await
+}
+
+/// With a run of this server standing, as a dry-run would find it.
+async fn run_again(s: &mut Scene) -> Outcome {
+    let mut here = fixture::here();
+    here.last_started_ms = Some(fixture::NOW_MS);
+    run_with(s, here).await
+}
+
+async fn run_with(s: &mut Scene, here: Here) -> Outcome {
     let (job, _stop, _seen) = job(s.choices.clone());
-    run(
-        s.api.clone(),
-        &mut s.relay,
-        &mut s.sink,
-        &s.read,
-        fixture::here(),
-        job,
-    )
-    .await
+    run(s.api.clone(), &mut s.relay, &mut s.sink, &s.read, here, job).await
 }
 
 #[tokio::test(start_paused = true)]
@@ -908,6 +923,199 @@ async fn an_empty_member_list_stops_before_anyone_is_anonymised() {
     let out = run_it(&mut s).await;
     assert_eq!(out.stopped, None);
     assert!(s.relay.kinds().contains(&"messages"));
+}
+
+const DAN: u64 = 1_190_000_000_000_001_001;
+/// Members of the fixture's server once, and no longer on its list.
+const LEFT: u64 = 1_190_000_000_000_008_001;
+const LEFT_TOO: u64 = 1_190_000_000_000_008_002;
+const LEFT_AND_OPENED: u64 = 1_190_000_000_000_008_003;
+
+/// The rows sent for anyone in particular.
+fn rows_for(s: &Scene, ids: &[u64]) -> Vec<ImportMember> {
+    s.relay
+        .frames
+        .iter()
+        .filter_map(|f| match f {
+            AdminOp::ImportMembers { members, .. } => Some(members.clone()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|m| ids.contains(&m.dc_id))
+        .collect()
+}
+
+/// A scene with people here who are on the list and people who are not.
+async fn scene_with_leavers() -> Scene {
+    let mut s = scene().await;
+    s.relay.waiting_here = vec![fixture::EVA, LEFT, DAN, LEFT_TOO];
+    s.relay.opened_here = vec![LEFT_AND_OPENED];
+    s
+}
+
+/// The relay takes the groups of a row without roles away, so leaving Discord, or being
+/// kicked, closes here what the roles opened. Only for an account still waiting.
+#[tokio::test(start_paused = true)]
+async fn whoever_left_since_an_earlier_run_goes_in_again_without_roles() {
+    let mut s = scene_with_leavers().await;
+    let out = run_again(&mut s).await;
+    assert_eq!(out.stopped, None);
+    let sent = rows_for(&s, &[LEFT, LEFT_TOO, LEFT_AND_OPENED]);
+    let ids: Vec<u64> = sent.iter().map(|m| m.dc_id).collect();
+    assert_eq!(
+        ids,
+        [LEFT, LEFT_TOO],
+        "once each, and nobody who opened theirs"
+    );
+    assert!(sent.iter().all(|m| m.roles.is_empty()));
+    // The control: who is still there goes in once, as they are
+    let there = rows_for(&s, &[fixture::EVA]);
+    assert_eq!(there.len(), 1);
+    assert!(!there[0].roles.is_empty());
+    let text = out.report.end_screen().join("\n");
+    assert!(
+        text.contains("Still to sign in here, and not on this Discord server: 2."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Signed in here, and not on this Discord server: 1."),
+        "{text}"
+    );
+
+    // Who asked to be out is no business of a run, as ever
+    let mut s = scene_with_leavers().await;
+    s.relay.excluded = vec![(LEFT.to_string(), false, false, 1)];
+    run_again(&mut s).await;
+    assert!(rows_for(&s, &[LEFT]).is_empty());
+    assert_eq!(rows_for(&s, &[LEFT_TOO]).len(), 1);
+
+    // With members off the run changes nobody's groups, theirs neither
+    let mut s = scene_with_leavers().await;
+    s.choices.options.members = false;
+    run_again(&mut s).await;
+    assert!(!s.relay.kinds().contains(&"members"));
+}
+
+/// Another Discord server's people are here before this one's first run: they are not on its
+/// list, and a row for them would only take their nickname and join date.
+#[tokio::test(start_paused = true)]
+async fn a_first_run_looks_for_nobody_who_left() {
+    let mut s = scene_with_leavers().await;
+    let out = run_it(&mut s).await;
+    assert_eq!(out.stopped, None);
+    assert!(rows_for(&s, &[LEFT, LEFT_TOO, LEFT_AND_OPENED]).is_empty());
+    assert!(!out.report.end_screen().join("\n").contains("not on this"));
+}
+
+/// Everyone missing from it would lose their groups. So a list that failed, or may have, on
+/// any page and in any way, takes nothing from anyone.
+#[tokio::test(start_paused = true)]
+async fn a_member_list_not_read_whole_takes_nobodys_groups() {
+    let route = format!("/guilds/{G}/members?");
+    let rows = |n: u64| -> String {
+        let rows: Vec<String> = (0..n)
+            .map(|i| {
+                let id = 1_190_000_000_000_003_000 + i;
+                format!(r#"{{"user":{{"id":"{id}","username":"m{i}"}},"roles":[]}}"#)
+            })
+            .collect();
+        format!("[{}]", rows.join(","))
+    };
+    let ok = |nth: u64, body: &str| Scripted::new(&route, nth, 200, &[], body);
+    let no = |nth: u64, status: u16| {
+        let body = r#"{"message":"Missing Access","code":50001}"#;
+        Scripted::new(&route, nth, status, &[], body).always()
+    };
+    let nameless = r#"[{"user":{"id":"1190000000000001000"}},{"nick":"who?"}]"#;
+    let broken: [(&str, Vec<Scripted>); 7] = [
+        ("refused at once", vec![no(1, 403)]),
+        (
+            "refused on its second page",
+            vec![ok(1, &rows(1000)), no(2, 403)],
+        ),
+        (
+            "failing on its second page",
+            vec![ok(1, &rows(1000)), no(2, 500)],
+        ),
+        ("empty", vec![ok(1, "[]")]),
+        // 200 and nothing, which is how the docs say it can fail: after a full page that is no end
+        (
+            "cut after a full page",
+            vec![ok(1, &rows(1000)), ok(2, "[]")],
+        ),
+        (
+            "with someone it does not name",
+            vec![ok(1, nameless), ok(2, "[]")],
+        ),
+        ("going round", vec![ok(1, &rows(3)), ok(2, &rows(3))]),
+    ];
+    for (how, script) in broken {
+        let mut s = scene_with_leavers().await;
+        // Off, or the first of these would stop the run
+        s.choices.options.anonymise = false;
+        script.into_iter().for_each(|rule| s.mock.script(rule));
+        let out = run_again(&mut s).await;
+        assert_eq!(out.stopped, None, "{how}");
+        let all = [fixture::EVA, DAN, LEFT, LEFT_TOO, LEFT_AND_OPENED];
+        let sent = rows_for(&s, &all);
+        assert!(sent.is_empty(), "{how}: {} sent", sent.len());
+        let text = out.report.end_screen().join("\n");
+        assert!(
+            text.contains("nobody lost a group for having left"),
+            "{how}: {text}"
+        );
+        assert!(!text.contains("not on this Discord"), "{how}: {text}");
+    }
+    // The controls: a page less than full is the last, and a second page counts as the first
+    let whole: [(&str, Vec<Scripted>); 2] = [
+        ("one page", vec![ok(1, &rows(999)), ok(2, "[]")]),
+        (
+            "two pages",
+            vec![
+                ok(1, &rows(1000)),
+                ok(
+                    2,
+                    r#"[{"user":{"id":"1190000000000008001","username":"left"},"roles":["5"]}]"#,
+                ),
+                ok(3, "[]"),
+            ],
+        ),
+    ];
+    for (how, script) in whole {
+        let mut s = scene_with_leavers().await;
+        s.choices.options.anonymise = false;
+        script.into_iter().for_each(|rule| s.mock.script(rule));
+        run_again(&mut s).await;
+        let gone: Vec<u64> = rows_for(&s, &[LEFT, LEFT_TOO])
+            .iter()
+            .filter(|m| m.roles.is_empty())
+            .map(|m| m.dc_id)
+            .collect();
+        let want: &[u64] = if how == "one page" {
+            &[LEFT, LEFT_TOO]
+        } else {
+            &[LEFT_TOO]
+        };
+        assert_eq!(gone, want, "{how}");
+    }
+}
+
+/// Stopped while the list is being read: the rest of it is as missing as after an error.
+#[tokio::test(start_paused = true)]
+async fn a_relay_gone_during_the_member_list_takes_nobodys_groups() {
+    let mut clean = scene_with_leavers().await;
+    run_again(&mut clean).await;
+    let first = clean
+        .relay
+        .frames
+        .iter()
+        .position(|f| matches!(f, AdminOp::ImportMembers { .. }))
+        .unwrap();
+    let mut s = scene_with_leavers().await;
+    s.relay.gone_at = Some(first + 1);
+    let out = run_again(&mut s).await;
+    assert_eq!(out.stopped.as_deref(), Some("cut"));
+    assert!(rows_for(&s, &[LEFT, LEFT_TOO]).is_empty());
 }
 
 #[tokio::test(start_paused = true)]

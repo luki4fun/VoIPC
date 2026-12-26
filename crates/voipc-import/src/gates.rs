@@ -111,7 +111,7 @@ pub struct Server<'a> {
 }
 
 impl<'a> Server<'a> {
-    /// A managed role is a bot's, and a role with no members would only use up a place.
+    /// Nobody but a bot holds its own role, and one with no members would only use up a place.
     /// `counts` None: Discord would not say, so every role counts as having someone.
     pub fn new(guild: u64, roles: &'a [Role], counts: Option<&HashMap<u64, u64>>) -> Self {
         let everyone = roles
@@ -120,7 +120,7 @@ impl<'a> Server<'a> {
             .map_or(0, |r| r.permissions);
         let seats = roles
             .iter()
-            .filter(|r| r.id != guild && !r.managed)
+            .filter(|r| r.id != guild && !r.is_bots())
             .map(|role| Seat {
                 role,
                 members: counts.map_or(1, |c| c.get(&role.id).copied().unwrap_or(0)),
@@ -626,15 +626,14 @@ mod tests {
     }
 
     #[test]
-    fn managed_and_memberless_roles_take_no_place() {
-        let mut managed = role(1, "Bot", 0);
-        managed.managed = true;
-        let roles = [
-            everyone(BASICS),
-            managed,
-            role(2, "Nobody", 0),
-            role(3, "Real", 0),
-        ];
+    fn a_bots_and_a_memberless_role_take_no_place_and_a_boosters_does() {
+        let mut bots = role(1, "Bot", 0);
+        bots.managed = true;
+        bots.tags.bot_id = Some(9);
+        // Discord manages it as well, and people hold it
+        let mut booster = role(3, "Booster", 0);
+        booster.managed = true;
+        let roles = [everyone(BASICS), bots, role(2, "Nobody", 0), booster];
         let counts = HashMap::from([(1, 5), (3, 5)]);
         let server = Server::new(GUILD, &roles, Some(&counts));
         let got = gates_of(

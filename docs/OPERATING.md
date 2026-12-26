@@ -32,7 +32,7 @@ the unit below does.
 
 A relay without accounts writes `bans.json`, the bans that outlast a restart, and the file
 cache in `files/`: blobs of files posted in chat, which the clients encrypted before they sent
-them (§11). With `[files] enabled = false` it writes nothing else.
+them (§11). With `[files] enabled = false` it writes only `bans.json`, and `channels.json` when a channel from it is changed in the app.
 
 ## 3. systemd
 
@@ -110,7 +110,9 @@ WantedBy=multi-user.target
   1.12 still gets in there with its old secret, and cannot move to its login key.
 - The certificate and key are read once, at start; there is no reload. A certbot deploy hook
   therefore restarts the service (`systemctl restart voipc`). That drops calls in progress, so
-  schedule the renewal for a quiet hour.
+  schedule the renewal for a quiet hour. On Fedora, RHEL and relatives certbot's timer is off after
+  the install: `systemctl enable --now certbot-renew.timer`. The end of the certificate is in the log at each
+  start; from 14 days before it the log says so once a day and the Load tab shows it.
 - With a self-signed certificate, apps trust it the first time they see it. Tell your users
   its fingerprint, so they can compare it with the one the app shows at first contact:
 
@@ -251,7 +253,10 @@ WantedBy=multi-user.target
   for a copy older than the channel's current generation it cannot check that, and only warns in the Load tab ("a member
   reports it ahead of this database"), and it warns the same for a header signed by a keyholder the copy does not hold
   or no longer counts among them. What kept history the copy
-  holds stays readable.
+  holds stays readable. The command also moves the number of the next stored message far ahead: an app goes on reading from
+  the number it read last, and would pass over new messages that got an old number again.
+- **After a restore the apps warn once per connect** that settings came back older than the device saw them. Their keys for voice
+  rooms and kept channels heal by themselves. "Forget" under Settings, Privacy, Remembered accounts and a new sign-in ends the warning.
 - **A restore puts back whoever left or was removed since the copy.** Their seat returns with the rest. On the live path
   writers' apps hand them keys again at their next post, each named as it happens; under the group key they are seated
   again in the new generation, and in a gated channel named to its writers, until someone removes them again.
@@ -448,11 +453,12 @@ The simplest way is a host directory that user 65532 owns:
 
     install -d -o 65532 -g 65532 -m 0700 /srv/voipc
     install -o 65532 -g 65532 -m 0600 server.toml cert.pem key.pem /srv/voipc/
-    docker run -d --name voipc -v /srv/voipc:/data \
+    docker run -d --name voipc -v /srv/voipc:/data:Z \
       --network host ghcr.io/luki4fun/voipc-server:1.18.0-rc.7
     docker exec voipc /voipc-server --config /data/server.toml admin grant <name> admin
 
-`--network host` because, through `-p`, everyone who comes over IPv6 reaches the relay as one
+`:Z` gives the directory the label a container needs where SELinux is on (Fedora, RHEL and relatives);
+elsewhere it does nothing. `--network host` because, through `-p`, everyone who comes over IPv6 reaches the relay as one
 address, so one limit, one mute and one ban hold for all of them. The host's firewall then has to
 let the relay's TCP and UDP port in, as Docker no longer opens them. For a port below 1024 use
 `-p 443:443/tcp -p 443:443/udp` instead: the image's user may not open such a port on the host.
@@ -1218,7 +1224,7 @@ The [setup page](https://voipc.l4f.cc/config.html) shows the same list.
 
 <!-- config-reference:end -->
 
-**Persistent channels** (optional): drop a `channels.json` in the directory the server runs from (or pass `--channels <path>`) to pre-create long-lived rooms that survive restarts. See [channels.example.json](../channels.example.json) — plaintext `password` fields are hashed to SHA-256 on first load and the file is rewritten atomically. A holder of `voipc:channels` standing in such a room can change its password, and can invite someone past it. Per channel:
+**Persistent channels** (optional): drop a `channels.json` in the directory the server runs from (or pass `--channels <path>`) to pre-create long-lived rooms that survive restarts. See [channels.example.json](../channels.example.json) — plaintext `password` fields are hashed (Argon2id) on first load and the file is rewritten atomically. A holder of `voipc:channels` standing in such a room can change its password, and can invite someone past it. What is changed in the app on such a channel (password, proximity, options) is written back into the file: what you typed there meanwhile stays, and a plain `password` you typed goes before one set in the app. Where the relay cannot write the file, whoever made the change is told that it lasts until the restart. Per channel:
 
 | Option | Default | Effect |
 |---|---|---|
@@ -1306,6 +1312,12 @@ again. Delete its line there to have it tried once more.
       install -d -o voipc -g voipc -m 0700 /var/lib/voipc/bin
       install -o voipc -g voipc -m 0755 voipc-server-linux-x86_64 /var/lib/voipc/bin/voipc-server
       ln -sf /var/lib/voipc/bin/voipc-server /usr/local/bin/voipc-server
+
+  With SELinux on (Fedora, RHEL and relatives), systemd starts no program from there until it has the
+  right label:
+
+      semanage fcontext -a -t bin_t '/var/lib/voipc/bin(/.*)?'
+      restorecon -R /var/lib/voipc/bin
 
   and in the unit, `ExecStart=/var/lib/voipc/bin/voipc-server --config …`. The rest of §3
   stays as it is; `StateDirectory=voipc` keeps that directory writable for the relay under

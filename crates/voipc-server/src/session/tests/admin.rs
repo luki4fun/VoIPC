@@ -560,3 +560,102 @@ async fn bans_outlive_a_restart_without_accounts() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+/// GAP-5: a freed number went to the next ban, so an Unban pressed on a list read before that
+/// lifted somebody else's. In the database and in bans.json alike.
+#[tokio::test]
+async fn a_lifted_bans_number_is_never_anothers() {
+    let path = std::env::temp_dir().join(format!(
+        "voipc-bans-{}.json",
+        hex::encode(rand::random::<[u8; 8]>())
+    ));
+    let mut plain = ServerState::new(
+        &ServerConfig::default(),
+        ServerSettings::default(),
+        Vec::new(),
+        "test-admin-token".into(),
+    );
+    plain.bans_file = Some(path.clone());
+    let (kept, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    for state in [&plain, &*kept] {
+        let ban = |label: &'static str, host: u8| async move {
+            let who = crate::bans::Target::Addr(IpAddr::V4(Ipv4Addr::new(203, 0, 113, host)));
+            crate::bans::add(state, who, label, "spam", "ann", None)
+                .await
+                .unwrap()
+                .id
+        };
+        let troll = ban("troll", 1).await;
+        assert!(crate::bans::remove(state, troll).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let spammer = ban("spammer", 2).await;
+        assert_ne!(troll, spammer);
+        // Two at once still get two
+        assert_ne!(ban("third", 3).await, spammer);
+        // The old button, pressed now
+        assert!(!crate::bans::remove(state, troll).await.unwrap());
+        assert_eq!(crate::bans::list(state).len(), 2);
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// GAP-6: an account's ban goes with the address's made in the same step, and with no other of
+/// the same name. The address's goes alone.
+#[tokio::test]
+async fn an_unban_leaves_every_other_ban_of_that_name() {
+    let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    let (_eve, info) = register(&state, "eve").await;
+    let addr = |host| crate::bans::Target::Addr(IpAddr::V4(Ipv4Addr::new(203, 0, 113, host)));
+    let mut ids = Vec::new();
+    for (target, by) in [
+        (crate::bans::Target::Account(info.id), "ann"),
+        (addr(1), "ann"),
+        (addr(2), "bob"),
+    ] {
+        let ban = crate::bans::add(&state, target, "eve", "spam", by, None).await;
+        ids.push(ban.unwrap().id);
+    }
+    let halves = |id| {
+        let mut of: Vec<u64> = crate::bans::with_its_half(&state, id)
+            .iter()
+            .map(|(_, b)| b.id)
+            .collect();
+        of.sort();
+        of
+    };
+    assert_eq!(halves(ids[0]), [ids[0], ids[1]]);
+    assert_eq!(halves(ids[1]), [ids[1]], "others may be behind it");
+    assert_eq!(halves(ids[2]), [ids[2]], "another moderator's");
+    // The same words an hour before are another ban
+    let key = crate::bans::with_its_half(&state, ids[1])
+        .iter()
+        .find(|(_, b)| b.id == ids[1])
+        .map(|(k, _)| *k)
+        .unwrap();
+    state.bans.get_mut(&key).unwrap().created_at -= 3600;
+    assert_eq!(halves(ids[0]), [ids[0]]);
+}
+
+/// OP8: with the database out, an admin's step and a guest's sign-in are answered. The panel
+/// waited for ever, and the guest saw the connection close with no word.
+#[tokio::test]
+async fn a_database_that_fails_is_said_to_an_admin_and_to_a_guest() {
+    let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    let (mut ann, _) = register(&state, "ann").await;
+    settled(&mut ann).await;
+    grant(&state, 1, &["*"]);
+    state.accounts.as_ref().unwrap().store().close().await;
+    let why = refusal(&state, "guest#1234").await;
+    assert_eq!(why, "the server has a problem, try again in a minute");
+    ann.send(&ClientMessage::Account(AccountRequest::Admin {
+        op: voipc_protocol::messages::AdminOp::Groups,
+        code: None,
+    }))
+    .await;
+    let ServerMessage::Account(AccountReply::Error { request, .. }) =
+        ann.expect("an answer", |m| reply(m).is_some()).await
+    else {
+        panic!("not refused")
+    };
+    assert_eq!(request, "Admin");
+}

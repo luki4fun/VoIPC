@@ -859,7 +859,9 @@ impl AccountSession {
             }
             AccountReply::Info(info) => {
                 self.needs_2fa = info.needs_2fa;
-                if !info.needs_2fa && self.password_based && !self.remembered {
+                // Also where it signed in with the device's key: `remembered` is off there only
+                // once codes went on, which dropped that key
+                if !info.needs_2fa && !self.remembered {
                     self.start_enrol(&mut a);
                 }
                 let right = may_share_history(self.proto, true, Some(&info.scopes));

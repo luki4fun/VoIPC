@@ -236,6 +236,7 @@ pub(super) async fn on_accept_invite(cx: &Cx<'_>, channel_id: ChannelId) -> Resu
         .filter(|ch| ch.invited_users.contains(&user_id))
         .map(|ch| ch.inviter_of(user_id));
     let Some(inviter) = inviter else {
+        channel_error(tx, "That invite is no longer valid.").await;
         return Ok(());
     };
     // Join with no password — validate_join will check invite set

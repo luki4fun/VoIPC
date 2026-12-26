@@ -414,6 +414,31 @@ function selfTest(G, schema) {
     assert.match(said, /exists\. If an earlier run of this script stopped before its end, delete that file/);
   }
 
+  // Fedora and RHEL relatives. SELinux lets systemd start no file with a state directory's label,
+  // and a container read nothing without one of its own
+  const scriptFor = (change) => build(change).files.find((f) => f.id === 'script').text;
+  const updating = scriptFor((a) => (a.values['update.enabled'] = true));
+  assert.match(updating, /ln -sf .*\n(?:# .*\n)*if \[ "\$\(getenforce [^\n]*\n(?: .*\n)*fi\n/);
+  assert.match(updating, /files='\/var\/lib\/voipc\/bin\(\/\.\*\)\?'\n +semanage fcontext -a -t bin_t "\$files"/);
+  assert.match(updating, /restorecon -R \/var\/lib\/voipc\/bin/);
+  assert.match(updating, /chcon -R -t bin_t \/var\/lib\/voipc\/bin/);
+  assert.doesNotMatch(scriptFor(() => {}), /semanage|chcon/);
+  const mounts = scriptFor((a) => Object.assign(a, { target: 'docker', preset: 'gaming' })).match(/-v \/\S+/g);
+  assert.deepEqual(mounts, ['-v /srv/voipc:/data:Z', '-v /srv/voipc:/data:Z']);
+  // Their certbot leaves its renewal timer off
+  for (const target of ['systemd', 'docker']) {
+    const timer = /certbot certonly [^]*certbot-renew\.timer [^]*systemctl enable --now "\$t"/;
+    assert.match(scriptFor((a) => Object.assign(a, { target })), timer, target);
+    assert.doesNotMatch(scriptFor((a) => Object.assign(a, { target, cert: 'selfsigned' })), /renew\.timer/, target);
+  }
+  // Nothing says it is done: the relay may not have answered
+  for (const target of ['systemd', 'docker', 'folder']) {
+    const script = scriptFor((a) => Object.assign(a, { target, cert: 'selfsigned' }));
+    assert.doesNotMatch(script, /\bDone\b/, target);
+    assert.match(script, /^People join at https:/m, target);
+    if (target !== 'folder') assert.match(script, /does not answer yet: .*\n {2}echo "What follows holds once it does\."\nfi/, target);
+  }
+
   // Every setup.sh, for every way of running it and every certificate, parses as sh and bash,
   // and no file in it can end its heredoc early
   const shells = ['sh', 'bash', 'dash'].filter((s) => spawnSync('sh', ['-c', `command -v ${s}`]).status === 0);

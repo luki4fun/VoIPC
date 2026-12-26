@@ -661,6 +661,21 @@ pub async fn wraps(relay: &Relay, me: AccountId, conv: &str) -> Result<AccountRe
     })
 }
 
+/// Whether the other person in a DM was given the key of `epoch`, `me`'s own. Not any more once
+/// their account was reclaimed: what goes under it they could never read. An epoch this relay
+/// was given no row of says nothing.
+async fn reaches_both(store: &Store, conv: &str, me: &[u8; 16], epoch: u32) -> Result<bool> {
+    let given: Vec<Vec<u8>> = db!(store, pool => {
+        sqlx::query_scalar("SELECT recipient FROM voipc_wraps WHERE conv = $1 AND owner = $2 AND epoch = $3")
+            .bind(conv)
+            .bind(&me[..])
+            .bind(i64::from(epoch))
+            .fetch_all(pool)
+            .await?
+    });
+    Ok(given.is_empty() || given.iter().any(|r| r[..] != me[..]))
+}
+
 pub async fn append(
     relay: &Relay,
     me: AccountId,
@@ -694,6 +709,10 @@ pub async fn append(
         {
             return Ok(rekey);
         }
+    } else if !reaches_both(relay.store(), conv, &me.0, epoch).await? {
+        return Ok(AccountReply::LogRekey {
+            conv: conv.to_string(),
+        });
     }
     if !room_for(relay, &me, ct.len() as i64).await? {
         return Ok(refused(
@@ -771,6 +790,42 @@ async fn read_start(relay: &Relay, conv: &str, after: i64, now_ms: i64) -> Resul
     });
     let floor = floor.unwrap_or(0);
     Ok((after.max(floor - 1), floor))
+}
+
+/// After a restore (`db new-incarnation`): the next entry's number goes far past any the relay
+/// gave out before it, the ones lost with the restore too. A device that had read those asks
+/// only for what comes after them, and never heard of the entries that got their numbers again.
+pub async fn number_past_restore(store: &Store) -> Result<()> {
+    // Below 2^53, which a browser counts to, for two million restores
+    const PAST: i64 = 1 << 32;
+    match store {
+        Store::Lite(b) => {
+            let moved =
+                sqlx::query("UPDATE sqlite_sequence SET seq = seq + $1 WHERE name = 'voipc_log'")
+                    .bind(PAST)
+                    .execute(&b.0)
+                    .await?;
+            // No row until something was written
+            if moved.rows_affected() == 0 {
+                sqlx::query("INSERT INTO sqlite_sequence (name, seq) SELECT 'voipc_log', COALESCE(MAX(seq), 0) + $1 FROM voipc_log")
+                    .bind(PAST)
+                    .execute(&b.0)
+                    .await?;
+            }
+        }
+        Store::Pg(b) => {
+            // The highest row too: a restore of the data alone leaves the sequence at its start
+            sqlx::query(
+                "SELECT setval(pg_get_serial_sequence('voipc_log', 'seq'), $1 + GREATEST(
+                   nextval(pg_get_serial_sequence('voipc_log', 'seq')),
+                   (SELECT COALESCE(MAX(seq), 0) FROM voipc_log)))",
+            )
+            .bind(PAST)
+            .execute(&b.0)
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn fetch(relay: &Relay, me: AccountId, conv: &str, after: i64) -> Result<AccountReply> {

@@ -456,3 +456,50 @@ fn a_member_fetching_in_a_loop_is_told_to_wait() {
     assert!(fetched >= 2 << 20, "every file twice is fine");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// REL-7: an emote that is only in memory is gone with the next restart, so its uploader is
+/// told, and the list does not show it. The picture, or the list that names it: either.
+#[tokio::test]
+async fn an_upload_the_disk_did_not_take_is_refused() {
+    for in_the_way in ["the picture", "the list"] {
+        let dir = temp();
+        let s = store(&dir);
+        let kept = emote("kept", b"\x89PNG\r\n\x1a\nanother");
+        let Ok(Added::Ticket(t)) = s.add(1, kept.clone(), Instant::now()) else {
+            panic!()
+        };
+        let mut state = ServerState::for_tests();
+        state.emotes = Some(Arc::new(s));
+        let state = Arc::new(state);
+        let put = |ticket: String, e: &Emote, body: &'static [u8]| {
+            let upload = Upload {
+                len: body.len(),
+                ticket,
+                hash: e.hash,
+            };
+            let state = state.clone();
+            async move { finish_put(&state, upload, Bytes::from_static(body)).await }
+        };
+        let r = put(t, &kept, b"\x89PNG\r\n\x1a\nanother").await;
+        assert_eq!(r.status, 201);
+
+        // A folder where the file belongs: no rename gets past it, for root either
+        let e = emote("pog", PNG);
+        let blocked = match in_the_way {
+            "the picture" => dir.join(hex(&e.hash)),
+            _ => {
+                let _ = std::fs::remove_file(dir.join(MANIFEST));
+                dir.join(MANIFEST)
+            }
+        };
+        std::fs::create_dir(&blocked).unwrap();
+        let store = state.emotes.clone().unwrap();
+        let Ok(Added::Ticket(t)) = store.add(1, e.clone(), Instant::now()) else {
+            panic!()
+        };
+        let r = put(t, &e, PNG).await;
+        assert_eq!(r.status, 507, "{in_the_way}");
+        assert_eq!(names(&store), ["kept"], "{in_the_way}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

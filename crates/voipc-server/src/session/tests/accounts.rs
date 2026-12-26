@@ -623,6 +623,137 @@ async fn a_second_sign_in_takes_over_and_the_first_is_told_not_to_return() {
     );
 }
 
+/// What the app's own reconnect hears while another device of the account is signed in.
+const IN_USE: &str = "You are signed in on another device.";
+
+/// Remembers another device of the account on `c`, whose sign-in was a moment ago.
+async fn remember_on(c: &mut Client, relay_id: [u8; 16]) -> voipc_crypto::account::DeviceKey {
+    let (enrol, ask) = voipc_crypto::account::DeviceEnrol::start(relay_id);
+    c.send(&ask).await;
+    let ServerMessage::Account(r) = c.expect("challenge", |m| reply(m).is_some()).await else {
+        unreachable!()
+    };
+    c.send(&enrol.on_reply(&r).unwrap()).await;
+    let added = c.expect("added", |m| reply(m).is_some()).await;
+    assert!(matches!(
+        added,
+        ServerMessage::Account(AccountReply::DeviceAdded)
+    ));
+    enrol.key
+}
+
+/// Signs in with a device's key; `auto`: as the app's reconnect does with nobody asking. The
+/// open connection, or the refusal.
+async fn by_device(
+    state: &Arc<ServerState>,
+    signed: &voipc_crypto::account::SignedIn,
+    key: &voipc_crypto::account::DeviceKey,
+    auto: bool,
+) -> Result<Client, String> {
+    use voipc_crypto::account::{sign_in_version, DeviceKey, Method, SignIn};
+    let method = Method::Device {
+        key: DeviceKey::from_parts(key.device_id, key.pkcs8().to_vec()).unwrap(),
+        relay_id: signed.relay_id,
+        dek: signed.vault.dek(),
+    };
+    let version = sign_in_version(APP_VERSION, auto);
+    let (mut m, first) = SignIn::start(&signed.name, method, PROTOCOL_VERSION, &version);
+    m.bind(Binding::Tls(TEST_BIND));
+    let mut c = open_raw(state, &first).await;
+    drive(&mut c, &mut m).await?;
+    Ok(c)
+}
+
+/// REG-1, DEV-1: the device in use wins. An app that comes back by itself is refused while
+/// the account is live on another device, and nothing of that session is touched. A person
+/// signing in by hand takes over as before, and so does the same device's own reconnect.
+#[tokio::test]
+async fn a_reconnect_by_itself_does_not_take_the_account_from_another_device() {
+    let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    let (mut phone, info, signed) = register_with(&state, "bea").await;
+    // Signed in with the password, its key not added yet: nobody says it is the PC
+    let pc_key = remember_on(&mut phone, signed.relay_id).await;
+    let phone_key = remember_on(&mut phone, signed.relay_id).await;
+    let live = || *state.account_sessions.get(&info.id).unwrap();
+    let on_phone = live();
+    let refused = by_device(&state, &signed, &pc_key, true).await;
+    assert_eq!(refused.err().as_deref(), Some(IN_USE));
+    assert_eq!(live(), on_phone, "the phone keeps the account");
+    settled(&mut phone).await;
+
+    // The phone's link died and the relay has not noticed: its own reconnect takes over, by
+    // the key its password session added
+    let mut back = by_device(&state, &signed, &phone_key, true)
+        .await
+        .expect("the same device");
+    assert_ne!(live(), on_phone);
+    let ua = |s: &crate::state::UserSession| s.account.as_ref().unwrap().info.ua.clone();
+    let ua = ua(state.sessions.get(&live()).unwrap().value());
+    assert!(ua.ends_with(APP_VERSION), "the mark goes no further: {ua}");
+    let refused = by_device(&state, &signed, &pc_key, true).await;
+    assert_eq!(refused.err().as_deref(), Some(IN_USE));
+
+    // Somebody at the PC: by hand it takes over, and the phone's reconnect waits in turn
+    let mut pc = by_device(&state, &signed, &pc_key, false).await.unwrap();
+    let ServerMessage::Disconnected { reason } = back
+        .expect("Disconnected", |m| {
+            matches!(m, ServerMessage::Disconnected { .. })
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(reason, "signed in on another device");
+    let refused = by_device(&state, &signed, &phone_key, true).await;
+    assert_eq!(refused.err().as_deref(), Some(IN_USE));
+    settled(&mut pc).await;
+
+    // Until the PC is gone
+    drop(pc);
+    tokio::time::timeout(HANG, async {
+        while state.account_sessions.contains_key(&info.id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the PC's session ended");
+    by_device(&state, &signed, &phone_key, true)
+        .await
+        .expect("nobody else is signed in");
+}
+
+/// Both come back by themselves at once, as after a restart of the relay: one gets in and
+/// stays, the other hears why it waits. Neither puts the other out.
+#[tokio::test]
+async fn of_two_devices_that_come_back_at_once_one_gets_in_and_stays() {
+    let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    let (mut c, info, signed) = register_with(&state, "bob").await;
+    let one = remember_on(&mut c, signed.relay_id).await;
+    let two = remember_on(&mut c, signed.relay_id).await;
+    for _ in 0..5 {
+        drop(c);
+        tokio::time::timeout(HANG, async {
+            while state.account_sessions.contains_key(&info.id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("nobody signed in");
+        let both = tokio::join!(
+            by_device(&state, &signed, &one, true),
+            by_device(&state, &signed, &two, true),
+        );
+        let (mut won, lost) = match both {
+            (Ok(won), Err(lost)) | (Err(lost), Ok(won)) => (won, lost),
+            (a, b) => panic!("in: {}, {}", a.is_ok(), b.is_ok()),
+        };
+        assert_eq!(lost, IN_USE);
+        settled(&mut won).await;
+        assert_eq!(state.sessions.len(), 1);
+        c = won;
+    }
+}
+
 #[tokio::test]
 async fn guests_need_a_tag_and_cannot_take_an_accounts_name() {
     let (state, _db_state) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
@@ -1741,6 +1872,37 @@ async fn a_remembered_device_turns_codes_on_with_the_password() {
         matches!(r, AccountReply::TotpEnabled { ref recovery_codes } if recovery_codes.len() == 10),
         "{r:?} {page}"
     );
+    // MOV-1: codes going on dropped every device key, this one's too. The session has the
+    // device remembered again, and the new key signs in by itself
+    let mut kept = None;
+    while kept.is_none() {
+        let ServerMessage::Account(r) = c.expect("remembered again", |m| reply(m).is_some()).await
+        else {
+            unreachable!()
+        };
+        let a = session.on_reply(&r);
+        for m in &a.send {
+            c.send(m).await;
+        }
+        kept = a.remember;
+    }
+    drop(c);
+    let kept = kept.unwrap();
+    let key =
+        voipc_crypto::account::DeviceKey::from_parts(kept.device_id, kept.device_key.to_vec());
+    let (mut m, first) = SignIn::start(
+        "kai",
+        Method::Device {
+            key: key.unwrap(),
+            relay_id: kept.relay_id,
+            dek: *kept.dek,
+        },
+        PROTOCOL_VERSION,
+        APP_VERSION,
+    );
+    m.bind(Binding::Tls(TEST_BIND));
+    let mut c = open_raw(&state, &first).await;
+    drive(&mut c, &mut m).await.unwrap();
 }
 
 /// S-006: a new recovery key, with the password, replaces the old one:

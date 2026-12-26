@@ -9,8 +9,8 @@ use std::rc::Rc;
 use serde::Deserialize;
 
 use voipc_crypto::account::{
-    normalize_name, password_ok, recovery_parse, DeviceKey, Method, SignIn, SignedIn, Step,
-    Zeroizing, KDF_ROUNDS,
+    normalize_name, password_ok, recovery_parse, sign_in_version, DeviceKey, Method, SignIn,
+    SignedIn, Step, Zeroizing, KDF_ROUNDS,
 };
 use voipc_crypto::account_session::{AccountSession as Session, Actions, Remembered};
 use voipc_crypto::group_key::SeatKeys;
@@ -54,6 +54,9 @@ enum MethodJs {
         device_key: Vec<u8>,
         relay_id: Vec<u8>,
         dek: Vec<u8>,
+        /// The app came back by itself (`sign_in_version`).
+        #[serde(default)]
+        auto: bool,
     },
     /// A forgotten password, with the recovery key as shown (`recovery`).
     Reset {
@@ -114,7 +117,7 @@ pub struct AccountSignIn {
 impl AccountSignIn {
     /// `method`: `{ kind: "login", password }`, `{ kind: "register",
     /// password, invite }`, `{ kind: "device", device_id, device_key,
-    /// relay_id, dek }` (byte fields as arrays or Uint8Arrays) or `{ kind:
+    /// relay_id, dek, auto }` (byte fields as arrays or Uint8Arrays) or `{ kind:
     /// "reset", recovery, password }`. The page stretches the password itself
     /// (`{ stretch: salt }`, then `stretched`), with WebCrypto.
     #[wasm_bindgen(constructor)]
@@ -127,6 +130,7 @@ impl AccountSignIn {
             normalize_name(name).map_err(JsError::new)?
         };
         let reset = matches!(method, MethodJs::Reset { .. }).then(|| name.clone());
+        let auto = matches!(method, MethodJs::Device { auto: true, .. });
         let method = match method {
             MethodJs::Provider { ticket, invite } => Method::Provider { ticket, invite },
             MethodJs::Login { password } => Method::Password {
@@ -144,6 +148,7 @@ impl AccountSignIn {
                 device_key,
                 relay_id,
                 dek,
+                auto: _,
             } => {
                 let key = DeviceKey::from_parts(array16(&device_id, "device id")?, device_key)
                     .ok_or_else(|| JsError::new("This device's key is damaged."))?;
@@ -166,7 +171,8 @@ impl AccountSignIn {
                 }
             }
         };
-        let (mut machine, first) = SignIn::start(&name, method, PROTOCOL_VERSION, APP_VERSION);
+        let version = sign_in_version(APP_VERSION, auto);
+        let (mut machine, first) = SignIn::start(&name, method, PROTOCOL_VERSION, &version);
         machine.stretch_outside();
         // A browser cannot read its TLS session: its proofs say so, and an app's never do
         machine.bind(voipc_crypto::bind::Binding::Web);

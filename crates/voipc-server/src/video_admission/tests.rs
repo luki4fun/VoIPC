@@ -318,3 +318,26 @@ fn a_cameras_room_is_what_the_others_frames_let_in_still_need() {
         "its camera stopped mid-frame"
     );
 }
+
+/// REL-8: the fragments of one waiting keyframe sent again and again, which no app does, grew
+/// the relay's memory for as long as its viewer kept the link full.
+#[test]
+fn a_waiting_keyframe_takes_no_more_fragments_than_it_has() {
+    let fragment = |index: u8, count: u8| {
+        Bytes::from(
+            VideoPacket::encrypted_fragment(true, 7, 1, index, count, 0, 1, 0x5EED, vec![0; 16])
+                .to_bytes(),
+        )
+    };
+    let now = tokio::time::Instant::now();
+    let mut admission = VideoAdmission::default();
+    for _ in 0..2000 {
+        // Its count claimed larger halfway changes nothing
+        for packet in [fragment(0, 4), fragment(0, 255)] {
+            let verdict = admission.decide(&packet, 512, now, || false, |_| false);
+            assert_eq!(verdict, Admit::Waits);
+        }
+    }
+    let frame = admission.ready(|_| true, 512).expect("it goes");
+    assert_eq!(frame.packets.len(), 4);
+}

@@ -109,7 +109,7 @@ pub(super) async fn on_reset2fa(cx: &Cx<'_>, id: [u8; 16]) -> Result<AccountRepl
         crate::session::force_disconnect(
             state,
             sid,
-            "An admin reset your two-factor codes. Sign in with your password.",
+            "An admin reset your two-factor codes. Sign in with your password, or with your recovery key if you have none.",
         )
         .await;
     }

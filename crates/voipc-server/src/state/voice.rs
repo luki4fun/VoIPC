@@ -52,7 +52,7 @@ impl ServerState {
         let channels = self.channels.read().await;
         let channel = channels
             .get(&channel_id)
-            .ok_or_else(|| anyhow::anyhow!("channel {} does not exist", channel_id))?;
+            .ok_or_else(|| anyhow::anyhow!("channel does not exist"))?;
 
         // The invite is left where it is: this decides nothing, so it must
         // not spend anything either.
@@ -91,7 +91,7 @@ impl ServerState {
 
         let channel = channels
             .get_mut(&channel_id)
-            .ok_or_else(|| anyhow::anyhow!("channel {} does not exist", channel_id))?;
+            .ok_or_else(|| anyhow::anyhow!("channel does not exist"))?;
 
         // An invite is spent by the join it paid for, not by a join that was
         // refused for some other reason — so it is consumed only here, once

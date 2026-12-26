@@ -206,10 +206,15 @@ impl VideoAdmission {
 
     /// One more fragment for the last frame waiting; past `MAX_WAITING_FRAGMENTS` the deltas
     /// waiting are dropped (a keyframe first keeps waiting, alone). What became of its frame.
+    /// A frame takes no more of them than its first said it has: a waiting keyframe is never
+    /// dropped, so one sent over and over would fill the memory.
     fn wait_with(&mut self, packet: Bytes) -> Admit {
         if let Some(last) = self.waiting.back_mut() {
-            last.packets.push(packet);
-            self.waiting_fragments += 1;
+            let first = last.packets.first();
+            if first.is_none_or(|first| last.packets.len() < usize::from(first[10])) {
+                last.packets.push(packet);
+                self.waiting_fragments += 1;
+            }
         }
         if self.waiting_fragments > MAX_WAITING_FRAGMENTS {
             let keep = usize::from(self.waiting.front().is_some_and(|frame| frame.key));

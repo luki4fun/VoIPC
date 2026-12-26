@@ -266,6 +266,10 @@ pub struct AccountSession {
     /// (`accounts::confirm_again`), and not moved to the login key yet
     /// (`accounts::login_key_set`).
     pub by_secret: bool,
+    /// Which device this is: the key it signed in with, or added since (`DeviceAdd`). None:
+    /// the password or a provider, and no key yet. An app that comes back by itself takes the
+    /// account over only from its own device (`accounts::in_use_elsewhere`).
+    pub device: Option<Vec<u8>>,
 }
 
 impl UserSession {

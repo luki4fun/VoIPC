@@ -3,6 +3,8 @@
 
 use super::*;
 
+use x509_parser::time::ASN1Time;
+
 /// What the TLS listener offers. `h2` comes first because rustls picks in the
 /// server's order: a browser loading the page offers both and gets HTTP/2.
 /// `http/1.1` is for what offers nothing else: the native clients' file
@@ -37,6 +39,46 @@ pub(super) fn fingerprint(cert: &CertificateDer<'_>) -> String {
         .join(":")
 }
 
+const DAY: i64 = 24 * 60 * 60;
+
+/// When the server's certificate ends, and from when on (Unix seconds) whoever runs it should
+/// hear of that.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CertEnd {
+    ends: ASN1Time,
+    warn_from: i64,
+}
+
+impl CertEnd {
+    /// `None` for a certificate this does not read; TLS may still take it.
+    pub(super) fn of(cert: &CertificateDer<'_>) -> Option<Self> {
+        let (_, cert) = x509_parser::parse_x509_certificate(cert).ok()?;
+        let life = cert.validity();
+        let ends = life.not_after;
+        // The last third of its life at most: one of a few days is renewed days before its end
+        let last_third = (ends.timestamp() - life.not_before.timestamp()) / 3;
+        Some(Self {
+            ends,
+            warn_from: ends.timestamp() - last_third.min(14 * DAY),
+        })
+    }
+
+    /// What is wrong with the certificate `now`, in words for the log and the Load tab.
+    pub(crate) fn warning(&self, now: i64) -> Option<String> {
+        let left = self.ends.timestamp() - now;
+        let when = match left / DAY {
+            _ if now < self.warn_from => return None,
+            _ if left <= 0 => "has ended".to_string(),
+            0 => "ends today".to_string(),
+            1 => "ends in 1 day".to_string(),
+            days => format!("ends in {days} days"),
+        };
+        Some(format!(
+            "The server's certificate {when}: renew it, then restart the server, which reads it only when it starts (OPERATING.md 4)."
+        ))
+    }
+}
+
 /// The first PKCS#1, PKCS#8 or SEC1 private key in the file.
 pub(super) fn load_key(path: &str) -> Result<PrivateKeyDer<'static>> {
     let key_data = fs::read(path).with_context(|| format!("failed to read key: {}", path))?;
@@ -49,6 +91,7 @@ pub(super) struct Tls {
     pub(super) certs: Vec<CertificateDer<'static>>,
     pub(super) key: PrivateKeyDer<'static>,
     pub(super) acceptor: TlsAcceptor,
+    pub(super) end: Option<CertEnd>,
 }
 
 impl Tls {
@@ -63,6 +106,10 @@ impl Tls {
             "certificate fingerprint (SHA-256): {}",
             fingerprint(&certs[0])
         );
+        let end = CertEnd::of(&certs[0]);
+        if let Some(CertEnd { ends, .. }) = &end {
+            info!("the certificate ends on {ends}");
+        }
 
         let mut tls_config =
             rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
@@ -78,6 +125,7 @@ impl Tls {
             certs,
             key,
             acceptor: tls_acceptor,
+            end,
         })
     }
 }

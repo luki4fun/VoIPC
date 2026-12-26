@@ -492,23 +492,38 @@ impl EmoteStore {
 
     /// A new file, on disk before its upload is answered. In turn with the
     /// manifest's writes: one that found this picture gone deletes its file
-    /// before this writes it again, never after.
-    async fn write_file(&self, hash: [u8; 32], bytes: Bytes) {
+    /// before this writes it again, never after. Whether it is there.
+    async fn write_file(&self, hash: [u8; 32], bytes: Bytes) -> bool {
         let _turn = self.writing.lock().await;
         let dir = self.dir.clone();
         let written = tokio::task::spawn_blocking(move || {
             crate::fsutil::atomic_write(&dir.join(hex(&hash)), &bytes, false)
         })
         .await;
-        if !matches!(written, Ok(Ok(()))) {
+        self.is_written(written)
+    }
+
+    fn is_written(&self, written: Result<std::io::Result<()>, tokio::task::JoinError>) -> bool {
+        let ok = matches!(written, Ok(Ok(())));
+        if !ok {
             warn!(?written, "emotes: could not write {}", self.dir.display());
+        }
+        ok
+    }
+
+    /// An upload the disk did not take, out of the list again: the next start would not find it.
+    fn take_back(&self, hash: [u8; 32]) {
+        let mut inner = self.lock();
+        inner.emotes.retain(|e| e.hash != hash);
+        if inner.files.remove(&hash).is_some() {
+            inner.gone.push(hash);
         }
     }
 
     /// Write the manifest as it is now: to a temp file, then renamed over the
     /// old, so a crash leaves one or the other. Then the files it no longer
-    /// names go.
-    async fn write_manifest(&self) {
+    /// names go. Whether it was written.
+    async fn write_manifest(&self) -> bool {
         let _turn = self.writing.lock().await;
         let (manifest, gone) = {
             let mut inner = self.lock();
@@ -547,9 +562,7 @@ impl EmoteStore {
             Ok(())
         })
         .await;
-        if !matches!(written, Ok(Ok(()))) {
-            warn!(?written, "emotes: could not write {}", self.dir.display());
-        }
+        self.is_written(written)
     }
 
     /// The manifest as it is now, at once: the shutdown's, which cannot wait
@@ -852,12 +865,19 @@ pub(crate) async fn finish_put(state: &Arc<ServerState>, upload: Upload, body: B
             // One task, awaited: a request dropped meanwhile (a closed tab, a
             // reset stream) still gets its file written and listed
             let state = state.clone();
-            let _ = tokio::spawn(async move {
-                store.write_file(upload.hash, body).await;
+            let kept = tokio::spawn(async move {
+                let kept =
+                    store.write_file(upload.hash, body).await && store.write_manifest().await;
+                if !kept {
+                    store.take_back(upload.hash);
+                }
                 store.changed(&state);
-            })
-            .await;
-            say(201, "stored")
+                kept
+            });
+            match kept.await {
+                Ok(true) => say(201, "stored"),
+                _ => say(507, "the server could not store it: its disk may be full"),
+            }
         }
         Err((status, why)) => {
             debug!(status, why, "emotes: an upload was refused");

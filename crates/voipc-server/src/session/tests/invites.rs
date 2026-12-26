@@ -35,11 +35,24 @@ async fn an_acceptance_without_an_invite_reaches_nobody() {
         )
     };
 
-    // Uninvited: bob's handler is done with it once his Pong is back, and
-    // anything it sent alice is then queued ahead of hers
+    // Uninvited, or the invite is over: bob hears that, where his card went and nothing
+    // happened (REL-3). His handler is done with it once his Pong is back, and anything it
+    // sent alice is then queued ahead of hers
     bob.send(&ClientMessage::AcceptInvite { channel_id: room })
         .await;
     bob.send(&ClientMessage::Ping { timestamp: 1 }).await;
+    let got = bob
+        .expect("why not", |m| {
+            matches!(
+                m,
+                ServerMessage::ChannelError { .. } | ServerMessage::Pong { .. }
+            )
+        })
+        .await;
+    assert!(
+        matches!(&got, ServerMessage::ChannelError { reason } if reason == "That invite is no longer valid."),
+        "{got:?}"
+    );
     bob.expect("Pong", |m| matches!(m, ServerMessage::Pong { .. }))
         .await;
     alice.send(&ClientMessage::Ping { timestamp: 2 }).await;

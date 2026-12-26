@@ -583,6 +583,97 @@ async fn the_switch_and_restores_decide_the_incarnation() {
     }
 }
 
+/// DEV-3: a restore takes the entries' numbers back with it. A device that had read further
+/// asks past its own mark, and what was written to it while it was away got numbers below that:
+/// it never showed them, with nothing to say so.
+#[tokio::test]
+async fn a_device_that_read_past_a_restore_gets_what_is_written_after_it() {
+    use crate::accounts::db::log;
+    use voipc_protocol::messages::AccountReply;
+    let dbs = databases().await;
+    for store in &dbs.stores {
+        let relay = open(store).await;
+        let ann = account(store, "ann").await;
+        let bob = account(store, "bob").await;
+        let conv = voipc_protocol::conv::dm_conv(&ann, &bob);
+        let write = || async {
+            db!(store, pool => {
+                sqlx::query_scalar::<_, i64>(
+                    "INSERT INTO voipc_log (conv, sender, epoch, server_at, keep_until, ct) VALUES ($1, $2, 1, 1, 9007199254740991, $3) RETURNING seq",
+                )
+                .bind(&conv)
+                .bind(&bob[..])
+                .bind(&[7u8; 4][..])
+                .fetch_one(pool)
+                .await
+                .unwrap()
+            })
+        };
+        let read = |after: i64| {
+            let (relay, conv) = (&relay, &conv);
+            async move {
+                match log::fetch(relay, AccountId(ann), conv, after)
+                    .await
+                    .unwrap()
+                {
+                    AccountReply::LogPage { entries, .. } => entries.len(),
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        // On a log nobody wrote to yet it goes as well
+        log::number_past_restore(store).await.unwrap();
+        for _ in 0..5 {
+            write().await;
+        }
+        let backup = write().await;
+        for _ in 0..5 {
+            write().await;
+        }
+        let mark = write().await;
+        assert_eq!(read(mark).await, 0, "ann has read everything");
+        // The restore: the rows since the backup are gone, and their numbers free again
+        match store {
+            Store::Lite(b) => {
+                sqlx::query("DELETE FROM voipc_log WHERE seq > $1")
+                    .bind(backup)
+                    .execute(&b.0)
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE sqlite_sequence SET seq = $1 WHERE name = 'voipc_log'")
+                    .bind(backup)
+                    .execute(&b.0)
+                    .await
+                    .unwrap();
+            }
+            Store::Pg(b) => {
+                sqlx::query("DELETE FROM voipc_log WHERE seq > $1")
+                    .bind(backup)
+                    .execute(&b.0)
+                    .await
+                    .unwrap();
+                sqlx::query("SELECT setval(pg_get_serial_sequence('voipc_log', 'seq'), $1)")
+                    .bind(backup)
+                    .execute(&b.0)
+                    .await
+                    .unwrap();
+            }
+        }
+        log::number_past_restore(store).await.unwrap();
+        let new = write().await;
+        assert_eq!(
+            read(mark).await,
+            1,
+            "what came while ann was away: {new} past {mark}"
+        );
+        assert!(new < 1 << 53, "a browser counts to 2^53");
+        assert_eq!(write().await, new + 1, "and on from there");
+        // A second restore on top of it
+        log::number_past_restore(store).await.unwrap();
+        assert!(write().await > new + 1000);
+    }
+}
+
 #[tokio::test]
 async fn a_commit_is_read_only_once_its_head_moved() {
     let dbs = databases().await;

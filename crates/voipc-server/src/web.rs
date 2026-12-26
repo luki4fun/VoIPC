@@ -22,7 +22,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use bytes::{BufMut as _, Bytes, BytesMut};
@@ -73,7 +73,7 @@ mod quic;
 mod quic_session;
 mod transport;
 pub(crate) use self::certs::{browser_key, NATIVE_SNI};
-use self::certs::{certified_key, CertPicker};
+use self::certs::{certified_key, renew_due, CertPicker};
 use self::game_routes::{game_routes, GAME_ROUTES_PATH};
 #[cfg(test)]
 use self::game_routes::{resolve, routes_within_bounds, RoutesBody};

@@ -117,7 +117,10 @@ use self::secrets::{
 use self::sign_in::{
     gk_device_at_connect, next, second_factor, secret_text, step, unexpected, DEVKEY_KIND,
 };
-pub(crate) use self::sign_in::{replace_pass_slot, sign_in, SignedIn, BUSY, NOT_THIS_CONNECTION};
+pub(crate) use self::sign_in::{
+    in_use_elsewhere, replace_pass_slot, sign_in, SignedIn, BUSY, IN_USE_ELSEWHERE,
+    NOT_THIS_CONNECTION,
+};
 
 /// `reply`, with the number it was asked with, if any (`AccountRequest::AdminAsk`).
 pub(crate) fn asked(ask: Option<u32>, reply: AccountReply) -> AccountReply {
