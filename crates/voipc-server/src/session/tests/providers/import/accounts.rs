@@ -89,6 +89,19 @@ async fn a_second_run_changes_nothing_it_should_not() {
         1
     );
 
+    // Not on this Discord server any more, or only on another one moved here too: the row says
+    // nothing of a name or a date, so both stay
+    let joined = "SELECT CAST(COALESCE(MAX(joined_at), 0) AS BIGINT) FROM voipc_placeholders";
+    let before = count(&state, joined).await;
+    assert_ne!(before, 0);
+    let left = ImportMember {
+        joined_at: 0,
+        ..member(1001, "dee", &[])
+    };
+    members(&mut ann, run, vec![left]).await;
+    assert_eq!(name_of(first.id.0).await.as_deref(), Some("Dee Two"));
+    assert_eq!(count(&state, joined).await, before);
+
     // Once opened it is theirs
     let (_c, _) = come(&state, &subject, 1001, &["dee"]).await.unwrap();
     members(&mut ann, run, vec![shown("Dee Three")]).await;

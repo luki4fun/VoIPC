@@ -61,6 +61,17 @@ pub(super) async fn handle_start_screen_share(
     Ok(())
 }
 
+/// Tells a viewer of a share that it ended (`ended`). Not one that watches another by now (its
+/// own message may be handled between the share's end and this): `ended` names no sharer, and
+/// would end that watch in the app.
+pub(super) fn tell_watch_ended(state: &ServerState, viewer: SessionId, ended: &ServerMessage) {
+    if let Some(session) = state.sessions.get(&viewer) {
+        if session.watching_screenshare.is_none() {
+            let _ = send_msg(&session.control_tx, ended);
+        }
+    }
+}
+
 /// Handle a screen share stop request.
 pub(crate) async fn handle_stop_screen_share(
     state: &Arc<ServerState>,
@@ -80,15 +91,11 @@ pub(crate) async fn handle_stop_screen_share(
     {
         Ok((viewer_sessions, member_sessions)) => {
             // Notify each viewer that their watch stopped
+            let ended = ServerMessage::StoppedWatchingScreenShare {
+                reason: "sharer_stopped".into(),
+            };
             for (_, viewer_sid) in &viewer_sessions {
-                if let Some(session) = state.sessions.get(viewer_sid) {
-                    let _ = send_msg(
-                        &session.control_tx,
-                        &ServerMessage::StoppedWatchingScreenShare {
-                            reason: "sharer_stopped".into(),
-                        },
-                    );
-                }
+                tell_watch_ended(state, *viewer_sid, &ended);
             }
 
             // Broadcast ScreenShareStopped to all channel members
@@ -185,7 +192,9 @@ pub(super) async fn handle_watch_screen_share(
     Ok(())
 }
 
-/// Handle a stop watching request.
+/// Handle a stop watching request. Answered as the watch's end also with nothing watched, or a
+/// share that is gone: what was asked for holds, and `ScreenShareError` ends the viewer's own
+/// share in apps before 1.18.0-rc.3.
 pub(super) async fn handle_stop_watching(
     state: &Arc<ServerState>,
     viewer_user_id: UserId,
@@ -198,29 +207,19 @@ pub(super) async fn handle_stop_watching(
         .map(|s| s.channel_id)
         .unwrap_or(0);
 
-    match state
+    // The sharer was told the new count by the state (`ShareNews`)
+    if let Err(e) = state
         .stop_watching_screen_share(viewer_user_id, viewer_session_id, channel_id)
         .await
     {
-        // The sharer was told the new count by the state (`ShareNews`)
-        Ok(_) => {
-            // Confirm to viewer
-            let _ = send_msg(
-                tx,
-                &ServerMessage::StoppedWatchingScreenShare {
-                    reason: "requested".into(),
-                },
-            );
-        }
-        Err(e) => {
-            let _ = send_msg(
-                tx,
-                &ServerMessage::ScreenShareError {
-                    reason: e.to_string(),
-                },
-            );
-        }
+        debug!(viewer_user_id, "a stop with nothing to stop: {e}");
     }
+    let _ = send_msg(
+        tx,
+        &ServerMessage::StoppedWatchingScreenShare {
+            reason: "requested".into(),
+        },
+    );
     Ok(())
 }
 
@@ -259,15 +258,11 @@ pub(crate) async fn cleanup_and_notify_screen_shares(
         .await;
 
     // Notify viewers that the share stopped
+    let ended = ServerMessage::StoppedWatchingScreenShare {
+        reason: "sharer_left".into(),
+    };
     for viewer_sid in &cleanup.viewers_to_notify_stopped {
-        if let Some(session) = state.sessions.get(viewer_sid) {
-            let _ = send_msg(
-                &session.control_tx,
-                &ServerMessage::StoppedWatchingScreenShare {
-                    reason: "sharer_left".into(),
-                },
-            );
-        }
+        tell_watch_ended(state, *viewer_sid, &ended);
     }
 
     // Broadcast ScreenShareStopped to the channel
@@ -300,6 +295,9 @@ pub(super) async fn on_start_screen_share(
     // Starting and stopping each tell a whole channel, so they cost
     // what the other "something about me changed" messages cost.
     if !may_change_state(state, session_id, user_id) {
+        // Said, or the app goes on as if it shared
+        let reason = "starting and stopping too fast, try again in a few seconds".into();
+        let _ = send_msg(tx, &ServerMessage::ScreenShareError { reason });
         return Ok(());
     }
     let clamped_resolution = resolution.clamp(240, 4320);
@@ -316,7 +314,13 @@ pub(super) async fn on_stop_screen_share(cx: &Cx<'_>) -> Result<()> {
         tx,
         ..
     } = *cx;
-    if !may_change_state(state, session_id, user_id) {
+    // The end of a share is never dropped: the relay would keep a share the app has ended, and
+    // refuse its next start. Only a stop with nothing shared costs a change
+    let sharing = state
+        .sessions
+        .get(&session_id)
+        .is_some_and(|s| s.is_screen_sharing);
+    if !sharing && !may_change_state(state, session_id, user_id) {
         return Ok(());
     }
     handle_stop_screen_share(state, user_id, session_id, tx).await?;

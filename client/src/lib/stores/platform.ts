@@ -1,6 +1,8 @@
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import { addNotification } from './notifications';
+import { micNotOpened, tryMicAgain } from './mic-failed';
 import {
+  deviceTrouble,
   headsetRoute,
   leaveVoice,
   muteForPhoneCall,
@@ -9,6 +11,7 @@ import {
   stopTransmit,
   toggleDeafen,
   toggleMute,
+  voiceMode,
 } from './voice';
 import { back } from './back-stack';
 
@@ -35,8 +38,17 @@ export const hasImporter: boolean =
  *  mobile browser — both get the phone layout. */
 export const isMobile = writable(false);
 
-/** Whether volume key PTT is enabled */
-export const volumeKeyPtt = writable(false);
+/** Whether volume key PTT is enabled. The app keeps it across starts (MainActivity), as it does
+ *  the speaker pick, so the page starts from the app's answer. */
+export const volumeKeyPtt = writable(keptVolumeKey());
+
+function keptVolumeKey(): boolean {
+  try {
+    return (globalThis as any).__VoIPC?.getVolumeKeyPtt?.() === true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * "Show the chat", for whichever shell is on screen. Picking a channel has to
@@ -49,6 +61,25 @@ export const showChatRequested = writable(0);
 export function showChatPane(): void {
   showChatRequested.update((n) => n + 1);
 }
+
+/** "Show the share", asked again: a click on LIVE or Watch when it is on the stage already, which
+ *  changes nothing else. A drawer over the stage closes. An event, so a counter too. */
+export const showShareRequested = writable(0);
+
+export function showSharePane(): void {
+  showShareRequested.update((n) => n + 1);
+}
+
+/**
+ * Whether the shell shows the chat now, set by the shell: the call, the mixer or the room can be
+ * where it is, and the Stage's is a drawer. False, and the open conversation is not being read:
+ * what arrives in it counts and sounds as in any other. True with no shell to say.
+ */
+export const chatOnScreen = writable(true);
+
+/** Whether a share covers the whole window, chat and all (its viewer's fullscreen or full
+ *  window, ScreenShareViewer.svelte): the shells' `chatOnScreen` is false then. */
+export const shareCoversWindow = writable(false);
 
 // Detect platform on init.
 // Primary: check user agent for "Android" (always present in Android WebView).
@@ -64,6 +95,9 @@ if (typeof window !== 'undefined') {
   );
   isMobile.set(isAndroid || isPhoneBrowser);
 
+  // A test build's page has Back as well: a browser lane presses it (test-ui.mjs)
+  if (__SELFTEST__) (window as any).__voipc_back = () => back();
+
   // Register global JS bridge functions for Android native → WebView communication.
   // These are called from MainActivity.kt via evaluateJavascript(). The web
   // client has no native side, so an Android browser gets none of them.
@@ -78,11 +112,14 @@ if (typeof window !== 'undefined') {
     // the commands directly opened the microphone without anything in the UI
     // knowing, so the voice bar showed nothing and the voice-activation
     // auto-start could not tell the mic was already open.
+    //
+    // Only where a press talks: a release in the other modes would close the
+    // microphone they hold open.
     (window as any).__voipc_ptt_press = () => {
-      void startTransmit();
+      if (get(voiceMode) === 'ptt') void startTransmit();
     };
     (window as any).__voipc_ptt_release = () => {
-      void stopTransmit();
+      if (get(voiceMode) === 'ptt') void stopTransmit();
     };
 
     // Notification action: the call notification's button. It is the call's,
@@ -119,18 +156,22 @@ if (typeof window !== 'undefined') {
     };
 
     // The microphone was granted on joining (MainActivity asks then, not at
-    // start). The capture the join opened before the answer failed; closing
-    // it lets voice activation open it again, now with the permission.
+    // start). The capture the join opened before the answer failed: voice
+    // activation opens it again now (VoiceKeys.svelte), push to talk at the
+    // next press, which one still held from before the question is not.
     (window as any).__voipc_mic_granted = () => {
-      void stopTransmit();
+      void stopTransmit().then(tryMicAgain);
     };
 
     // Permission denial feedback from MainActivity
     (window as any).__voipc_permission_denied = (permission: string) => {
       if (permission === 'RECORD_AUDIO') {
-        addNotification("Microphone permission denied \u2014 voice won't work. Grant in Settings \u2192 Apps \u2192 VoIPC.", "error");
+        // In the one toast the failed open has: nothing opens it until it is allowed
+        const error = "Android is blocking the microphone: allow VoIPC to use it in Settings \u2192 Apps \u2192 VoIPC";
+        deviceTrouble({ device: "mic", error });
+        micNotOpened(error);
       } else if (permission === 'POST_NOTIFICATIONS') {
-        addNotification("Notification permission denied \u2014 active call indicator won't show.", "warning");
+        addNotification("Notifications are off for VoIPC, so a call or a new message shows none. Turn them on in Settings \u2192 Apps \u2192 VoIPC.", "warning");
       }
     };
   }

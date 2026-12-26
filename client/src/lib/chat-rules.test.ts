@@ -712,30 +712,26 @@ test("a message's text is cut to 16 KiB where it arrives, at a character's edge 
   assert.equal(receivedText(edge), "a".repeat(MAX_RECEIVED_BYTES - 1), "a character that does not fit goes whole");
 });
 
-test("the composer counts a post as it goes, and lets by none the relay refuses (owner, 2026-11-19)", () => {
-  // session_tests.rs post_cap asserts the same, against what each way of sealing a post adds
+test("the composer takes what a hand-over keeps whole, and says how far over the rest is (CHAT-4)", () => {
+  assert.equal(tooLongToSend("hello"), null);
+  assert.equal(tooLongToSend("a".repeat(2000)), null, "the longest it lets by");
+  assert.equal(tooLongToSend("a".repeat(2345)), "2,345 of 2,000 characters. Shorten it, or send it as a file.");
+  // Counted as `toHistory` and `sanitizeHistory` cut: an emoji outside the BMP is two
+  assert.equal(tooLongToSend("\u{1F600}".repeat(1000)), null);
+  assert.ok(tooLongToSend("\u{1F600}".repeat(1001))?.startsWith("2,002 of 2,000"));
+  const [kept] = sanitizeHistory([{ user_id: 1, username: "a", content: "a".repeat(2000), timestamp: T }], null, T + 1);
+  assert.equal(kept.content.length, 2000, "nothing cut from what it lets by");
+});
+
+test("none the composer lets by is refused by the relay (owner, 2026-11-19)", () => {
+  // tests/post_cap.rs asserts the same, against what each way of sealing a post adds
   assert.equal(MAX_POST_BYTES, 16 * 1024);
   assert.equal(POST_WRAP_BYTES, 1280);
   assert.equal(FILE_WRAP_BYTES, 2560);
-  // The most it lets by: the text as a JSON string (its two quotes too), and what goes around it
-  const most = MAX_POST_BYTES - POST_WRAP_BYTES - 2;
-  assert.equal(tooLongToSend("hello"), null);
-  assert.equal(tooLongToSend("a".repeat(most)), null, "the longest it lets by");
-  assert.ok(tooLongToSend("a".repeat(most + 1)), "one byte over");
-  assert.ok(tooLongToSend("a".repeat(MAX_POST_BYTES)), "16 KiB of words is past 16 KiB as a post");
-  // Bytes as JSON writes them, as the envelope does: a quote is two, a control character six
-  assert.equal(tooLongToSend('"'.repeat(Math.floor(most / 2))), null);
-  assert.ok(tooLongToSend('"'.repeat(Math.floor(most / 2) + 1)), "a quote is two bytes as sent");
-  assert.ok(tooLongToSend("\u0001".repeat(Math.floor(most / 6) + 1)), "a control character six");
-  assert.equal(tooLongToSend("€".repeat(Math.floor(most / 3))), null, "bytes, not characters");
-  assert.ok(tooLongToSend("€".repeat(Math.floor(most / 3) + 1)), "three bytes a character");
-  assert.ok(tooLongToSend("😀".repeat(Math.floor(most / 4) + 1)), "four bytes a pair");
-  // A file going with it takes room of its own
-  assert.equal(tooLongToSend("a".repeat(most - FILE_WRAP_BYTES), true), null);
-  assert.ok(tooLongToSend("a".repeat(most - FILE_WRAP_BYTES + 1), true), "with a file");
-  // Said as the post it would be
-  const over = tooLongToSend(`long${"z".repeat(20_000)}`);
-  assert.ok(over?.includes("20.8 KiB") && over.includes("at most 16 KiB"), over ?? "");
+  // The worst 2000 characters as the envelope's JSON writes them, and a file with them
+  const worst = "\u0001".repeat(2000);
+  assert.equal(tooLongToSend(worst), null);
+  assert.ok(new TextEncoder().encode(JSON.stringify(worst)).length + POST_WRAP_BYTES + FILE_WRAP_BYTES <= MAX_POST_BYTES);
 });
 
 test("only a post past 16 KiB is told as one: the relay's other too large is its own words", () => {

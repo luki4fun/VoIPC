@@ -22,7 +22,14 @@ class VoiceService : Service() {
         const val ACTION_MUTE = "com.voipc.app.ACTION_MUTE"
         const val ACTION_DEAFEN = "com.voipc.app.ACTION_DEAFEN"
         const val ACTION_DISCONNECT = "com.voipc.app.ACTION_DISCONNECT"
+        const val ACTION_RECONNECTING = "com.voipc.app.ACTION_RECONNECTING"
         const val EXTRA_CHANNEL_NAME = "channel_name"
+
+        /**
+         * Android refused the service, or its microphone, because the app was in the
+         * background. MainActivity starts it again once the app is in front.
+         */
+        @Volatile var refused = false
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -48,6 +55,18 @@ class VoiceService : Service() {
                 // failed and the call is still running.
                 return START_NOT_STICKY
             }
+            ACTION_RECONNECTING -> {
+                // No call holds it (its start was refused): there is nothing to keep up
+                if (wakeLock == null) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                // The service as it stands, with what is true now on its notification
+                val name = intent.getStringExtra(EXTRA_CHANNEL_NAME) ?: "voice channel"
+                getSystemService(NotificationManager::class.java)
+                    .notify(NOTIFICATION_ID, buildNotification(name, reconnecting = true))
+                return START_NOT_STICKY
+            }
         }
 
         val channelName = intent?.getStringExtra(EXTRA_CHANNEL_NAME) ?: "voice channel"
@@ -64,7 +83,14 @@ class VoiceService : Service() {
                 == PackageManager.PERMISSION_GRANTED) {
                 types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             }
-            startForeground(NOTIFICATION_ID, notification, types)
+            // Android 14 also throws for a microphone type first asked for in the
+            // background, which would end the app: the call is heard, and the
+            // microphone comes back with the app in front
+            runCatching { startForeground(NOTIFICATION_ID, notification, types) }.onFailure {
+                android.util.Log.w("VoIPC", "the call's service got no microphone", it)
+                refused = true
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -119,7 +145,7 @@ class VoiceService : Service() {
         manager.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(channelName: String): Notification {
+    private fun buildNotification(channelName: String, reconnecting: Boolean = false): Notification {
         // Tap notification to return to app
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -140,15 +166,21 @@ class VoiceService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("VoIPC")
-            .setContentText("In voice: #$channelName")
+            .setContentText(if (reconnecting) "Reconnecting to #$channelName" else "In voice: #$channelName")
             .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
             .setOngoing(true)
             .setContentIntent(openPending)
-            .addAction(
-                android.R.drawable.ic_menu_close_clear_cancel,
-                "Leave voice",
-                disconnectPending
-            )
+            .apply {
+                // There is no call to leave until the server is back: a tap opens
+                // the app, whose own Cancel gives up on it
+                if (!reconnecting) {
+                    addAction(
+                        android.R.drawable.ic_menu_close_clear_cancel,
+                        "Leave voice",
+                        disconnectPending
+                    )
+                }
+            }
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .build()
     }

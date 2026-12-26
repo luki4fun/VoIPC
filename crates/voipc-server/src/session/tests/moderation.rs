@@ -508,26 +508,28 @@ async fn moderation_actions_write_one_row_each() {
         ("ban", "lea", "abuse", "address and account, 1 hour")
     );
 
-    // Each ban lifted: its own row, naming what the list named. Everyone
-    // without a privilege went with the address, ivy too.
+    // Lifted as they were made, by the account's button (GAP-6: with that one gone the
+    // address went on keeping lea out, and nothing said so). One row, naming what the list
+    // named. Everyone without a privilege went with the address, ivy too.
     ivy.expect("Disconnected", gone).await;
-    for (i, ban) in bans.iter().enumerate() {
-        boss.send(&ClientMessage::AdminUnban { id: ban.id }).await;
-        boss.expect("the list", the_bans).await;
-        assert_eq!(rows_written(&state).await, 3 + i as i64);
-    }
+    boss.send(&ClientMessage::AdminUnban { id: bans[0].id })
+        .await;
+    let ServerMessage::AdminBansPaged { bans, .. } = boss.expect("the list", the_bans).await else {
+        panic!("refused")
+    };
+    assert!(bans.is_empty(), "lea is still kept out: {bans:?}");
+    assert_eq!(rows_written(&state).await, 3);
     let (rows, ..) = log_rows(&mut boss, 0).await;
     assert_eq!(
         (rows[0].action.as_str(), rows[0].target.as_str()),
         ("unban", "lea")
     );
-    assert_eq!(rows[0].detail, "address");
-    assert_eq!(rows[1].detail, "account");
+    assert_eq!(rows[0].detail, "address and account");
 
     // An unban of nothing is no row
     boss.send(&ClientMessage::AdminUnban { id: 9_999 }).await;
     boss.expect("the list", the_bans).await;
-    assert_eq!(rows_written(&state).await, 4);
+    assert_eq!(rows_written(&state).await, 3);
 
     // A ban by name, online or not
     boss.send(&ClientMessage::AdminBanAccount {
@@ -537,7 +539,7 @@ async fn moderation_actions_write_one_row_each() {
     })
     .await;
     boss.expect("the list", the_bans).await;
-    assert_eq!(rows_written(&state).await, 5);
+    assert_eq!(rows_written(&state).await, 4);
     let (rows, ..) = log_rows(&mut boss, 0).await;
     assert_eq!(
         (
@@ -562,7 +564,7 @@ async fn moderation_actions_write_one_row_each() {
         .await;
     pat.expect("Kicked", |m| matches!(m, ServerMessage::Kicked { .. }))
         .await;
-    assert_eq!(rows_written(&state).await, 6);
+    assert_eq!(rows_written(&state).await, 5);
     let (rows, ..) = log_rows(&mut boss, 0).await;
     assert_eq!(
         (
@@ -584,7 +586,7 @@ async fn moderation_actions_write_one_row_each() {
     .await;
     pat.expect("Kicked", |m| matches!(m, ServerMessage::Kicked { .. }))
         .await;
-    assert_eq!(rows_written(&state).await, 6, "a creator's kick");
+    assert_eq!(rows_written(&state).await, 5, "a creator's kick");
     let hers = create(&mut molly, "hers", false).await;
     join(&mut pat, hers).await;
     molly
@@ -597,7 +599,7 @@ async fn moderation_actions_write_one_row_each() {
         .await;
     assert_eq!(
         rows_written(&state).await,
-        6,
+        5,
         "a creator who holds the privilege"
     );
     molly
@@ -611,7 +613,7 @@ async fn moderation_actions_write_one_row_each() {
             matches!(m, ServerMessage::ChannelError { .. })
         })
         .await;
-    assert_eq!(rows_written(&state).await, 6, "they had left");
+    assert_eq!(rows_written(&state).await, 5, "they had left");
     molly
         .send(&ClientMessage::AdminKick {
             user_id: pat_uid,
@@ -619,7 +621,7 @@ async fn moderation_actions_write_one_row_each() {
         })
         .await;
     pat.expect("Disconnected", gone).await;
-    assert_eq!(rows_written(&state).await, 7, "a server-wide kick is a row");
+    assert_eq!(rows_written(&state).await, 6, "a server-wide kick is a row");
 
     // A profile reset, beside the account's own history
     boss.send(&admin_op(
@@ -635,7 +637,7 @@ async fn moderation_actions_write_one_row_each() {
         matches!(m, ServerMessage::Account(AccountReply::ProfileDone))
     })
     .await;
-    assert_eq!(rows_written(&state).await, 8);
+    assert_eq!(rows_written(&state).await, 7);
     let (rows, ..) = log_rows(&mut boss, 0).await;
     assert_eq!(
         (
@@ -669,14 +671,14 @@ async fn moderation_actions_write_one_row_each() {
         boss.expect("asks", admin_answer).await,
         ServerMessage::Account(AccountReply::Admin(AdminReply::StepUp))
     ));
-    assert_eq!(rows_written(&state).await, 8, "not done yet");
+    assert_eq!(rows_written(&state).await, 7, "not done yet");
     boss.send(&admin_op(
         AdminOp::ChannelDelete { id: news },
         Some(code(&secret)),
     ))
     .await;
     boss.expect("done", admin_answer).await;
-    assert_eq!(rows_written(&state).await, 9);
+    assert_eq!(rows_written(&state).await, 8);
     let (rows, ..) = log_rows(&mut boss, 0).await;
     assert_eq!(
         (rows[0].action.as_str(), rows[0].channel.as_deref()),
@@ -1187,16 +1189,13 @@ async fn a_masked_person_stays_masked_in_the_log() {
     let bans = crate::bans::list(&state);
     assert!(bans.iter().all(|b| b.label == "tom"), "{bans:?}");
     crate::bans::load(&state).await.unwrap();
-    for b in bans {
-        boss.send(&ClientMessage::AdminUnban { id: b.id }).await;
-        boss.expect("the list", the_bans).await;
-    }
+    boss.send(&ClientMessage::AdminUnban { id: bans[0].id })
+        .await;
+    boss.expect("the list", the_bans).await;
+    assert!(crate::bans::list(&state).is_empty(), "both halves");
     let (rows, ..) = log_rows(&mut boss, 0).await;
-    assert_eq!(rows.len(), 5, "{rows:?}");
-    assert_eq!(
-        (rows[0].action.as_str(), rows[1].action.as_str()),
-        ("unban", "unban")
-    );
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[0].action.as_str(), "unban");
     assert_eq!(
         crate::accounts::raw(&relay, masked_rows).await.unwrap(),
         0,

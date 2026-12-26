@@ -6,11 +6,10 @@ use tauri::State;
 
 use voipc_protocol::messages::ClientMessage;
 
-use crate::app_state::{conn, conn_mut, AppState};
+use crate::app_state::{conn, AppState};
 use crate::native_confirm::confirm_natively;
 use crate::network;
 use crate::network::capture::{sdk_set_transmit, stop_capture};
-use crate::screenshare::control::{end_share_for_move, wait_for_capture};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioDeviceInfo {
@@ -40,10 +39,10 @@ pub async fn connect(
     if address.is_empty() || address.len() > 253 {
         return Err("address must be 1-253 characters".into());
     }
-    // 32 for the name and 5 for its "#0000" tag; the server checks each part. A
+    // 32 characters for the name and 5 for its "#0000" tag; the server checks each part. A
     // provider's sign-in has no name yet: its answer decides the account.
     let named = !matches!(account, Some(crate::account::AccountArgs::Provider { .. }));
-    if (named && username.is_empty()) || username.len() > 37 {
+    if (named && username.is_empty()) || username.chars().count() > 37 {
         return Err("username must be 1-32 characters".into());
     }
 
@@ -131,15 +130,18 @@ pub async fn join_channel(
     channel_id: u32,
     password: Option<String>,
 ) -> Result<(), String> {
-    let mut conns = state.connections.write().await;
-    let connection = conn_mut(&mut conns, &server)?;
-    // Subscribing to a text channel is not a move: it costs neither the share
-    // nor the watch. Only a voice join does.
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
+    // Subscribing to a text channel is not a move
     let is_text = connection
         .channels
         .lock()
         .map(|list| list.iter().any(|c| c.channel_id == channel_id && c.text))
         .unwrap_or(false);
+    // The room we stand in, the call on this connection: no move, so nothing is sent
+    if !is_text && network::stands_in(connection, channel_id) {
+        return Ok(());
+    }
     if !is_text && channel_id != 0 {
         network::ask_voice(&connection.voice_asked_at);
     }
@@ -156,22 +158,13 @@ pub async fn join_channel(
     )
     .await?;
     // Channel id, media key and sender-key state switch only when the server
-    // confirms the move (UserList, handled in network.rs): a rejected join
-    // (wrong password, channel full) must leave the current channel's voice
-    // working.
-    if is_text {
-        return Ok(());
-    }
-
-    // Clean up screen share state when switching channels
-    let capture = end_share_for_move(connection);
-    // Waited for outside the lock: every other server's commands, PTT and
-    // the readers' voice handover all take it.
+    // confirms the move (UserList, handled in network/roster.rs), and our share
+    // and what we watch end only then: a rejected join (wrong password, channel
+    // full) must leave the current channel's voice and shares working.
     drop(conns);
-    wait_for_capture(capture).await;
     // A leave is the user's to make, not the server's to confirm: the
-    // microphone closes now (dive 6 F10)
-    if channel_id == 0 {
+    // microphone closes now (dive 6 F10), and the shares end
+    if channel_id == 0 && !is_text {
         network::leave_voice_now(&state, &app, &server).await;
     }
     Ok(())
@@ -217,25 +210,14 @@ pub async fn accept_invite(
     server: String,
     channel_id: u32,
 ) -> Result<(), String> {
-    let mut conns = state.connections.write().await;
-    let connection = conn_mut(&mut conns, &server)?;
-
-    // Clean up screen share state before switching channels
-    if connection.is_screen_sharing {
-        let _ =
-            network::send_tcp_message(&connection.tcp_tx, &ClientMessage::StopScreenShare).await;
-    }
-    let capture = end_share_for_move(connection);
-
+    let conns = state.connections.read().await;
+    let connection = conn(&conns, &server)?;
     network::ask_voice(&connection.voice_asked_at);
-    let sent = network::send_tcp_message(
+    network::send_tcp_message(
         &connection.tcp_tx,
         &ClientMessage::AcceptInvite { channel_id },
     )
-    .await;
-    drop(conns);
-    wait_for_capture(capture).await;
-    sent
+    .await
 }
 
 /// The file a message is to carry, as the front end hands it over, checked
@@ -280,30 +262,61 @@ pub async fn ping(state: State<'_, AppState>, server: String) -> Result<(), Stri
     network::send_tcp_message(&connection.tcp_tx, &ClientMessage::Ping { timestamp }).await
 }
 
-/// Get available audio input devices.
-#[tauri::command]
-pub fn get_input_devices() -> Result<Vec<AudioDeviceInfo>, String> {
-    let devices = l4f_audio::device::list_input_devices().map_err(|e| e.to_string())?;
-    Ok(devices
+/// The devices a picker shows, with the `saved` one among them for as long as it is `there`: the
+/// lists leave out names that are no device anybody means, and somebody may have picked one of
+/// those before they did. The page would call it "not connected".
+fn with_saved(
+    listed: Vec<l4f_audio::device::AudioDeviceInfo>,
+    saved: Option<String>,
+    there: impl Fn(&str) -> bool,
+) -> Vec<AudioDeviceInfo> {
+    let mut list: Vec<AudioDeviceInfo> = listed
         .into_iter()
         .map(|d| AudioDeviceInfo {
             name: d.name,
             is_default: d.is_default,
         })
-        .collect())
+        .collect();
+    if let Some(name) = saved.filter(|s| !s.is_empty() && list.iter().all(|d| d.name != *s)) {
+        if there(&name) {
+            list.push(AudioDeviceInfo {
+                name,
+                is_default: false,
+            });
+        }
+    }
+    list
+}
+
+/// Get available audio input devices.
+#[tauri::command]
+pub fn get_input_devices(state: State<'_, AppState>) -> Result<Vec<AudioDeviceInfo>, String> {
+    let saved = state.config().input_device.clone();
+    let devices = l4f_audio::device::list_input_devices().map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "android"))]
+    let there = |name: &str| l4f_audio::device::get_input_device(Some(name)).is_ok();
+    // Android has its default only, and no device by name
+    #[cfg(target_os = "android")]
+    let there = |_: &str| false;
+    Ok(with_saved(devices, saved, there))
 }
 
 /// Get available audio output devices.
 #[tauri::command]
-pub fn get_output_devices() -> Result<Vec<AudioDeviceInfo>, String> {
+pub fn get_output_devices(state: State<'_, AppState>) -> Result<Vec<AudioDeviceInfo>, String> {
+    let saved = state.config().output_device.clone();
     let devices = l4f_audio::device::list_output_devices().map_err(|e| e.to_string())?;
-    Ok(devices
-        .into_iter()
-        .map(|d| AudioDeviceInfo {
-            name: d.name,
-            is_default: d.is_default,
-        })
-        .collect())
+    // An output that is not there gives the default one: only its own name says it is
+    #[cfg(not(target_os = "android"))]
+    let there = |name: &str| {
+        l4f_audio::device::get_output_device(Some(name))
+            .ok()
+            .and_then(|d| l4f_audio::device::device_name(&d))
+            .is_some_and(|found| found == name)
+    };
+    #[cfg(target_os = "android")]
+    let there = |_: &str| false;
+    Ok(with_saved(devices, saved, there))
 }
 
 /// Set the active input device.
@@ -714,13 +727,43 @@ fn validate_sound_path(path_str: &str) -> Result<std::path::PathBuf, String> {
         .map_err(|e| format!("Failed to resolve path: {e}"))
 }
 
-/// Play an audio file in a background thread via rodio.
+/// What a notification sounds like.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+enum Sound {
+    /// The user's own, checked by [`validate_sound_path`].
+    File(std::path::PathBuf),
+    /// A built-in one, rendered.
+    Tone(Vec<f32>),
+}
+
+/// The output chosen in Settings, which the call plays on. The default where none is chosen, or
+/// the chosen one does not open: a raw ALSA device takes one stream, and that is the call's.
+#[cfg(not(target_os = "android"))]
+fn open_output(chosen: Option<&str>) -> Result<rodio::MixerDeviceSink, rodio::DeviceSinkError> {
+    if let Some(name) = chosen {
+        let opened = l4f_audio::device::get_output_device(Some(name))
+            .map_err(|e| e.to_string())
+            .and_then(|device| {
+                rodio::DeviceSinkBuilder::from_device(device)
+                    .and_then(|builder| builder.open_sink_or_fallback())
+                    .map_err(|e| e.to_string())
+            });
+        match opened {
+            Ok(sink) => return Ok(sink),
+            Err(e) => tracing::debug!("a sound goes to the default output: {e}"),
+        }
+    }
+    rodio::DeviceSinkBuilder::open_default_sink()
+}
+
+/// Play a sound in a background thread via rodio, on the output `chosen` in Settings. Nothing on
+/// Android, where the page asks MainActivity for its tones.
 ///
 /// At most [`MAX_SOUNDS`] at once: each one is a thread and an output stream,
 /// and a server can make the events behind them (joins, leaves, messages,
 /// pokes) arrive as fast as it likes. A sound over the limit is skipped —
 /// four already playing say the same thing.
-fn play_audio_file(path: std::path::PathBuf) {
+fn play_sound(sound: Sound, chosen: Option<String>) {
     #[cfg(not(target_os = "android"))]
     {
         use std::sync::atomic::AtomicUsize;
@@ -740,36 +783,50 @@ fn play_audio_file(path: std::path::PathBuf) {
         let slot = Slot;
         std::thread::spawn(move || {
             let _slot = slot;
-            let Ok(mut device_sink) = rodio::DeviceSinkBuilder::open_default_sink() else {
+            let Ok(mut device_sink) = open_output(chosen.as_deref()) else {
                 tracing::warn!("Failed to open audio output for notification sound");
                 return;
             };
             // It prints a warning when dropped, which here is after every sound
             device_sink.log_on_drop(false);
-            let Ok(file) = std::fs::File::open(&path) else {
-                tracing::warn!("Failed to open sound file: {}", path.display());
-                return;
-            };
-            let Ok(source) = rodio::Decoder::new(std::io::BufReader::new(file)) else {
-                tracing::warn!("Failed to decode sound file: {}", path.display());
-                return;
-            };
             let player = rodio::Player::connect_new(device_sink.mixer());
-            player.append(source);
+            match sound {
+                Sound::File(path) => {
+                    let Ok(file) = std::fs::File::open(&path) else {
+                        tracing::warn!("Failed to open a sound file of the user's");
+                        return;
+                    };
+                    let Ok(source) = rodio::Decoder::new(std::io::BufReader::new(file)) else {
+                        tracing::warn!("Failed to decode a sound file of the user's");
+                        return;
+                    };
+                    player.append(source);
+                }
+                Sound::Tone(samples) => {
+                    player.append(rodio::buffer::SamplesBuffer::new(
+                        std::num::NonZero::<u16>::MIN,
+                        const { std::num::NonZero::new(crate::tones::RATE).unwrap() },
+                        samples,
+                    ));
+                }
+            }
             player.sleep_until_end();
+            // The device still holds the end of it, and a tone is little more than that
+            std::thread::sleep(std::time::Duration::from_millis(250));
         });
     }
     #[cfg(target_os = "android")]
-    {
-        let _ = path;
-        tracing::info!("Notification sounds not yet implemented on Android");
-    }
+    let _ = (sound, chosen);
 }
 
-/// Play a notification sound for the given event name.
-/// Reads sound settings from AppConfig. Silently returns Ok if disabled or no file configured.
+/// Play a notification sound for the given event name: the file chosen for it, or else `tone`.
+/// Reads sound settings from AppConfig. Silently returns Ok if disabled.
 #[tauri::command]
-pub fn play_notification_sound(state: State<'_, AppState>, name: String) -> Result<(), String> {
+pub fn play_notification_sound(
+    state: State<'_, AppState>,
+    name: String,
+    tone: Vec<crate::tones::Note>,
+) -> Result<(), String> {
     let config = state.config();
     let entry = match name.as_str() {
         "channel_switch" => &config.sounds.channel_switch,
@@ -786,16 +843,16 @@ pub fn play_notification_sound(state: State<'_, AppState>, name: String) -> Resu
         return Ok(());
     }
 
-    let path = match &entry.path {
-        Some(p) if !p.is_empty() => match validate_sound_path(p) {
-            Ok(canonical) => canonical,
-            Err(_) => return Ok(()), // File missing/invalid — silently skip
-        },
-        _ => return Ok(()), // No path configured
+    // A file moved or deleted since: its event still sounds
+    let file = entry.path.as_deref().filter(|p| !p.is_empty());
+    let sound = match file.and_then(|p| validate_sound_path(p).ok()) {
+        Some(path) => Sound::File(path),
+        None => Sound::Tone(crate::tones::render(&tone)?),
     };
 
+    let output = config.output_device.clone();
     drop(config); // Release the lock before spawning
-    play_audio_file(path);
+    play_sound(sound, output);
     Ok(())
 }
 
@@ -831,9 +888,20 @@ pub fn set_sound_settings(
 
 /// Play a sound file for preview purposes (path provided directly, ignoring config).
 #[tauri::command]
-pub fn preview_sound(path: String) -> Result<(), String> {
-    let canonical = validate_sound_path(&path)?;
-    play_audio_file(canonical);
+pub fn preview_sound(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let sound = Sound::File(validate_sound_path(&path)?);
+    play_sound(sound, state.config().output_device.clone());
+    Ok(())
+}
+
+/// Play a built-in tone for preview purposes, whether its event is on or not.
+#[tauri::command]
+pub fn preview_tone(
+    state: State<'_, AppState>,
+    tone: Vec<crate::tones::Note>,
+) -> Result<(), String> {
+    let sound = Sound::Tone(crate::tones::render(&tone)?);
+    play_sound(sound, state.config().output_device.clone());
     Ok(())
 }
 
@@ -868,6 +936,29 @@ pub fn set_config_u32(state: State<'_, AppState>, key: String, value: u32) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VOX-07: a device picked before its name left the lists stays in the picker; one that is
+    /// not there does not come back.
+    #[test]
+    fn the_saved_device_stays_in_the_list_while_it_is_there() {
+        let listed = || {
+            vec![l4f_audio::device::AudioDeviceInfo {
+                name: "default".into(),
+                is_default: true,
+            }]
+        };
+        let names = |saved: Option<&str>, there: bool| -> Vec<String> {
+            with_saved(listed(), saved.map(str::to_owned), |_| there)
+                .into_iter()
+                .map(|d| d.name)
+                .collect()
+        };
+        assert_eq!(names(Some("front:CARD=PCH,DEV=0"), true).len(), 2);
+        assert_eq!(names(Some("front:CARD=PCH,DEV=0"), false), ["default"]);
+        assert_eq!(names(Some("default"), true), ["default"]);
+        assert_eq!(names(Some(""), true), ["default"]);
+        assert_eq!(names(None, true), ["default"]);
+    }
 
     #[test]
     fn a_path_on_another_computer_is_refused() {

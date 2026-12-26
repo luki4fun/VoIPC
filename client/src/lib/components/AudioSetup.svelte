@@ -36,10 +36,14 @@
   import type { VoiceMode } from "../stores/voice.js";
   import { isWeb } from "../stores/platform.js";
   import { addNotification } from "../stores/notifications.js";
-  import { KeyCapture, shadows } from "../keybind.js";
+  import { KeyCapture, TYPED_WITH_HINT, keyLabel, shadows, typedWith } from "../keybind.js";
+  import { globalKeysProblem } from "../stores/global-keys.js";
+  import { failureOf } from "../failure-rules.js";
   import { eachOnce } from "../stores/upsert.js";
   import {
+    bluetoothHint,
     deviceChoice,
+    deviceLabel,
     devicesLoaded,
     inputDevices,
     loadDevices as loadDeviceLists,
@@ -101,7 +105,7 @@
     } catch (e) {
       // The one place a denial is said out loud. Everywhere else it becomes
       // blank device labels or a toast about retrying.
-      error = `${e}. VoIPC can still play what others say — you just will not be heard.`;
+      error = `${failureOf(e).text} You can go on without it: you hear the others, and they do not hear you.`;
       permissionAsked = true;
     } finally {
       busy = false;
@@ -116,10 +120,17 @@
 
   async function pickInput(name: string) {
     await saveInput(name).catch((e) => (error = String(e)));
+    // What the one before brought says nothing about this one
+    heard = false;
+    clipped = false;
   }
 
   async function pickOutput(name: string) {
+    // The voice keeps the speakers it started on
+    const again = playing;
+    if (again) await stopOutputTest();
     await saveOutput(name).catch((e) => (error = String(e)));
+    if (again) await startOutputTest();
   }
 
   // ── The microphone meter ──────────────────────────────────────────────
@@ -220,10 +231,14 @@
 
   function commitBinding(binding: string) {
     capture = null;
-    pttKey.set(binding);
-    invoke("set_ptt_key", { keyCode: binding }).catch((e) => {
-      error = String(e);
-    });
+    error = "";
+    invoke("set_ptt_key", { keyCode: binding })
+      // Shown once it is the key: a refused one used to stand here as if it were set
+      .then(() => pttKey.set(binding))
+      .catch((e) => {
+        console.warn("talk key:", e);
+        error = `VoIPC cannot use ${keyLabel(binding)} as a talk key. Choose another key.`;
+      });
   }
 
   async function pickMode(mode: VoiceMode) {
@@ -345,10 +360,16 @@
         {#if mic.missing}
           <option value={mic.missing} disabled>{mic.missing} (not connected)</option>
         {/if}
+        {#if $devicesLoaded && !mic.missing && !$inputDevices.length}
+          <option value="" disabled>No microphone found</option>
+        {/if}
         {#each eachOnce($inputDevices, (d) => d.name) as device (device.name)}
-          <option value={device.name}>{device.name}{device.is_default ? " (Default)" : ""}</option>
+          <option value={device.name}>{deviceLabel(device)}</option>
         {/each}
       </select>
+      {#if bluetoothHint($inputDevices)}
+        <p class="hint">{bluetoothHint($inputDevices)}</p>
+      {/if}
 
       <div class="level-track"><div class="level-fill" style="width: {levelPercent}%"></div></div>
 
@@ -382,10 +403,16 @@
         {#if speakers.missing}
           <option value={speakers.missing} disabled>{speakers.missing} (not connected)</option>
         {/if}
+        {#if $devicesLoaded && !speakers.missing && !$outputDevices.length}
+          <option value="" disabled>No speakers found</option>
+        {/if}
         {#each eachOnce($outputDevices, (d) => d.name) as device (device.name)}
-          <option value={device.name}>{device.name}{device.is_default ? " (Default)" : ""}</option>
+          <option value={device.name}>{deviceLabel(device)}</option>
         {/each}
       </select>
+      {#if bluetoothHint($outputDevices)}
+        <p class="hint">{bluetoothHint($outputDevices)}</p>
+      {/if}
       {#if !canPickOutput}
         <p class="hint">
           This browser always plays through whatever your system has chosen, so the list above is
@@ -413,6 +440,7 @@
         <button
           class="choice"
           class:chosen={$voiceMode === "ptt"}
+          aria-pressed={$voiceMode === "ptt"}
           onclick={() => pickMode("ptt")}
         >
           <strong>Push to talk</strong>
@@ -421,6 +449,7 @@
         <button
           class="choice"
           class:chosen={$voiceMode === "vad"}
+          aria-pressed={$voiceMode === "vad"}
           onclick={() => pickMode("vad")}
         >
           <strong>Voice activation</strong>
@@ -429,6 +458,7 @@
         <button
           class="choice"
           class:chosen={$voiceMode === "always_on"}
+          aria-pressed={$voiceMode === "always_on"}
           onclick={() => pickMode("always_on")}
         >
           <strong>Always on</strong>
@@ -452,15 +482,21 @@
               {captureHint}
             </span>
           {:else}
-            <span class="current-key">{$pttKey}</span>
-            <button class="secondary-btn" onclick={beginCapture}>Change</button>
+            <span class="current-key">{keyLabel($pttKey)}</span>
+            <button class="secondary-btn" onclick={beginCapture} aria-label="Change the talk key">Change</button>
           {/if}
         </div>
         {#if shadowed}
           <p class="hint warn">
-            {$pttKey} also toggles {shadowed === "mute" ? "mute" : "deafen"}. Push-to-talk wins, so
+            {keyLabel($pttKey)} also toggles {shadowed === "mute" ? "mute" : "deafen"}. Push-to-talk wins, so
             the shortcut stops working while this is your key.
           </p>
+        {/if}
+        {#if !isWeb && typedWith($pttKey)}
+          <p class="hint warn">{TYPED_WITH_HINT}</p>
+        {/if}
+        {#if $globalKeysProblem}
+          <p class="hint warn">Works only while this window is in front. {$globalKeysProblem}</p>
         {/if}
       {:else if $voiceMode === "vad"}
         <div class="level-track">
@@ -488,6 +524,8 @@
           step="1"
           value={$vadThreshold}
           oninput={changeThreshold}
+          aria-label="Voice activation threshold"
+          aria-valuetext="{$vadThreshold} dB"
         />
       {:else}
         <p class="hint warn">
@@ -510,9 +548,12 @@
       {#if at > 0 && !only}
         <button class="cancel-btn" onclick={back}>Back</button>
       {/if}
-      <button class="submit-btn btn btn-primary" onclick={next}>
-        {only ? "Done" : last ? "Finish" : "Next"}
-      </button>
+      <!-- The permission step has its own two ways on -->
+      {#if step !== "permission"}
+        <button class="submit-btn btn btn-primary" onclick={next}>
+          {only ? "Done" : last ? "Finish" : "Next"}
+        </button>
+      {/if}
     </div>
     {#if !only}
       <button class="text-link skip-link" onclick={close}>Skip — I will sort it out myself</button>
@@ -543,7 +584,7 @@
     flex-direction: column;
     gap: 16px;
     /* The window can be 640×480: the dialog scrolls, its buttons stay reachable */
-    max-height: calc(100dvh - 32px);
+    max-height: calc(100% - 32px);
     overflow-y: auto;
   }
 

@@ -259,7 +259,7 @@ function keptId(v: unknown): string | undefined {
  * The most of a message's text kept where it arrives (D-7): 16 KiB of UTF-8.
  * The relay holds a channel's post to 16 KiB sealed (`MAX_POST_BYTES`), but a
  * direct message to 60 KiB, so a modified client's longer one is cut here;
- * nothing the composer writes comes near it (2000 characters as typed); past
+ * nothing the composer writes comes near it (`HISTORY_MAX_CONTENT` as typed); past
  * `MAX_MARKUP_CHARS` it is drawn as plain text anyway. Applied at every
  * receive point: live, stored, and an edit's new text.
  */
@@ -269,34 +269,30 @@ const receivedBuf = new Uint8Array(MAX_RECEIVED_BYTES);
 /**
  * The most one message may be as it goes (owner, 2026-11-19): 16 KiB, sealed. The relay
  * refuses a post past it everywhere, a text channel's, a voice room's and under the group
- * key, as `TOO_LARGE_REASON`; the composer stops one first and says why (`tooLongToSend`).
+ * key, as `TOO_LARGE_REASON`; nothing `tooLongToSend` lets by comes to that.
  */
 export const MAX_POST_BYTES = MAX_RECEIVED_BYTES;
 
 /**
- * What `tooLongToSend` counts around a post's text, at most, whatever goes with it: the
+ * What goes around a post's text, at most, whatever goes with it: the
  * envelope (its id, a timer, a reply and a thread, each id up to 64 characters of any kind)
  * and its sealing (167 bytes under the group key, less on the old path or as a kept copy).
  * 1027 bytes at worst; session_tests.rs `post_cap` seals that worst case and asserts it fits.
  */
 export const POST_WRAP_BYTES = 1280;
-/** What it counts on top when a file goes with the text: the largest card a file may have
+/** What goes on top when a file goes with the text: the largest card a file may have
  *  (a 255-character name, a type, the sides, a length, a 16×16 preview), 2414 bytes at worst. */
 export const FILE_WRAP_BYTES = 2560;
 
 /**
- * Why `text` cannot go as one message, or null when it can. Counted as the post it would be,
- * so none it lets by is refused: the text as the envelope's JSON writes it (a quote two bytes,
- * a control character six), and `POST_WRAP_BYTES` around it, `FILE_WRAP_BYTES` more with a file.
+ * Why `text` cannot go as one message, or null when it can: the length a message keeps when its
+ * channel's past is handed over (`HISTORY_MAX_CONTENT`), counted as that counts, so nobody gets
+ * it cut. The largest of these is under `MAX_POST_BYTES` as it goes, with a file too.
  */
-export function tooLongToSend(text: string, withFile = false): string | null {
-  const wrap = POST_WRAP_BYTES + (withFile ? FILE_WRAP_BYTES : 0);
-  // A UTF-16 unit is at most six bytes as JSON writes it, and the quotes are two
-  if (text.length * 6 + 2 + wrap <= MAX_POST_BYTES) return null;
-  const bytes = new TextEncoder().encode(JSON.stringify(text)).length + wrap;
-  if (bytes <= MAX_POST_BYTES) return null;
-  const kib = Math.ceil((bytes / 1024) * 10) / 10;
-  return `Too long to send: as a message this is ${kib} KiB, and one message holds at most 16 KiB. Shorten it, or send it as a file.`;
+export function tooLongToSend(text: string): string | null {
+  if (text.length <= HISTORY_MAX_CONTENT) return null;
+  const n = (v: number) => v.toLocaleString("en-US");
+  return `${n(text.length)} of ${n(HISTORY_MAX_CONTENT)} characters. Shorten it, or send it as a file.`;
 }
 
 /**
@@ -309,8 +305,12 @@ export const TOO_LARGE_REASON = "post too large: one message holds at most 16 Ki
 /** What the app says for `TOO_LARGE_REASON`. */
 export const TOO_LARGE_TOLD = "Your message was not sent: one message holds at most 16 KiB.";
 
-/** What a row of ours that never went says (`ChatMessage.not_sent`, the relay's words). */
+/** `ChatMessage.not_sent` of a row the connection dropped under: nobody can say what became of it. */
+export const MAY_NOT_HAVE_ARRIVED = "The connection dropped as this was sent. It may not have arrived.";
+
+/** What a row of ours that did not go says (`ChatMessage.not_sent`: why, in words that go on). */
 export function notSentLine(reason: string): string {
+  if (reason === MAY_NOT_HAVE_ARRIVED) return reason;
   return reason === TOO_LARGE_REASON ? "Not sent: one message holds at most 16 KiB." : `Not sent: ${reason}`;
 }
 
@@ -334,10 +334,10 @@ export function receivedText(text: string): string {
  * by its name. Nothing of a report: what it quotes is what it says should not
  * be shown, so a lock screen is the last place for it.
  */
-export function notificationBody(m: Pick<ChatMessage, "content" | "file" | "expires_at" | "fwd">): string {
+export function notificationBody(m: Pick<ChatMessage, "content" | "file" | "expires_at" | "fwd">, max = 140): string {
   if (m.fwd?.report) return "Reported a message";
   if (m.expires_at !== undefined) return "";
-  return plainText(m.content).slice(0, 140) || (m.file ? `Sent a file: ${m.file.name}` : "");
+  return plainText(m.content).slice(0, max) || (m.file ? `Sent a file: ${m.file.name}` : "");
 }
 
 /**
@@ -695,6 +695,12 @@ export function mergeHistory(
         // The relay's read of a row seen live: from now on it stands where the log has it
         if (m.relay_at !== undefined && kept[seen].relay_at === undefined && kept[seen].account) {
           kept[seen] = { ...kept[seen], relay_at: m.relay_at };
+          replaced++;
+        }
+        // Ours, marked not sent when the connection dropped, and the relay filed it after all
+        if (m.relay_at !== undefined && kept[seen].not_sent !== undefined) {
+          const { not_sent: _, ...arrived } = kept[seen];
+          kept[seen] = succeed(kept[seen], arrived);
           replaced++;
         }
       }

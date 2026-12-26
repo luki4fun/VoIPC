@@ -2,12 +2,20 @@
   import { invoke } from "@tauri-apps/api/core";
   import { soundSettings, type SoundSettings } from "../../stores/settings.js";
   import { addNotification } from "../../stores/notifications.js";
-  import { isWeb } from "../../stores/platform.js";
+  import { isAndroidApp, isMobile, isWeb } from "../../stores/platform.js";
+  import { previewTone } from "../../sounds.js";
   import Icon from "../Icons.svelte";
   // Settings, Sounds & alerts tab: which events play a sound, from which file, and (in a browser)
-  // the permission for notifications. The panel keeps that permission: its tab list reads it too.
+  // the permission for notifications.
 
-  let { notifyPermission, askNotifyPermission }: { notifyPermission: NotificationPermission; askNotifyPermission: () => Promise<void> } = $props();
+  // Files are the desktop app's: a browser has none, and on Android there is no picker for them
+  const files = !isWeb && !isAndroidApp;
+
+  let notifyPermission = $state(typeof Notification === "undefined" ? "denied" : Notification.permission);
+  // A browser grants notifications only from a click (H5-13)
+  async function askNotifyPermission() {
+    notifyPermission = await Notification.requestPermission();
+  }
 
   const soundEvents: { key: keyof SoundSettings; label: string; description: string }[] = [
     { key: "channel_switch", label: "Channel switch", description: "When you switch to a different channel" },
@@ -52,9 +60,11 @@
     saveSoundSettings({ ...current, [key]: { ...current[key], path: null } });
   }
 
-  async function previewSoundFile(path: string) {
+  /** The file chosen for an event, else its built-in tone. */
+  async function preview(key: keyof SoundSettings) {
+    const { path } = $soundSettings[key];
     try {
-      await invoke("preview_sound", { path });
+      await (files && path ? invoke("preview_sound", { path }) : previewTone(key));
     } catch (e) {
       console.error("Failed to preview sound:", e);
       addNotification(`Failed to play sound: ${e}`, "error");
@@ -67,7 +77,16 @@
   }
 </script>
 
-{#if isWeb && notifyPermission === "default"}
+{#if isWeb && $isMobile}
+  <!-- Chrome on Android has no such call for a page, and an iPhone none at all -->
+  <div class="section">
+    <h4>Notifications</h4>
+    <span class="toggle-hint">
+      A browser on a phone shows no notifications from VoIPC. For those, use the Android
+      app, or a browser on a computer.
+    </span>
+  </div>
+{:else if isWeb && notifyPermission === "default"}
   <div class="section">
     <h4>Notifications</h4>
     <button class="mic-test-btn" onclick={askNotifyPermission}>Allow notifications</button>
@@ -93,25 +112,18 @@
         </label>
       </div>
       <span class="sound-desc">{event.description}</span>
-      {#if isWeb}
-        <!-- The browser has no files: a built-in tone per event; the
-             web backend previews by event name -->
-        <div class="sound-file-row">
-          <span class="sound-path">Built-in tone</span>
-          <button class="sound-btn" onclick={() => previewSoundFile(event.key)} title="Play">Play</button>
-        </div>
-      {:else}
-        <div class="sound-file-row">
-          <span class="sound-path" title={entry.path ?? ""}>
-            {entry.path ? fileNameFromPath(entry.path) : "No file selected"}
-          </span>
-          <button class="sound-btn" onclick={() => browseSoundFile(event.key)} title="Browse">Browse</button>
-          {#if entry.path}
-            <button class="sound-btn" onclick={() => previewSoundFile(entry.path!)} title="Play">Play</button>
-            <button class="sound-btn clear" onclick={() => clearSoundFile(event.key)} title="Clear"><Icon name="close" size={14} /></button>
-          {/if}
-        </div>
-      {/if}
+      <div class="sound-file-row">
+        <span class="sound-path" title={files ? (entry.path ?? "") : ""}>
+          {files && entry.path ? fileNameFromPath(entry.path) : "Built-in tone"}
+        </span>
+        {#if files}
+          <button class="sound-btn" onclick={() => browseSoundFile(event.key)} title="Choose a sound file">Browse</button>
+        {/if}
+        <button class="sound-btn" onclick={() => preview(event.key)} title="Play">Play</button>
+        {#if files && entry.path}
+          <button class="sound-btn clear" onclick={() => clearSoundFile(event.key)} title="Back to the built-in tone" aria-label="Back to the built-in tone"><Icon name="close" size={14} /></button>
+        {/if}
+      </div>
     </div>
   {/each}
 </div>

@@ -206,7 +206,7 @@ async fn cameras_go_on_and_are_watched_within_the_relays_limits() {
 #[tokio::test]
 async fn a_camera_watch_past_the_relays_video_budget_is_not_carried() {
     let mut state = make_state();
-    // One camera's worth (0.7 of 1 Mbit/s)
+    // One camera's worth (0.95 of 1 Mbit/s, with three on)
     state.media.video_egress_mbit = 1;
     state.media.cameras_watched = 9;
     let state = Arc::new(state);
@@ -234,7 +234,10 @@ async fn a_camera_watch_past_the_relays_video_budget_is_not_carried() {
         .unwrap();
     {
         let channels = state.channels.read().await;
-        assert_eq!(camera_egress_kbps(&channels), CAMERA_CEILING_KBPS as u64);
+        assert_eq!(
+            ServerState::camera_egress_kbps(&channels),
+            camera_ceiling_kbps(3)
+        );
     }
     // The one it watches stays on a new set that adds others
     let mut again = vec![kept];

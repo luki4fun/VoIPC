@@ -13,28 +13,36 @@
   //
   // Panel widths are set on *this* element rather than on :root, which is what
   // makes a width dragged here independent of the one the stage layout uses.
+  //
+  // The call (1.18) is the centre pane's other view, as Discord's: its Call
+  // button puts the call view (CallPane) where the chat is, the lists staying
+  // beside it, and a staged share (watched, or ours big) keeps it there. The
+  // chat stays mounted under it, hidden, so a half-written message waits.
 
+  import { onDestroy, untrack } from "svelte";
+  import { get } from "svelte/store";
   import { backdrop, dialog } from "../../actions/dialog.js";
   import { resizeHandle } from "../../actions/resizable.js";
   import { swipeable, type Pane } from "../../actions/swipe.js";
   import { defaultPanels } from "../../ui-prefs.js";
-  import { activePanels, updateActivePanels } from "../../stores/ui-prefs.js";
-  import { isMobile, showChatRequested } from "../../stores/platform.js";
+  import { activePanels, updateActivePanels, updateActiveStreamChat } from "../../stores/ui-prefs.js";
+  import { chatOnScreen, isMobile, shareCoversWindow, showChatRequested, showShareRequested } from "../../stores/platform.js";
   import { centreView, currentProximity } from "../../stores/room.js";
-  import { streamStage } from "../../stores/screenshare.js";
+  import { streamStage, watchingUserId } from "../../stores/screenshare.js";
+  import { chatDocked } from "../../stores/call-view.js";
   import { micLane } from "../../stores/mixer.js";
   import { viewingVoice, voice } from "../../stores/channels.js";
-  import { camerasOn, ownCamera } from "../../stores/camera.js";
-  import { showConnectDialog } from "../../connect.js";
+  import { showOwnCameraRequested } from "../../stores/camera.js";
+  import { isMuted } from "../../stores/connection.js";
+  import { toggleMute } from "../../stores/voice.js";
+  import { serverEntries, showConnectDialog } from "../../connect.js";
   import { pushLayer } from "../../stores/back-stack.js";
   import { shellContextMenu } from "../../context-menu.js";
-  import { olderRelay, type OlderRelay } from "../../stores/relay.js";
-  import { relayBanner } from "../../relay-rules.js";
 
   import ChatPanel from "../ChatPanel.svelte";
+  import CameraButton from "../CameraButton.svelte";
   import MobilePTT from "../MobilePTT.svelte";
   import ReconnectOverlay from "../ReconnectOverlay.svelte";
-  import AudioResumeBanner from "../AudioResumeBanner.svelte";
   import VoiceControls from "../VoiceControls.svelte";
   import Icon from "../Icons.svelte";
 
@@ -45,11 +53,7 @@
   import UserPanel from "./UserPanel.svelte";
   import MemberList from "./MemberList.svelte";
   import ActivityOverlay from "./ActivityOverlay.svelte";
-
-  // An older relay's banner, closed until that server connects again (each
-  // connect brings a new `olderRelay` value)
-  let closedBanners = $state.raw(new Set<OlderRelay>());
-  const relayNote = $derived($olderRelay && !closedBanners.has($olderRelay) ? relayBanner($olderRelay) : null);
+  import CallPane from "./CallPane.svelte";
 
   interface Props {
     onopensettings: () => void;
@@ -78,7 +82,7 @@
    *  82% of the width and the chat is all of it, so the member drawer has to
    *  travel past both of the panes before it (82 + 100) less the sliver of chat
    *  it leaves showing, the same sliver the channel drawer leaves on its side. */
-  const PANE_OFFSET = ["0cqw", "-82cqw", "-164cqw"];
+  const PANE_OFFSET = [0, -82, -164].map((n) => `calc(100% * ${n} / 264)`); // % of the track: all three
 
   // Set as custom properties rather than as a transform, so the container query
   // below decides whether the track moves at all — at desktop width the three
@@ -90,7 +94,10 @@
 
   // An activity covers the whole window, so the drawers must not also be
   // draggable underneath it.
-  const activityOpen = $derived($centreView !== "chat" || $streamStage !== null);
+  const activityOpen = $derived(($centreView === "room" && $currentProximity !== "off") || $centreView === "mixer");
+
+  /** The call view in the centre pane: asked for here, or a share staged (it never plays hidden). */
+  const callPaneShown = $derived(($centreView === "call" && $viewingVoice) || $streamStage !== null);
 
   /** The shell's content box — what the container query below measures. Not
    *  `clientWidth`: that includes the safe-area padding, so in landscape on a
@@ -114,13 +121,45 @@
     pane = pane === which ? 1 : which;
   }
 
-  // Picking a channel asks for the chat, and here the channel list is a drawer
-  // over it: without this the tap changes what is behind the drawer and looks
-  // like it did nothing. The classic layout answers the same request with its
-  // tab (stores/platform.ts showChatPane).
+  // Picking a channel or "Message" asks for the chat (stores/platform.ts showChatPane), and
+  // something can be where it is: the channel list, a drawer over it on a phone, or the call, the
+  // mixer or the room. Left there, the click looked like it did nothing. A staged share keeps the
+  // centre, its docked chat opening beside it.
+  // Only a *new* request, as in StageShell: the counter is read once at mount, and what is open is
+  // untracked, or showing the call would ask for the chat again.
+  let handledRequest = get(showChatRequested);
   $effect(() => {
-    $showChatRequested;
-    if (isNarrow()) pane = 1;
+    const n = $showChatRequested;
+    if (n === handledRequest) return;
+    handledRequest = n;
+    untrack(() => {
+      const staged = $streamStage !== null;
+      if (staged && !$chatDocked) updateActiveStreamChat((c) => (c.open = true));
+      if ($centreView !== "chat" && !(staged && $centreView === "call")) centreView.set("chat");
+      if (isNarrow()) pane = 1;
+    });
+  });
+
+  // Whether the chat can be read now. What arrives in the open conversation while it cannot
+  // counts, as in any other (chat-arrival.ts), and the Call button says so
+  $effect(() =>
+    chatOnScreen.set(
+      !(narrow && pane !== 1) && !activityOpen && (!callPaneShown || $chatDocked) && !$shareCoversWindow,
+    ),
+  );
+  onDestroy(() => chatOnScreen.set(true));
+  const unread = $derived($serverEntries.find((e) => e.active)?.unread ?? 0);
+
+  // A share watched from a drawer on a phone shows at once, and Back meets no drawer behind it.
+  // The next one too, watched while the first is on the stage, and the same one or our own asked for again
+  let handledShare = get(showShareRequested);
+  $effect(() => {
+    const again = $showShareRequested !== handledShare;
+    handledShare = $showShareRequested;
+    if (!again && ($streamStage !== "watch" || $watchingUserId === null)) return;
+    untrack(() => {
+      if (isNarrow()) pane = 1;
+    });
   });
 
   // An open drawer is a layer: Android's Back and Escape put the chat back
@@ -144,22 +183,34 @@
   const panels = $derived($activePanels);
   const defaults = defaultPanels("modern");
 
-  // The talk button is for the call: out of voice there is nothing it could
-  // open, and the space it takes goes back to the chat.
+  // The talk button is for the call, and our camera's beside it: out of voice
+  // there is nothing they could open, and the space goes back to the chat.
   const showPtt = $derived($isMobile && $voice !== null);
 
-  // This layout has no stage of tiles: the call's cameras are a view of their
-  // own, its button there while a camera is on. Turning ours on opens it, so
-  // our own tile shows what goes out (privacy rule 3)
-  const camerasHere = $derived($viewingVoice && $camerasOn.size > 0);
-  let ownWasOn = false;
+  // Turning our camera on shows the call, so our own tile shows what goes out
+  // (privacy rule 3: visible while on)
+  let handledCamera = get(showOwnCameraRequested);
   $effect(() => {
-    const on = $ownCamera.on;
-    if (on && !ownWasOn && $viewingVoice) centreView.set("cameras");
-    ownWasOn = on;
+    const n = $showOwnCameraRequested;
+    if (n === handledCamera) return;
+    handledCamera = n;
+    untrack(() => {
+      if (!$viewingVoice) return;
+      centreView.set("call");
+      if (isNarrow()) pane = 1;
+    });
+  });
+
+  // The toasts keep above the phone's bar, as above the Stage layout's dock (Toast.svelte):
+  // over it, one covered the camera button it was about
+  $effect(() => {
+    if (!showPtt || pttHeight <= 0) return;
+    const root = document.documentElement;
+    root.style.setProperty("--dock-room", `calc(${pttHeight}px + max(8px, var(--safe-bottom)))`);
+    return () => root.style.removeProperty("--dock-room");
   });
   $effect(() => {
-    if ($centreView === "cameras" && !$viewingVoice) centreView.set("chat");
+    if ($centreView === "call" && !$viewingVoice) centreView.set("chat");
   });
 </script>
 
@@ -194,15 +245,6 @@
   {#if panels.sidebar_open}
     <div class="sidebar">
       <ServerHeader onopensettings={onopensettings} />
-      {#if relayNote && $olderRelay}
-        {@const shown = $olderRelay}
-        <div class="relay-banner" role="status" title="Protocol {shown.protocol}; this app talks to it in that one">
-          <span><strong>{relayNote.head}</strong>{#if relayNote.off}<br /><small>{relayNote.off}</small>{/if}</span>
-          <button class="icon-btn" type="button" title="Close" aria-label="Close this note" onclick={() => (closedBanners = new Set([...closedBanners, shown]))}
-            ><Icon name="close" size={12} /></button
-          >
-        </div>
-      {/if}
       <ChannelSidebar />
       <VoicePanel />
       <UserPanel {onopensettings} onopenvoice={() => (voiceOpen = !voiceOpen)} />
@@ -228,7 +270,11 @@
 
   <div class="pane pane-main">
   <main class="content" inert={narrow && pane !== 1}>
-    <ChatPanel headerExtra={headerControls} />
+    <!-- The shell's buttons are on whichever pane shows, never twice -->
+    <div class="centre-chat" class:away={callPaneShown}>
+      <ChatPanel headerExtra={callPaneShown ? undefined : headerControls} />
+    </div>
+    {#if callPaneShown}<CallPane headerExtra={headerControls} />{/if}
     <ReconnectOverlay />
   </main>
   {#if pane !== 1}
@@ -259,7 +305,19 @@
   </div>
 
   {#if showPtt}
-    <div class="mobile-ptt-bar" bind:clientHeight={pttHeight}><MobilePTT /></div>
+    <div class="mobile-ptt-bar" bind:clientHeight={pttHeight}>
+      <MobilePTT />
+      <!-- As the user panel's, which is behind the drawer: muting must take one tap -->
+      <button
+        class="bar-mute"
+        class:danger={$isMuted}
+        aria-label="Mute"
+        aria-pressed={$isMuted}
+        title={$isMuted ? "Unmute" : "Mute"}
+        onclick={toggleMute}
+      ><Icon name={$isMuted ? "mic-off" : "mic-on"} size={24} /></button>
+      <CameraButton />
+    </div>
   {/if}
 </div>
 
@@ -274,9 +332,6 @@
     </div>
   </div>
 {/if}
-
-<!-- The browser paused the call's sound: a click turns it back on (web only) -->
-<AudioResumeBanner />
 
 <!-- The talk button draws over an activity: it leaves that much room -->
 <ActivityOverlay pttSpace={showPtt ? pttHeight + 16 : 0} />
@@ -306,17 +361,26 @@
       <Icon name="room" size={18} />
     </button>
   {/if}
-  {#if camerasHere}
+  {#if $viewingVoice}
+    <!-- A staged share keeps the call in view: Stop watching leaves it -->
     <button
       class="header-btn"
-      class:on={$centreView === "cameras"}
-      onclick={() => centreView.set($centreView === "cameras" ? "chat" : "cameras")}
-      title={$centreView === "cameras" ? "Close the cameras" : "Show the cameras"}
-      aria-label="Cameras"
-      aria-pressed={$centreView === "cameras"}
-      data-cameras-view
+      class:on={callPaneShown}
+      onclick={() => {
+        if ($streamStage === null) centreView.set($centreView === "call" ? "chat" : "call");
+      }}
+      title={$streamStage !== null
+        ? "The call stays in view while a share is shown"
+        : callPaneShown
+          ? "Back to the chat"
+          : "Show the call"}
+      aria-label={callPaneShown && unread > 0 ? `Call, ${unread} unread in the chat` : "Call"}
+      aria-pressed={callPaneShown}
+      aria-disabled={$streamStage !== null}
+      data-call-view
     >
-      <Icon name="camera" size={18} />
+      <Icon name="volume" size={18} />
+      {#if callPaneShown && $streamStage === null && unread > 0}<span class="header-dot" aria-hidden="true"></span>{/if}
     </button>
   {/if}
   <button
@@ -352,8 +416,8 @@
 <style>
   .modern-shell {
     display: flex;
-    height: 100vh;
-    height: 100dvh;
+    height: 100%;
+    width: var(--window-w, 100%);
     overflow: hidden;
     background: var(--bg-primary);
     container: shell / inline-size;
@@ -362,10 +426,10 @@
        settings gear with it — sits under the back button. Zero everywhere the
        insets do not exist, which is every desktop and most browsers. */
     box-sizing: border-box;
-    padding-top: env(safe-area-inset-top);
-    padding-bottom: env(safe-area-inset-bottom);
-    padding-left: env(safe-area-inset-left);
-    padding-right: env(safe-area-inset-right);
+    padding-top: var(--safe-top);
+    padding-bottom: var(--safe-bottom);
+    padding-left: var(--safe-left);
+    padding-right: var(--safe-right);
   }
 
   .track {
@@ -379,31 +443,6 @@
      before there were panes. */
   .pane {
     display: contents;
-  }
-
-  .relay-banner {
-    display: flex;
-    align-items: flex-start;
-    gap: 6px;
-    padding: 6px 8px 6px 12px;
-    font-size: var(--fs-sm);
-    color: var(--text-secondary);
-    border-bottom: 1px solid var(--border);
-    border-left: 3px solid var(--warning);
-  }
-
-  .relay-banner span {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .relay-banner strong {
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .relay-banner small {
-    font-size: var(--fs-micro);
   }
 
   .sidebar {
@@ -425,10 +464,20 @@
     background: var(--bg-primary);
   }
 
-  .content > :global(.chat-panel) {
+  .content > :global(.chat-panel),
+  .centre-chat > :global(.chat-panel) {
     flex: 1;
     min-height: 0;
     width: auto;
+  }
+
+  /* No box of its own: the chat lays out as the content's child, as before */
+  .centre-chat {
+    display: contents;
+  }
+
+  .centre-chat.away {
+    display: none;
   }
 
   /* The channel sidebar and member list carry their own widths; here they fill
@@ -487,13 +536,68 @@
   .mobile-ptt-bar {
     position: fixed;
     /* A phone on its side has its navigation bar left or right */
-    left: calc(8px + env(safe-area-inset-left));
-    right: calc(8px + env(safe-area-inset-right));
-    bottom: max(8px, env(safe-area-inset-bottom));
+    left: calc(8px + var(--safe-left));
+    right: calc(8px + var(--safe-right));
+    bottom: max(8px, var(--safe-bottom));
     /* Over the panes and over a full-window activity — you have to be able to
        talk while watching a share — but under every dialog: a talk button
        drawn over a dialog is a dialog you cannot finish (app.css, layers). */
     z-index: var(--z-ptt);
+    display: flex;
+    gap: 8px;
+    justify-content: center;
+    /* Between and beside its buttons the panes under it take the touch */
+    pointer-events: none;
+  }
+
+  .mobile-ptt-bar > :global(*) {
+    pointer-events: auto;
+  }
+
+  .mobile-ptt-bar > :global(.mobile-ptt) {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+
+  /* As their neighbour looks: they lie over the panes as well */
+  .bar-mute,
+  .mobile-ptt-bar > :global(.camera-split) {
+    border: 2px solid var(--border);
+    border-radius: 12px;
+    background: var(--bg-secondary);
+    overflow: hidden;
+  }
+
+  .bar-mute {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    min-width: calc(var(--hit) + 4px);
+    min-height: calc(var(--hit) + 4px);
+    padding: 0;
+    color: var(--text-secondary);
+  }
+
+  .bar-mute.danger {
+    color: var(--danger);
+  }
+
+  .mobile-ptt-bar :global(.camera-btn svg),
+  .mobile-ptt-bar :global(.camera-flip svg) {
+    width: 24px;
+    height: 24px;
+  }
+
+  .mobile-ptt-bar > :global(.camera-split.on) {
+    border-color: var(--speaking);
+    background: var(--speaking);
+  }
+
+  .mobile-ptt-bar > :global(.camera-split.on.paused) {
+    border-color: var(--warning);
+    background: var(--warning);
   }
 
   /* ── The voice popover ── */
@@ -507,12 +611,13 @@
     justify-content: flex-start;
     padding: 16px;
     /* Over the navigation bar and the notch, not under them */
-    padding-bottom: max(16px, env(safe-area-inset-bottom));
-    padding-left: max(16px, env(safe-area-inset-left));
+    padding-bottom: max(16px, var(--safe-bottom));
+    padding-left: max(16px, var(--safe-left));
   }
 
   .voice-popover {
-    width: min(520px, 92vw);
+    /* 92% of the window: the 100% is the overlay's, less its padding */
+    width: min(520px, calc((100% + 32px) * 0.92));
     padding: 12px;
     background: var(--bg-secondary);
     border: 1px solid var(--border);
@@ -538,6 +643,7 @@
 
   /* ── Header controls, rendered into ChatPanel's header ── */
   .header-btn {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -567,6 +673,18 @@
     color: var(--danger);
   }
 
+  /* As the Stage's, on its chat button */
+  .header-dot {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--danger);
+    border: 2px solid var(--bg-primary);
+  }
+
   /* A finger needs 44px; the 30px box stays for a mouse */
   @media (pointer: coarse) {
     .header-btn {
@@ -592,12 +710,12 @@
      phone shape and a full desktop the two side panels give way to the chat. */
   @container shell (min-width: 721px) and (max-width: 1100px) {
     .sidebar {
-      width: min(var(--sidebar-width, 240px), 26cqw);
+      width: min(var(--sidebar-width, 240px), 26%);
     }
 
     /* .modern too: it has to outweigh MemberList's own width rule */
     .pane-members > :global(.user-list.modern) {
-      width: min(var(--memberlist-width, 240px), 22cqw);
+      width: min(var(--memberlist-width, 240px), 22%);
       min-width: 0;
     }
   }
@@ -609,13 +727,34 @@
      narrow desktop window and can be developed without a phone. */
   @container shell (max-width: 720px) {
     .track {
+      /* The three panes together, each a share of it. Not cqw, which WebKitGTK 2.54 multiplies
+         by the interface scale once more */
       flex: none;
-      width: auto;
-      transform: translate3d(calc(var(--pane-offset, 0cqw) + var(--drag, 0px)), 0, 0);
+      width: 264%;
+      transform: translate3d(calc(var(--pane-offset, 0%) + var(--drag, 0px)), 0, 0);
       transition: transform var(--drag-duration, var(--dur-base)) cubic-bezier(0.2, 0.8, 0.2, 1);
       /* Horizontal pans are ours, vertical ones stay with the scroller and
          stay at full speed. The same lever ChannelList pulls, and the reason
          this is not a pile of preventDefault(). */
+      touch-action: pan-y;
+    }
+
+    /* A scroller in it starts over, so each list says so itself: without this a swipe over the
+       messages or the channels was the browser's, and nothing moved */
+    .track
+      :global(
+        :is(
+            .messages,
+            .thread-messages,
+            .archive-rows,
+            .archive-results,
+            .search-results,
+            .channel-list,
+            .server-rail,
+            .users,
+            .idle-users
+          )
+      ) {
       touch-action: pan-y;
     }
 
@@ -626,15 +765,15 @@
     }
 
     .pane-left {
-      width: 82cqw;
+      width: calc(100% * 82 / 264);
     }
 
     .pane-main {
-      width: 100cqw;
+      width: calc(100% * 100 / 264);
     }
 
     .pane-members {
-      width: 82cqw;
+      width: calc(100% * 82 / 264);
     }
 
     .pane-left .sidebar {
@@ -660,6 +799,19 @@
 
     .pane-main {
       position: relative;
+    }
+
+    /* A share over the whole window (ScreenShareViewer's `immersive`) is fixed, and the track's
+       transform makes the track what that is placed in: all three panes wide, its bar's buttons
+       off the window. This pane's place on it is the window: 82 % of the shell inside its insets,
+       as PANE_OFFSET moves the track, and back over those. */
+    .pane-main :global(.viewer.immersive) {
+      left: calc((var(--window-w, 100vw) - var(--safe-left) - var(--safe-right)) * 0.82 - var(--safe-left));
+      right: auto;
+      width: var(--window-w, 100vw);
+      top: calc(-1 * var(--safe-top));
+      bottom: calc(-1 * var(--safe-bottom));
+      height: auto;
     }
 
     /* The dimmed backdrop: the sliver of chat still showing is the way

@@ -2,6 +2,7 @@
 //! page as `window-shown` each time that changes: WebView2 keeps a minimized or tray-hidden
 //! window's page "visible", so the page's own `visibilityState` cannot say it
 //! (`stores/page-shown.ts` joins the two; the camera tiles watch nothing while it is false).
+//! `raise` brings it there.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -42,6 +43,24 @@ pub(crate) fn changed(app: &tauri::AppHandle) {
             serde_json::json!({ "shown": shown }),
         );
     }
+}
+
+/// Brings the main window to the front, from the tray or minimized.
+pub(crate) fn raise(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    changed(app);
+}
+
+/// A notification was clicked: the page knows which conversation it was about, and opens it.
+#[tauri::command]
+pub(crate) fn raise_main_window(app: tauri::AppHandle) {
+    raise(&app);
 }
 
 #[cfg(test)]

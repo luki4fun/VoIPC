@@ -14,7 +14,10 @@
 # shell), and the relay exits until they are: docs/OPERATING.md §10 shows a
 # host directory owned by 65532, or filling a named volume.
 #
-#   docker run -v /srv/voipc:/data -p 9987:9987/tcp -p 9987:9987/udp ghcr.io/luki4fun/voipc-server
+#   docker run -v /srv/voipc:/data --network host ghcr.io/luki4fun/voipc-server
+#
+# --network host, as with `-p` everyone who comes over IPv6 reaches the relay as one address. A port
+# below 1024 needs `-p`: this image's user may not open it on the host (docs/OPERATING.md §10).
 
 # Only to make /data owned by the nonroot user: distroless has no shell to
 # mkdir with. A fresh named volume copies this ownership; without it /data is

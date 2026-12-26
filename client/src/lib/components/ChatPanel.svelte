@@ -17,6 +17,7 @@
   import { channels } from "../stores/channels.js";
   import { uiPrefs } from "../stores/ui-prefs.js";
   import { serverAddress, serverKey, userId, username } from "../stores/connection.js";
+  import { chatOnScreen } from "../stores/platform.js";
   import { searchNames } from "../stores/lobby.js";
   import { addNotification } from "../stores/notifications.js";
   import { confirmAction } from "../stores/confirm.js";
@@ -35,13 +36,13 @@
   import { olderRelay } from "../stores/relay.js";
   import { pinnedOf, rowKey, sameRow, splitChatKey, type ChatPlace } from "../chat-rules.js";
   import { threadView } from "../thread-rules.js";
-  import type { ChatEvent, ChatMessage, FileConv, FileRef } from "../types.js";
+  import type { ChatEvent, ChatMessage, FileConv } from "../types.js";
   import { fetchFile, fileLimits, sendFile } from "../files.js";
   import { mentionNames as mentionNamesOf, plainText } from "../markdown.js";
   import { powerTokens } from "../mention-rules.js";
   import { community, livePath, moderation, moves } from "../relay-rules.js";
   import { groupStyles } from "../stores/channels.js";
-  import { awayHint, liveIdOf, reach } from "../dm-rules.js";
+  import { awayFileNote, awayHint, liveIdOf, reach } from "../dm-rules.js";
   import { prepare } from "../image-prep.js";
   import { sealedLen } from "../file-rules.js";
   import { attachDm, closeDm } from "../stores/chat.js";
@@ -100,7 +101,9 @@
   import type { Hit } from "../search-rules.js";
   import { shortName } from "../username.js";
   import { type NotATaker } from "../report-rules.js";
-  import { fileConvOf, sendTo, type Target } from "../stores/chat-send.js";
+  import { fileConvOf, sendAgain, sendTo, type Target } from "../stores/chat-send.js";
+  import { spokenLines } from "../stores/spoken-lines.js";
+  import { draftKey } from "../stores/chat-drafts.js";
   import ForwardDialog from "./chat/ForwardDialog.svelte";
   import ReportDialog from "./chat/ReportDialog.svelte";
   import LinkPopup from "./chat/LinkPopup.svelte";
@@ -230,6 +233,10 @@
     !silenced &&
       (isDmMode ? dmReach !== "readonly" : canSendChannelMessage && !listening && block?.kind !== "announce"),
   );
+  /** Whose message box this is (chat-drafts.ts), and that in words. */
+  const draftHere = $derived(isDmMode ? draftKey("dm", $activeDmUsername) : draftKey("channel", channelName));
+  const placeHere = $derived(isDmMode ? shortName($activeDmUsername) : channelLabel);
+
   // Raw: a $state proxy of a message is never === the message itself, and
   // these are looked up in the conversation by identity
   let replyingTo = $state.raw<ChatMessage | null>(null);
@@ -510,10 +517,10 @@
   const ring = $derived(!isDmMode && $channelRings.has($displayChannelId) ? ringLine(askState) : null);
   // The channel's group key (plan 3h): what becomes of our posts here, then what to know
   const gkHere = $derived(isDmMode || isLobby ? undefined : $gkChannels.get($displayChannelId));
-  const gkShown = $derived(gkHere ? gkLines(channelLabel, gkHere) : []);
+  const gkShown = $derived(gkHere ? gkLines(channelLabel, gkHere, !!effectiveChannel?.text) : []);
 
   $effect(() => {
-    if (!followedHere || !liveHere) return;
+    if (!followedHere || !liveHere || !$chatOnScreen) return;
     const [server, id] = [$serverAddress, $displayChannelId];
     untrack(() => channelOpened(server, id));
   });
@@ -638,15 +645,18 @@
    * comes from the thread pane; the main composer's answer is `replyingTo`,
    * which joins the thread of what it answers, if that is in one.
    */
-  async function sendMessage(content: string, refs?: { replyTo: string; thread: string }, file?: FileRef) {
+  async function sendMessage(content: string, refs?: { replyTo: string; thread: string }): Promise<boolean> {
     // Your own message is followed to, from wherever you had scrolled (not
     // one into a thread: the list under the pane stays where it was)
     if (!refs) atEnd = true;
-    const answering = replyingTo;
+    const [answering, from] = [replyingTo, draftHere];
     replyingTo = null;
     const replyTo = refs?.replyTo ?? answering?.id ?? null;
     const thread = refs?.thread ?? answering?.thread ?? null;
-    await sendTo(targetNow(), content, replyTo, thread, file, { onSlowPost: restartCountdown });
+    const went = await sendTo(targetNow(), content, replyTo, thread, undefined, { onSlowPost: restartCountdown });
+    // What it answered comes back with the words (the composer's half)
+    if (!went && draftHere === from) replyingTo ??= answering;
+    return went;
   }
 
   /**
@@ -766,6 +776,7 @@
       },
       edit: (m, text) => sendEvent(t, { kind: "edit", target: m.id! }, m, text),
       remove: (m) => sendEvent(t, { kind: "delete", target: m.id! }, m),
+      resend: (m) => sendAgain(t, m, fileConv, restartCountdown),
       // A pin counts only from a manager, which every reader checks
       pin: !isDmMode && isManager ? (m, on) => sendEvent(t, { kind: "pin", target: m.id!, on }, m) : undefined,
       hide: hideActions(t),
@@ -1102,7 +1113,7 @@
   {/if}
   <div class="messages" bind:this={messagesContainer} onscroll={onMessagesScroll}>
     {#if !isDmMode && isLobby}
-      <div class="empty-state">Open a text channel to chat</div>
+      <div class="empty-state">Pick a channel: # to chat, the speaker to talk</div>
     {:else if nsfwGated}
       <div class="empty-state nsfw-gate">
         <p>{channelLabel} is marked <strong>18+</strong>.</p>
@@ -1157,6 +1168,12 @@
     {/if}
   </div>
 
+  <!-- What arrived just now, for a screen reader. The list itself is no live region: it is drawn
+       anew on scrolling, and would read its history out -->
+  <div class="sr-only" role="status" data-spoken>
+    {#if !gated}{#key $spokenLines}{#each $spokenLines as line}<p>{line}</p>{/each}{/key}{/if}
+  </div>
+
   {#if ring && displayMessages.length > 0}
     <div class="preview-footer ring-line" role="status">
       {ring.line}
@@ -1190,10 +1207,13 @@
         ? `Message ${shortName($activeDmUsername)} — kept on the server for them`
         : `Message ${shortName($activeDmUsername)}…`}
       mentionables={mentionOthers}
-      conversation={`${$serverAddress}|dm|${dmName}`}
+      server={$serverAddress}
+      conversation={draftHere}
+      place={placeHere}
       onsend={sendMessage}
       onsendfile={canSendFiles ? sendFileMessage : undefined}
       maxBytes={$fileLimits?.max_bytes}
+      fileNote={awayFileNote(dmReach)}
       onsticker={$emoteSets.stickers ? (e) => sendMessage(stickerText(e)) : undefined}
       replying={replyingTo?.username ?? null}
       oncancelreply={() => (replyingTo = null)}
@@ -1216,7 +1236,9 @@
       placeholder={`Message ${channelLabel}…`}
       mentionables={mentionOthers}
       onmentionquery={mentionSearch}
-      conversation={`${$serverAddress}|${$displayChannelId}`}
+      server={$serverAddress}
+      conversation={draftHere}
+      place={placeHere}
       {held}
       onsend={sendMessage}
       onsendfile={canSendFiles ? sendFileMessage : undefined}
@@ -1269,6 +1291,8 @@
       focusComposer={threadWrite}
       answers={openThread.answers}
       all={displayMessages}
+      conversation={draftHere}
+      place={placeHere}
       {held}
       onsend={canAnswer ? sendMessage : undefined}
       onsendfile={canAnswer && canSendFiles ? sendFileMessage : undefined}
@@ -1603,7 +1627,7 @@
   }
 
   .pins-menu {
-    max-width: min(360px, calc(100vw - 32px));
+    max-width: min(360px, calc(var(--window-w, 100vw) - 32px));
     max-height: 320px;
     overflow-y: auto;
   }

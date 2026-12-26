@@ -1,4 +1,5 @@
-// Which channels a reconnect is allowed to put you back into.
+// What a reconnect does by itself: when it tries again and when it stops, and which channels it
+// is allowed to put you back into.
 //
 // A drop is remembered by *name*, never by id: the reconnect may land on a
 // server that has been restarted in the meantime, and a channel id is only a
@@ -19,6 +20,7 @@
 // Pure, so rejoin-rules.test.ts can load it under Node's own test runner —
 // App.svelte, which holds the connection, cannot.
 
+import type { FailureCode } from "./failure-rules.ts";
 import type { ChannelInfo } from "./types.ts";
 
 /**
@@ -42,6 +44,14 @@ export function resolveRejoin(
     if (channel && !found.includes(channel)) found.push(channel);
   }
   return found;
+}
+
+/** What a cut switched off and no reconnect turns on again by itself, after "Reconnected to
+ *  server": whoever was presenting would go on talking to nobody. */
+export function offAfterCut(camera: boolean, share: boolean): string {
+  if (camera && share) return ". Your camera and screen share are off now: turn them on again if you like";
+  if (!camera && !share) return "";
+  return `. Your ${camera ? "camera" : "screen share"} is off now: turn it on again if you like`;
 }
 
 /**
@@ -100,6 +110,34 @@ export function rejoinsVoice(was: RoomAtDrop, room: ChannelInfo, run: string, kn
   return !was.made && room.created_by === null && !room.anonymous;
 }
 
+/** What a drop took somebody out of, read while the stores are still the dropped connection's. */
+export interface AtDrop {
+  /** The room of the call, if the call was on that server. */
+  voice: RoomAtDrop | null;
+  /** What of theirs went off with it (`offAfterCut`). */
+  off?: string;
+  /** By name: the text channels they had open, */
+  text: string[];
+  /** the one on screen, */
+  open?: string;
+  /** or whose direct conversation was. */
+  dm?: string;
+  /** How many were online. */
+  online?: number;
+  /** When the outage began, where that is not the server's last answer. */
+  since?: number;
+}
+
+/**
+ * A drop on top of a reconnect: what that one (`before`) set out to put back and the relay had not
+ * answered for is still wanted. For the call the outage goes on: its five minutes count from the
+ * first drop.
+ */
+export function addUnfinished(now: AtDrop, before: AtDrop): AtDrop {
+  const call = now.voice ? now : before.voice ? before : now;
+  return { ...now, voice: call.voice, since: call.since, text: [...new Set([...now.text, ...before.text])] };
+}
+
 /** The toast at a drop: "Connection lost" once, however the transport's words repeat it. */
 export function connectionLostLine(reason: string): string {
   const rest = reason.replace(/^(connection lost:?\s*)+/i, "").trim();
@@ -121,4 +159,50 @@ export function reconnectDelay(attempt: number, random: () => number = Math.rand
   const base = Math.min(1000 * Math.pow(2, attempt - 1), 10000);
   const spread = attempt === 1 ? Math.min(60_000, Math.max(0, online)) : 0;
   return base * (0.5 + random()) + spread * random();
+}
+
+/** How long a drop counts as short: tries come quickly, and the call is rejoined. */
+export const SHORT_OUTAGE_MS = 5 * 60_000;
+
+/** How long what the sessions with a lost server were is kept for the reconnect, as kept.rs
+ *  and the browser's channel state keep it. */
+export const SESSIONS_KEPT_MS = 7 * 24 * 3600_000;
+
+/** How long to wait before the next try, `since` the quick ones began: the backoff for five
+ *  minutes, then about once a minute for as long as it takes. */
+export function nextTry(attempt: number, since: number, random: () => number = Math.random, online = 0): number {
+  return since < SHORT_OUTAGE_MS ? reconnectDelay(attempt, random, online) : 60_000 * (0.5 + random());
+}
+
+/** Whether the computer slept through a wait of `asked` ms that took `took`. */
+export function slept(asked: number, took: number): boolean {
+  return took - asked > 60_000;
+}
+
+/** Whether a reconnect may go back into the call by itself. After a longer outage nobody
+ *  expects a microphone to open: they are told which room it was. */
+export function rejoinsCall(outage: number): boolean {
+  return outage < SHORT_OUTAGE_MS;
+}
+
+/**
+ * Whether trying again cannot help, only the person can: the connect dialog opens on that
+ * server with the reason. `device`: the sign-in was with the key this device was given, where a
+ * key the server no longer takes needs the password.
+ */
+export function isFinalRefusal(code: FailureCode, device: boolean): boolean {
+  switch (code) {
+    case "pin_changed":
+    case "banned":
+    case "needs_account":
+    case "name_is_account":
+    case "no_accounts":
+    case "relay_id_clash":
+      return true;
+    case "not_remembered":
+    case "other_connection":
+      return device;
+    default:
+      return false;
+  }
 }

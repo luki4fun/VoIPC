@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { pushLayer } from "../../stores/back-stack.js";
   import { confirmAction } from "../../stores/confirm.js";
   import { shortName } from "../../username.js";
@@ -15,23 +15,33 @@
   import EmotePicker from "./EmotePicker.svelte";
   import { drawsAsOne } from "../../emoji-support.js";
   import { tooLongToSend } from "../../chat-rules.js";
+  import { composing, enterSends } from "../../ime.js";
+  import { draftOf, giveBackDraft, givenBack, keepDraft } from "../../stores/chat-drafts.js";
+  import { addNotification } from "../../stores/notifications.js";
+  import { isMobile } from "../../stores/platform.js";
+  import { uiPrefs } from "../../stores/ui-prefs.js";
+  import { fitHeight } from "../../ui-scale.js";
 
   interface Props {
     placeholder: string;
     /**
-     * Which conversation the draft belongs to. This composer is not keyed by
-     * its owner, so nothing remounts it when the conversation changes — or
-     * disappears under the user, which is the case this is here for: delete,
-     * leave or be kicked from the channel being typed in and the pane falls
-     * back to the voice room next door, with everybody in it. The owner reads
-     * the target at send time, so the next Enter would post half a private
-     * thought into a room it was never meant for — or, after a click in the
-     * rail, into another server's.
+     * Which conversation the draft belongs to (chat-drafts.ts `draftKey`, on
+     * `server`). This composer is not keyed by its owner, so nothing remounts
+     * it when the conversation changes — or disappears under the user, which is
+     * the case this is here for: delete, leave or be kicked from the channel
+     * being typed in and the pane falls back to the voice room next door, with
+     * everybody in it. The owner reads the target at send time, so the next
+     * Enter would post half a private thought into a room it was never meant
+     * for — or, after a click in the rail, into another server's.
      */
+    server: string;
     conversation: string;
+    /** That conversation in words ("#general"), for a file that did not get there. */
+    place: string;
     /** Sending is held (slow mode): the draft stays, the button says why. */
     held?: { label: string; title: string } | null;
-    onsend: (content: string) => void;
+    /** Whether it went; words that did not come back into the box. */
+    onsend: (content: string) => Promise<boolean>;
     /** Who the message being written answers; the bar above says so. */
     replying?: string | null;
     oncancelreply?: () => void;
@@ -47,13 +57,17 @@
     onsendfile?: (file: File, original: boolean, caption: string, op: string) => Promise<void>;
     /** The largest file this server takes, said on a chip before Send is pressed. */
     maxBytes?: number | null;
+    /** What to know about a file sent here now, said under the chips. */
+    fileNote?: string | null;
     /** A sticker was picked: it goes as a message of its own. Absent where
      *  stickers cannot be sent here (the server's switch). */
     onsticker?: (e: EmoteItem) => void;
   }
   let {
     placeholder,
+    server,
     conversation,
+    place,
     held = null,
     onsend,
     replying = null,
@@ -62,6 +76,7 @@
     onmentionquery,
     onsendfile,
     maxBytes = null,
+    fileNote = null,
     onsticker,
   }: Props = $props();
 
@@ -79,15 +94,31 @@
 
   let text = $state("");
   let inputEl = $state<HTMLTextAreaElement | null>(null);
+  /** Whose words `text` is. */
+  let here = { server: "", key: "", place: "" };
 
   $effect(() => {
-    void conversation;
-    text = "";
+    untrack(leave);
+    here = { server, key: conversation, place: untrack(() => place) };
+    text = draftOf(server, conversation);
     staged = [];
-    // A batch under way stops at its next file: what was staged here is
-    // not for wherever the person went
-    epoch++;
   });
+  // Between a channel and a direct message, at a dropped connection and with the thread pane the
+  // box itself goes, and the effect above no longer runs
+  onDestroy(leave);
+  $effect(() => keepDraft(here.server, here.key, text));
+  $effect(() => {
+    const back = $givenBack;
+    if (back?.server === here.server && back.key === here.key) text = draftOf(here.server, here.key);
+  });
+
+  /** This box is no longer its conversation's. A batch under way stops at its next file: what was
+   *  staged here is not for wherever the person went. What Send was pressed for is told. */
+  function leave() {
+    epoch++;
+    const unsent = staged.filter((f) => !f.op && (sending || f.error)).length;
+    if (unsent) addNotification(`${unsent === 1 ? "1 file was" : `${unsent} files were`} not sent to ${here.place}.`, "warning");
+  }
 
   // Files that can no longer go (the relay keeps none now, or nobody to name)
   // are let go; one under way finishes. Written only when one goes: the
@@ -99,19 +130,19 @@
   // Grows with what is typed, up to the cap in the stylesheet, then scrolls
   $effect(() => {
     void text;
+    void $uiPrefs.zoom;
     const el = inputEl;
     if (!el) return;
     el.style.height = "auto";
     // border-box: the height includes the border, which scrollHeight leaves out
-    el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
+    el.style.height = `${fitHeight(el.scrollHeight) + el.offsetHeight - el.clientHeight}px`;
   });
 
   function send() {
     const content = text.trim();
     // Kept in the input rather than sent to be refused
     if (held) return;
-    // Stopped here, counted as the post it would be, so the relay never refuses one this let
-    // by after it was shown as sent: `tooLong` says why
+    // Kept too, `tooLong` says why: cut, it would go with its end missing
     if (tooLong) return;
     if (staged.some((f) => !f.op) && onsendfile && !sending) {
       text = "";
@@ -124,7 +155,10 @@
     // as words
     if (!content) return;
     text = "";
-    onsend(content);
+    const from = here;
+    void onsend(content).then((went) => {
+      if (!went) giveBackDraft(from.server, from.key, content);
+    });
   }
 
   // ── Files ─────────────────────────────────────────────────────────────────
@@ -144,13 +178,12 @@
     error: string | null;
   }
   let staged = $state<Staged[]>([]);
-  /** Why what is typed cannot go as one message (past 16 KiB as it goes, with the file it is
-   *  the caption of), said above the box until it can. */
-  const tooLong = $derived(tooLongToSend(text.trim(), !!onsendfile && staged.some((f) => !f.op)));
+  /** Why what is typed cannot go as one message, said above the box until it can. */
+  const tooLong = $derived(tooLongToSend(text.trim()));
   let nextKey = 0;
   /** A batch is going out. */
   let sending = $state(false);
-  /** Bumped when the conversation changes, which ends a batch. */
+  /** Bumped when the box leaves its conversation (`leave`), which ends a batch. */
   let epoch = 0;
   let picker = $state<HTMLInputElement | null>(null);
 
@@ -191,15 +224,24 @@
    * The staged files one by one, the caption with the first, each read as it
    * is now: one taken off or switched to Original meanwhile is seen. One that
    * fails stays, with why, to be sent again or taken off; if the first does,
-   * its caption comes back into the box. Stops at a conversation change, and
-   * when slow mode holds the next message.
+   * its caption comes back into the box. Stops when the box leaves the
+   * conversation, and when slow mode holds the next message; one that fails
+   * after that has no chip here any more, and is told in a notice.
    */
   async function sendFiles(caption: string) {
     const send = onsendfile;
     if (!send || sending) return;
     sending = true;
-    const mine = epoch;
+    const [mine, from] = [epoch, here];
     let words = caption;
+    const failed = (f: Staged, why: string) => {
+      const back = giveBackDraft(from.server, from.key, words);
+      words = "";
+      if (epoch === mine) return patch(f.key, { op: null, error: why });
+      if (why === STOPPED) return;
+      const kept = back ? " Its text is back in the message box there." : "";
+      addNotification(`${f.file.name} was not sent to ${from.place}${why === NOT_SENT ? "." : `: ${why.replace(/\.$/, "")}.`}${kept}`, "error");
+    };
     try {
       for (;;) {
         const f = staged.find((s) => !s.op && !s.error);
@@ -225,14 +267,12 @@
                 original = true;
                 continue;
               }
-              patch(f.key, { op: null, error: "Not sent" });
+              failed(f, NOT_SENT);
             } else {
               // As a sentence: the backends' reasons start in lower case
               const why = String(e).replace(/^Error: /, "");
-              patch(f.key, { op: null, error: why === "cancelled" ? STOPPED : why.charAt(0).toUpperCase() + why.slice(1) });
+              failed(f, why === "cancelled" ? STOPPED : why.charAt(0).toUpperCase() + why.slice(1));
             }
-            if (words && !text) text = words;
-            words = "";
             break;
           } finally {
             forgetProgress(op);
@@ -358,7 +398,7 @@
         active = (active + step + offered) % offered;
         return;
       }
-      if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.isComposing) {
+      if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !composing(e)) {
         e.preventDefault();
         if (suggestions.length) pick(suggestions[active]);
         else pickEmote(emoteOptions[active]);
@@ -377,8 +417,8 @@
       oncancelreply();
       return;
     }
-    // Shift+Enter is a new line; Enter while an IME is composing picks a candidate
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    // Shift+Enter is a new line, and on a phone Enter too
+    if (enterSends(e, $isMobile)) {
       e.preventDefault();
       send();
     }
@@ -419,6 +459,7 @@
   // mobile Classic). The click still comes, and the keyboard stays up.
   const keepField = (e: PointerEvent) => e.preventDefault();
   const STOPPED = "Stopped";
+  const NOT_SENT = "Not sent";
 
   // Android Back closes the picker first, not the pane it sits in
   $effect(() => {
@@ -498,6 +539,7 @@
         {#if f.error}<span class="chip-error" class:stopped={f.error === STOPPED} role="alert">{f.error}</span>{/if}
       </li>
     {/each}
+    {#if fileNote}<li class="chip-note">{fileNote}</li>{/if}
   </ul>
 {/if}
 <form class="input-bar" class:replying={!!replying} onsubmit={(e) => { e.preventDefault(); send(); }}>
@@ -557,7 +599,7 @@
   <textarea
     class="chat-input"
     rows="1"
-    enterkeyhint="send"
+    enterkeyhint={$isMobile ? "enter" : "send"}
     {placeholder}
     bind:value={text}
     bind:this={inputEl}
@@ -569,7 +611,6 @@
     aria-autocomplete="list"
     aria-controls={offered > 0 ? listId : undefined}
     aria-activedescendant={offered > 0 ? `${listId}-${active}` : undefined}
-    maxlength="2000"
   ></textarea>
   <div class="emoji-wrapper">
     <button
@@ -863,7 +904,7 @@
     width: 320px;
     max-width: calc(100% - 24px);
     /* One size whatever the tab, so it never jumps under the pointer */
-    height: min(380px, 60vh);
+    height: min(380px, calc(var(--window-h, 100vh) * 0.6));
     background: var(--bg-secondary);
     border: 1px solid var(--border);
     border-radius: var(--r-md);

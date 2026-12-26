@@ -108,7 +108,7 @@
     {
       "key": "media.cameras_watched", "file": "toml", "group": "capacity", "type": "int", "default": 9, "min": 0, "since": "1.17",
       "help": "Cameras one viewer watches at once, the tiles a screen shows.",
-      "ref": "Each camera watched costs up to 0.7 Mbit/s of video_egress_mbit; a viewer's cameras take what the shares leave, and no edge carries them.",
+      "ref": "Each camera watched costs 0.7 to 1.25 Mbit/s of video_egress_mbit, the more the fewer are on in the room; a viewer's cameras take what the shares leave, and no edge carries them.",
       "doc": "OPERATING.md#10b-big-screen-shares"
     },
     {

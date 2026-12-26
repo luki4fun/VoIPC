@@ -20,7 +20,7 @@
 
 ---
 
-**VoIPC** is an encrypted, self-hosted voice/video/chat application. Think Discord or TeamSpeak, but with end-to-end encryption, zero data collection, and a server that keeps nothing it can read: only, for a day by default, the encrypted copies of files posted in chat, unless its operator also turns on accounts. The one exception: an operator who moves a Discord server here can import its old messages. Those were never encrypted, this server can read them, and the app labels them so.
+**VoIPC** is an encrypted, self-hosted voice/video/chat application. Think Discord or TeamSpeak, but with end-to-end encryption, no telemetry, and a server that keeps nothing it can read: only, for a day by default, the encrypted copies of files posted in chat, unless its operator also turns on accounts. The one exception: an operator who moves a Discord server here can import its old messages. Those were never encrypted, this server can read them, and the app labels them so.
 
 No accounts required. No telemetry. No compromises.
 
@@ -34,17 +34,17 @@ No accounts required. No telemetry. No compromises.
   <img src="website/screenshots/modern.png" alt="VoIPC in the Modern layout, VoIPC night palette: server rail, channels with the people in each of them, an encrypted conversation, and the member list" width="800">
 </p>
 
-<p align="center"><em>The Modern layout, which is what a new install starts in. Classic and Stage are one click away in Settings.</em></p>
+<p align="center"><em>The Modern layout, which is what a new install starts in. Stage is one click away in Settings.</em></p>
 
 <table>
   <tr>
     <td><img src="website/screenshots/stage.png" alt="The Stage layout: the people in the call as large tiles, a mint ring around whoever talks, the voice controls docked underneath"><br><sub>Stage: the call in the middle</sub></td>
     <td><img src="website/screenshots/share.png" alt="Watching a shared screen on the Stage, the people in the call in a strip under it"><br><sub>Watching a screen share</sub></td>
-    <td><img src="website/screenshots/classic.png" alt="The Classic layout: channels left, members right, voice and status bars along the bottom"><br><sub>Classic, the original arrangement</sub></td>
+    <td><img src="website/screenshots/call.png" alt="The call view in the Modern layout: a shared screen, two cameras and a person without one as tiles in the centre pane, the channels and members still beside it"><br><sub>Modern's call view</sub></td>
   </tr>
   <tr>
     <td><img src="website/screenshots/day.png" alt="The Modern layout in the VoIPC day palette: a white chat, light grey sidebars and a deeper mint for whoever is talking"><br><sub>VoIPC day, for a light system</sub></td>
-    <td><img src="website/screenshots/appearance.png" alt="Settings, Appearance tab: three layout cards, the palettes and the per-colour editor"><br><sub>Appearance: layout, palette, every colour</sub></td>
+    <td><img src="website/screenshots/appearance.png" alt="Settings, Appearance tab: the two layout cards, the palettes and the per-colour editor"><br><sub>Appearance: layout, palette, every colour</sub></td>
     <td><img src="website/screenshots/phone.png" alt="The Modern layout on a phone: the chat, with the talk button in reach of a thumb" width="118"> <img src="website/screenshots/phone-stage.png" alt="The Stage layout on a phone: two tiles per row and the call dock at the bottom" width="118"><br><sub>On a phone: Modern and Stage</sub></td>
   </tr>
 </table>
@@ -87,21 +87,37 @@ No accounts required. No telemetry. No compromises.
 - Pop-out viewer window and fullscreen viewing; chat stays visible while watching
 - VPN-safe packet sizes (1280 bytes — fits inside WireGuard and OpenVPN tunnels)
 
+**Cameras**
+- One click turns yours on, one click turns it off. It opens only on that click, sends nothing while
+  nobody watches, and its device closes when it is off
+- Up to 16 on at once in a room and nine on your screen by default; the operator sets both, and a
+  channel can switch cameras off
+- 720p, 540p (the default) or 360p, picked in Settings, at up to 30 fps. With three or more cameras on they go
+  out smaller, so a full room stays light
+- Encrypted end to end like voice, in H.264. On a weak link the cameras give way first, then
+  the share, then the voice
+- Shares and cameras are tiles in one call view, in both layouts: a click shows one big, with the
+  rest in a strip under it
+- Windows, Linux, Android and browsers send and watch. A phone has its front and back camera, one tap to turn
+  round, and its camera goes off while the app or page is not on screen. It stops
+  loading a watched share about 20 seconds after it leaves the screen, unless the share has sound
+
 **Interface**
-- **Three layouts, switchable at any time.** **Modern**: server rail, channel sidebar showing who is
-  in every channel, chat in the middle, members on the right. **Classic**, the original: channels
-  left, members right, voice and status bars along the bottom. **Stage**: the call in the middle,
+- **Two layouts, switchable at any time.** **Modern**: server rail, channel sidebar showing who is
+  in every channel, chat in the middle, members on the right. **Stage**: the call in the middle,
   a tile for each person with a ring around whoever talks, and the chat in a drawer.
-  In Modern and Classic, a click on a channel previews it and the button under the chat joins it
+  In Modern, a click on a channel previews it and the button under the chat joins it
   (a double click on the row still works, where there is a mouse to do it with).
   Modern is the default, inspired by the chat apps most people arrive here from; you are asked
-  which you want on the first connection, a layout you picked is kept, and the others are one
+  which you want on the first connection, a layout you picked is kept, and the other is one
   click away in Settings → Appearance
 - Seeing who is in a channel you are not in respects the same rules as everything else: a channel
   that hides its members or has a password shows nobody, an anonymous one shows its pseudonyms, and
   the server decides — the client is told, it does not work it out
 - On a phone the modern layout is the phone shape you already know: channels swipe in from the left,
   members from the right, with buttons for both
+- On Android a call goes on when you leave the app or lock the phone. Outside a call, Android may
+  close the connection when you leave the app: messages wait until you open it again
 - **Six palettes** — VoIPC night and VoIPC day (the defaults), Navy, Slate dark, Slate light and
   AMOLED black — and every colour in them can be changed individually. Until you pick one, the
   app follows your system's light or dark setting with VoIPC day or night; once you pick one it
@@ -167,7 +183,7 @@ No accounts required. No telemetry. No compromises.
 - System tray (close-to-tray keeps the call running) and desktop notifications
 - Voice quality indicator: live ping + packet-loss % in the status bar
 - One QUIC connection per client — connection migration survives NAT rebinds, Wi-Fi roams and address changes
-- Auto-reconnect keeps trying for 5 minutes (laptop sleep, server restart), and puts you back on the text channel you had open
+- Auto-reconnect keeps trying until the server is back (router restart, laptop sleep, server update), at once when the network or the window comes back, and puts you back on the text channel you had open. The call is rejoined only after a cut of under 5 minutes, so no microphone opens hours later
 - UDP blocked on the way? With the server's TCP fallback on, the session moves to TCP by itself (the status bar says **· TCP**); without it, the connect fails with an error that says so instead of a silent mute
 - Screen share adapts bitrate and frame rate to what the link carries (viewers report loss, the sharer steps down)
 - Server admin session (without accounts): log in with the server's admin token (status bar shield) to kick users from any channel or from the server and to ban them for 1 h, 24 h or for good; bans outlast a restart and are listed with an Unban button. With accounts, admin and moderator are roles of accounts ([docs/ACCOUNTS.md](docs/ACCOUNTS.md))
@@ -182,13 +198,14 @@ No accounts required. No telemetry. No compromises.
 | Desktop Audio | PipeWire | WASAPI | — | Where the browser offers a track² | — |
 | Screen Share Viewing | Yes | Yes | Yes (AMediaCodec) | Yes³ | — |
 
-¹ There is no macOS-specific code yet; nothing is built or tested for it.
+¹ There is no macOS-specific code yet; nothing is built or tested for it. On a Mac, use the browser client in Chrome or Edge.
+iPhone and iPad are not supported yet, neither as an app nor in a browser.
 ² Chromium offers tab and system audio in its share picker; Firefox on Linux offers none, and
 the audio indicator shows "no signal".
 ³ Every client decodes H.264, VP8 and VP9, so any browser can watch any share encoded in them —
 which is why H.264 is the default. H.265 is the exception: browsers decode it only where the
-platform provides it (Chrome/Edge on Windows and macOS, Safari 17+, Chrome on Android; Firefox
-nowhere, and no browser on Linux). A viewer that cannot decode a share's codec is told so instead
+platform provides it (Chrome/Edge on Windows and macOS, Chrome on Android; Firefox nowhere, and
+no browser on Linux). A viewer that cannot decode a share's codec is told so instead
 of showing a black frame.
 
 **Web client (browser)**
@@ -196,7 +213,7 @@ of showing a black frame.
 The server hosts the web client itself: open its address on port 9987 in a browser (the public
 demo: <https://ivy.l4f.cc:9987>) and you get the same
 UI as the desktop app, with the Signal Protocol and AES-256-GCM media crypto compiled to
-WebAssembly. Needs Chrome 97+, Edge 98+, Firefox 130+, or Safari 26.4+ (WebTransport + WebCodecs);
+WebAssembly. Needs Chrome 97+, Edge 98+ or Firefox 130+ (WebTransport + WebCodecs; Safari is not tested);
 Chromium and Firefox are both covered by the end-to-end test, including sharing a screen and
 watching one. Sharing from a browser uses the browser's own picker; VoIPC picks the codec by
 trying to encode with it, so Chromium shares H.264 and Firefox VP9 (its WebCodecs H.264 encoder
@@ -208,7 +225,7 @@ VoIPC encrypts everything at multiple layers. The server acts as a blind relay �
 
 ### Layer 1: Transport — TLS on every connection
 
-All control traffic is encrypted with TLS 1.3 via **rustls** (pure-Rust, no OpenSSL). For self-signed server certs, the client pins the certificate fingerprint per `host:port` on first connect via **TOFU** (`TofuCertVerifier`) and aborts the handshake if it ever changes. If a server legitimately replaced its certificate, the connect dialog offers *Forget pinned certificate*; the next connect pins the new one. The first connection to a self-signed server is trusted blindly: the app shows the fingerprint it pinned, to compare with what `voipc-server cert fingerprint` prints on the server. Plaintext connections are never accepted.
+All control traffic is encrypted with TLS 1.3 via **rustls** (pure-Rust, no OpenSSL). For self-signed server certs, the client pins the certificate fingerprint per `host:port` on first connect via **TOFU** (`TofuCertVerifier`) and aborts the handshake if it ever changes. If a server legitimately replaced its certificate, the connect dialog offers *Forget pinned certificate*; the next connect pins the new one. The first connection to a self-signed server is trusted blindly: the app shows the fingerprint it pinned, to compare with what `voipc-server cert fingerprint` prints on the server. A server once reached with a public certificate is remembered as that, and one of its own in place of it counts as a changed certificate. Plaintext connections are never accepted.
 
 ### Layer 2: End-to-End Messages — Signal Protocol
 
@@ -264,7 +281,7 @@ Client-side data at rest:
 | Self-Hosted | Yes | No | Yes |
 | Open Source | MIT | No | No |
 | Account Required | No | Yes | No |
-| Data Collection | None (with accounts: sign-in records, hashed IPs) | Extensive | Some |
+| Data Collection | None by itself; a problem report only when you press Send (with accounts: sign-in records, hashed IPs) | Extensive | Some |
 | Server Persistence | None by default; opt-in accounts database (messages only end-to-end encrypted) | Everything | Everything |
 | Screen Share Codec | H.264 or H.265, HW-accel | H.264/VP8 | Limited |
 
@@ -372,13 +389,32 @@ VoIPC/
 └── Cargo.toml              # Workspace root
 ```
 
+## Download
+
+The [website](https://voipc.l4f.cc/#clients) has the current files; every release is on
+[GitHub](https://github.com/luki4fun/voipc/releases/latest).
+
+- **Linux:** Ubuntu 24.04, Debian 13, Fedora 40 or newer. Ubuntu and Debian take the `.deb`; the AppImage runs on all of
+  them once it is executable (right-click, Properties, allow it to run as a program, or `chmod +x`).
+- **Windows 10 and 11:** the installer has no publisher's signature Windows knows, so Windows shows a blue window first:
+  *More info*, then *Run anyway*. If Smart App Control blocks it, use VoIPC in the browser.
+- **Android:** the APK. **Everything else:** the browser, at any server's address.
+
+Every file is listed in the release's `SHA256SUMS`; the [changelog](CHANGELOG.md) says how to check one.
+
 ## Quick Start
 
 ### Server
 
+The short way: answer the [setup page](https://voipc.l4f.cc/config.html), and run the script it writes on
+your server. It installs the released relay, which has the web client in it, as a systemd service, in Docker
+or in a folder, with `server.toml`, `server_settings.json`, a certificate and channels.
+
+From source:
+
 ```bash
-# Build
-cargo build -p voipc-server --release
+# Build the web client, and the server that has it inside (needs ./setup.sh once)
+npm run web
 
 # Generate self-signed TLS certificate for this machine's name and address
 # (browsers check them: set HOST and IP to the public ones if they differ)
@@ -390,16 +426,14 @@ openssl req -x509 -newkey ec \
   -days 365 -nodes -subj "/CN=voipc" \
   -addext "subjectAltName=DNS:$HOST,IP:$IP"
 
-# Run
+# Run (with a server.toml: add --config server.toml, it is not read by itself)
 ./target/release/voipc-server
 ```
 
 The server listens on port **9987** by default: UDP for the QUIC endpoint every client
 connects to, TCP for the browser page. `server.toml`, `server_settings.json`, `channels.json`
 and the channel presets are in [docs/OPERATING.md §13](docs/OPERATING.md#13-configuration-files),
-and the rest of that guide covers running a relay for real. The [setup page](https://voipc.l4f.cc/config.html)
-writes `server.toml`, `server_settings.json` and a setup script for a systemd service, Docker or a folder
-from a few answers.
+and the rest of that guide covers running a relay for real.
 
 **Text channels.** A voice channel is still one at a time: joining another moves you. A text channel is not — you subscribe to as many as you like, read them while sitting in a voice room, and leave one from the ✕ on its row. Clicking a text channel you are not in reads it rather than joining it; entering is a button in the chat pane, so a stray click never puts you back in a channel you left. Anyone can create one at runtime too (the + button, then *Text*), and like any user-created channel it disappears once the last member leaves and the empty-channel timeout passes. Messages are end-to-end encrypted the same way voice-channel chat is, one sender-key group per channel, and each message is bound to its channel inside the ciphertext — a relay cannot show it as belonging to another one. When somebody leaves a channel, is kicked or banned from it, or loses access, the channel's keyholders start a new epoch the leaver gets no key to, within the exit batch's gap plus 10 s under an honest server (20 ms per member, the gap at most 36 s), so a former member stops reading the live chat; a writer whose app hears of an exit and sees no new epoch within 46 s holds its messages and says the channel's keys are late. Someone who only goes offline stays a member: a guest's seat ends with its connection, but an account's stays until it leaves, its keys rotate at its next sign-in, or 90 days pass unused, and a server that keeps feeding it the epochs lets it read them all when back. On the live path (older servers, or `group_key = false`) the next message starts a fresh key chain instead (at worst within 36 s with 2000 people online), and someone who only goes offline is covered within a minute on a small channel and within an hour with 2000 online. On a server with accounts, leaving or being kicked also takes an account out of what is kept there, while going offline does not. A server can mark text channels so your app follows them from the first connect, with no announcement: you get their unread marks and mentions, and you can leave any of them. Quiet mode (Settings → Privacy & data, per device and server, off by default) keeps the rest away: only the channels you pick arrive, the others show a ring when someone wrote and ring for no mention until you open them, and direct messages still arrive. The server can see which ones you picked and when you open another.
 
@@ -418,7 +452,7 @@ Because it reaches them that way, it is that member's word: a guest's identity i
 - **Conversations are filed by server and by the name of the person**, so a DM you had yesterday is not shown as one with whoever happens to hold that user id today. Which also means a name is what a conversation follows: on a server where somebody else takes a name after its owner leaves, the two look like one person to your archive — a guest's name is only kept unique while the person holding it is online. On a server with accounts, an account's name stays its own, and a guest cannot take it
 - **What the server can still do:** it decides who is in a channel, so it can place somebody there and the channel's keyholders will give them the key. End-to-end encryption means the server cannot read what is said — not that it cannot add a listener. In a channel with a gate, the signed headers name every new reader to each writer seated before them, before that writer's next message under an honest server and at the latest before its first message in a later epoch (70 minutes at most) under a hostile one; no name can be skipped, guests are refused, a writer whose check fails holds its messages, and the app says so if a gate it saw goes away. A member who only reads is not shown the names. A server can also give up to 256 accounts of its choice, each time it asks a keyholder to seat people, the keys of the epochs opened within about 10 minutes of that, without a header naming them, which the keyholder device that seated them notices and warns of, unless the server keeps that device on a branch of its own past a later epoch, or walks it back in an open channel, or shows it a new generation (which every member sees as made anew). Whoever holds an account's identity key can, with the server, add a keyholder of its own that members take with no warning: that key is the account. In an open channel, which anyone on the server may read, nothing detects an added listener and nothing needs to: it is one more person among those online. On the live path each writer's app names each new reader to them as it hands its key over, and kept copies on a server with accounts have readers no list shows, whom your app names in the channel. That holds against a server that seats somebody, not against one that swaps the keys it relays: a guest's identity is made fresh for every connection and nobody verifies it, so a server that hands out its own keys in place of a guest's can still read along unseen. Between accounts the gap narrows to the first meeting: identities are pinned, a later change is announced, and comparing safety numbers shows a key that is not the person's
 
-**Accounts (optional):** set `[accounts] mode = "optional"` (or `"required"`) in `server.toml` and the server keeps accounts in SQLite or Postgres: a name that is reserved, two-factor codes for admins and moderators on new devices, and — for members who choose it — encrypted copies of their messages, so what was written while they were away is there when they come back. Guests still work unless you say otherwise. With a web address and a public certificate, people can also sign in with Discord, Google or Facebook through your own applications there (Instagram offers no sign-in for personal accounts); a provider says who someone is and never unlocks their messages. Setup, the command line (`voipc-server admin invite`, `admin grant`, `admin revoke`, `admin reset-2fa`, `admin reclaim`, `db backup`) and what the server learns are in [docs/ACCOUNTS.md](docs/ACCOUNTS.md).
+**Accounts (optional):** set `[accounts] mode = "optional"` (or `"required"`) in `server.toml`, start the server with `--config server.toml`, and it keeps accounts in SQLite or Postgres: a name that is reserved, two-factor codes for admins and moderators on new devices, and — for members who choose it — encrypted copies of their messages, so what was written while they were away is there when they come back. Guests still work unless you say otherwise. With a web address and a public certificate, people can also sign in with Discord, Google or Facebook through your own applications there (Instagram offers no sign-in for personal accounts); a provider says who someone is and never unlocks their messages. Setup, the command line (`voipc-server admin invite`, `admin grant`, `admin revoke`, `admin reset-2fa`, `admin reclaim`, `db backup`) and what the server learns are in [docs/ACCOUNTS.md](docs/ACCOUNTS.md).
 
 **Server administration:** without accounts, any connected user becomes admin for their session by entering the admin token (status bar → shield icon). With accounts, admins manage accounts, groups and what each group may do in the app (server menu → *Server admin*): kick, ban, the ban list, channels, emotes, the account list, giving groups, and the groups themselves. Groups can carry a badge next to members' names, and a channel can name the groups that may see and join it and the ones that may speak there; everyone else does not see it, or listens and reads. Holders of a privilege cannot be kicked or banned by anyone but an admin (though a channel's creator can kick one out of it, and someone holding only calling on everybody, taking reports, reading the moderation log or sharing history is not spared), and steps that hand out power ask for a fresh two-factor code. Built in: admin, and a moderator group that kicks, bans, restricts, hides messages, reads the moderation log, takes reports and changes channels' settings ([docs/ACCOUNTS.md](docs/ACCOUNTS.md)). The admin token makes the first admin, once, then is refused on that server. Set `admin_token` in `server.toml`, pass `--admin-token`, or export `VOIPC_ADMIN_TOKEN`; without one the server prints a fresh random token in its log at every start (with accounts, only while no account is admin). Admins can kick users from channels or from the server and ban them for 1 h, 24 h or for good. A ban covers the address (an IPv4 address, or the IPv6 /64), so everyone behind it is kept out too, except accounts holding a privilege that spares them there; with accounts, it can cover the account as well, from any address, and an admin can ban an account by name from the ban list. Bans outlast a restart: with accounts they are kept in the database as a keyed hash of the address, never the address; without accounts in `bans.json` (readable by the server's user only) next to `channels.json`. From the server's shell: `voipc-server ban list`, `ban add --account NAME` or `--ip ADDR` (with `--reason` and `--days`), `ban remove ID`; a running server picks changes up within five minutes. Other users see a shield next to an admin's name. Three wrong tokens disconnect the session.
 
@@ -468,7 +502,7 @@ certificate hash, so for them the server presents a short-lived certificate it g
 rotates, and publishes by hash to the page — there is nothing to configure. Desktop clients
 get the operator certificate on the same endpoint and pin it on first use as before.
 
-Requires Chrome 97+, Edge 98+, Firefox 130+, or Safari 26.4+ for voice, chat and watching a
+Requires Chrome 97+, Edge 98+ or Firefox 130+ for voice, chat and watching a
 share (H.265 shares are the exception — see the platform table). Sharing your own screen
 additionally needs `VideoEncoder` and `getDisplayMedia`, which rules out most mobile browsers;
 it is tested on Chromium 152 and Firefox 155, and the Share button hides itself where the
@@ -571,7 +605,8 @@ Off unless the operator sets `[accounts] mode`. Then the server keeps a database
 
 ### What is never stored anywhere
 
-- No analytics or telemetry
+- No analytics or telemetry. A problem report you choose to send to the developer is kept sealed for 30 days, on a
+  server that cannot read it
 - No user accounts or profiles, unless the server's operator turns accounts on
 - No server-side message logs — only the end-to-end-encrypted copies of members who choose them, and the old messages of a Discord import, which the server can read and the app labels so
 - No tracking of any kind
@@ -579,11 +614,15 @@ Off unless the operator sets `[accounts] mode`. Then the server keeps a database
 
 ## Reporting a problem
 
-In the app: **Settings → About → Report a problem**. It makes a plain-text report on your device: the app's version,
-your system (OS, graphics card, WebView or browser), the call's figures if you are in one, and the app's recent log,
-with names and server addresses blanked. Read it, save it, then **Open GitHub issue** and attach the file. VoIPC
-sends nothing by itself. The desktop app keeps its log for this run and the one before in its data folder
-(`logs/`), which is what the report reads after a crash.
+In the app: **Settings → About → Tell the developer**, or the button of that name on an error. Say what happened in your
+own words. With them go the app's version and one line about your system. The technical details go only if you tick them:
+your devices, the call's figures, and the app's recent log, with names and server addresses blanked. You can read all of
+it first, and nothing leaves your device before you press **Send**.
+
+A sent report is encrypted on your device for the developer alone and waits, at most 30 days, on a server that cannot
+read it. That server, and Cloudflare in front of it, see your internet address, not the report. You get a short reference such as `K7Q4-9FMX` to ask about it or have it deleted. You can also save the report
+and attach it to a GitHub issue, which is the only way in a build without the developer's inbox. The desktop app keeps
+its log for this run and the one before in its data folder (`logs/`), which is what the report reads after a crash.
 
 **Windows with a graphics card?** **Settings → About → Performance check** (about two minutes, no server) measures
 a 1080p60 share with four camera tiles beside it, the share and camera encoders, and optionally your webcam. Please

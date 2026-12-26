@@ -22,6 +22,7 @@ where
     let Hello {
         username,
         app_version,
+        auto,
         identity_key,
         prekey_bundle,
         account,
@@ -50,6 +51,7 @@ where
                 start,
                 peer_ip,
                 &app_version,
+                auto,
                 binding,
             )
             .await
@@ -166,6 +168,7 @@ where
             key_challenge: None,
             key_stepped: None,
             by_secret: s.by_secret,
+            device: s.device,
         });
         session.set_scopes(s.user, s.scopes);
         s.account
@@ -230,6 +233,8 @@ where
 struct Hello {
     username: String,
     app_version: String,
+    /// The app came back by itself (`voipc_crypto::account::sign_in_version`).
+    auto: bool,
     identity_key: Option<Vec<u8>>,
     prekey_bundle: Option<PreKeyBundleData>,
     account: Option<AccountStart>,
@@ -279,9 +284,11 @@ where
         refuse_version(stream, protocol_version).await?;
         anyhow::bail!("protocol version mismatch");
     }
+    let (app_version, auto) = voipc_crypto::account::auto_mark_off(&app_version);
     Ok(Hello {
         username,
-        app_version,
+        app_version: app_version.to_string(),
+        auto,
         identity_key,
         prekey_bundle,
         account,
@@ -301,7 +308,7 @@ where
     S: AsyncWrite + Unpin,
 {
     let name = tagged.map_or(username, |(name, _)| name);
-    if name.trim().is_empty() || name.len() > 32 {
+    if name.trim().is_empty() || name.chars().count() > 32 {
         refuse(stream, "username must be 1-32 characters").await?;
         anyhow::bail!("invalid username");
     }
@@ -329,12 +336,12 @@ where
             anyhow::bail!("guest took the move's name shape");
         }
         if let Some(look) = look {
-            if relay.is_account_name(&look).await? {
+            if is_account_name(stream, relay, &look).await? {
                 refuse(stream, "that name looks like an account's on this server").await?;
                 anyhow::bail!("guest name looks like an account's");
             }
         }
-        if relay.is_account_name(name).await? {
+        if is_account_name(stream, relay, name).await? {
             refuse(
                 stream,
                 "that name belongs to an account here — sign in, or pick another",
@@ -344,6 +351,24 @@ where
         }
     }
     Ok(())
+}
+
+/// Whether an account has this name. A database that does not answer is said to whoever asked in.
+async fn is_account_name<S>(
+    stream: &mut S,
+    relay: &crate::accounts::Relay,
+    name: &str,
+) -> Result<bool>
+where
+    S: AsyncWrite + Unpin,
+{
+    match relay.is_account_name(name).await {
+        Ok(is) => Ok(is),
+        Err(e) => {
+            refuse(stream, "the server has a problem, try again in a minute").await?;
+            Err(e)
+        }
+    }
 }
 
 /// Who is turned away at the door: a banned account or address, and a malformed pre-key bundle.
@@ -394,12 +419,31 @@ where
     match &signed_in {
         // An account signing in again takes over: the name and the account
         // move to this connection, and the old one is told why it closes.
+        // An app that came back by itself does so only from its own device: of two that come
+        // back at once, the second finds the account taken here.
         Some(s) => {
+            let id = s.user.id.0;
+            let free = match state.account_sessions.entry(id) {
+                dashmap::mapref::entry::Entry::Occupied(_) => false,
+                dashmap::mapref::entry::Entry::Vacant(entry) => {
+                    entry.insert(session_id);
+                    true
+                }
+            };
+            let elsewhere = |d: &Vec<u8>| crate::accounts::in_use_elsewhere(state, &id, d);
+            if !free && s.auto && s.device.as_ref().is_some_and(elsewhere) {
+                end_unused_sign_in(state, Some(s.token.as_str())).await;
+                refuse(stream, crate::accounts::IN_USE_ELSEWHERE).await?;
+                anyhow::bail!("signed in on another device");
+            }
             state
                 .username_to_session
                 .insert(username_lower.to_string(), session_id);
-            if let Some(old) = state.account_sessions.insert(s.user.id.0, session_id) {
-                force_disconnect(state, old, "signed in on another device").await;
+            // Not again where it was free: whoever took it over since then has it
+            if !free {
+                if let Some(old) = state.account_sessions.insert(id, session_id) {
+                    force_disconnect(state, old, "signed in on another device").await;
+                }
             }
         }
         // Atomic username reservation — prevents race between two

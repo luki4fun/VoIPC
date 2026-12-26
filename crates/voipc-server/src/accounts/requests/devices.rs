@@ -69,7 +69,14 @@ pub(super) async fn on_device_add(
                     .devkey_add(ctx, user, &challenge, &nonce, key)
                     .await
                 {
-                    Ok(()) => AccountReply::DeviceAdded,
+                    Ok(()) => {
+                        if let Some(mut s) = state.sessions.get_mut(&session_id) {
+                            if let Some(a) = s.account.as_mut() {
+                                a.device = Some(device_id);
+                            }
+                        }
+                        AccountReply::DeviceAdded
+                    }
                     Err(e) => refused("DeviceAdd", e.message()),
                 }
             }

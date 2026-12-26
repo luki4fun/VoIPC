@@ -1,12 +1,14 @@
 // The problem report as text: what this device knows of the app, the machine, the call it is
 // in and its logs, and the person's own words, blanked by the one rule
-// (problem-report-rules.ts `redact`) before anyone sees it. Nothing here sends anything.
+// (problem-report-rules.ts `redact`) before anyone sees it. Where it goes, and that it goes only
+// on a press, is ProblemReportDialog.svelte's.
 
 import { invoke } from "@tauri-apps/api/core";
 import { get } from "svelte/store";
 
 import { appVersion, buildHash, buildLine } from "./build-info";
 import {
+  deviceModel,
   redact,
   redactSections,
   sectionText,
@@ -19,19 +21,15 @@ import { pageLogLines } from "./page-log";
 import { probeCodec, type ShareCodec } from "./video-sink";
 import { shareDiagnostics } from "./share-diagnostics";
 import { splitAddress } from "./invite";
-import { shortName } from "./username";
 import type { CallStats } from "./call-stats";
 import { isAndroidApp, isWeb } from "./stores/platform";
 import { savedServers } from "./stores/settings";
-import { openServers, serverId } from "./stores/servers";
-import { connectionState, username } from "./stores/connection";
+import { openServers, serverId, triedServers } from "./stores/servers";
+import { connectionState } from "./stores/connection";
+import { namesOn, person, rememberedNames } from "./stores/known-names";
 import { olderRelay } from "./stores/relay";
-import { account } from "./stores/account";
-import { users } from "./stores/users";
-import { channelRosters } from "./stores/rosters";
-import { channels, previewUsers, voice } from "./stores/channels";
-import { dmConversations } from "./stores/chat-state";
-import { profiles, serverProfile } from "./stores/profiles";
+import { voice } from "./stores/channels";
+import { serverProfile } from "./stores/profiles";
 import { lastPerfCheck } from "./stores/perf-check";
 import {
   isSharingScreen,
@@ -57,6 +55,8 @@ export interface BackendFacts {
   host_decodes: boolean | null;
   camera_support: { send: boolean; view: boolean } | null;
   media_foundation: string | null;
+  /** Linux: where the camera opens, PipeWire's version, the camera nodes. */
+  linux_camera?: string | null;
 }
 
 /** `problem_report_log`: the app's kept log (none in the browser) and Windows' crash events. */
@@ -98,8 +98,10 @@ async function desktopDevices(): Promise<ReportDevices> {
 
 /** A report gathered, all but the person's words. */
 export interface GatheredReport {
-  /** Everything below the words, blanked. */
-  body: string;
+  /** The build and the machine in a few lines, blanked: in every report. */
+  basics: string;
+  /** The technical details, blanked: the machine with its devices, the call, the logs. */
+  details: string;
   /** The names blanked, as the stores held them when it was gathered. */
   known: KnownThing[];
   /** The issue form's fields, blanked. */
@@ -117,6 +119,7 @@ export function knownThings(): KnownThing[] {
     ...get(openServers),
     ...get(connectionState.all()).keys(),
     ...saved.map((s) => serverId(s.host, s.port)),
+    ...triedServers,
   ]);
   for (const id of ids) {
     const { host: h, port } = splitAddress(id);
@@ -127,25 +130,9 @@ export function knownThings(): KnownThing[] {
       values: [id, h, `${h}:${port}`, bookmark?.name ?? "", bookmark?.host ?? "", relayName ?? ""],
     });
   }
-  const person = (name: string | null | undefined) => {
-    if (name) things.push({ kind: "user", values: [name, shortName(name)] });
-  };
-  for (const s of saved) person(s.username);
-  for (const name of get(username.all()).values()) person(name);
-  for (const a of get(account.all()).values()) person(a?.name);
-  for (const list of get(users.all()).values()) list.forEach((u) => person(u.username));
-  for (const list of get(previewUsers.all()).values()) list.forEach((u) => person(u.username));
-  for (const rosters of get(channelRosters.all()).values()) {
-    for (const list of rosters.values()) list.forEach((u) => person(u.username));
-  }
-  for (const list of get(dmConversations.all()).values()) list.forEach((c) => person(c.username));
-  for (const byAccount of get(profiles.all()).values()) {
-    for (const p of byAccount.values()) person(p.name);
-  }
-  for (const list of get(channels.all()).values()) {
-    for (const c of list) if (c.name) things.push({ kind: "channel", values: [c.name] });
-  }
-  return things;
+  for (const s of saved) if (s.username) things.push(person(s.username));
+  for (const id of ids) things.push(...namesOn(id));
+  return [...things, ...rememberedNames()];
 }
 
 /** A call that fails (no call, an older backend) is a line saying so, never a broken report. */
@@ -251,7 +238,7 @@ export async function gatherReport(): Promise<GatheredReport> {
     ...(relays.length ? relays.map((r) => `Server ${r}`) : ["No server connected."]),
   ];
 
-  const device = (d: AudioDevice) => `${d.name}${d.is_default ? " (default)" : ""}`;
+  const device = (d: AudioDevice) => `${deviceModel(d.name)}${d.is_default ? " (default)" : ""}`;
   const system = facts
     ? [
         `OS: ${facts.os}`,
@@ -264,13 +251,14 @@ export async function gatherReport(): Promise<GatheredReport> {
         `The WebView decodes video itself: ${yesNo(facts.host_decodes)}`,
         `Camera: ${facts.camera_support ? `can send ${yesNo(facts.camera_support.send)}, can view ${yesNo(facts.camera_support.view)}` : "unknown"}` +
           (facts.media_foundation ? `; Media Foundation: ${facts.media_foundation}` : ""),
+        ...(facts.linux_camera ? [`Linux camera: ${facts.linux_camera}`] : []),
       ]
     : ["The backend did not answer with this machine's facts."];
   system.push(...page.lines);
   system.push(
     `Microphones: ${inputs.length ? inputs.map(device).join("; ") : "none listed"}`,
     `Speakers: ${outputs.length ? outputs.map(device).join("; ") : "none listed"}`,
-    `Cameras: ${cameras.length ? cameras.map((c) => c.label || "(name not given yet)").join("; ") : "none listed"}`,
+    `Cameras: ${cameras.length ? cameras.map((c) => deviceModel(c.label) || "(name not given yet)").join("; ") : "none listed"}`,
   );
 
   const call: string[] = [];
@@ -305,7 +293,6 @@ export async function gatherReport(): Promise<GatheredReport> {
   // Only the logs carry the names this device knows; the facts, figures, the check's result
   // and the crash events get the shapes only (problem-report-rules.ts `ReportSection`)
   const parts: ReportSection[] = [
-    { title: "Build", lines: build, names: false },
     { title: "System", lines: system, names: false },
     { title: "Call", lines: call, names: false },
     { title: "Last performance check", lines: [perf ? perf.text : "None run since the app started."], names: false },
@@ -328,24 +315,49 @@ export async function gatherReport(): Promise<GatheredReport> {
   }
 
   const webview = facts?.webview ?? page.browser;
+  const machine = systemLine({ os: facts?.os, gpu: facts?.gpus[0] ?? page.gpu, webview });
   return {
-    body: redactSections(parts, known),
+    basics: redactSections([{ title: "Build", lines: [...build, machine], names: false }], known),
+    details: redactSections(parts, known),
     known,
     version: redact(`${appVersion} (${buildHash})`, []),
-    system: redact(systemLine({ os: facts?.os, gpu: facts?.gpus[0] ?? page.gpu, webview }), []),
+    system: redact(machine, []),
   };
 }
 
-/** The whole report: a header, the person's words (blanked by the same rule), the rest. */
-export function reportText(g: GatheredReport, words: string, now: Date): string {
-  const said = words.trim() ? redact(words.trim(), g.known) : "(not filled in)";
+/** A report where gathering one failed (`why`): the build alone, for the words to go with. */
+export function bareReport(why: string): GatheredReport {
+  const lines = [buildLine(), `The rest could not be gathered: ${why}`];
+  const version = `${appVersion} (${buildHash})`;
+  return { basics: redactSections([{ title: "Build", lines, names: false }], []), details: "", known: [], version, system: "" };
+}
+
+/** What the person puts into a report. */
+export interface ReportWords {
+  words: string;
+  /** What VoIPC said, for a report asked for from an error. */
+  about: string;
+  /** How to reach them, as they typed it: the one part that is not blanked. */
+  contact: string;
+  /** Whether the technical details go along. */
+  details: boolean;
+}
+
+/** The whole report: a header, the person's words (blanked by the same rule), what VoIPC said,
+ *  the build, and the details where they were asked for. */
+export function reportText(g: GatheredReport, said: ReportWords, now: Date): string {
+  const words = said.words.trim();
+  const contact = said.contact.trim();
   return [
     "VoIPC problem report",
-    `Made ${now.toISOString()}. VoIPC sent none of this anywhere: it is the file you attach.`,
-    "Names and addresses are blanked: server-1, user-2, channel-3, <ip>, <host>, <url>, <email>, <user>, <hex>.",
+    `Made ${now.toISOString()}. It leaves this device only if you send or attach it.`,
+    "Names and addresses are blanked: server-1, user-2, channel-3, <ip>, <host>, <url>, <email>, <user>, <path>, <hex>.",
     "",
-    sectionText("What happened", [said]),
-    g.body,
+    sectionText("What happened", [words ? redact(words, g.known, true) : "(not filled in)"]),
+    ...(contact ? [sectionText("Contact", [contact])] : []),
+    ...(said.about ? [sectionText("What VoIPC said", [redact(said.about, g.known)])] : []),
+    g.basics,
+    ...(said.details ? [g.details] : []),
   ].join("\n");
 }
 
@@ -353,7 +365,7 @@ export function reportText(g: GatheredReport, words: string, now: Date): string 
 export function reportIssueUrl(g: GatheredReport, words: string): string {
   const first = words.trim().split("\n")[0]?.trim() ?? "";
   return issueUrl("problem-report.yml", {
-    title: first ? redact(first, g.known) : "Problem report",
+    title: first ? redact(first, g.known, true) : "Problem report",
     version: g.version,
     system: g.system,
   });

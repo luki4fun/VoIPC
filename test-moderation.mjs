@@ -568,7 +568,10 @@ async function lane() {
   check("which folds for fay", await seen(fay, `(${folds}) === 1`));
   check("and stays folded", !(await says(fay, "gus says two")));
 
-  // No count from gus in a channel fay is not reading. hana's message is the control
+  // No count from gus in a channel fay is not reading. hana's message is the control. Her window
+  // in front first, as a person's is: behind another nothing is read, what came before the block too
+  await fay.send("Page.bringToFront");
+  check("back in front, fay has read the channel", await seen(fay, `${unreadOn("lobby-chat")} === ""`));
   await openChat(fay, "side-chat");
   // openChat finds lobby-chat's compose box too: the row says side-chat is the one on screen
   await waitFor(fay, `${byText(".channel-list.modern .channels.text .channel", "side-chat")}?.classList.contains("active")`);
@@ -1404,7 +1407,9 @@ async function lane() {
   // The control: the password keeps fay out
   await askToJoin(fay, "locked-room");
   await givePassword(fay, "not-the-password");
-  check("without the password fay is turned away", await seen(fay, `window.__toasts.some((t) => t.includes("incorrect channel password"))`), await fay.evaluate(`window.__toasts.join(" | ")`));
+  check("without the password fay is turned away", await seen(fay, `document.querySelector(".password-dialog [role=alert]")?.textContent.includes("incorrect channel password")`), await pageText(fay));
+  // The prompt waits for another try
+  await fay.evaluate(`document.querySelector(".password-dialog .cancel-btn").click()`);
   check("and stays where she was", await fay.evaluate(standsIn("crew-room")), await pageText(fay));
   await openChat(fay, "lobby-chat");
 
@@ -1505,7 +1510,7 @@ async function lane() {
   };
 
   // What bobby's system would show: he is not looking, and notifications are allowed
-  await bob.evaluate(`(() => { window.__notes = []; document.hasFocus = () => false;
+  await bob.evaluate(`(() => { window.__notes = []; document.hasFocus = () => false; window.dispatchEvent(new Event("blur"));
     window.Notification = class { static permission = "granted"; static requestPermission = async () => "granted";
       constructor(title, o) { window.__notes.push(title + " | " + (o?.body ?? "")); } }; })()`);
 

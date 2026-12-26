@@ -73,8 +73,9 @@
   }
 
   .layout-setup {
-    width: min(620px, 96vw);
-    max-height: 90vh;
+    width: min(620px, 100%);
+    /* Nine tenths of the window: the 100% is the overlay's, less its padding */
+    max-height: calc((100% + 32px) * 0.9);
     overflow-y: auto;
     padding: 24px;
     background: var(--bg-secondary);

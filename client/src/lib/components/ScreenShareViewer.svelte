@@ -15,29 +15,40 @@
     stopWatching,
     shareSoundVolume,
   } from "../stores/screenshare.js";
-  import { isMobile, isWeb } from "../stores/platform.js";
+  import { isMobile, isWeb, shareCoversWindow } from "../stores/platform.js";
   import { addNotification } from "../stores/notifications.js";
   import { shortName } from "../username.js";
   import { users } from "../stores/users.js";
   import { currentProximity } from "../stores/room.js";
   import { screenAudioSpatial, spatialAudio } from "../stores/settings.js";
   import { pushLayer } from "../stores/back-stack.js";
+  import { unreadable } from "../stores/key-health.js";
+  import { UNREADABLE_SHARE } from "../key-health-rules.js";
   import { zoomable } from "../actions/zoom.js";
   import { framePainted, latestFrame } from "../view-timing.js";
   import { viewStats } from "../share-view-stats.js";
   import ShareViewPill from "./ShareViewPill.svelte";
   import { canvasView, setNativeCanvas } from "../native-view.js";
+  import { keepAwake } from "../stores/keep-awake.js";
   import { FIT, type View } from "../zoom-rules.js";
   import Icon from "./Icons.svelte";
 
   interface Props {
     /** The stream view's own controls (the chat toggles), before Stop. */
     headerExtra?: Snippet;
+    /** A small tile of the call view (stage/ShareTile.svelte): the picture only, fitted, and the
+     *  input the tile's (a click shows it big). The same viewer, so going big or small never
+     *  hands its canvas over again. */
+    compact?: boolean;
   }
-  let { headerExtra }: Props = $props();
+  let { headerExtra, compact = false }: Props = $props();
+
+  $effect(() => keepAwake());
 
   // activeScreenShares only hears of shares that start while we are in the
   // channel; one already running when we joined is known from the user list
+  // The watched share's frames do not open on this device (the backend's key health)
+  const sealed = $derived($unreadable.has($watchingUserId ?? 0));
   let sharerName = $derived(
     shortName(
       $activeScreenShares.find((s) => s.user_id === $watchingUserId)?.username ??
@@ -150,10 +161,23 @@
     }
   }
 
+  // Either covers the chat too: what arrives in it is not being read (stores/platform.ts)
+  $effect(() => {
+    shareCoversWindow.set(fullscreen || immersive);
+    return () => shareCoversWindow.set(false);
+  });
+
   // Back (and Escape, through the window handler below) leaves immersive
   $effect(() => {
     if (!immersive) return;
     return pushLayer(() => (immersive = false));
+  });
+
+  // Small again, the viewer has no bar, so no way out of either: the window goes back to the call
+  $effect(() => {
+    if (!compact) return;
+    immersive = false;
+    if (viewerEl && document.fullscreenElement === viewerEl) document.exitFullscreen().catch(() => {});
   });
 
   function onkeydown(e: KeyboardEvent) {
@@ -212,7 +236,8 @@
 <svelte:window {onkeydown} />
 <svelte:document onfullscreenchange={syncFullscreen} />
 
-<div class="viewer" class:immersive bind:this={viewerEl}>
+<div class="viewer" class:immersive class:compact bind:this={viewerEl}>
+  {#if !compact}
   <div class="viewer-header">
     <span class="sharer-name">{sharerName}'s screen</span>
     <span class="audio-status" class:active={$screenAudioReceiving} role="status">
@@ -276,19 +301,20 @@
     {#if headerExtra}{@render headerExtra()}{/if}
     <button class="stop-btn" onclick={stopWatching}>Stop watching</button>
   </div>
+  {/if}
   <!-- Focusable so + − 0 and the arrows can zoom and pan it (actions/zoom.ts);
        data-no-swipe keeps the phone's drawer swipe off it -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
     class="viewer-content"
-    data-no-swipe
-    tabindex="0"
+    data-no-swipe={compact ? undefined : true}
+    tabindex={compact ? undefined : 0}
     role="img"
-    aria-label="{sharerName}'s screen. Plus and minus zoom, arrows move, 0 fits."
-    use:zoomable={{ key: $watchingUserId, onchange: (v) => (view = v) }}
+    aria-label={compact ? `${sharerName}'s screen` : `${sharerName}'s screen. Plus and minus zoom, arrows move, 0 fits.`}
+    use:zoomable={{ key: $watchingUserId, onchange: (v) => (view = v), off: compact }}
     onpointerdown={(e) => (lastPointer = e.pointerType)}
     ondblclick={() => {
-      if (lastPointer === "mouse") toggleFullscreen();
+      if (lastPointer === "mouse" && !compact) toggleFullscreen();
     }}
   >
     <div
@@ -302,7 +328,7 @@
       {/if}
     </div>
     {#if !displayFrame}
-      <div class="waiting" role="status">Waiting for the stream…</div>
+      <div class="waiting" class:sealed role="status">{sealed ? UNREADABLE_SHARE : "Waiting for the stream…"}</div>
     {/if}
   </div>
 </div>
@@ -323,8 +349,7 @@
     position: fixed;
     inset: 0;
     z-index: var(--z-dialog);
-    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
-      env(safe-area-inset-left);
+    padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
   }
 
   .viewer:fullscreen {
@@ -470,6 +495,11 @@
     outline-offset: -2px;
   }
 
+  /* Small, a finger on it scrolls the call view as anywhere else there */
+  .compact .viewer-content {
+    touch-action: auto;
+  }
+
   /* The size of the box; the transform zooms and pans it from its corner */
   .zoom-stage {
     position: absolute;
@@ -498,6 +528,13 @@
     justify-content: center;
     color: var(--text-secondary);
     font-size: var(--fs-md);
+  }
+
+  /* Words that want reading, not a spinner's caption */
+  .waiting.sealed {
+    padding: var(--sp-4);
+    text-align: center;
+    color: var(--text-primary);
   }
 
   @media (pointer: coarse) {

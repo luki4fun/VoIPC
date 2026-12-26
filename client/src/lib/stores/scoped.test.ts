@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { get, writable } from "svelte/store";
-import { dropKept, dropServer, scoped, serverAddress } from "./scoped.ts";
+import { dropKept, dropServer, dropShortKept, scoped, serverAddress } from "./scoped.ts";
 
 test("the bare store follows the server on screen", () => {
   const names = scoped<string[]>(() => []);
@@ -116,6 +116,20 @@ test("a kept store outlives a connection, and goes with the server", () => {
   dropKept("k:1");
   assert.equal(get(kept.peek("k:1")), 0);
   assert.equal(get(kept.peek("k:2")), 2, "other servers are untouched");
+});
+
+test("a long outage takes what was kept for a short one only", () => {
+  const kept = scoped(() => 0, { kept: true });
+  const short = scoped(() => 0, { kept: "short" });
+  const fill = () => [kept, short].forEach((s) => s.of("k:3").set(1));
+  fill();
+  dropServer("k:3");
+  assert.deepEqual([kept, short].map((s) => get(s.peek("k:3"))), [1, 1]);
+  dropShortKept("k:3");
+  assert.deepEqual([kept, short].map((s) => get(s.peek("k:3"))), [1, 0]);
+  fill();
+  dropKept("k:3");
+  assert.deepEqual([kept, short].map((s) => get(s.peek("k:3"))), [0, 0], "closed, both go");
 });
 
 test("of() for a new server writes nothing any view is subscribed to, there and then", async () => {

@@ -2,7 +2,7 @@
 // Each entry mirrors the Tauri command of the same name.
 
 import { audio } from "../audio";
-import { getConfig, resetConfig, updateConfig } from "../config";
+import { getConfig, resetConfig, storageTrouble, updateConfig } from "../config";
 import { allSessions } from "../sessions";
 import type { SavedServer } from "../../../lib/stores/settings";
 import { bool, fail, str, u32 } from "./args";
@@ -43,6 +43,7 @@ export const configCommands: Record<string, Handler> = {
     audio.applySettings(config);
     return structuredClone(config);
   },
+  storage_trouble: () => storageTrouble(),
   save_connection_info: ({ host, port, username, acceptSelfSigned, remember }) => {
     const keep = bool(remember, "remember");
     const entry = keep
@@ -182,6 +183,8 @@ export const configCommands: Record<string, Handler> = {
       c.ptt_hold_mode = value;
     });
   },
+  // The keys work in this page only, which is no fault to report
+  global_keys_problem: () => null,
   // Browser certificate trust applies; there is no TOFU pin to forget.
   forget_server_pin: () => true,
 };

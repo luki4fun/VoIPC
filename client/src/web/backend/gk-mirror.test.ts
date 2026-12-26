@@ -61,7 +61,10 @@ class FakeDb {
     this.stores.set(name, new FakeStore());
   }
   transaction(name: string) {
-    return { objectStore: () => this.stores.get(name)! };
+    const tx = { objectStore: () => this.stores.get(name)!, oncomplete: null as null | (() => void) };
+    // Done after its requests, which are made in the same turn
+    setTimeout(() => setTimeout(() => tx.oncomplete?.()));
+    return tx;
   }
 }
 

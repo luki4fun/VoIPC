@@ -103,7 +103,7 @@ pub(super) struct Writing {
     sent: VecDeque<SentPost>,
     hold: Option<Hold>,
     /// Posts refused as too large (`post_fits`) since the last flush, to be told there.
-    too_large: usize,
+    too_large: Vec<[u8; 16]>,
 }
 
 impl Writing {
@@ -116,7 +116,7 @@ impl Writing {
     /// `EarlyPost::fits` before, with the post's id, to mark its row; this is the rule itself.)
     pub(super) fn hold(&mut self, post_id: [u8; 16], envelope: Vec<u8>, now: u64) {
         if !post_fits(envelope.len(), true) {
-            self.too_large += 1;
+            self.too_large.push(post_id);
             return;
         }
         self.held.push_back(HeldPost {
@@ -192,13 +192,14 @@ impl Writing {
     /// The relay refused a post for good (`EpochRefused{POST}` names none): the latest that
     /// started a chain, which is the one a relay refuses for its blob (`THIRD_BLOB`,
     /// `NOT_MEMBER`), else the latest. The chain it started is not one readers can open, so
-    /// the next post starts another. Whether there was one.
-    pub(super) fn drop_refused(&mut self) -> bool {
+    /// the next post starts another. Which one, if there was one.
+    pub(super) fn drop_refused(&mut self) -> Option<[u8; 16]> {
         self.chain = None;
-        match self.sent.iter().rposition(|s| s.blob) {
-            Some(i) => self.sent.remove(i).is_some(),
-            None => self.sent.pop_back().is_some(),
-        }
+        let refused = match self.sent.iter().rposition(|s| s.blob) {
+            Some(i) => self.sent.remove(i),
+            None => self.sent.pop_back(),
+        };
+        refused.map(|s| s.post_id)
     }
 
     /// Whether an exit older than 46 s waits for its opening header.
@@ -252,26 +253,26 @@ pub(super) fn flush(
 ) {
     // A post too large never went: told as the relay tells it, the refusal first (U1)
     let too_large = std::mem::take(&mut m.writer.too_large);
-    if too_large > 0 {
+    let refused = !too_large.is_empty();
+    if refused {
         m.tell(GkState::Refused(TOO_LARGE.to_string()), out);
-        for _ in 0..too_large {
-            out.events.push(GkEvent::PostDropped {
-                channel_id: m.t.channel_id,
-                why: Dropped::Refused,
-            });
-        }
+        told_dropped(m, too_large, Dropped::Refused, out);
     }
     if m.writer.held.is_empty() {
         return;
     }
     while !m.writer.held.is_empty() {
         if let Err(hold) = ready_to_post(m, who, c, out) {
-            m.writer.hold = Some(hold);
+            // A new wait is told though the last one, whose posts were given up, told the same:
+            // the app shows that drop until it hears of another post waiting
+            if m.writer.hold.replace(hold).is_none() {
+                m.told = None;
+            }
             let state = match hold {
                 Hold::Names(Some(why)) => GkState::Held(why),
                 _ => match (m.wait, &m.refused) {
                     (_, Some(reason)) => GkState::Refused(reason.clone()),
-                    (Some(gk::wait::NO_KEYHOLDER), _) => GkState::NoKeyholder,
+                    (Some(gk::wait::NO_KEYHOLDER), _) => GkState::NoKeyholder { waiting: true },
                     _ => GkState::Late { waiting: true },
                 },
             };
@@ -285,7 +286,7 @@ pub(super) fn flush(
     }
     m.writer.hold = None;
     // The refusal's line stands until a post goes after it
-    if too_large == 0 {
+    if !refused {
         m.tell(GkState::Ok, out);
     }
 }
@@ -382,29 +383,26 @@ pub(super) fn tick(m: &mut Member, _who: &mut Who, c: &mut GkCtx, out: &mut GkOu
     {
         m.writer.sent.pop_front();
     }
-    let mut dropped = 0;
-    while m
+    let mut dropped = Vec::new();
+    while let Some(p) = m
         .writer
         .held
-        .front()
-        .is_some_and(|p| now >= p.since.saturating_add(HOLD_MS))
+        .pop_front_if(|p| now >= p.since.saturating_add(HOLD_MS))
     {
-        m.writer.held.pop_front();
-        dropped += 1;
+        dropped.push(p.post_id);
     }
     give_up(m, dropped, out);
 }
 
 /// Every held post given up: the group is left, or the connection ended (3f).
 pub(super) fn drop_held(m: &mut Member, out: &mut GkOut) {
-    let dropped = m.writer.held.len();
-    m.writer.held.clear();
+    let dropped = m.writer.held.drain(..).map(|p| p.post_id).collect();
     give_up(m, dropped, out);
 }
 
 /// `dropped` held posts given up, each told why.
-fn give_up(m: &mut Member, dropped: usize, out: &mut GkOut) {
-    if dropped == 0 {
+fn give_up(m: &mut Member, dropped: Vec<[u8; 16]>, out: &mut GkOut) {
+    if dropped.is_empty() {
         return;
     }
     let why = match (m.writer.hold, &m.refused) {
@@ -416,12 +414,19 @@ fn give_up(m: &mut Member, dropped: usize, out: &mut GkOut) {
         (Some(Hold::NoKey), _) if m.wait == Some(gk::wait::NO_KEYHOLDER) => Dropped::NoKeyholder,
         _ => Dropped::Late,
     };
-    for _ in 0..dropped {
-        out.events.push(GkEvent::PostDropped {
-            channel_id: m.t.channel_id,
-            why,
-        });
+    told_dropped(m, dropped, why, out);
+    if m.writer.held.is_empty() {
+        m.writer.hold = None;
     }
+}
+
+fn told_dropped(m: &Member, posts: Vec<[u8; 16]>, why: Dropped, out: &mut GkOut) {
+    out.events
+        .extend(posts.into_iter().map(|post_id| GkEvent::PostDropped {
+            channel_id: m.t.channel_id,
+            post_id,
+            why,
+        }));
 }
 
 #[cfg(test)]
@@ -503,6 +508,7 @@ mod tests {
                 },
                 GkEvent::PostDropped {
                     channel_id: CHANNEL,
+                    post_id: [1; 16],
                     why: Dropped::Refused
                 }
             ],

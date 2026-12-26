@@ -450,26 +450,21 @@ pub async fn clear_chat_history(state: State<'_, AppState>) -> Result<(), String
     Ok(())
 }
 
-/// Flush dirty chat state to disk. Called by the background task and on exit.
-pub async fn flush_chat_to_disk(state: &AppState) {
+/// Flush dirty chat state to disk. Called by the background task and on exit. What could not be
+/// written stays dirty, for the next call.
+pub async fn flush_chat_to_disk(state: &AppState) -> Result<(), String> {
     let mut chat = state.chat.write().await;
     if !chat.dirty {
-        return;
+        return Ok(());
     }
     if let Some(ref key) = chat.sealing_key {
-        match crypto::encrypt_archive(&chat.archive, key, &chat.salt) {
-            Ok(file_data) => {
-                if let Err(e) = crate::config::write_atomic(&chat.file_path, &file_data) {
-                    tracing::error!("failed to flush chat history: {e}");
-                } else {
-                    chat.dirty = false;
-                }
-            }
-            Err(e) => {
-                tracing::error!("failed to encrypt chat archive: {e}");
-            }
-        }
+        let file_data = crypto::encrypt_archive(&chat.archive, key, &chat.salt)
+            .map_err(|e| format!("it could not be encrypted: {e}"))?;
+        crate::config::write_atomic(&chat.file_path, &file_data)
+            .map_err(|e| crate::storage_trouble::why(&e, &chat.file_path))?;
+        chat.dirty = false;
     }
+    Ok(())
 }
 
 #[cfg(test)]

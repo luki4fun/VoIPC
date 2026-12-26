@@ -29,6 +29,13 @@
   type Tab = "voice" | "appearance" | "sounds" | "privacy" | "files" | "games" | "about";
   let activeTab = $state<Tab>(get(settingsAsk)?.tab ?? "voice");
   let panelBody = $state<HTMLElement | null>(null);
+  // Asked for again while it is open; a tab without a place has nobody else to clear it
+  $effect(() => {
+    const ask = $settingsAsk;
+    if (!ask) return;
+    activeTab = ask.tab;
+    if (ask.tab === "voice" && !ask.place) settingsAsk.set(null);
+  });
 
   // Game SDK (desktop only): the local port a game mod connects to
   let sdkEnabled = $state(false);
@@ -118,16 +125,6 @@
       console.error("Failed to load devices:", e);
       addNotification(`Failed to load audio devices: ${e}`, "error");
     }
-  }
-
-  // --- Sound settings helpers ---
-
-  // A browser grants notifications only from a click (H5-13)
-  let notifyPermission = $state(
-    typeof Notification === "undefined" ? "denied" : Notification.permission,
-  );
-  async function askNotifyPermission() {
-    notifyPermission = await Notification.requestPermission();
   }
 
   // --- Mic test (settings-panel level meter, independent of VAD/calls) ---
@@ -225,9 +222,7 @@
   const tabs = $derived<{ id: Tab; label: string }[]>([
     { id: "voice", label: "Voice & video" },
     { id: "appearance", label: "Appearance" },
-    ...(!$isMobile || (isWeb && notifyPermission === "default")
-      ? [{ id: "sounds" as Tab, label: "Sounds & alerts" }]
-      : []),
+    { id: "sounds", label: "Sounds & alerts" },
     { id: "privacy", label: "Privacy & data" },
     { id: "files", label: "Files" },
     ...(!isWeb && sdkAvailable ? [{ id: "games" as Tab, label: "Games" }] : []),
@@ -286,7 +281,7 @@
     {/if}
 
     {#if activeTab === "sounds"}
-      <SoundsTab {notifyPermission} {askNotifyPermission} />
+      <SoundsTab />
     {/if}
 
     {#if activeTab === "privacy"}
@@ -336,8 +331,8 @@
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 24px 24px 0;
-    width: min(640px, 92vw);
-    max-height: min(80vh, calc(100dvh - 32px));
+    width: min(640px, 92%);
+    max-height: min(80%, calc(100% - 32px));
     overflow: hidden;
   }
 

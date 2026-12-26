@@ -557,6 +557,124 @@ fn a_kept_report_reaches_a_moderator_with_cloud_off() {
     );
 }
 
+/// DEV-6: the relay asks for a new key in a DM as in a channel (its other person was reclaimed,
+/// and never got ours), and the message it refused was lost. The key this connection knew of
+/// theirs is the old one, so it is asked for afresh.
+#[test]
+fn a_dm_refused_for_its_key_goes_again_under_a_new_one() {
+    let (me, mut bob) = (account(1), account(2));
+    let conv = dm_conv(&me.id, &bob.id);
+    let mut s = sync_for(&me);
+    s.send_dm(bob.id, envelope("m1", "hello again", None), 1, None);
+    keys_answer(&mut s, vec![bob.info("bob")]);
+    let (first, _) = s
+        .on_reply(&AccountReply::Wraps {
+            conv: conv.clone(),
+            wraps: Vec::new(),
+        })
+        .unwrap();
+    // The epoch it went under, and what bob makes of it
+    let read = |bob: &Account, out: &[ClientMessage]| {
+        let Some(AccountRequest::EpochPut { epoch, wraps, .. }) =
+            sent(out, "EpochPut").first().copied()
+        else {
+            panic!("a new key: {out:?}");
+        };
+        let Some(AccountRequest::LogAppend {
+            epoch: under, ct, ..
+        }) = sent(out, "LogAppend").first().copied()
+        else {
+            panic!("the message under it: {out:?}");
+        };
+        assert_eq!(epoch, under);
+        let to_bob = wraps.iter().find(|w| w.recipient == bob.id).unwrap();
+        let key = crate::log::unwrap(&bob.logkey, &to_bob.wrapped, &conv, &me.id, *epoch, &bob.id);
+        let mine = me.logkey.public();
+        let (envelope, _) = open_entry(&key.unwrap(), &conv, &me.id, *epoch, &mine, ct).unwrap();
+        (*epoch, crate::envelope::open_envelope(&envelope).text)
+    };
+    let (old, _) = read(&bob, &first);
+    // Reclaimed, and opened anew
+    bob.logkey = LogKey::generate();
+    let rekey = AccountReply::LogRekey { conv: conv.clone() };
+    let (asked, _) = s.on_reply(&rekey).unwrap();
+    assert!(sent(&asked, "EpochPut").is_empty(), "to the old key");
+    assert_eq!(sent(&asked, "LogKeys").len(), 1);
+    let found = AccountReply::LogKeysFound {
+        keys: vec![bob.info("bob")],
+    };
+    let (again, _) = s.on_reply(&found).unwrap();
+    let (new, text) = read(&bob, &again);
+    assert_ne!(old, new);
+    assert_eq!(text, "hello again");
+    // And it settles: what comes next goes under the new key
+    s.on_reply(&AccountReply::LogAppended {
+        conv: conv.clone(),
+        seq: 1,
+        server_at: 1,
+    })
+    .unwrap();
+    let out = s.send_dm(bob.id, envelope("m2", "and more", None), 2, None);
+    assert!(sent(&out, "EpochPut").is_empty(), "{out:?}");
+    assert_eq!(sent(&out, "LogAppend").len(), 1);
+}
+
+/// Two messages under the refused key: their log key is asked for once, and both go.
+#[test]
+fn two_dms_refused_for_their_key_ask_for_it_once() {
+    let (me, mut bob) = (account(1), account(2));
+    let conv = dm_conv(&me.id, &bob.id);
+    let mut s = sync_for(&me);
+    s.send_dm(bob.id, envelope("m1", "one", None), 1, None);
+    keys_answer(&mut s, vec![bob.info("bob")]);
+    s.on_reply(&AccountReply::Wraps {
+        conv: conv.clone(),
+        wraps: Vec::new(),
+    })
+    .unwrap();
+    s.send_dm(bob.id, envelope("m2", "two", None), 2, None);
+    bob.logkey = LogKey::generate();
+    let rekey = AccountReply::LogRekey { conv: conv.clone() };
+    let mut out = s.on_reply(&rekey).unwrap().0;
+    out.extend(s.on_reply(&rekey).unwrap().0);
+    assert_eq!(sent(&out, "LogKeys").len(), 1, "{out:?}");
+    assert!(sent(&out, "LogAppend").is_empty());
+    let found = AccountReply::LogKeysFound {
+        keys: vec![bob.info("bob")],
+    };
+    let (out, _) = s.on_reply(&found).unwrap();
+    assert_eq!(sent(&out, "EpochPut").len(), 1);
+    assert_eq!(sent(&out, "LogAppend").len(), 2);
+}
+
+/// Whoever has the account now holds none of what the old one was given, so the next message
+/// goes under a new key, not only to a new one.
+#[test]
+fn a_dm_to_a_changed_identity_starts_a_new_key() {
+    let (me, bob) = (account(1), account(2));
+    let conv = dm_conv(&me.id, &bob.id);
+    let mut s = sync_for(&me);
+    s.send_dm(bob.id, envelope("m1", "before", None), 1, None);
+    keys_answer(&mut s, vec![bob.info("bob")]);
+    let wraps = AccountReply::Wraps {
+        conv: conv.clone(),
+        wraps: Vec::new(),
+    };
+    let (first, _) = s.on_reply(&wraps).unwrap();
+    assert_eq!(sent(&first, "EpochPut").len(), 1);
+    let anew = Account {
+        id: bob.id,
+        ..account(3)
+    };
+    let (check, _) = s.check_peer(&bob.id, "bob", &anew.identity.public_key().serialize());
+    assert!(check.warns());
+    let out = s.send_dm(bob.id, envelope("m2", "after", None), 2, None);
+    assert!(sent(&out, "LogAppend").is_empty(), "{out:?}");
+    let (out, _) = keys_answer(&mut s, vec![anew.info("bob")]);
+    assert_eq!(sent(&out, "EpochPut").len(), 1, "{out:?}");
+    assert_eq!(sent(&out, "LogAppend").len(), 1);
+}
+
 #[test]
 fn a_new_log_key_is_published_only_once_the_vault_keeps_it() {
     let me = account(1);
@@ -1570,6 +1688,160 @@ fn a_refused_write_of_the_blocked_list_is_told() {
         1
     );
 }
+
+/// This device's memory of a vault item: the newest generation it saw.
+fn saw(items: &[(&str, u64)]) -> LogMemory {
+    LogMemory {
+        vault_gens: items.iter().map(|(k, gen)| (k.to_string(), *gen)).collect(),
+        ..Default::default()
+    }
+}
+
+/// What a `VaultPut` keeps: its generation and its content.
+fn opened(vault: &Vault, out: &[ClientMessage]) -> (&'static str, u64, Vec<u8>) {
+    let (k, v) = put_of(out);
+    let blob = VaultBlob {
+        k: k.into(),
+        v: v.to_vec(),
+        version: 1,
+    };
+    let item = vault.open_item(&[blob], k).unwrap();
+    (AccountSync::which(k).unwrap(), item.gen, item.payload)
+}
+
+/// DEV-7: "slow down" is no answer to a write. What it refused goes again at the next tick,
+/// whatever it was, with nothing said; the index of the pins waits for its pages as before.
+#[test]
+fn a_write_refused_for_now_goes_again_at_the_next_tick() {
+    let me = account(1);
+    let (mut s, vault) = start_with_items(&me, &[], LogMemory::default());
+    s.set_protocol(voipc_protocol::codec::PROTOCOL_VERSION);
+    // The kept keys made at this sign-in are out as well
+    s.set_block(&bob_key(), "bob", true).unwrap();
+    let (out, events) = s.on_reply(&slow_down("VaultPut")).unwrap();
+    assert!(sent(&out, "VaultPut").is_empty(), "not in answer to that");
+    assert!(events.is_empty(), "{events:?}");
+    let puts = |out: &[ClientMessage]| -> Vec<String> {
+        let mut keys: Vec<String> = sent(out, "VaultPut")
+            .into_iter()
+            .map(|r| match r {
+                AccountRequest::VaultPut { k, .. } => k.clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+        keys.sort();
+        keys
+    };
+    let (out, _) = s.tick();
+    // The pins' own way back writes their index, as before
+    assert_eq!(puts(&out), [ITEM_BLOCKS, ITEM_KEPT, ITEM_PINS]);
+    let blocks = out
+        .iter()
+        .find(|m| matches!(m, ClientMessage::Account(AccountRequest::VaultPut { k, .. }) if k == ITEM_BLOCKS))
+        .unwrap();
+    let (_, _, list) = opened(&vault, std::slice::from_ref(blocks));
+    let list = Blocks::from_bytes(&list).unwrap().entries();
+    assert_eq!(list, blocks_of(&[(&bob_key(), "bob")]));
+    assert!(puts(&s.tick().0).is_empty(), "once");
+    // The index of the pins, refused with its page: the page goes first
+    for k in [ITEM_BLOCKS, ITEM_KEPT, ITEM_PINS] {
+        stored(&mut s, k, 1);
+    }
+    let peer = account(2);
+    s.check_peer(&peer.id, "bob", &peer.identity.public_key().serialize());
+    assert_eq!(puts(&s.flush_pins()), ["pins.0"]);
+    let index = stored(&mut s, "pins.0", 1);
+    assert_eq!(puts(&index), [ITEM_PINS]);
+    let later = account(3);
+    s.check_peer(&later.id, "cat", &later.identity.public_key().serialize());
+    assert_eq!(puts(&s.flush_pins()), ["pins.0"]);
+    s.on_reply(&slow_down("VaultPut")).unwrap();
+    assert_eq!(puts(&s.tick().0), ["pins.0"]);
+}
+
+/// The log key refused so while the pages of pins are still out: nothing of this connection
+/// is kept before the vault has it, so it waits for no page.
+#[test]
+fn a_log_key_refused_for_now_waits_for_no_page_of_pins() {
+    let me = account(1);
+    let vault = Vault::create(RELAY, "me");
+    let index = postcard::to_allocvec(&vec![1u64]).unwrap();
+    let signed = SignedIn {
+        relay_id: RELAY,
+        name: "me".into(),
+        blobs: vec![VaultBlob {
+            version: 1,
+            ..vault.seal_item_as(ITEM_PINS, 1, pins::PIN_INDEX_FORMAT, &index)
+        }],
+        vault,
+        identity: me.identity,
+        recovery: None,
+        binding: None,
+        keyed: false,
+        login_key: None,
+    };
+    let (mut s, _) = AccountSync::start(&signed, me.id, LogMemory::default(), false);
+    s.set_protocol(voipc_protocol::codec::PROTOCOL_VERSION);
+    assert!(!s.pins_in());
+    s.on_reply(&slow_down("VaultPut")).unwrap();
+    let (out, _) = s.tick();
+    assert_eq!(sent(&out, "VaultPut { k: \"item.logkey\"").len(), 1);
+}
+
+/// DEV-2: a blocked list or a cloud choice the relay handed back older than this device saw
+/// (its operator put a backup back) is told, and the person's own next change goes over it.
+#[test]
+fn an_older_list_or_choice_takes_the_persons_next_change() {
+    let me = account(1);
+    let mut old = Blocks::default();
+    old.set("g:eve#0001", "eve#0001", true).unwrap();
+    let prefs = Prefs::default();
+    let items = [
+        (ITEM_BLOCKS, 2, old.to_padded()),
+        (ITEM_PREFS, 3, postcard::to_allocvec(&prefs).unwrap()),
+    ];
+    let memory = saw(&[(ITEM_BLOCKS, 5), (ITEM_PREFS, 9)]);
+    let (mut s, vault) = start_with_items(&me, &items, memory);
+    let mut told = problems(&mut s);
+    told.sort();
+    assert_eq!(told, vec![(ITEM_BLOCKS, "older"), (ITEM_PREFS, "older")]);
+    let out = s.set_block(&bob_key(), "bob", true).unwrap();
+    let (k, gen, list) = opened(&vault, &out);
+    assert_eq!((k, gen), (ITEM_BLOCKS, 6), "above what this device saw");
+    let both = blocks_of(&[(&bob_key(), "bob"), ("g:eve#0001", "eve#0001")]);
+    assert_eq!(Blocks::from_bytes(&list).unwrap().entries(), both);
+    let out = s.set_prefs(Prefs {
+        cloud: !prefs.cloud,
+        ..prefs
+    });
+    let (k, gen, _) = opened(&vault, &out);
+    assert_eq!((k, gen), (ITEM_PREFS, 10));
+}
+
+/// A sign-in that made the vault: what this device remembers is of another one under the same
+/// name (the account was deleted and made again), and holds back nothing of this one.
+#[test]
+fn a_new_vault_owes_nothing_to_the_one_before_it() {
+    let me = account(1);
+    let vault = Vault::create(RELAY, "me");
+    let signed = SignedIn {
+        relay_id: RELAY,
+        name: "me".into(),
+        vault,
+        identity: me.identity,
+        recovery: Some("the new key".into()),
+        binding: None,
+        keyed: false,
+        login_key: None,
+        blobs: Vec::new(),
+    };
+    let memory = saw(&[(ITEM_LOGKEY, 4), (ITEM_SEAT_KEM, 6), (ITEM_BLOCKS, 2)]);
+    let (mut s, out) = AccountSync::start(&signed, me.id, memory, false);
+    assert_eq!(sent(&out, "VaultPut { k: \"item.logkey\"").len(), 1);
+    assert!(problems(&mut s).is_empty());
+    assert_eq!(put_of(&s.gk_on(true)).0, ITEM_SEAT_KEM);
+}
+
 // ── the group key (plan 3d, 3e) ──
 
 fn stored(s: &mut AccountSync, k: &str, version: i64) -> Vec<ClientMessage> {
@@ -1643,6 +1915,135 @@ fn seat_keys_are_published_as_kept_and_rotated_first_once_30_days_old() {
         };
         assert_eq!(published(&out).map(|(n, _)| n), Some(n), "{age}");
     }
+}
+
+/// DEV-2: the relay was put back from a backup, and hands out seat keys older than this
+/// device saw, or none. Left alone they were never written again: the next rotation never
+/// settled, and the account had no seat on this device for good. They rotate at once, above
+/// every counter the lost writes can have used, and the old pair is never published.
+#[test]
+fn seat_keys_older_than_this_device_saw_rotate_above_what_was_lost() {
+    let me = account(1);
+    let now = crate::time::now_millis() / 1000;
+    let day = 24 * 60 * 60;
+    for age in [day, 31 * day] {
+        let keys = SeatKeys::generate(3, now - age);
+        let items = [(ITEM_SEAT_KEM, 4, keys.to_bytes().to_vec())];
+        let (mut s, vault) = start_with_items(&me, &items, saw(&[(ITEM_SEAT_KEM, 6)]));
+        let (_, events) = on(&mut s, AccountReply::LogConvs { convs: Vec::new() });
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::VaultProblem {
+                        item: ITEM_SEAT_KEM,
+                        problem: "older"
+                    }
+                ))
+                .count(),
+            1,
+            "the person hears of the item"
+        );
+        let out = s.gk_on(true);
+        assert_eq!(published(&out), None, "the old pair never goes out");
+        assert!(s.take_seat_keys().is_none());
+        let (_, gen, bytes) = opened(&vault, &out);
+        let new = SeatKeys::from_bytes(&Zeroizing::new(bytes.clone())).unwrap();
+        assert_eq!(gen, 7, "above what this device saw");
+        assert_eq!((new.n, new.old.as_ref().map(|o| o.n)), (6, Some(3)));
+        let (out, events) = on(
+            &mut s,
+            AccountReply::VaultStored {
+                k: ITEM_SEAT_KEM.into(),
+                version: 2,
+            },
+        );
+        assert_eq!(published(&out).map(|(n, _)| n), Some(6), "age {age}");
+        assert_eq!(replaced(&events), 0, "nobody else published keys");
+        assert_eq!(s.take_seat_keys().map(|k| k.n), Some(6));
+        // The next sign-in finds them as it left them
+        let items = [(ITEM_SEAT_KEM, gen, bytes)];
+        let (mut s, _) = start_with_items(&me, &items, s.memory());
+        assert!(problems(&mut s).iter().all(|(k, _)| *k != ITEM_SEAT_KEM));
+        assert_eq!(published(&s.gk_on(true)).map(|(n, _)| n), Some(6));
+    }
+
+    // Gone altogether, from a backup older than the account's first
+    let (mut s, vault) = start_with_items(&me, &[], saw(&[(ITEM_SEAT_KEM, 2)]));
+    let out = s.gk_on(true);
+    let (_, gen, bytes) = opened(&vault, &out);
+    let new = SeatKeys::from_bytes(&Zeroizing::new(bytes)).unwrap();
+    assert_eq!((gen, new.n), (3, 3));
+    let out = stored(&mut s, ITEM_SEAT_KEM, 1);
+    assert_eq!(published(&out).map(|(n, _)| n), Some(3));
+
+    // However many were lost, no more than the relay takes at once (4 above its own)
+    let items = [(
+        ITEM_SEAT_KEM,
+        4,
+        SeatKeys::generate(3, now).to_bytes().to_vec(),
+    )];
+    let (mut s, vault) = start_with_items(&me, &items, saw(&[(ITEM_SEAT_KEM, 90)]));
+    let (_, gen, bytes) = opened(&vault, &s.gk_on(true));
+    let new = SeatKeys::from_bytes(&Zeroizing::new(bytes)).unwrap();
+    assert_eq!((gen, new.n), (91, 7));
+}
+
+/// The same with a rotation's old keys still in the older item: they open rows not sealed
+/// again yet, so the pair goes on under a counter above the lost ones and rotates once they go.
+#[test]
+fn seat_keys_handed_back_mid_rotation_keep_the_old_pair_until_its_rows_are_sealed_again() {
+    let me = account(1);
+    let now = crate::time::now_millis() / 1000;
+    let day = 24 * 60 * 60;
+    let mid = SeatKeys::rotate(SeatKeys::generate(2, now - 31 * day), now - day).unwrap();
+    let pair = mid.pair.public().tag_kem();
+    let items = [(ITEM_SEAT_KEM, 4, mid.to_bytes().to_vec())];
+    let (mut s, vault) = start_with_items(&me, &items, saw(&[(ITEM_SEAT_KEM, 5)]));
+    let out = s.gk_on(true);
+    let (_, gen, bytes) = opened(&vault, &out);
+    let new = SeatKeys::from_bytes(&Zeroizing::new(bytes)).unwrap();
+    assert_eq!((gen, new.n), (6, 5));
+    assert_eq!(new.pair.public().tag_kem(), pair, "the same pair for now");
+    assert_eq!(new.old.as_ref().map(|o| o.n), Some(2));
+    let out = stored(&mut s, ITEM_SEAT_KEM, 2);
+    assert_eq!(published(&out).map(|(n, _)| n), Some(5));
+    // Every group re-seated and no row left to seal: the old keys go, and the pair rotates
+    s.gk_reseated(5, 0);
+    s.on_reply(&AccountReply::SelfRows {
+        rows: Vec::new(),
+        next: None,
+    });
+    assert_eq!(put_of(&s.tick().0).0, ITEM_SEAT_KEM, "the old keys dropped");
+    let out = stored(&mut s, ITEM_SEAT_KEM, 3);
+    assert_eq!(put_of(&out).0, ITEM_SEAT_KEM, "the rotation that waited");
+    let out = stored(&mut s, ITEM_SEAT_KEM, 4);
+    assert_eq!(published(&out).map(|(n, _)| n), Some(6));
+}
+
+/// The control: seat keys nobody can read here may be another device's good ones. They are
+/// never written over, however long this device goes without a seat.
+#[test]
+fn seat_keys_it_cannot_read_are_never_written_over() {
+    let me = account(1);
+    let items = [(ITEM_SEAT_KEM, 4, vec![9u8; 40])];
+    let (mut s, _) = start_with_items(&me, &items, saw(&[(ITEM_SEAT_KEM, 6)]));
+    assert!(sent(&s.gk_on(true), "VaultPut").is_empty());
+    assert!(sent(&s.tick().0, "VaultPut { k: \"item.seat_kem\"").is_empty());
+}
+
+/// DEV-7: refused with "slow down", the seat keys go again and settle on this connection.
+#[test]
+fn seat_keys_refused_for_now_settle_at_the_next_tick() {
+    let me = account(1);
+    let mut s = sync_for(&me);
+    s.gk_on(true);
+    s.on_reply(&slow_down("VaultPut")).unwrap();
+    assert!(s.take_seat_keys().is_none());
+    assert_eq!(put_of(&s.tick().0).0, ITEM_SEAT_KEM);
+    stored(&mut s, ITEM_SEAT_KEM, 1);
+    assert_eq!(s.take_seat_keys().map(|k| k.n), Some(1));
 }
 
 /// 3i: with the group key off, the seat keys the vault keeps still go to `GroupKeying`

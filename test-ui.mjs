@@ -266,8 +266,13 @@ const ownProximityTag = `(() => { const row = [...document.querySelectorAll(".ch
   .find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(CHANNEL)});
   return row?.querySelector(".proximity-tag")?.textContent?.trim() ?? ""; })()`;
 
-async function connect(name, tag = "") {
+/** `phone`: a phone's screen and finger, there before the page loads (stores/platform.ts asks once). */
+async function connect(name, tag = "", { phone = false } = {}) {
   const tab = await newTab();
+  if (phone) {
+    await tab.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await tab.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+  }
   await tab.send("Page.navigate", { url: URL });
   await waitFor(tab, `document.querySelector(".skip-link") || document.querySelector(".connect-btn")`);
   // First run offers the encrypted chat vault; the test keeps chat in memory
@@ -903,9 +908,52 @@ check(
     await alice.evaluate(`(${stopBtn})?.click()`);
     await waitFor(alice, `!(${stopBtn})`);
   }
+  // The camera test (1.18), outside any call: its picture on this page only, closed by its
+  // Stop and by leaving Settings. Chromium's fake device stands in for a camera.
+  const testLive = `(() => { const s = window.__voipc_web?.cameraTestStream?.(); return !!s && s.getVideoTracks().some((t) => t.readyState === "live"); })()`;
+  check("Settings has a camera test", await seen(alice, `!!document.querySelector("[data-camera-settings] [data-camera-test]")`));
+  await realClick(alice, "[data-camera-test]");
+  check("the camera test shows the camera outside a call", await seen(alice,
+    `${testLive} && !!document.querySelector("[data-camera-test-picture] video") && !!document.querySelector("[data-camera-test-stop]")`,
+  ));
+  // The quality select: the device opens again at the size picked, and the pick is kept. Up from a small one
+  // too, which Chrome gives only where the small one closed first
+  const testHeight = `window.__voipc_web.cameraTestStream()?.getVideoTracks()[0]?.getSettings().height`;
+  const quality = `document.querySelector("[data-camera-settings] [data-camera-quality]")`;
+  check("a camera opens at 540p unless another quality was picked", await seen(alice,
+    `${quality}?.value === "540" && ${testHeight} === 540`,
+  ));
+  for (const height of [360, 720]) {
+    await alice.evaluate(`(() => { const q = ${quality}; q.value = "${height}"; q.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+    check(`the camera test follows the quality picked, ${height}p`, await seen(alice,
+      `${testLive} && ${testHeight} === ${height} && localStorage.getItem("voipc.cameraQuality") === "${height}"`,
+    ));
+  }
+  // A phone's upright picture: whole in its frame, which it once outgrew, showing a strip
+  await alice.evaluate(`(() => {
+    const c = Object.assign(document.createElement("canvas"), { width: 36, height: 64 }), g = c.getContext("2d");
+    g.fillRect(0, 0, 36, 64);
+    document.querySelector("[data-camera-test-picture] video").srcObject = c.captureStream();
+    requestAnimationFrame(() => g.fillRect(0, 0, 36, 64));
+  })()`);
+  check("a tall picture stays whole in the test's frame", await seen(alice, `(() => {
+    const v = document.querySelector("[data-camera-test-picture] video");
+    return v.hasAttribute("data-tall") && v.clientHeight <= v.parentElement.clientHeight && getComputedStyle(v).objectFit === "contain";
+  })()`));
+  await alice.evaluate(`window.__testTrack = window.__voipc_web.cameraTestStream().getVideoTracks()[0]`);
+  await realClick(alice, "[data-camera-test-stop]");
+  check("its Stop closes the device", await seen(alice,
+    `window.__testTrack?.readyState === "ended" && !window.__voipc_web.cameraTestStream() && !!document.querySelector("[data-camera-test]")`,
+  ));
+  await realClick(alice, "[data-camera-test]");
+  await waitFor(alice, testLive);
+  await alice.evaluate(`window.__testTrack = window.__voipc_web.cameraTestStream().getVideoTracks()[0]`);
   const close = `document.querySelector(".close-btn")?.click()`;
   await alice.evaluate(close);
   await waitFor(alice, `!document.querySelector(".panel")`);
+  check("closing Settings ends the camera test", await seen(alice,
+    `window.__testTrack?.readyState === "ended" && !window.__voipc_web.cameraTestStream()`,
+  ));
 }
 
 // 9b. Keyboard (H5-04). Every overlay shares one modal behaviour
@@ -954,6 +1002,40 @@ check(
   const notices = await waitFor(alice, `document.querySelector(".notices-text")?.textContent.length > 1000`, 10_000).then(() => true, () => false);
   check("About shows the third-party notices", notices,
     await alice.evaluate(`document.querySelector("details.notices")?.innerText.slice(0, 200) ?? "no notices section"`));
+
+  // "Tell the developer" (1.18): nothing leaves before Send, what goes is what the box shows, and
+  // a failed send offers another try and the file. The inbox is this page's own stand-in: it fails
+  // once, then answers as inbox.py does, with the reference it works out from the bytes.
+  await alice.evaluate(`(() => {
+    window.__voipc_inbox = { host: "inbox.example", key: "09" + "00".repeat(31), reader: "the lane" };
+    window.__posts = 0;
+    const real = window.fetch;
+    window.fetch = async (url, options) => {
+      if (!String(url).startsWith("https://inbox.example/")) return real(url, options);
+      if (++window.__posts === 1) return new Response("", { status: 502 });
+      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", options.body));
+      const bits = [...hash.slice(0, 5)].map((b) => b.toString(2).padStart(8, "0")).join("");
+      const name = bits.match(/.{5}/g).map((five) => "0123456789ABCDEFGHJKMNPQRSTVWXYZ"[parseInt(five, 2)]).join("");
+      return new Response(name.slice(0, 4) + "-" + name.slice(4));
+    };
+  })()`);
+  const report = `document.querySelector(".report")`;
+  const reportBtn = (label) => `[...(${report}?.querySelectorAll("button") ?? [])].find((b) => b.textContent.trim() === ${JSON.stringify(label)})`;
+  await alice.evaluate(`[...document.querySelectorAll(".panel button")].find((b) => /tell the developer/i.test(b.textContent)).click()`);
+  await waitFor(alice, `${reportBtn("Send")} && ${report}.querySelector("textarea[readonly]")?.value.includes("== Build ==")`);
+  await alice.evaluate(setInput(".report textarea", "The lane was here"));
+  check("the technical details are the person's to add",
+    await alice.evaluate(`!${report}.querySelector('input[type="checkbox"]').checked && !${report}.querySelector("textarea[readonly]").value.includes("== System ==")`));
+  check("the box shows the words that go", await seen(alice, `${report}.querySelector("textarea[readonly]").value.includes("The lane was here")`));
+  check("nothing went to the inbox before Send", (await alice.evaluate(`window.__posts`)) === 0);
+  await alice.evaluate(`${reportBtn("Send")}.click()`);
+  check("a report that did not go offers another try and the file",
+    await seen(alice, `!!${reportBtn("Try again")} && !!${report}.querySelector('[role="alert"]') && !!${reportBtn("Save as file…")}`));
+  await alice.evaluate(`${reportBtn("Try again")}?.click()`);
+  check("a sent report shows its reference",
+    await seen(alice, `/^[0-9A-Z]{4}-[0-9A-Z]{4}$/.test(document.querySelector("[data-report-sent]")?.value ?? "") && window.__posts === 2`));
+  await press("Escape", "Escape", 27);
+  await alice.evaluate(`delete window.__voipc_inbox`);
   await alice.evaluate(`${tab("About")}.focus()`);
   await press("ArrowLeft", "ArrowLeft", 37);
   const moved = await alice.evaluate(`document.querySelector('[role="tab"][aria-selected="true"]')?.textContent.trim()`);
@@ -1307,6 +1389,22 @@ check(
     check("Escape closes the activity", await seen(alice, `!document.querySelector(".activity")`));
   }
 
+  // The call view in the centre pane (1.18), as Discord's: the Call button puts the call where
+  // the chat is, the channel list staying beside it and the chat kept (hidden) under it; the same
+  // button gives the chat back
+  check("the header has a Call button in a call", await seen(alice, `!!document.querySelector(".modern-shell [data-call-view]")`));
+  await realClick(alice, ".modern-shell [data-call-view]");
+  check("it shows the call in the centre, the channel list beside it", await seen(alice,
+    `!!document.querySelector(".modern-shell .content .call-pane [data-stage-grid] [data-stage-tile]")
+      && !!document.querySelector(".modern-shell .sidebar") && !document.querySelector(".activity")
+      && getComputedStyle(document.querySelector(".modern-shell .centre-chat")).display === "none"`,
+  ));
+  await realClick(alice, ".modern-shell .call-pane [data-call-view]");
+  check("the same button gives the chat back", await seen(alice,
+    `!document.querySelector(".call-pane") && !!document.querySelector(".modern-shell .content .chat-panel")
+      && getComputedStyle(document.querySelector(".modern-shell .centre-chat")).display === "contents"`,
+  ));
+
   // Dragging a sidebar edge, with real pointer events and real pointer capture.
   const sidebarWidth = `document.querySelector(".modern-shell .sidebar").getBoundingClientRect().width`;
   const widthBefore = await alice.evaluate(sidebarWidth);
@@ -1343,38 +1441,92 @@ check(
     `document.querySelectorAll("[data-stage-grid] [data-stage-tile]").length >= 1`,
   ));
   check("the voice bar is the dock under it", await seen(alice, `!!document.querySelector(".dock .voice-controls")`));
-  // Cameras (1.17, camera brief C5): the button opens a preview and nothing is on before "Turn
-  // on"; then the button is lit and our own tile shows our camera; the button turns it off and the
-  // device is closed (privacy rules 2 and 3). Chromium's fake device stands in for a camera.
+  // A toast at the bottom right sat on the dock's camera button and took its click (CI's fonts
+  // put the button's middle under one): the stack keeps above the dock
+  check("toasts keep above the dock", await seen(alice, `(() => {
+    const bar = document.querySelector(".dock .voice-controls").getBoundingClientRect();
+    return document.querySelector(".toast-container").getBoundingClientRect().bottom <= bar.top; })()`));
+  // Cameras (1.18): one click turns the camera on, as Discord's, with no dialog in the way;
+  // the button is lit and our own tile shows our camera; its caret lists the cameras and a pick
+  // keeps it on; the button turns it off and the device is closed (privacy rules 1 and 3). A
+  // camera picked here that is gone gives way to the browser's choice and stays picked; a
+  // refused permission is said in the browser's words. Chromium's fake device stands in.
   const cameraLive = `(() => { const s = window.__voipc_web?.cameraStream?.(); return !!s && s.getVideoTracks().some((t) => t.readyState === "live"); })()`;
   const cameraPressed = (v) => `document.querySelector(".dock [data-camera-button]")?.getAttribute("aria-pressed") === "${v}"`;
+  const cameraClosed = `window.__cameraTrack?.readyState === "ended" && !window.__voipc_web.cameraStream() && ${cameraPressed("false")}`;
+  const keepTrack = () => alice.evaluate(`window.__cameraTrack = window.__voipc_web.cameraStream()?.getVideoTracks()[0]`);
   check("the voice bar has a camera button", await seen(alice, `!!document.querySelector(".dock [data-camera-button]")`));
   await realClick(alice, ".dock [data-camera-button]");
-  check("the camera button opens its preview, with the camera's picture", await seen(alice,
-    `!!document.querySelector("[data-camera-preview] video") && ${cameraLive}`,
-  ));
-  check("nothing is on before Turn on", await alice.evaluate(
-    `${cameraPressed("false")} && !document.querySelector("[data-stage-tile].picture")`,
-  ));
-  await realClick(alice, "[data-camera-turn-on]");
-  check("Turn on closes the preview and lights the button", await seen(alice,
-    `!document.querySelector("[data-camera-preview]") && ${cameraPressed("true")}`,
+  check("one click turns the camera on: the button is lit, its device live, no dialog", await seen(alice,
+    `${cameraPressed("true")} && ${cameraLive} && !document.querySelector(".overlay, [role=dialog]")`,
   ));
   check("our own tile shows our camera while it is on", await seen(alice,
-    `!!document.querySelector("[data-stage-grid] [data-stage-tile].picture video.own")`,
+    `!!document.querySelector("[data-stage-grid] [data-stage-tile].picture video.mirrored")`,
   ));
-  await alice.evaluate(`window.__cameraTrack = window.__voipc_web.cameraStream().getVideoTracks()[0]`);
+  // The call view (1.18): a click on a camera shows it big, as Discord's, and it is the same
+  // tile (no new one, its picture goes on); Escape gives the grid back, and the tile's Show big
+  // button is the keyboard's way to the same
+  await alice.evaluate(`window.__ownTile = document.querySelector("[data-stage-grid] [data-stage-tile].picture")`);
+  await realClick(alice, "[data-stage-grid] [data-stage-tile].picture");
+  check("a click on a camera tile shows it big: the same tile, its picture going on", await seen(alice,
+    `window.__ownTile.isConnected && window.__ownTile.classList.contains("focused")
+      && !!document.querySelector("[data-stage-grid].focus .slot.big [data-stage-tile].focused video.mirrored") && ${cameraLive}`,
+  ));
+  check("the big tile takes the stage's width", await alice.evaluate(`(() => {
+    const t = window.__ownTile.getBoundingClientRect(), v = document.querySelector("[data-stage-grid]").getBoundingClientRect();
+    return t.width > v.width * 0.8; })()`));
+  await realKey(alice, "Escape");
+  check("Escape gives the grid back", await seen(alice,
+    `!document.querySelector("[data-stage-grid].focus") && window.__ownTile.isConnected && !window.__ownTile.classList.contains("focused")`,
+  ));
+  await alice.evaluate(`window.__ownTile.querySelector("[data-tile-focus]").click()`);
+  check("the tile's Show big button does what the click does", await seen(alice, `window.__ownTile.classList.contains("focused")`));
+  await alice.evaluate(`window.__ownTile.querySelector("[data-tile-focus]").click()`);
+  check("and on the big tile it gives the grid back", await seen(alice, `!window.__ownTile.classList.contains("focused")`));
+  await realClick(alice, ".dock [data-camera-caret]");
+  check("the caret lists the system's choice and the camera", await seen(alice,
+    `(() => { const items = [...document.querySelectorAll("[data-camera-menu] [role=menuitemradio]")];
+      return items.length >= 2 && items[0].textContent.includes("Default camera") && items[0].getAttribute("aria-checked") === "true"; })()`,
+  ));
+  await keepTrack();
+  await alice.evaluate(`document.querySelectorAll("[data-camera-menu] [role=menuitemradio]")[1].click()`);
+  check("a camera picked while on keeps it on, on that camera, and is remembered", await seen(alice,
+    `!document.querySelector("[data-camera-menu]") && ${cameraPressed("true")} && ${cameraLive}
+      && window.__cameraTrack?.readyState === "ended" && !!localStorage.getItem("voipc.cameraDevice")`,
+  ));
+  await keepTrack();
   await realClick(alice, ".dock [data-camera-button]");
   check("the button turns it off: the device is closed and the tile shows the avatar again", await seen(alice,
-    `window.__cameraTrack?.readyState === "ended" && !window.__voipc_web.cameraStream() && ${cameraPressed("false")} && !document.querySelector("[data-stage-tile].picture")`,
+    `${cameraClosed} && !document.querySelector("[data-stage-tile].picture")`,
   ));
+  // A camera picked here that was unplugged since: the browser's choice opens, the pick stays
+  await alice.evaluate(`localStorage.setItem("voipc.cameraDevice", "voipc-gone-camera")`);
   await realClick(alice, ".dock [data-camera-button]");
-  await waitFor(alice, cameraLive).catch(() => {});
-  await alice.evaluate(`window.__cameraTrack = window.__voipc_web.cameraStream()?.getVideoTracks()[0]`);
-  await realClick(alice, ".camera-preview .btn-secondary");
-  check("a preview closed without Turn on closes the device", await seen(alice,
-    `!document.querySelector("[data-camera-preview]") && window.__cameraTrack?.readyState === "ended" && !window.__voipc_web.cameraStream() && ${cameraPressed("false")}`,
+  check("a picked camera that is gone gives way to the browser's choice and stays picked", await seen(alice,
+    `${cameraPressed("true")} && ${cameraLive} && localStorage.getItem("voipc.cameraDevice") === "voipc-gone-camera"`,
   ));
+  await keepTrack();
+  await realClick(alice, ".dock [data-camera-button]");
+  await waitFor(alice, cameraClosed);
+  await alice.evaluate(`localStorage.removeItem("voipc.cameraDevice")`);
+  // The browser refuses its permission: said in its words, and nothing is on
+  await alice.evaluate(`window.__gum = navigator.mediaDevices.getUserMedia;
+    navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException("Permission denied", "NotAllowedError"))`);
+  await realClick(alice, ".dock [data-camera-button]");
+  check("a refused permission is said in the browser's words and nothing goes on", await seen(alice,
+    `window.__toasts.some((t) => t.includes("Allow it for this page")) && ${cameraPressed("false")}
+      && !window.__voipc_web.cameraStream() && document.querySelector(".dock [data-camera-button]")?.getAttribute("aria-busy") !== "true"`,
+  ));
+  await alice.evaluate(`navigator.mediaDevices.getUserMedia = window.__gum`);
+  await realClick(alice, ".dock [data-camera-caret]");
+  await waitFor(alice, `document.querySelector("[data-camera-menu] [data-camera-settings-open]")`);
+  await alice.evaluate(`document.querySelector("[data-camera-menu] [data-camera-settings-open]").click()`);
+  check("the menu's Camera settings opens Settings at the cameras", await seen(alice,
+    `(() => { const el = document.querySelector(".panel [data-camera-settings]"); if (!el) return false;
+      const r = el.getBoundingClientRect(); return r.top >= 0 && r.top < innerHeight; })()`,
+  ));
+  await alice.evaluate(`document.querySelector(".close-btn")?.click()`);
+  await waitFor(alice, `!document.querySelector(".panel")`);
   // StageShell: the chat is open only from the stored panels or a new request, both read at mount
   check("the chat starts closed", await alice.evaluate(`!document.querySelector("[data-stage-chat]")`));
   await realClick(alice, "[data-stage-chat-toggle]");
@@ -1408,6 +1560,19 @@ check(
   check("mute still works after switching layouts", await seen(alice, `(${rowMuted(null)}) === true`));
   await alice.evaluate(click('button[title^="Unmute"]'));
   check("and unmute too", await seen(alice, `(${rowMuted(null)}) === false`));
+  // Ctrl+M from the chat box too, once for a key that is held (1.18)
+  const ctrlM = async (more = {}) => alice.send("Input.dispatchKeyEvent",
+    { type: "rawKeyDown", key: "m", code: "KeyM", windowsVirtualKeyCode: 77, modifiers: 2, ...more });
+  const ctrlMUp = () => alice.send("Input.dispatchKeyEvent", { type: "keyUp", key: "m", code: "KeyM", windowsVirtualKeyCode: 77, modifiers: 2 });
+  await alice.evaluate(`document.querySelector(".input-bar .chat-input").focus()`);
+  await ctrlM();
+  for (let i = 0; i < 3; i++) await ctrlM({ autoRepeat: true });
+  await ctrlMUp();
+  check("Ctrl+M mutes from the chat box, once while it is held", await seen(alice, `(${rowMuted(null)}) === true`));
+  await sleep(300); // Two presses, not one heard twice (keybind.ts onePress)
+  await ctrlM();
+  await ctrlMUp();
+  check("and unmutes again", await seen(alice, `(${rowMuted(null)}) === false`));
 
   // Out of the voice channel without leaving the server. A real click: the
   // voice bar this used to sit in grew pointer behaviour once.
@@ -1434,7 +1599,7 @@ check(
   // The panes stack on the container's width, not the device's — which is why
   // this also appears in a narrow desktop window.
   check("the panes stack at phone width", await seen(alice,
-    `getComputedStyle(document.querySelector(".pane-main")).width === "390px"`,
+    `Math.abs(document.querySelector(".pane-main").getBoundingClientRect().width - 390) < 0.5`,
   ));
   check("a drawer button appears", await seen(alice,
     `getComputedStyle(document.querySelector(".drawer-btn")).display !== "none"`,
@@ -1476,19 +1641,7 @@ check(
   await realClick(alice, ".drawer-btn");
   await waitFor(alice, `!(${paneLeftVisible}) && ${trackStill}`);
 
-  // NOT TESTED HERE: closing it with a finger.
-  //
-  // `Input.dispatchTouchEvent` never answers in this headless browser — it
-  // waits on the renderer to acknowledge the event and the acknowledgement does
-  // not come, with or without --touch-events=enabled, so the call times out
-  // rather than failing. It used to hang the whole suite until the outer
-  // `timeout` killed it, which is why every CDP call now carries a deadline.
-  //
-  // What that leaves: the gesture's arithmetic — where a drag settles, and how
-  // its velocity is measured — is unit-tested in actions/swipe.test.ts, and the
-  // drawer itself is driven above through the buttons, which is the path that
-  // has to work anyway for anyone who would rather not swipe. The swipe wiring
-  // between the two is what needs a real device, and has not had one.
+  // Closing it with a finger: the phone part below, where the page is a phone from the start.
 
   await alice.send("Emulation.clearDeviceMetricsOverride");
   await alice.send("Emulation.setTouchEmulationEnabled", { enabled: false });
@@ -1711,6 +1864,38 @@ check(
   await clickEl(host, ownRow);
   check("a click on our own row opens nothing", !(await host.evaluate(`!!document.querySelector(".ctx-menu")`)));
 
+  // ── The interface scale ──
+  // It is CSS zoom on the root: a height in dvh was then the window times the scale, and a menu
+  // placed in window px stood off the pointer by it
+  const scaleTo = async (pct, tab = host) => {
+    await tab.evaluate(click(".settings-btn"));
+    await waitFor(tab, `document.querySelector(".panel .tab")`);
+    await tab.evaluate(`[...document.querySelectorAll(".panel .tab")].find((b) => /appearance/i.test(b.textContent)).click()`);
+    await waitFor(tab, `document.querySelector('.panel input[type=range][min="80"]')`);
+    await tab.evaluate(setInput('.panel input[type=range][min="80"]', String(pct)));
+    // Saved too: every tab here shares one localStorage
+    await waitFor(tab, `(Number(document.documentElement.style.zoom) || 1) === ${pct / 100}
+      && JSON.parse(localStorage.getItem("voipc.settings")).ui_prefs?.zoom === ${pct / 100}`);
+    await tab.evaluate(click(".panel .close-btn"));
+    await waitFor(tab, `!document.querySelector(".panel .tab")`);
+  };
+  for (const pct of [150, 90, 80]) {
+    await scaleTo(pct);
+    const ends = `[".modern-shell", ".modern-shell .input-bar"].map((s) => Math.round(document.querySelector(s).getBoundingClientRect().bottom))`;
+    check(`at ${pct} % the page and its message box end with the window`,
+      await seen(host, `${ends}.every((y) => Math.abs(y - innerHeight) <= 1)`), `${await host.evaluate(ends)}`);
+    await host.evaluate(`${rowOf(`ui-guest-${n}`)}.dispatchEvent(new MouseEvent("contextmenu",
+      { bubbles: true, cancelable: true, clientX: innerWidth - 12, clientY: innerHeight - 12 }))`);
+    const corner = `(() => { const r = document.querySelector(".ctx-menu")?.getBoundingClientRect(); return r ? [r.right - innerWidth, r.bottom - innerHeight].map(Math.round) : []; })()`;
+    check(`at ${pct} % a menu opened in the corner is in the window, at the pointer`,
+      await seen(host, `${corner}.length && ${corner}.every((d) => d <= 0 && d >= -24)`), `${await host.evaluate(corner)}`);
+    await escape(host);
+    // Its height comes from a rounded number: at 80 % the empty box had a scroll bar
+    const bar = `(() => { const e = document.querySelector(".modern-shell .input-bar .chat-input"); return e.offsetWidth - e.clientWidth; })()`;
+    check(`at ${pct} % the empty message box has no scroll bar`, (await host.evaluate(bar)) <= 4, `${await host.evaluate(bar)} px, its two borders are 2 to 3`);
+  }
+  await scaleTo(100);
+
   // ── The sharer's preview, before anybody watches ──
   // Headless Chromium has no screen and no picker: an animated canvas stands
   // in for the display, as in the self-test (web/selftest.ts).
@@ -1745,7 +1930,7 @@ check(
   await realClick(guest, ".channel-list.modern button.live-tag.watch");
   let watching = false;
   try {
-    await waitFor(guest, `document.querySelector(".activity .stream-stage .viewer")`, 8_000);
+    await waitFor(guest, `document.querySelector(".call-pane .stream-stage .viewer")`, 8_000);
     watching = true;
   } catch {
     // reported below
@@ -1760,6 +1945,51 @@ check(
     "and the sharer's preview counts the viewer",
     /1 watching/.test(await host.evaluate(`document.querySelector(".share-preview .audience")?.textContent ?? ""`)),
   );
+  // The call view (1.18), in the centre pane: the watched share is big with the people in a strip
+  // under it; Show everyone keeps it playing, small in the grid, the same viewer; a click on it
+  // shows it big again
+  check("the share is big in the call view, the people in a strip under it", await seen(guest,
+    `!!document.querySelector(".call-pane [data-stage-grid].focus .slot.big [data-share-tile] .viewer:not(.compact)")
+      && document.querySelectorAll(".call-pane [data-stage-grid] .slot:not(.big) [data-stage-tile]").length >= 2`,
+  ));
+  // Back (Android's; a test build's page has it too) on a share that started big gives the grid
+  // back first, and only then stops the share: its two layers come up in one go
+  await guest.evaluate(`window.__voipc_back()`);
+  check("Back on a share that started big gives the grid back, the share playing on", await seen(guest,
+    `!document.querySelector(".call-pane [data-stage-grid].focus") && !!document.querySelector(".call-pane [data-share-tile] .viewer.compact")`,
+  ));
+  await guest.evaluate(`window.__voipc_back()`);
+  check("and Back again stops it", await seen(guest, `!document.querySelector(".viewer")`));
+  await realClick(guest, ".channel-list.modern button.live-tag.watch");
+  await waitFor(guest, `document.querySelector(".call-pane [data-share-tile] .viewer:not(.compact)")`);
+  await guest.evaluate(`window.__viewer = document.querySelector(".call-pane [data-share-tile] .viewer")`);
+  await realClick(guest, ".call-pane [data-share-tile] .viewer-header [data-tile-focus]");
+  check("Show everyone keeps it playing, small in the grid: the same viewer", await seen(guest,
+    `!document.querySelector(".call-pane [data-stage-grid].focus") && window.__viewer.isConnected && window.__viewer.classList.contains("compact")`,
+  ));
+  check("in the grid the chat's toggle stays on screen, over the call view",
+    await guest.evaluate(`!!document.querySelector(".call-pane .stream-stage .grid-bar .chat-toggle")`));
+  await realClick(guest, ".call-pane [data-share-tile] .cover");
+  check("and a click on it shows it big again", await seen(guest,
+    `!!document.querySelector(".call-pane [data-stage-grid].focus .slot.big [data-share-tile]") && window.__viewer.isConnected && !window.__viewer.classList.contains("compact")`,
+  ));
+  // Enter on either button takes it off the page: the focus goes to the one that took its place
+  const focusedIs = (sel) => `document.activeElement === document.querySelector(${JSON.stringify(sel)})`;
+  const BIG_BUTTON = ".call-pane [data-share-tile] .viewer-header [data-tile-focus]";
+  const SMALL_BUTTON = ".call-pane [data-share-tile] .cover";
+  await guest.evaluate(`document.querySelector(${JSON.stringify(BIG_BUTTON)}).focus()`);
+  await realKey(guest, "Enter");
+  check("Enter on Show everyone leaves the keyboard on the tile", await seen(guest, focusedIs(SMALL_BUTTON)));
+  await guest.evaluate(`document.querySelector(${JSON.stringify(SMALL_BUTTON)})?.focus()`);
+  await realKey(guest, "Enter");
+  check("and Enter on the tile puts it on Show everyone", await seen(guest, focusedIs(BIG_BUTTON)));
+  // In fullscreen the bar goes with Show everyone, and the way out with the bar
+  await realClick(guest, ".call-pane .fullscreen-btn");
+  await waitFor(guest, `document.fullscreenElement?.classList.contains("viewer")`);
+  await realClick(guest, BIG_BUTTON);
+  check("Show everyone leaves fullscreen", await seen(guest, `!document.fullscreenElement && !!document.querySelector(".call-pane .viewer.compact")`));
+  await realClick(guest, SMALL_BUTTON);
+  await waitFor(guest, `document.querySelector(".call-pane [data-share-tile] .viewer:not(.compact)")`);
   check(
     "the stream view starts without the chat here",
     !(await guest.evaluate(`!!document.querySelector(".stream-stage .stream-chat")`)),
@@ -1772,9 +2002,11 @@ check(
   const chatSize = (dim) =>
     guest.evaluate(`document.querySelector(".stream-stage .stream-chat")?.getBoundingClientRect().${dim} ?? 0`);
   const wideBefore = await chatSize("width");
-  await realDragX(guest, ".stream-stage .split-handle", -80);
+  // The stream view is the centre pane (1.18), between the lists: the chat's cap (60 % of the
+  // view) leaves this much room to grow
+  await realDragX(guest, ".stream-stage .split-handle", -30);
   const wideAfter = await chatSize("width");
-  check("the chat can be dragged wider", wideAfter > wideBefore + 40, `${wideBefore} -> ${wideAfter}`);
+  check("the chat can be dragged wider", wideAfter > wideBefore + 20, `${wideBefore} -> ${wideAfter}`);
   check(
     "and the width is remembered",
     Math.abs((await storedSoon(guest, "stream_chat?.modern?.width", wideAfter)) - wideAfter) < 4,
@@ -1794,12 +2026,16 @@ check(
   );
 
   // ── News while the chat is hidden ──
+  /** The row of the voice room we stand in, and what arrived there unread. */
+  const OWN_ROOM = ".channel-list.modern .channels.voice .channel.active";
+  const unreadHere = `document.querySelector("${OWN_ROOM} .channel-unread")?.textContent`;
+  const say = (tab, text) => tab.evaluate(`(() => { const input = document.querySelector(".input-bar .chat-input"); if (!input) return false;
+    input.value = ${JSON.stringify(text)}; input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.closest("form").requestSubmit(); return true; })()`);
   await realClick(guest, ".stream-stage .chat-toggle");
   check("the toggle hides it again", !(await guest.evaluate(`!!document.querySelector(".stream-stage .stream-chat")`)));
   check("with nothing new to point at", !(await guest.evaluate(`!!document.querySelector(".chat-toggle .unread-dot")`)));
-  await host.evaluate(`(() => { const input = document.querySelector(".input-bar .chat-input"); if (!input) return false;
-    input.value = "look at this"; input.dispatchEvent(new Event("input", { bubbles: true }));
-    input.closest("form").requestSubmit(); return true; })()`);
+  await say(host, "look at this");
   let dot = false;
   try {
     await waitFor(guest, `document.querySelector(".chat-toggle .unread-dot")`, 10_000);
@@ -1814,22 +2050,308 @@ check(
   );
   await realClick(guest, ".stream-stage .chat-toggle");
   check("opening the chat clears it", !(await guest.evaluate(`!!document.querySelector(".chat-toggle .unread-dot")`)));
+  // A channel picked in the list asks for its chat, which the share keeps beside it
+  await realClick(guest, ".stream-stage .chat-toggle");
+  await waitFor(guest, `!document.querySelector(".stream-stage .stream-chat")`);
+  await realClick(guest, OWN_ROOM);
+  check("a click on a channel while a share is watched docks its chat beside it", await seen(guest,
+    `!!document.querySelector(".stream-stage .stream-chat .chat-panel") && !!document.querySelector(".call-pane .viewer:not(.compact)")`,
+  ));
+  // Show everyone keeps the chat: it docks beside the call view, not only beside a big share
+  await realClick(guest, ".call-pane [data-share-tile] .viewer-header [data-tile-focus]");
+  check("Show everyone keeps the chat docked beside the call view", await seen(guest,
+    `!document.querySelector(".call-pane [data-stage-grid].focus") && !!document.querySelector(".stream-stage .stream-chat .chat-panel")`,
+  ));
+  await realClick(guest, ".call-pane [data-share-tile] .cover");
+  // The desktop app's own window: the chat under the share left its picture a few pixels
+  await guest.send("Emulation.setDeviceMetricsOverride", { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
+  const pictureHeight = `(document.querySelector(".stream-stage.below .viewer:not(.compact) .viewer-content")?.getBoundingClientRect().height ?? 0)`;
+  check("at 800x600 the docked chat leaves the share a picture", await seen(guest, `${pictureHeight} >= 80`), `${await guest.evaluate(pictureHeight)} px`);
+  await guest.send("Emulation.clearDeviceMetricsOverride");
+  // The same window at 150 %: the strip gives way, or nothing was left
+  await scaleTo(150, guest);
+  await guest.send("Emulation.setDeviceMetricsOverride", { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
+  check("and at 150 % too", await seen(guest, `${pictureHeight} >= 80`), `${await guest.evaluate(pictureHeight)} px`);
+  await guest.send("Emulation.clearDeviceMetricsOverride");
+  await scaleTo(100, guest);
+  // In fullscreen the share covers that chat too: what arrives in it then was not seen
+  await realClick(guest, ".call-pane .fullscreen-btn");
+  await waitFor(guest, `document.fullscreenElement?.classList.contains("viewer")`);
+  await say(host, "under your share");
+  check("a message behind a share in fullscreen counts as unread", await seen(guest, `${unreadHere} === "1"`));
+  await guest.evaluate(`document.exitFullscreen()`);
+  check("and is read once the chat is back", await seen(guest,
+    `!document.fullscreenElement && !!document.querySelector(".stream-stage .stream-chat .chat-panel") && !${unreadHere}`));
+
+  // ── A watch the relay refuses ──
+  // Someone else's share ends while the viewer's click on it is on its way: the page, held busy
+  // for that long, has not heard of the end. The share watched before goes on, under its name.
+  const late = await connect(`ui-late-${n}`);
+  await waitFor(late, `(${channelNames}).includes(${JSON.stringify(SHOW)})`);
+  await late.evaluate(
+    `[...document.querySelectorAll(".channel")].find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(SHOW)})
+       .dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))`,
+  );
+  await probe(late, `document.querySelector(".voice-panel .share-btn")`, 20_000);
+  await late.evaluate(`(() => { const canvas = document.createElement("canvas"); canvas.width = 320; canvas.height = 180;
+    canvas.getContext("2d").fillRect(0, 0, 320, 180);
+    navigator.mediaDevices.getDisplayMedia = async () => canvas.captureStream(15); return true; })()`);
+  await realClick(late, ".voice-panel .share-btn");
+  await probe(late, `document.querySelector(".start-btn")`, 8_000);
+  // At the bottom right two toasts lay over Start sharing at this window size (a device run)
+  await late.send("Emulation.setDeviceMetricsOverride", { width: 1264, height: 760, deviceScaleFactor: 1, mobile: false });
+  check("toasts go to the top while a dialog is open, off its buttons", await seen(late, `innerHeight === 760
+    && document.querySelector(".toast-container").getBoundingClientRect().top < 20`));
+  await realClick(late, ".start-btn");
+  // Only now: a size on its way moves the button from under the click
+  await late.send("Emulation.clearDeviceMetricsOverride");
+  const lateWatch = `.users .user:has(.name[title^="ui-late-${n}"]) button.watch-btn`;
+  await waitFor(guest, `document.querySelector(${JSON.stringify(lateWatch)})`);
+  await guest.toFront();
+  // Its tile in the strip under the big one: whose it is, and the button whole
+  const poster = `document.querySelector(".call-pane .slot:not(.big) [data-share-tile] .poster")`;
+  check("a share's small tile says whose it is, its button whole", await seen(guest, `(() => {
+    const at = ${poster}?.getBoundingClientRect(); if (!at) return false;
+    return [...${poster}.querySelectorAll(".poster-title, .watch")].every((e) => { const r = e.getBoundingClientRect();
+      return r.height >= 12 && r.top >= at.top - 1 && r.bottom <= at.bottom + 1 && e.scrollHeight <= e.clientHeight + 1; }); })()`),
+    await guest.evaluate(`${poster}?.closest(".slot").getBoundingClientRect().height + " px high"`));
+  await guest.evaluate(`window.__viewer = document.querySelector(".call-pane .viewer:not(.compact)")`);
+  const busy = guest.evaluate(`(() => { const watch = document.querySelector(${JSON.stringify(lateWatch)});
+    const until = performance.now() + 3000; while (performance.now() < until); watch.click(); return true; })()`);
+  await sleep(500);
+  await late.evaluate(click(".voice-panel .share-btn.active"));
+  await busy;
+  const refused = await seen(guest, `window.__toasts.some((t) => /not screen sharing/.test(t))`);
+  const picture = () => guest.evaluate(`window.__viewer.querySelector("canvas.frame:not(.hidden)")?.toDataURL() ?? ""`);
+  const before = await picture();
+  let moves = false;
+  for (let i = 0; i < 20 && !moves; i++) {
+    await sleep(250);
+    const now = await picture();
+    moves = before !== "" && now !== "" && now !== before;
+  }
+  const title = await guest.evaluate(`document.querySelector(".call-pane .viewer:not(.compact) .sharer-name")?.textContent ?? "no viewer"`);
+  check("a watch the relay refuses leaves the share watched before playing, under its own name",
+    refused && moves && title.startsWith(`ui-host-${n}`) && (await guest.evaluate(`window.__viewer.isConnected`)),
+    `refused ${refused}, plays ${moves}, shown as ${title}`);
+
+  // ── On a phone ──
+  // Its browser gives an element no fullscreen here: the viewer covers the window instead, and
+  // with Show everyone its bar goes, so it has to give the window back
+  const phone = await connect(`ui-phone-${n}`, "", { phone: true });
+  await waitFor(phone, `(${channelNames}).includes(${JSON.stringify(SHOW)})`);
+  await phone.evaluate(
+    `[...document.querySelectorAll(".channel")].find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(SHOW)})
+       .dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))`,
+  );
+  const drawerAt = (side) => `document.querySelector(".track").getAnimations().length === 0
+    && document.querySelector(".pane-left").getBoundingClientRect().${side}`;
+  const drawerOut = `${drawerAt("left")} >= 0`;
+  const drawerIn = `${drawerAt("right")} <= 8`;
+  await waitFor(phone, `document.querySelector(".channel-list.modern button.live-tag.watch")`);
+  // Joining closed it, or it never was open: out it comes, and LIVE is pressed in it
+  await waitFor(phone, drawerIn);
+  await phone.evaluate(click(".pane-main .drawer-btn"));
+  await waitFor(phone, drawerOut);
+  await phone.evaluate(click(".channel-list.modern button.live-tag.watch"));
+  await waitFor(phone, `document.querySelector(".call-pane .viewer .fullscreen-btn")`);
+  check("on a phone, LIVE pressed in the channel drawer shows the share, the drawer shut", await seen(phone, drawerIn));
+  // Another's share, watched while the first is on the stage: shown at once too
+  await late.toFront();
+  await realClick(late, ".voice-panel .share-btn");
+  await probe(late, `document.querySelector(".start-btn")`, 8_000);
+  await realClick(late, ".start-btn");
+  const lateLive = `.channel-list.modern .nested-member:has(.nested-name[title^="ui-late-${n}"]) button.live-tag.watch`;
+  await waitFor(phone, `document.querySelector(${JSON.stringify(lateLive)})`);
+  await phone.toFront();
+  await phone.evaluate(click(".pane-main .drawer-btn"));
+  await waitFor(phone, drawerOut);
+  await phone.evaluate(click(lateLive));
+  check("and so does LIVE on another's share, pressed while that one is watched", await seen(phone, `${drawerIn}
+    && document.querySelector(".call-pane .viewer:not(.compact) .sharer-name")?.textContent.startsWith("ui-late-${n}")`));
+  await phone.evaluate(click(".pane-main .drawer-btn"));
+  await waitFor(phone, drawerOut);
+  await phone.evaluate(click(lateLive));
+  check("and pressed again on the share that is watched already", await seen(phone, drawerIn));
+  // (Not realClick, here and below: it scrolls the panes sideways to centre what it clicks)
+  await phone.evaluate(click(".call-pane .viewer .fullscreen-btn"));
+  check("a phone's Fullscreen covers the window, all of its bar in it", await seen(phone, `(() => {
+    const viewer = document.querySelector(".viewer.immersive"); if (!viewer) return false;
+    const r = viewer.getBoundingClientRect();
+    return Math.round(r.left) === 0 && r.top === 0 && Math.round(r.width) === innerWidth && r.height === innerHeight
+      && [...viewer.querySelectorAll(".viewer-header button")].every((b) => { const at = b.getBoundingClientRect(); return at.left >= 0 && at.right <= innerWidth; }); })()`));
+  // On its side, with a cutout and the system's bar beside the picture: still at the window's edges
+  const phoneIs = async (width, height, insets) => {
+    await phone.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: true });
+    await phone.send("Emulation.setSafeAreaInsetsOverride", { insets });
+  };
+  await phoneIs(780, 360, { left: 28, right: 48, top: 10, bottom: 12 });
+  const covers = await seen(phone, `(() => { const r = document.querySelector(".viewer.immersive").getBoundingClientRect();
+    return innerWidth === 780 && [r.left, r.top, r.width - innerWidth, r.height - innerHeight].every((d) => Math.abs(d) < 1); })()`);
+  check("and on its side, with insets at its edges, covers it too", covers, covers ? "" : JSON.stringify(
+    await phone.evaluate(`document.querySelector(".viewer.immersive").getBoundingClientRect().toJSON()`)));
+  await phoneIs(390, 844, {});
+  await phone.evaluate(click(".viewer.immersive .viewer-header [data-tile-focus]"));
+  check("Show everyone gives the window back: the grid is what a finger meets", await seen(phone, `(() => {
+    const person = document.querySelector(".call-pane [data-stage-grid]:not(.focus) [data-stage-tile]"); if (!person) return false;
+    const r = person.getBoundingClientRect();
+    return person.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); })()`));
+  // The channel drawer over the call: a channel picked there shows its chat, not the call again
+  await phone.evaluate(`window.__voipc_back()`);
+  await waitFor(phone, `!document.querySelector(".viewer")`);
+  if (!(await phone.evaluate(`!!document.querySelector(".call-pane")`))) await phone.evaluate(click("[data-call-view]"));
+  await waitFor(phone, `document.querySelector(".call-pane")`);
+  await phone.evaluate(click(".call-pane .drawer-btn"));
+  await waitFor(phone, `document.querySelector(".pane-left").getBoundingClientRect().left >= 0 && document.querySelector(".track").getAnimations().length === 0`);
+  await phone.evaluate(click(OWN_ROOM));
+  check("on a phone, a channel picked over the call shows its chat", await seen(phone,
+    `!document.querySelector(".call-pane") && document.querySelector(".pane-left").getBoundingClientRect().right <= 8
+      && document.querySelector(".centre-chat .chat-title")?.textContent.trim() === ${JSON.stringify(SHOW)}`,
+  ));
+  // The drawer over that chat: what arrives in it now was not seen
+  await phone.evaluate(click(".centre-chat .drawer-btn"));
+  await waitFor(phone, drawerOut);
+  await say(host, "under your drawer");
+  check("on a phone, a message under the open drawer counts as unread", await seen(phone, `${unreadHere} === "1"`));
+  await phone.evaluate(`window.__voipc_back()`);
+  check("and is read once the drawer is shut", await seen(phone, `${drawerIn} && !${unreadHere}`));
+  // A finger, slowly, over a list that scrolls: the browser took that swipe, and one over the
+  // header had to go two thirds of the screen (1.18)
+  const swipe = async (selector, dx) => {
+    const at = await phone.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      return { x: Math.round((Math.max(r.left, 0) + Math.min(r.right, innerWidth)) / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+    const touch = (type, points) => phone.send("Input.dispatchTouchEvent", { type, touchPoints: points });
+    await touch("touchStart", [at]);
+    for (let i = 1; i <= 10; i++) {
+      await touch("touchMove", [{ x: at.x + Math.round((dx * i) / 10), y: at.y }]);
+      await sleep(60);
+    }
+    await touch("touchEnd", []);
+  };
+  await phone.toFront();
+  await swipe(".centre-chat .messages", 130);
+  check("a slow swipe over the messages opens the channels", await seen(phone, drawerOut));
+  await swipe(".channel-list.modern", -130);
+  check("and one over the channels shuts them", await seen(phone, drawerIn));
+  // Enter on a phone is a new line, the button sends (1.18)
+  await phone.evaluate(`document.querySelector(".input-bar .chat-input").focus()`);
+  await phone.send("Input.insertText", { text: "first line" });
+  for (const type of ["keyDown", "keyUp"])
+    await phone.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, ...(type === "keyDown" ? { text: "\r" } : {}) });
+  await phone.send("Input.insertText", { text: "second line" });
+  check("on a phone Enter starts a new line and sends nothing", await seen(phone,
+    `document.querySelector(".input-bar .chat-input").value === "first line\\nsecond line"`));
+  await phone.evaluate(click(".input-bar .send-btn"));
+  check("and the button sends both lines as one message", await seen(host,
+    // The markup: a row of a tab that is not in front is not drawn (`content-visibility`), and has no innerText
+    `[...document.querySelectorAll(".msg .msg-content")].some((m) => /first line(\\s|<br[^>]*>|<!---->)+second line/.test(m.innerHTML))`),
+    `the box: ${JSON.stringify(await phone.evaluate(`document.querySelector(".input-bar .chat-input").value`))}; the host's last: ${JSON.stringify(
+      await host.evaluate(`[...document.querySelectorAll(".msg .msg-content")].slice(-2).map((m) => m.innerHTML)`))}`);
+  // Muting takes one tap, and the talk button takes it off again without talking
+  await phone.evaluate(click(".mobile-ptt-bar .bar-mute"));
+  check("a phone's bar mutes", await seen(phone, `document.querySelector(".mobile-ptt-bar .bar-mute").getAttribute("aria-pressed") === "true"`));
+  {
+    const fatal = phone.errors.filter((e) => !/Failed to load resource/.test(e));
+    check("the phone threw nothing", fatal.length === 0, fatal.slice(0, 2).join(" | "));
+  }
+  await phone.send("Page.close").catch(() => {});
+  await late.send("Page.close").catch(() => {});
 
   // ── The sharer's preview, big ──
   await realClick(host, '.share-preview .bar-btn[title^="Enlarge"]');
   check(
     "the preview enlarges into the stream view",
-    await host.evaluate(`!!document.querySelector(".activity .share-preview.stage") && !document.querySelector(".share-preview:not(.stage)")`),
+    await host.evaluate(`!!document.querySelector(".call-pane .share-preview.stage") && !document.querySelector(".share-preview:not(.stage)")`),
   );
   await escape(host);
   check(
     "Escape puts it back in its corner",
-    await host.evaluate(`!document.querySelector(".activity") && !!document.querySelector(".share-preview:not(.stage)")`),
+    await host.evaluate(`!document.querySelector(".call-pane") && !!document.querySelector(".share-preview:not(.stage)")`),
   );
+
+  // Our own share's small tile in the call view: the picture is the button that shows it big.
+  // The preview kept a layer of its own inside the tile and lay over that button and its name
+  // (1.18.0-rc.1, found on Windows): a pointer met the picture, only the keyboard the button.
+  const callButton = `[...document.querySelectorAll("button")].find((b) => (b.getAttribute("aria-label") ?? b.title) === "Call")`;
+  await host.evaluate(`${callButton}?.click()`);
+  await waitFor(host, `document.querySelector(".call-pane [data-share-tile] .cover")`, 10_000);
+  check("the button over our own share's small tile is what a pointer meets", await host.evaluate(`(() => {
+    const cover = document.querySelector(".call-pane [data-share-tile] .cover");
+    const r = cover.getBoundingClientRect();
+    const met = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return met === cover || cover.contains(met); })()`));
+  await realClick(host, ".call-pane [data-share-tile] .cover");
+  check("a click on our own share's small tile shows it big", await seen(host, `!!document.querySelector(".call-pane .share-preview.stage")`));
+  await host.evaluate(`document.querySelector('.share-preview.stage .bar-btn[title="Back to everyone"]').focus()`);
+  await realKey(host, "Enter");
+  check("Enter on its Back to everyone leaves the keyboard on the tile", await seen(host, focusedIs(SMALL_BUTTON)));
+  await host.evaluate(`document.querySelector(${JSON.stringify(SMALL_BUTTON)})?.focus()`);
+  await realKey(host, "Enter");
+  check("and Enter on that puts it back on the big one's button", await seen(host,
+    `document.activeElement?.closest(".share-preview.stage") && document.activeElement.title === "Back to everyone"`,
+  ));
+  await escape(host);
+  await host.evaluate(`if (document.querySelector(".call-pane")) ${callButton}?.click()`);
+  check("and the call view closed, the preview is back in its corner",
+    await seen(host, `!document.querySelector(".call-pane") && !!document.querySelector(".share-preview:not(.stage)")`));
 
   await realClick(host, ".voice-panel .share-btn.active");
   check("stopping the share takes the preview away", await seen(host, `!document.querySelector(".share-preview")`));
   check("and the viewer's stream view closes", !(await guest.evaluate(`!!document.querySelector(".stream-stage")`)));
+
+  // ── The call where the chat is, with no share ──
+  // The open conversation is not on screen then: what arrives there counts as in any other, and
+  // whatever asks for a chat (a channel's row, Message) shows it
+  const chatInCentre = `!document.querySelector(".call-pane") && getComputedStyle(document.querySelector(".modern-shell .centre-chat")).display === "contents"`;
+  const callDot = `document.querySelector("[data-call-view] .header-dot")`;
+  await waitFor(guest, chatInCentre);
+  // The refused watch's error stays until closed, and this window is as short as the app's own
+  check("an error that stays leaves the header's buttons free in a short window", await guest.evaluate(`innerHeight < 720
+    && !!document.querySelector(".toast-error") && [...document.querySelectorAll(".centre-chat .header-btn")].filter((b) => b.offsetParent).every((b) => {
+      const at = b.getBoundingClientRect(); return b.contains(document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2)); })`));
+  // Closed, as a person does: it would hold the toasts above it over the member rows clicked below
+  await guest.evaluate(`document.querySelector(".toast-error .toast-close").click()`);
+  await realClick(guest, "[data-call-view]");
+  await waitFor(guest, `document.querySelector(".call-pane")`);
+  await say(host, "still there?");
+  check("a message in the open conversation counts while the call hides the chat", await seen(guest, `${unreadHere} === "1"`));
+  check("and the Call button says so", await seen(guest, `!!${callDot}`));
+  await realClick(guest, "[data-call-view]");
+  check("the chat back on screen, it is read", await seen(guest, `${chatInCentre} && !${unreadHere} && !${callDot}`));
+  await say(host, "and now?");
+  await waitFor(guest, `document.querySelector(".centre-chat").textContent.includes("and now?")`);
+  check("a message in a conversation on screen still counts for nothing", !(await guest.evaluate(unreadHere)));
+  await realClick(guest, "[data-call-view]");
+  await waitFor(guest, `document.querySelector(".call-pane")`);
+  await realClick(guest, OWN_ROOM);
+  check("a click on our own room's row shows its chat over the call", await seen(guest, chatInCentre));
+  await realClick(guest, "[data-call-view]");
+  await waitFor(guest, `document.querySelector(".call-pane")`);
+  await clickEl(guest, `[...document.querySelectorAll(".channel-list.modern .channels.text .channel")].find((e) => e.querySelector(".channel-name").textContent === ${JSON.stringify(AUTO_JOIN_CHANNEL)})`);
+  check("and so does a click on a text channel", await seen(guest,
+    `${chatInCentre} && document.querySelector(".centre-chat .chat-title")?.textContent.trim() === ${JSON.stringify(AUTO_JOIN_CHANNEL)}`,
+  ));
+  await realClick(guest, "[data-call-view]");
+  await waitFor(guest, `document.querySelector(".call-pane")`);
+  await clickEl(guest, rowOf(`ui-host-${n}`));
+  await waitFor(guest, `document.querySelector(".ctx-menu .ctx-item")`);
+  await guest.evaluate(`[...document.querySelectorAll(".ctx-menu .ctx-item")].find((b) => /message/i.test(b.textContent)).click()`);
+  check("and Message in someone's menu", await seen(guest,
+    `${chatInCentre} && /^DM with ui-host/.test(document.querySelector(".centre-chat .chat-title")?.textContent.trim())`,
+  ));
+  await realClick(guest, OWN_ROOM);
+  await waitFor(guest, `document.querySelector(".centre-chat .chat-title")?.textContent.trim() === ${JSON.stringify(SHOW)}`);
+  // The Stage layout: its chat is a drawer, shut until asked for
+  await useLayout(guest, "stage");
+  await waitFor(guest, `!document.querySelector("[data-stage-chat]")`);
+  await say(host, "over here");
+  check("the Stage's shut chat drawer counts a message in the open conversation too", await seen(guest,
+    `${unreadHere} === "1" && !!document.querySelector("[data-stage-chat-toggle] .dot")`,
+  ));
+  await realClick(guest, "[data-stage-chat-toggle]");
+  check("and opened, it is read", await seen(guest, `!!document.querySelector("[data-stage-chat] .chat-panel") && !${unreadHere}`));
+  await realClick(guest, "[data-stage-chat-toggle]");
+  await useLayout(guest, "modern");
 
   // ── A share this browser cannot decode, watched while sharing (B1-N1) ──
   // It is said with the same event that a share of our own refused comes
@@ -1893,9 +2415,12 @@ check(
   await createChannel(host);
   // The link below finds it only once the relay has it
   await waitFor(host, `(${channelNames}).includes(${JSON.stringify(NOTES)})`);
-  // Connected through the dialog of a page opened on the link. The first-run
-  // dialogs are answered after the question, which a new user gets on top
-  const byInvite = async (name, channel) => {
+  // The tabs share their settings: 0 is a device that has not been through the audio setup
+  const setupVersion = (v) => host.evaluate(`(() => { const s = JSON.parse(localStorage.getItem("voipc.settings"));
+    localStorage.setItem("voipc.settings", JSON.stringify({ ...s, audio_setup_version: ${v} })); return s.audio_setup_version; })()`);
+  // Connected through the dialog of a page opened on the link. `firstRun`: as on a new device,
+  // whose own dialogs the link's question waits for (1.18)
+  const byInvite = async (name, channel, firstRun = false) => {
     const tab = await newTab();
     await tab.send("Page.navigate", { url: `${URL}#channel=${encodeURIComponent(channel)}` });
     await waitFor(tab, `document.querySelector(".skip-link") || document.querySelector(".connect-btn")`);
@@ -1908,30 +2433,33 @@ check(
     await tab.evaluate(setInput('input[placeholder="Your name"]', name));
     await tab.evaluate(click(".connect-btn"));
     await waitFor(tab, `!document.querySelector(".connect-btn")`);
+    if (!firstRun) return tab;
+    await waitFor(tab, `document.querySelector(".audio-setup") && (${channelNames}).includes(${JSON.stringify(channel)})`);
+    check("an invite link asks nothing on top of the audio setup", !(await tab.evaluate(`!!document.querySelector(".confirm")`)));
+    await answerFirstRun(tab, name);
     return tab;
   };
   const confirmTitle = `document.querySelector(".confirm .dialog-title")?.textContent ?? ""`;
   const inVoice = `!!document.querySelector(".voice-panel .leave-btn")`;
-  const no = await byInvite(`ui-inv-${n}`, SHOW);
+  const setUp = await setupVersion(0);
+  const no = await byInvite(`ui-inv-${n}`, SHOW, true);
+  // Skip leaves the offer standing, for the next tab too
+  await setupVersion(setUp);
   const asked = await waitFor(no, `${confirmTitle} === ${JSON.stringify(`Join voice in ${SHOW}?`)}`, 10_000).then(() => true, () => false);
   check("an invite link to a voice channel asks before it seats you", asked && !(await no.evaluate(inVoice)), await no.evaluate(confirmTitle));
   check("and shows the channel meanwhile", await no.evaluate(`document.querySelector(".join-voice-btn")?.textContent.includes(${JSON.stringify(SHOW)}) ?? false`),
     await no.evaluate(`document.querySelector(".chat-header")?.textContent.trim().slice(0, 120) ?? "no chat header"`));
   await no.evaluate(`[...document.querySelectorAll(".confirm button")].find((b) => b.textContent.trim() === "Cancel")?.click()`);
-  await answerFirstRun(no, "invited");
   const cancelled = await seen(no, `!document.querySelector(".confirm")`);
-  // Rule 5: the Cancel went over a second ago (answerFirstRun waits that long); past the
-  // barrier a seat it asked for would be answered
+  // Rule 5: past the barrier a seat the Cancel asked for would be answered
   check("past the invited tab's barrier", await barrier(SERVER, no));
   check("Cancel leaves you out of voice", asked && cancelled && !(await no.evaluate(`!!document.querySelector(".confirm")`)) && !(await no.evaluate(inVoice)));
   const yes = await byInvite(`ui-inv2-${n}`, SHOW);
   await probe(yes, `${confirmTitle}.startsWith("Join voice")`, 10_000);
   await yes.evaluate(`[...document.querySelectorAll(".confirm button")].find((b) => b.textContent.trim() === "Join voice")?.click()`);
-  await answerFirstRun(yes, "seated");
   check("Join voice seats you in it", await waitFor(yes, `${inVoice} && [...document.querySelectorAll(".channel.active .channel-name")].some((e) => e.textContent === ${JSON.stringify(SHOW)})`, 10_000)
     .then(() => true, () => false));
   const text = await byInvite(`ui-inv3-${n}`, NOTES);
-  await answerFirstRun(text, "text-invited");
   const opened = await waitFor(text, `document.querySelector(".chat-title")?.textContent.includes(${JSON.stringify(NOTES)}) && !!document.querySelector(".chat-main .input-bar .chat-input")`, 10_000)
     .then(() => true, () => false);
   check("an invite link to a text channel opens it, with nothing to ask", opened && !(await text.evaluate(`!!document.querySelector(".confirm")`)) && !(await text.evaluate(inVoice)),
@@ -2063,6 +2591,40 @@ async function chatLane() {
         sent.includes("DistributeSenderKey") && sent.includes("SendEncryptedChannelMessage"), JSON.stringify(sent));
     }
   }
+
+  // ── A join of the room you stand in moves nobody (1.18.0-rc.2) ──
+  // ivy, 2026-12-22: a second click on the room's row sent its join again. The relay took it as
+  // a leave and a join, which exited the member's seat in the room's keys: no voice, camera or
+  // share to or from them for the rest of the call, and nothing on screen said so. The app
+  // sends no such join; and the relay, sent one by an older app (the tap), answers with the
+  // room's list, tells nobody else, and the seat stays: both still write and read under the key.
+  const roomId = await ann.evaluate(`(window.__voipc_heard.filter(([t, c]) => t === "UserList" && c).pop() ?? [])[1] ?? 0`);
+  const from = {
+    said: await ann.evaluate(`window.__voipc_said.length`),
+    ann: await ann.evaluate(`window.__voipc_heard.length`),
+    ben: await ben.evaluate(`window.__voipc_heard.length`),
+  };
+  await ann.evaluate(
+    `(() => { const el = [...document.querySelectorAll(".channel")].find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(ROOM)});
+       if (!el) return false; el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); return true; })()`,
+  );
+  check("past ann and ben's barrier", await barrier(SERVER, ann, ben));
+  const joinsSaid = await ann.evaluate(
+    `window.__voipc_said.slice(${from.said}).filter((m) => m && typeof m === "object" && "JoinChannel" in m).length`);
+  check("a double click on the room you stand in sends no join", roomId > 0 && joinsSaid === 0, `room ${roomId}, ${joinsSaid} sent`);
+  await ann.evaluate(`window.__voipc_send(${JSON.stringify(SERVER)}, { JoinChannel: { channel_id: ${roomId}, password: null } }); 0`);
+  check("past ann and ben's barrier", await barrier(SERVER, ann, ben));
+  const heardSince = async (tab, at) => JSON.parse(await tab.evaluate(`JSON.stringify(window.__voipc_heard.slice(${at}).map(([t, c]) => [t, c]))`));
+  const annGot = await heardSince(ann, from.ann);
+  const benGot = await heardSince(ben, from.ben);
+  check("the relay answers a join of the room one stands in with the room's list",
+    annGot.some(([t, c]) => t === "UserList" && c === roomId), JSON.stringify(annGot));
+  check("and tells nobody that they left or came",
+    !benGot.some(([t]) => t === "UserLeft" || t === "UserJoined"), JSON.stringify(benGot));
+  await say(ann, "still seated after the join");
+  check("the one who sent it still writes under the room's key", await arrived(ben, "still seated after the join"));
+  await say(ben, "and still reads");
+  check("and still reads what the room writes", await arrived(ann, "and still reads"));
 
   // ── A reply, from the row's own tool ──
   check("a message's Reply tool is reached with a real pointer", await useTool(ben, "bold move", "Reply"));
@@ -2232,6 +2794,8 @@ async function chatLane() {
     `(() => { const el = [...document.querySelectorAll(".channel")].find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(name)});
        if (!el) return false; el.dispatchEvent(new MouseEvent("click", { bubbles: true })); return true; })()`);
   const titleIs = (name) => `document.querySelector(".chat-title")?.textContent.trim() === ${JSON.stringify(name)}`;
+  // In front, as a person who clicks is: behind another tab nothing is read (CHAT-1)
+  await ann.toFront();
   await openChannel(ann, "lobby-chat");
   await waitFor(ann, titleIs("lobby-chat"));
   await say(ben, "while you were reading elsewhere");
@@ -2260,23 +2824,18 @@ async function chatLane() {
     `[...document.querySelectorAll(".search-pane .result")].some((e) => e.querySelector(".result-conv")?.textContent.includes(${JSON.stringify(ROOM)}))`));
   await ann.evaluate(`document.querySelector(".search-pane .search-close")?.click()`);
 
-  // ── A message past 16 KiB is stopped before it goes (owner, 2026-11-19) ──
-  // The relay refuses a post over 16 KiB as it goes, everywhere, voice rooms too, so the
-  // composer counts a post as it would go (chat-rules.ts tooLongToSend: the text as the
-  // envelope's JSON writes it, and POST_WRAP_BYTES around it) and stops one past it, the words
-  // kept in the box. (The box takes 2000 characters as typed; these are set past that, as a
-  // paste around it would be.) Last here: a row that long changes where the others sit
+  // ── A message past 2000 characters is stopped before it goes, never cut (CHAT-4) ──
+  // A hand-over of a channel's past keeps that much of one, so the composer stops anything
+  // longer (chat-rules.ts tooLongToSend), the words kept in the box. Last here: a row that long
+  // changes where the others sit
   await openChannel(ann, ROOM);
   await waitFor(ann, `${titleIs(ROOM)} && !document.querySelector(".search-pane")`);
   const postSent = `(${sentKind("#75")} || ${sentKind("#27")} || ${sentKind("SendEncryptedChannelMessage")})`;
   await ann.evaluate(`window.__voipc_said.splice(0); window.__toasts.length = 0; 0`);
   await say(ann, `long${"z".repeat(20_000)}`);
-  // chat-rules.ts POST_WRAP_BYTES; a plain text's JSON is the text and its two quotes
-  const WRAP = 1280;
-  const asSent = (chars) => Math.ceil(((chars + 2 + WRAP) / 1024) * 10) / 10;
   const tooLong = `document.querySelector(".chat-main .too-long")?.textContent ?? ""`;
-  const stopped = await seen(ann, `(${tooLong}).includes("this is ${asSent(20_004)} KiB") && (${tooLong}).includes("at most 16 KiB")`, 10_000);
-  check("a message past 16 KiB is stopped before it goes, and the composer says why",
+  const stopped = await seen(ann, `(${tooLong}).includes("20,004 of 2,000 characters")`, 10_000);
+  check("a message past 2000 characters is stopped before it goes, and the composer says why",
     stopped && (await ann.evaluate(`document.querySelector(".chat-main .input-bar .chat-input").value.startsWith("longzzz")`)),
     await ann.evaluate(tooLong));
   check("and nothing of it went", (await barrier(SERVER, ann, ben)) && !(await ann.evaluate(postSent)) &&
@@ -2284,9 +2843,9 @@ async function chatLane() {
     JSON.stringify(await ann.evaluate(`window.__voipc_said.map((m) => typeof m === "string" ? m : Object.keys(m ?? {})[0])`)));
   // The longest post it lets by goes and arrives whole, the key on or off: none it lets by is
   // refused after its own row showed it sent. One character more is stopped
-  const edge = `edge${"z".repeat(16 * 1024 - WRAP - 2 - 4)}`;
+  const edge = `edge${"z".repeat(1996)}`;
   await ann.evaluate(setInput(".chat-main .input-bar .chat-input", `${edge}z`));
-  check("one byte past what goes is stopped too",
+  check("one character past what goes is stopped too",
     await seen(ann, `!!document.querySelector(".chat-main .too-long") && !!document.querySelector(".chat-main .send-btn")?.disabled`, 10_000),
     await ann.evaluate(tooLong));
   await ann.evaluate(setInput(".chat-main .input-bar .chat-input", edge));
@@ -2625,9 +3184,26 @@ async function chatLane() {
   await dee.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await dee.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await probe(dee, `!document.querySelector(".fm-row")`, 5_000);
+  // Two files sent, and at once her room's chat opened: the second goes nowhere, and she is told.
+  // A direct message's box is another one than a channel's, and the box that went sent on, into
+  // whatever was open then (1.18)
+  await attach(ann, text("first.txt", "1"));
+  await attach(ann, text("second.txt", "2"));
+  await probe(ann, `document.querySelectorAll(".file-chip").length === 2`, 5_000);
+  await ann.evaluate(`(async () => { const input = document.querySelector(".chat-main .input-bar .chat-input");
+    input.value = "two for dee"; input.dispatchEvent(new Event("input", { bubbles: true })); input.closest("form").requestSubmit();
+    await new Promise((r) => setTimeout(r)); // no click comes in the tick of another
+    [...document.querySelectorAll(".channel")].find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(ROOM)})
+      ?.dispatchEvent(new MouseEvent("click", { bubbles: true })); return true; })()`);
+  const first = await waitFor(dee, `${rowWith("two for dee")}?.querySelector(".file-card")`, 20_000).then(() => true, () => false);
+  await sleep(2000);
+  check("past the second file's time", await barrier(SERVER, ann, dee));
+  const named = (tab) => tab.evaluate(`[...document.querySelectorAll(".chat-main .file-name")].filter((e) => /^(first|second)\\.txt$/.test(e.textContent)).map((e) => e.textContent).join(",")`);
+  check("files sent just before another chat is opened go to their own, or nowhere", first && (await named(ann)) === "" && (await named(dee)) === "first.txt",
+    `ann's room: ${await named(ann)}, dee: ${await named(dee)}`);
+  check("and what did not go is said", await ann.evaluate(`!!window.__toasts?.some((t) => /1 file was not sent to .*ui-fd-/.test(t))`),
+    await ann.evaluate(`window.__toasts?.slice(-3).join(" | ") ?? ""`));
   // A file from ann's room, forwarded into the conversation
-  await ann.evaluate(`[...document.querySelectorAll(".channel")].find((e) => e.querySelector(".channel-name")?.textContent === ${JSON.stringify(ROOM)})
-    ?.dispatchEvent(new MouseEvent("click", { bubbles: true }))`);
   await probe(ann, rowWith("the original"), 5_000);
   await ann.toFront();
   const origAt = await ann.evaluate(`(() => { const r = ${rowWith("the original")}; if (!r) return null; r.scrollIntoView({ block: "center" });
@@ -3300,7 +3876,7 @@ async function accountsLane() {
   check("two accounts see one safety number for the pair", /^(\d{5} ){11}\d{5}$/.test(fromA) && fromA === fromB, `${fromA} / ${fromB}`);
   check(
     "and meeting raised no identity warning",
-    !(await back.evaluate(`(window.__toasts ?? []).some((t) => /identity changed/.test(t))`)),
+    !(await back.evaluate(`(window.__toasts ?? []).some((t) => /new encryption key/.test(t))`)),
   );
   // Offline catch-up: the second account leaves; the first writes to it
   // directly and in the kept channel, then leaves too. Nobody is left to hand
@@ -3567,6 +4143,10 @@ async function accountsLane() {
   await waitFor(three, `document.querySelector('.account-dialog[data-kind="recovery"]')`, 60_000);
   await realClick(three, '.account-dialog[data-kind="recovery"] .submit-btn');
   await settle(three, false);
+  // Signed in with this browser's own key, as on every day but the first: the relay wants the
+  // password shortly before codes go on, so the setup asks for it
+  await waitFor(three, `(window.__toasts ?? []).some((t) => /this device is remembered/.test(t))`, 15_000);
+  check("the account to get codes signs back in with this browser's key", await reload(three), await three.evaluate(`document.body.innerText.slice(0, 200)`));
   // The account panel: in the server menu, once the account is this connection's
   await serverMenu(three, "Your account", { timeoutMs: 10_000 });
   await waitFor(three, `document.querySelector('.account-dialog[data-kind="account"]')`);
@@ -3576,6 +4156,14 @@ async function accountsLane() {
   let step = Math.floor(Date.now() / 30_000);
   await three.evaluate(setInput("#acct-setup-code", totpAt(secret, step)));
   await realClick(three, '.account-dialog[data-kind="totp-setup"] .submit-btn');
+  const wantsPassword = await waitFor(three, `/Enter your password/.test(document.querySelector(".account-dialog .error")?.textContent ?? "")`, 5_000).then(() => true, () => false);
+  check("the setup asks a remembered browser for the password", wantsPassword, await three.evaluate(`document.querySelector(".account-dialog")?.innerText ?? ""`));
+  if (wantsPassword) {
+    await three.evaluate(setInput("#acct-setup-password", pw));
+    step = Math.floor(Date.now() / 30_000);
+    await three.evaluate(setInput("#acct-setup-code", totpAt(secret, step)));
+    await realClick(three, '.account-dialog[data-kind="totp-setup"] .submit-btn');
+  }
   const codesShown = await waitFor(three, `document.querySelector('.account-dialog[data-kind="recovery-codes"]')`, 10_000).then(() => true, () => false);
   check("two-factor codes go on from the account panel", codesShown, await three.evaluate(`document.querySelector(".account-dialog .error")?.textContent ?? ""`));
   if (codesShown) await realClick(three, '.account-dialog[data-kind="recovery-codes"] .submit-btn');
@@ -3715,6 +4303,7 @@ async function accountsLane() {
   await realClick(clash, ".connect-btn");
   const clashed = await waitFor(clash, `/another server you use/.test(document.querySelector(".error")?.textContent ?? "")`, 30_000).then(() => true, () => false);
   check("a server claiming another's relay id is refused", clashed, await clash.evaluate(`document.querySelector(".error")?.textContent ?? ""`));
+  check("and the password stays for the next try", (await clash.evaluate(`document.querySelector("#account-password").value`)) === pw2);
   // The way out the dialog offers: forget that id; then the new password signs in.
   await clash.evaluate(`[...document.querySelectorAll(".save-server-btn")].find((b) => b.textContent.includes("Forget the account id"))?.click()`);
   await clash.evaluate(setInput("#account-password", pw2));
@@ -3827,6 +4416,7 @@ async function accountsLane() {
   await realClick(guest, ".connect-btn");
   await waitFor(guest, `/Wrong username or password/.test(document.querySelector(".error")?.textContent ?? "")`, 30_000);
   check("a wrong password is refused", true);
+  check("and the field is empty again", (await guest.evaluate(`document.querySelector("#account-password").value`)) === "");
   const fatal = [...up.errors, ...back.errors, ...two.errors, ...bobAgain.errors, ...aliceAgain.errors, ...three.errors, ...four.errors, ...five.errors, ...clash.errors, ...keyNew.errors, ...stale.errors, ...six.errors, ...guest.errors].filter(
     (e) => !/Failed to load resource/.test(e),
   );

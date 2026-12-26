@@ -2120,6 +2120,43 @@ async fn e2e_d3_a_stored_group_starts_a_new_generation_after_a_restore() {
     );
 }
 
+/// The database applies a head move, its answer is lost, and it stays out of reach for longer
+/// than the store looks for it (a failover). Once it answers again the group takes that head:
+/// who that commit seats has the key, and so has who comes after.
+#[tokio::test]
+async fn e2e_d3_a_commit_the_database_answered_only_much_later_does_not_leave_the_group_behind() {
+    let mut w = World::new().await;
+    let ann = w.person("ann").await;
+    let seated = w.until(20_000, |w| w.people[0].epoch().is_some()).await;
+    assert!(seated, "ann seated");
+    w.until(500, |_| false).await;
+    let gen = w.people[ann].keying.current_epoch(CONV).unwrap().gen;
+    let (answers, reads) = (
+        &crate::gk::store::LOSE_ANSWER,
+        &crate::gk::store::LOSE_READS,
+    );
+    // Its five reads after the lost answer fail, and the actor's first
+    reads.lock().unwrap().insert(gen, 6);
+    answers.lock().unwrap().insert(gen);
+    let bob = w.person("bob").await;
+    let keyed = |w: &World, i: usize| {
+        let head = w.head();
+        head > 0 && w.people[i].epoch() == Some(head)
+    };
+    let took = w.until(20_000, |w| keyed(w, bob)).await;
+    let cat = w.person("cat").await;
+    let next = w.until(20_000, |w| keyed(w, cat) && keyed(w, ann)).await;
+    assert!(
+        took && next,
+        "whom the late commit seats has the key: {took}; who comes after: {next}"
+    );
+    let left = answers.lock().unwrap().contains(&gen);
+    assert!(
+        !left && reads.lock().unwrap()[&gen] == 0,
+        "the scene happened"
+    );
+}
+
 /// d3 F6, the switch: "a start with the switch on after a run with it off begins a new
 /// generation for every group, as a new incarnation does" (GROUP-KEY §5.14 "Back on").
 #[tokio::test]

@@ -297,7 +297,7 @@ fn a_cameras_room_is_what_the_others_frames_let_in_still_need() {
     let now = tokio::time::Instant::now();
     let mut cameras = CameraAdmissions::default();
     cameras.of(8, now);
-    cameras.queued(8, &fragment(8, 0, 30), true);
+    cameras.queued(8, &fragment(8, 0, 30), true, now);
     assert_eq!(
         cameras.room_for(9, 100, now),
         71,
@@ -309,7 +309,7 @@ fn a_cameras_room_is_what_the_others_frames_let_in_still_need() {
         "its own rest is its frame's"
     );
     cameras.of(8, now);
-    cameras.queued(8, &fragment(8, 1, 30), false);
+    cameras.queued(8, &fragment(8, 1, 30), false, now);
     assert_eq!(cameras.room_for(9, 100, now), 72);
     let later = now + OWED_FOR;
     assert_eq!(
@@ -317,4 +317,27 @@ fn a_cameras_room_is_what_the_others_frames_let_in_still_need() {
         100,
         "its camera stopped mid-frame"
     );
+}
+
+/// REL-8: the fragments of one waiting keyframe sent again and again, which no app does, grew
+/// the relay's memory for as long as its viewer kept the link full.
+#[test]
+fn a_waiting_keyframe_takes_no_more_fragments_than_it_has() {
+    let fragment = |index: u8, count: u8| {
+        Bytes::from(
+            VideoPacket::encrypted_fragment(true, 7, 1, index, count, 0, 1, 0x5EED, vec![0; 16])
+                .to_bytes(),
+        )
+    };
+    let now = tokio::time::Instant::now();
+    let mut admission = VideoAdmission::default();
+    for _ in 0..2000 {
+        // Its count claimed larger halfway changes nothing
+        for packet in [fragment(0, 4), fragment(0, 255)] {
+            let verdict = admission.decide(&packet, 512, now, || false, |_| false);
+            assert_eq!(verdict, Admit::Waits);
+        }
+    }
+    let frame = admission.ready(|_| true, 512).expect("it goes");
+    assert_eq!(frame.packets.len(), 4);
 }

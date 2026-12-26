@@ -64,6 +64,9 @@ impl Relay {
                 "DELETE FROM voipc_identity WHERE account = $1",
                 "DELETE FROM voipc_logkeys WHERE account = $1",
                 "DELETE FROM voipc_log_kems WHERE account = $1",
+                // What others gave that key: they give the new one theirs at their next DM
+                // (`log::append`). What it gave them stays, they read its old messages by it
+                "DELETE FROM voipc_wraps WHERE recipient = $1",
                 "DELETE FROM voipc_members WHERE account = $1",
                 "DELETE FROM voipc_pending WHERE owner = $1 OR recipient = $1",
             ] {

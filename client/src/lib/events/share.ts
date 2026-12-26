@@ -16,10 +16,14 @@ import {
   watchingUserId,
   isSharingScreen,
   viewerCount,
+  pickerSwitchMode,
+  screenAudioEnabled,
   currentFrame,
   previewFrame,
   poppedOut,
 } from "../stores/screenshare.js";
+import { givePausedUp, shareIsBack, sharePaused } from "../stores/share-away.js";
+import { watchAnswered } from "../stores/user-menu.js";
 import { frameArrived } from "../view-timing.js";
 import { viewStats, type ViewFigures } from "../share-view-stats.js";
 import { POPOUT_VIEW_EVENT, popoutDrew } from "../stores/share-stats.js";
@@ -35,6 +39,22 @@ function shareTooLarge(): void {
   currentFrame.set(null);
   addNotification("Screen share ended: its picture is larger than VoIPC shows", "info");
 }
+
+/** Our own share ended, not by our Stop. An open "Switch source" picker has nothing left to
+ *  switch: it starts a share now. */
+function ownShareEnded(): void {
+  isSharingScreen.set(false);
+  viewerCount.set(0);
+  pickerSwitchMode.set(false);
+}
+
+/** What a relay before 1.18.0-rc.3 answers to a stop of what had already ended (a watch, or our
+ *  share behind a room move), as an error: no word about the share we have now. */
+const STOP_OF_NOTHING = /^(not watching any screen share|screen share not found|not screen sharing)$/;
+
+/** How a relay before protocol 25 refuses a watch of a share that just ended: as an error, with no
+ *  `watch-refused`. About that share, never ours. */
+const WATCH_REFUSED_OLD = "user is not screen sharing";
 
 /** What each of this area's server events does, by name (`listenTable`). */
 export const shareListeners = {
@@ -71,6 +91,8 @@ export const shareListeners = {
     data: { sharer_user_id: number; codec: ShareCodec; view?: string; gen?: number; same_clock?: boolean },
   ) => {
     if (!inVoice(server)) return;
+    watchAnswered(data.sharer_user_id);
+    shareIsBack();
     watchingUserId.set(data.sharer_user_id);
     currentFrame.set(null);
     // What this watch's stats show starts here (share-view-stats.ts)
@@ -89,6 +111,9 @@ export const shareListeners = {
   "stopped-watching-screenshare": (server: string, data: { reason: string }) => {
     if (!inVoice(server)) return;
     stopPull();
+    // The stop of a pause: the watch is not over (stores/share-away.ts)
+    if (data.reason === "requested" && sharePaused()) return;
+    watchAnswered();
     watchingUserId.set(null);
     currentFrame.set(null);
     // In words, not the relay's code (W-3); none for a watch we ended ourselves
@@ -102,27 +127,35 @@ export const shareListeners = {
   },
   // A watch the relay would not start (protocol 25): about that share, never ours
   "watch-refused": (server: string, data: { sharer_user_id: number; reason: string }) => {
+    watchAnswered(data.sharer_user_id);
+    // One we paused, asked for on the way back: nothing plays in its place
+    if (sharePaused() && get(watchingUserId) === data.sharer_user_id) givePausedUp();
     addNotification(`${fromServer(server)}${data.reason}`, "error");
   },
   "screenshare-error": (server: string, data: { reason: string }) => {
+    if (STOP_OF_NOTHING.test(data.reason)) return;
     addNotification(`${fromServer(server)}Screen share error: ${data.reason}`, "error");
+    if (data.reason === WATCH_REFUSED_OLD) return watchAnswered();
     // A share we watch that this device cannot decode comes the same way
     // (the browser's and the desktop's decoders say "cannot decode"), and
     // is no reason to end a share of our own (B1-N1)
     const watchedOne = get(watchingUserId) !== null && /cannot decode/i.test(data.reason);
     // The server refused or ended our share (a channel can switch sharing
-    // off under us): stop capturing rather than sending into the void.
+    // off under us): it ends here whole, capture and all, with nothing to
+    // tell the server, unless it still holds one of ours whose stop it
+    // dropped. What we watch goes on.
     if (inVoice(server) && get(isSharingScreen) && !watchedOne) {
-      isSharingScreen.set(false);
-      viewerCount.set(0);
-      invoke("stop_screen_capture").catch(() => {});
+      ownShareEnded();
+      const tell = data.reason === "already screen sharing";
+      invoke("stop_screen_share", { tell }).catch(() => {});
     }
   },
-  // Screen share force-stopped by server (channel change, kick, etc.)
+  // What we shared and watched ended with the room we left (a move, a kick)
   "screen-share-force-stopped": (server: string) => {
     if (!inVoice(server)) return;
-    isSharingScreen.set(false);
-    viewerCount.set(0);
+    stopPull();
+    watchAnswered();
+    ownShareEnded();
     watchingUserId.set(null);
     currentFrame.set(null);
     invoke("stop_screen_capture").catch(() => {});
@@ -133,6 +166,13 @@ export const shareListeners = {
 export const shareAppListeners = {
   // Another tab of this browser moved the switch
   "share-switch": (event: Event<boolean>) => shareChannelHistory.set(event.payload),
+  // Our share's sound did not start or stopped, and counts as off now: its picture goes on. The
+  // note button tries it again, or on Windows says that only a new share does.
+  "share-sound-failed": (event: Event<{ reason: string }>) => {
+    console.warn("share sound:", event.payload.reason);
+    screenAudioEnabled.set(false);
+    addNotification("Your share goes out without its sound.", "warning", 0);
+  },
   "screenshare-frame": (event: Event<SharedFrame | string>) => {
     viewStats.cameShown(event.payload);
     currentFrame.set(frameArrived(event.payload));
@@ -145,16 +185,16 @@ export const shareAppListeners = {
   "screenshare-preview": (event: Event<string>) => {
     if (get(isSharingScreen)) previewFrame.set(event.payload);
   },
-  // The system ended our capture (the shared window closed, or the desktop's own "stop
-  // sharing"; screenshare/linux.rs): end the share as Stop does, and say why
-  "screenshare-source-ended": () => {
+  // Our capture ended by itself (the shared window closed, the desktop's or the browser's own
+  // "stop sharing"), or it failed (`reason`; screenshare/mod.rs): end the share as Stop does,
+  // and say why
+  "screenshare-source-ended": (event: Event<{ reason?: string } | null>) => {
     if (!get(isSharingScreen)) return;
-    isSharingScreen.set(false);
-    viewerCount.set(0);
+    ownShareEnded();
     invoke("stop_screen_share").catch(() => {});
-    addNotification(
-      "Your screen share ended: the system stopped capturing it (the shared window closed, or sharing was stopped from the desktop)",
-      "info",
-    );
+    const why =
+      event.payload?.reason ??
+      "the system stopped capturing it (the shared window closed, or sharing was stopped outside VoIPC)";
+    addNotification(`Your screen share ended: ${why}`, "info");
   },
 };

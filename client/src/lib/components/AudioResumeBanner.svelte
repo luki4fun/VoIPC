@@ -28,10 +28,10 @@
 <style>
   .audio-resume {
     position: fixed;
-    top: calc(env(safe-area-inset-top, 0px) + 8px);
+    top: calc(var(--safe-top) + 8px);
     left: 50%;
     transform: translateX(-50%);
-    max-width: calc(100vw - 32px);
+    max-width: calc(100% - 32px);
     display: flex;
     flex-wrap: wrap;
     align-items: center;

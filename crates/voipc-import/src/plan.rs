@@ -596,7 +596,7 @@ impl Layout {
             for role in read
                 .roles
                 .iter()
-                .filter(|r| !r.managed && r.id != read.guild.id)
+                .filter(|r| !r.is_bots() && r.id != read.guild.id)
             {
                 names.add_role(role.id, &role.name);
             }
@@ -933,9 +933,9 @@ fn role_notes(read: &Read, options: &ImportOptions, notes: &mut Vec<Note>) {
                         .to_string(),
                 ));
             }
-        } else if role.managed {
+        } else if role.is_bots() {
             notes.push(Note::screen(
-                "managed_role",
+                "bots_role",
                 None,
                 format!(
                     "@{}: a bot's own role, which does not come.",
@@ -1456,7 +1456,7 @@ fn warnings(read: &Read, here: &Here, layout: &Layout, est: &Estimate) -> Vec<Wa
     let group_bytes: u64 = read
         .roles
         .iter()
-        .filter(|r| r.id != read.guild.id && !r.managed)
+        .filter(|r| r.id != read.guild.id && !r.is_bots())
         .map(|r| {
             GROUP_BYTES
                 + if discord::scopes_of(r.permissions).is_empty() {
@@ -1493,7 +1493,7 @@ fn warnings(read: &Read, here: &Here, layout: &Layout, est: &Estimate) -> Vec<Wa
         .roles
         .iter()
         .filter(|r| {
-            r.id != read.guild.id && !r.managed && !discord::lossy(r.permissions).is_empty()
+            r.id != read.guild.id && !r.is_bots() && !discord::lossy(r.permissions).is_empty()
         })
         .count();
     if lossy > 0 {
@@ -1669,7 +1669,7 @@ pub fn build(read: &Read, here: &Here) -> Plan {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
-            managed: r.managed,
+            managed: r.is_bots(),
         })
         .collect();
     let is_public = |t: &&Channel| t.kind != PRIVATE_THREAD;

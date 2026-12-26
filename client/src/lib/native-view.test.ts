@@ -4,7 +4,8 @@
 // takes the share over from the main window, which then starts no pull of its own and says why
 // when the pop-out's pull ends the share as too large. The picture waits for its sound by where
 // the app's mixer says it stands, placed on the page's clock by the two clocks as they stand now.
-// A new watch's pull starts its stats without the last watch's picture size.
+// A new watch's pull starts its stats without the last watch's picture size. A watch that ends on
+// the page alone ends its pull.
 
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
@@ -29,20 +30,22 @@ class StandInDecoder {
 }
 Object.assign(globalThis, {
   VideoDecoder: StandInDecoder,
-  // The app ended the pull at once: the window's watch is over (410)
   fetch: async (url: string) => {
     pulled.push(url);
-    return { status: 410, arrayBuffer: async () => new ArrayBuffer(0) };
+    await settle();
+    return { status, arrayBuffer: async () => new ArrayBuffer(0) };
   },
 });
 
+/** What a pull is answered: 410 (over) at once, or the app's 204 while it waits for a frame. */
+let status = 410;
 const answers = new Map<string, unknown>();
 Object.assign(globalThis, { __answer: (command: string) => answers.get(command) });
 const { emitted, invoked } = await import("./stores/node-stores.mjs");
 const { offerWebViewDecoding, soundOnPage, startPull, stopPull, takeShareView, tellMainWindowTooLarge } =
   await import("./native-view.ts");
 const { frameCame, setViewResolution } = await import("./view-timing.ts");
-const { poppedOut, watchingUserId } = await import("./stores/screenshare.ts");
+const { poppedOut, resetScreenShareState, watchingUserId } = await import("./stores/screenshare.ts");
 const { voice } = await import("./stores/channels.ts");
 const { shareAppListeners, shareListeners } = await import("./events/share.ts");
 const { notifications, removeNotification } = await import("./stores/notifications.ts");
@@ -104,6 +107,38 @@ test("while the share is popped out the main window starts no pull of its own", 
   for (let i = 0; i < 5 && pulled.length === 0; i++) await settle();
   assert.deepEqual(pulled, ["next?gen=14&key=1"]);
 });
+
+// The app answers 410 only once it hears of the end, and a room move, a leave, a kick and a lost
+// connection end the watch on the page alone: its pull went on for the rest of the run, four
+// asks a second and a decoder held open.
+for (const [how, ends] of [
+  ["a room move, a leave or a lost connection", () => resetScreenShareState()],
+  ["the app ending the watch", () => shareListeners["screen-share-force-stopped"]("relay.example:9987")],
+] as const) {
+  test(`${how} ends the pull of the share it no longer watches`, async () => {
+    status = 204;
+    try {
+      voice.set({ server: "relay.example:9987", channelId: 5 });
+      shareListeners["watching-screenshare"]("relay.example:9987", {
+        sharer_user_id: 4,
+        codec: "Vp8",
+        view: "webview",
+        gen: 20,
+      });
+      pulled.length = 0;
+      for (let i = 0; i < 20 && pulled.length < 2; i++) await settle();
+      assert.ok(pulled.length >= 2, "it pulls while watched");
+      ends();
+      await settle();
+      const at = pulled.length;
+      for (let i = 0; i < 20; i++) await settle();
+      assert.equal(pulled.length, at, "nothing is asked for any more");
+    } finally {
+      stopPull();
+      status = 410;
+    }
+  });
+}
 
 // The pop-out's pull ended a share too large to show without a word: the end the relay names is
 // one the viewer asked for, which says nothing (1.17 review F2)

@@ -3,11 +3,13 @@
 // lines (gk-rules.ts), the member list the keyholders. Gone with the connection, as the ids are.
 
 import { get } from "svelte/store";
-import { channels } from "./channels.js";
+import { channelNameById, channels } from "./channels.js";
+import { channelReleased, postGivenUp } from "./chat-outgoing.js";
 import { addNotification } from "./notifications.js";
 import { scoped } from "./scoped.js";
 import {
   dismissed,
+  droppedReason,
   emptyGk,
   unlistedLine,
   withAnew,
@@ -33,8 +35,16 @@ function apply(server: string, channelId: number, step: (ch: GkChannel) => GkCha
 
 /** Each event's name and its handler. */
 export const gkListeners = {
-  "gk-state": (server: string, e: GkState) => apply(server, e.channel_id, (ch) => withState(ch, e)),
-  "gk-post-dropped": (server: string, e: GkPostDropped) => apply(server, e.channel_id, (ch) => withDropped(ch, e)),
+  "gk-state": (server: string, e: GkState) => {
+    apply(server, e.channel_id, (ch) => withState(ch, e));
+    if (e.state === "ok") channelReleased(server, channelNameById(server, e.channel_id));
+  },
+  "gk-post-dropped": (server: string, e: GkPostDropped) => {
+    const reason = droppedReason(get(gkChannels.peek(server)).get(e.channel_id), e.why);
+    apply(server, e.channel_id, (ch) => withDropped(ch, e));
+    const name = channelNameById(server, e.channel_id);
+    if (name) postGivenUp(server, name, e.message_id, reason);
+  },
   "gk-readers": (server: string, e: GkReaders) => apply(server, e.channel_id, (ch) => withReaders(ch, e)),
   "gk-keyholders": (server: string, e: GkKeyholders) => apply(server, e.channel_id, (ch) => withHolders(ch, e)),
   "gk-anew": (server: string, e: GkAnew) => apply(server, e.channel_id, (ch) => withAnew(ch, e)),

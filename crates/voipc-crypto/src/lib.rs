@@ -18,6 +18,7 @@ mod aead;
 pub mod bind;
 pub mod channel_state;
 pub mod envelope;
+pub mod feedback;
 pub mod file;
 #[cfg(any(test, fuzzing))]
 pub mod fuzz;

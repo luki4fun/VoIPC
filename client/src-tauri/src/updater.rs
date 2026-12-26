@@ -69,16 +69,35 @@ fn protocol_of(raw: &serde_json::Value, key: &str) -> Option<u32> {
     raw.get(key)?.as_u64().and_then(|p| u32::try_from(p).ok())
 }
 
+/// How long a download may bring nothing before it counts as failed. From its last bytes, so a
+/// slow line has all the time it needs.
+#[cfg(not(target_os = "android"))]
+const STALLED: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The updater's client, given up when GitHub does not answer or a download stands still for
+/// `stalled`: it had no limit, and "Updating" could stand there until the app was restarted.
+#[cfg(not(target_os = "android"))]
+fn with_limits(
+    client: reqwest::ClientBuilder,
+    stalled: std::time::Duration,
+) -> reqwest::ClientBuilder {
+    client
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(stalled)
+}
+
 #[cfg(not(target_os = "android"))]
 mod desktop {
     use super::*;
     use crate::app_state::AppState;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter, Manager};
     use tauri_plugin_updater::{Update, UpdaterExt};
 
     /// How often a running app looks again.
     const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+    /// How often the page hears how far a download is.
+    const SAY_EVERY: Duration = Duration::from_millis(250);
     /// The first look waits for the app to settle.
     const FIRST_CHECK_AFTER: Duration = Duration::from_secs(20);
 
@@ -142,9 +161,9 @@ mod desktop {
 
     /// Look at the feed now, if this build updates itself and the user has
     /// not switched checking off. Tells the page when there is something new.
-    pub async fn check(app: &AppHandle) -> Option<UpdateInfo> {
+    pub async fn check(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
         if !supported() || !app.state::<AppState>().config().check_updates {
-            return None;
+            return Ok(None);
         }
         let updates = app.state::<Updates>();
         let _one = updates.busy.lock().await;
@@ -156,6 +175,8 @@ mod desktop {
                 .endpoints(vec![url])
                 .map_err(|e| e.to_string())?
                 .timeout(Duration::from_secs(30))
+                // The update it finds downloads with it, without the 30 s above
+                .configure_client(|client| with_limits(client, STALLED))
                 .build()
                 .map_err(|e| e.to_string())?
                 .check()
@@ -169,16 +190,16 @@ mod desktop {
                 tracing::info!("VoIPC {} is available", info.version);
                 updates.set(Some(update));
                 let _ = app.emit("update-available", &info);
-                Some(info)
+                Ok(Some(info))
             }
             Ok(None) => {
                 updates.set(None);
-                None
+                Ok(None)
             }
-            // Offline, GitHub down, no feed yet: say nothing, try again later
+            // Offline, GitHub down, no feed yet. Only who pressed the button hears of it
             Err(e) => {
                 tracing::warn!("update check failed: {e}");
-                updates.pending().as_ref().map(info_of)
+                Err("Could not reach GitHub to look for an update.".into())
             }
         }
     }
@@ -188,7 +209,7 @@ mod desktop {
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(FIRST_CHECK_AFTER).await;
             loop {
-                check(&app).await;
+                let _ = check(&app).await;
                 tokio::time::sleep(CHECK_EVERY).await;
             }
         });
@@ -203,16 +224,29 @@ mod desktop {
         let _one = updates.busy.lock().await;
         let update = updates.pending().ok_or("There is no update to install.")?;
         tracing::info!("downloading VoIPC {}", update.version);
+        let (mut done, mut said) = (0, Instant::now());
+        let progress = |chunk: usize, total: Option<u64>| {
+            done += chunk as u64;
+            if said.elapsed() >= SAY_EVERY {
+                said = Instant::now();
+                let _ = app.emit(
+                    "update-progress",
+                    serde_json::json!({ "done": done, "total": total }),
+                );
+            }
+        };
         // `download` verifies the signature before it returns the bytes
         let bytes = update
-            .download(|_, _| {}, || {})
+            .download(progress, || {})
             .await
             .map_err(|e| format!("The update could not be downloaded: {e}"))?;
         // A call may have started while it downloaded
         if state.voice_id().is_some() {
             return Err("Leave the call first: installing the update restarts VoIPC.".into());
         }
-        crate::chat_history::flush_chat_to_disk(&state).await;
+        if let Err(e) = crate::chat_history::flush_chat_to_disk(&state).await {
+            tracing::error!("the chat history was not written before the update: {e}");
+        }
         // The quickest restart there is: every server hears the goodbye first, or the
         // restarted app's sign-in meets its own old session (L-5). Before `install`, which on
         // Windows starts the installer and exits by itself.
@@ -260,14 +294,26 @@ pub fn pending_update(app: tauri::AppHandle) -> Option<UpdateInfo> {
 
 /// Look now: a server refused us for an older protocol, or the user asked.
 #[tauri::command]
-pub async fn check_for_update(app: tauri::AppHandle) -> Option<UpdateInfo> {
+pub async fn check_for_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
     #[cfg(not(target_os = "android"))]
     return desktop::check(&app).await;
     #[cfg(target_os = "android")]
     {
         let _ = app;
-        None
+        Ok(None)
     }
+}
+
+/// Where a build that does not install updates itself gets them (`connect.ts` shows the same).
+const DOWNLOAD_PAGE: &str = "https://github.com/luki4fun/voipc/releases/latest";
+
+/// Opens [`DOWNLOAD_PAGE`] in the browser, and no other page.
+#[tauri::command]
+pub async fn open_download_page(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(DOWNLOAD_PAGE, None::<&str>)
+        .map_err(|e| format!("Could not open the browser: {e}"))
 }
 
 /// Download, verify and install the update the last check found, then
@@ -315,7 +361,7 @@ pub async fn set_check_updates(app: tauri::AppHandle, enabled: bool) -> Result<(
     }
     #[cfg(not(target_os = "android"))]
     if enabled {
-        desktop::check(&app).await;
+        let _ = desktop::check(&app).await;
     }
     Ok(())
 }
@@ -323,6 +369,12 @@ pub async fn set_check_updates(app: tauri::AppHandle, enabled: bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_page_shows_the_address_the_button_opens() {
+        let shown = include_str!("../../src/lib/connect.ts");
+        assert!(shown.contains(&format!("DOWNLOAD_PAGE = \"{DOWNLOAD_PAGE}\"")));
+    }
 
     /// L-5 (review): an update's restart says goodbye to every server first, before
     /// `install` (on Windows it exits by itself), and one that could not install brings the
@@ -351,6 +403,49 @@ mod tests {
             install < undone && undone < failed && failed < restart,
             "the servers come back only after a failed install"
         );
+    }
+
+    /// CONN-10 (rc.8): a server or a proxy that keeps the connection and sends nothing more held
+    /// "Updating" until the app was restarted. A slow download is not a stalled one.
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn a_download_that_stands_still_fails_and_a_slow_one_does_not() {
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt as _;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // Each answer: ten bytes, one every 50 ms; the first stops after five of them
+        tokio::spawn(async move {
+            for sent in [5, 10] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let head = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n";
+                socket.write_all(head).await.unwrap();
+                for _ in 0..sent {
+                    socket.write_all(b"x").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    drop(socket);
+                });
+            }
+        });
+        let client = with_limits(
+            reqwest::Client::builder().no_proxy(),
+            Duration::from_millis(300),
+        )
+        .build()
+        .unwrap();
+        let get = || async {
+            let answer = client.get(format!("http://{address}")).send().await?;
+            answer.bytes().await
+        };
+        let stalled = tokio::time::timeout(Duration::from_secs(5), get())
+            .await
+            .expect("a download that stands still goes on for ever");
+        assert!(stalled.unwrap_err().is_timeout());
+        assert_eq!(get().await.unwrap().len(), 10);
     }
 
     #[cfg(not(target_os = "android"))]

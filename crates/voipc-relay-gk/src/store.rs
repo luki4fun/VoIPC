@@ -76,12 +76,14 @@ pub const NAMES_LIST: u8 = 0;
 pub const NAMES_REMOVED: u8 = 1;
 pub const NAMES_STEP: u8 = 2;
 
-/// A store write that failed: `Check` is rule 16 (a version id used), anything else is
+/// A store write that failed: `Check` is rule 16 (a version id used), `Unsure` a head move
+/// whose answer was lost and that no read since could settle, anything else is
 /// `EpochStale{STORE}`.
 #[derive(Debug)]
 pub enum Fail {
     Check(String),
     Store(String),
+    Unsure(String),
 }
 
 /// A memory group's material: welcomes until their `EpochIn` went out, rows of the versions
@@ -200,31 +202,48 @@ impl Store {
                     // nothing after its head move (seed welcomes are a voice room's, in memory)
                     Err(Fail::Store(e)) => {
                         // The read that decides can fail as the COMMIT's answer did (a
-                        // failover): tried for about 2 s (review C-P4)
+                        // failover): tried for about 2 s (review C-P4), then by the actor
+                        // (`lib.rs` `settle_unsure`)
                         let mut wait = 100;
-                        let landed = loop {
-                            match db::group(&d.db, &g.id).await {
-                                Ok(Some(row)) => break row.head.d == t.applied.header.d(),
-                                Ok(None) => break false,
+                        loop {
+                            match self.landed(&g.id, t).await {
+                                Ok(true) => {
+                                    tracing::warn!(group = %g.id, "a commit's answer was lost, but its head moved: {e}");
+                                    break Ok(());
+                                }
+                                Ok(false) => break Err(Fail::Store(e)),
                                 Err(_) if wait <= 800 => {
                                     tokio::time::sleep(std::time::Duration::from_millis(wait))
                                         .await;
                                     wait *= 2;
                                 }
-                                Err(_) => break false,
+                                Err(_) => break Err(Fail::Unsure(e)),
                             }
-                        };
-                        if landed {
-                            tracing::warn!(group = %g.id, "a commit's answer was lost, but its head moved: {e}");
-                            Ok(())
-                        } else {
-                            Err(Fail::Store(e))
                         }
                     }
                     r => r,
                 }
             }
         }
+    }
+
+    /// Whether the database holds commit `t` as `grp`'s head.
+    pub async fn landed(&self, grp: &str, t: &Taken) -> Result<bool> {
+        let Store::Db(d) = self else {
+            return Ok(true);
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(n) = LOSE_READS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&t.applied.header.header().gen)
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            anyhow::bail!("the database does not answer");
+        }
+        let row = db::group(&d.db, grp).await?;
+        Ok(row.is_some_and(|r| r.head.d == t.applied.header.d()))
     }
 
     fn commit_mem(&self, t: &Taken) {
@@ -1400,9 +1419,15 @@ async fn owed_seats(store: &Db, grp: &str, gen: &[u8; 16], s: u32) -> Result<Vec
         .collect())
 }
 
-/// Groups whose next head move answers with an error after the database applied it.
+/// Generations whose next head move answers with an error after the database applied it. Not by
+/// group: tests side by side in one process name theirs the same.
 #[cfg(any(test, feature = "test-support"))]
-pub static LOSE_ANSWER: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+pub static LOSE_ANSWER: std::sync::LazyLock<Mutex<std::collections::HashSet<[u8; 16]>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How many of a generation's next `landed` reads fail.
+#[cfg(any(test, feature = "test-support"))]
+pub static LOSE_READS: std::sync::LazyLock<Mutex<HashMap<[u8; 16], u32>>> =
     std::sync::LazyLock::new(Default::default);
 
 async fn commit_db(d: &DbStore, g: &GroupState, t: &Taken, now: u64) -> Result<()> {
@@ -1655,7 +1680,7 @@ async fn commit_db(d: &DbStore, g: &GroupState, t: &Taken, now: u64) -> Result<(
     if LOSE_ANSWER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(grp)
+        .remove(&gen)
     {
         return Err(anyhow::anyhow!("the answer to COMMIT was lost"));
     }
@@ -2776,7 +2801,7 @@ pub async fn expired(store: &Db, grp: &str, before: u64) -> Result<Vec<SeatRef>>
 impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Fail::Check(s) | Fail::Store(s) => f.write_str(s),
+            Fail::Check(s) | Fail::Store(s) | Fail::Unsure(s) => f.write_str(s),
         }
     }
 }

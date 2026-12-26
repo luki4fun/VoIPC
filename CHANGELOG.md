@@ -2,6 +2,407 @@
 
 All notable changes to VoIPC are documented here.
 
+## [1.18.0] - release candidate
+
+No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
+
+### Added
+- **"Tell the developer".** Settings, About, the connect dialog and every error message that offers it open one dialog:
+  your words, a contact if you want an answer, and below them the technical details, which go along only if you tick
+  them. "Show exactly what is sent" shows the text. Send seals it on your device to the developer's key, so the server
+  that takes it in cannot read it, and gives a reference such as `K7Q4-9FMX` to name later. Nothing is ever sent without
+  that press. If sending fails, "Try again" and "Save as file" are there. After a crash the app asks once, at the next
+  start. A build without an inbox set (a fork's, say) offers the file and the GitHub issue only.
+- `tools/inbox`: the small service that takes these reports in, for whoever builds their own VoIPC.
+- **The Android app sends your camera**, front or back. The button sits beside "Hold to talk"; while the camera is on, a
+  second one turns it round. The picture turns with the phone's screen, so with the rotation lock on hold it upright. Only your own view of the
+  front camera is mirrored. Android asks for the permission at the first press, and if it blocks the camera the
+  message leads to the right page of its settings. The camera goes off while the app is not on screen or the phone
+  is locked, and comes on again when you return to the same call; after a lost connection it stays off, and the app
+  says so. The screen stays on while your camera is on. The test in Settings works there as well.
+- Phone browsers have the same button to turn the camera round, and start with the front camera.
+- **Camera quality.** Settings, Voice & video, Cameras: 720p, 540p or 360p, on the phone, in the desktop app and in the
+  browser, also while the camera is on. 540p is the default; until now every camera sent 360p, which looked coarse shown
+  big. It takes about 500, 380 or 270 MB an hour. With three or four cameras on in the room yours goes out at 540p at
+  most, with five or more at 360p, so a full room costs nobody more than before. A weak link steps the picture down as it
+  did, and back up to your pick.
+- **"Send again" for a message that may not have arrived.** When the connection drops as you write, the message says so.
+  Before, it stood there as if it had been sent.
+- **The apps have sounds of their own.** Join, leave, message, poke and the rest play a built-in tone on Windows, Linux
+  and Android, as they did in the browser. Settings, Sounds & alerts turns each one off, plays it, or on a computer takes
+  a file of yours instead.
+- A click on a notification brings VoIPC to the front and opens that conversation.
+- "While you were away": one notification for what came while the connection was down.
+- An invite into a room rings and shows a notification.
+- "Copy server link" in the lobby's menu, to invite people before there is a channel.
+- Screen readers hear new messages in the open conversation and how many are unread on each server, and every list, slider
+  and button of the voice settings and the audio setup has a name.
+
+### Changed
+- **New installs talk with the right Ctrl key** instead of Space, which also typed a space into the chat. Your own key stays
+  as it is, and the browser keeps Space.
+- **One account on two devices: the one you are using stays.** A computer that woke up or got its network back took the
+  account and the call away from your phone, and could sit in the room with an open microphone. Now it waits, says "You are
+  signed in on another device" and has a button "Come back here". Signing in by hand takes over as before. (Needs a server
+  with 1.18.0 as well.)
+- **On a phone, Enter starts a new line** and the button sends, also when you edit a message. Computers stay as they were.
+- **A phone stops loading a screen share about 20 seconds after you leave the app or the page**, and goes on when you come
+  back. A share with sound plays on.
+- The apps remember your last server from the start. To turn it off, untick "Remember connection details" when you
+  connect; a setting you have stays.
+- **One click turns the camera on**, as in Discord. The preview dialog that covered the app is gone: your own tile
+  shows your picture. The arrow beside the camera button picks the camera, which is remembered, and leads to the
+  camera settings; a camera unplugged since gives way to the system's choice. A camera still opens only on that
+  click, and its device still closes when it goes off.
+- **Settings, Voice & video, Cameras:** the camera to use, a test picture in or out of a call (only on this
+  screen), and the data saver for other people's cameras.
+- **Screen shares and cameras in one call view**, as in Discord. Shares and people are tiles in one grid that
+  fits the room. A click on a camera or a share shows it big, with the rest in a strip under it ("Show big" for
+  the keyboard; Escape, Back or the same click brings the grid back). A share you start to watch shows big at once,
+  and "Show everyone" keeps it playing small in the grid. The Stage layout's stage is this view. The Modern layout
+  shows it in the centre pane through its new Call button, with the channel list and member list still beside it,
+  and a watched share no longer covers the whole window. Your own share's floating preview appears only where no
+  call view is on screen.
+
+### Fixed
+- **Turning on two-factor codes no longer makes the server forget the device you do it on.** Somebody who came from Discord
+  and has no password could not get in again without the recovery key.
+- **A password or option changed in the app on a channel from `channels.json` survives a restart of the server.** The room
+  stood open again after it, and nobody was told. The server writes the change into the file; where it cannot, the app says that the
+  change lasts only until the restart.
+- **After a backup of the server is restored, messages written since reach devices that were away**, and every device gets
+  its voice back. Run `db new-incarnation` after the restore, as the guide says.
+- **Windows: talk, mute and deafen keys outside the window go by the key's place on the keyboard.** On German and other
+  non-US keyboards keys like ^, ö, Y or Z worked in VoIPC only, and another key opened the microphone elsewhere. If you
+  picked a wrong key because it happened to work, choose your key again. Accents typed in other programs come out right, and
+  push to talk works at the first press again after you let the key go over VoIPC's window.
+- Watching a share that cannot be opened no longer keeps a whole processor core busy.
+- **After a reconnect VoIPC says when you are not back in your voice room, and why.** A connection that drops twice in a row no
+  longer loses your call, and the direct message you had open comes back.
+- Signing in or making an account works while you are connected to that server as a guest. The form closed as if it had
+  worked.
+- "Trust it and connect" keeps the password you typed, and "Forget pinned certificate" is offered also when a server
+  changed to a certificate of its own.
+- Kicked, banned or signed in somewhere else: you hear it and get a notification.
+- "Forget" asks first when your account has no password, and says what you need to get back in.
+- **A download goes on when you scroll on or change the channel**, and its card shows how far it is.
+- What you read and answered on one device no longer shows as unread on your other one.
+- A wrong channel password is said in the password window, where you can type it again.
+- Two admins who edit the same group no longer overwrite each other: the form takes in what the other one saved, and says so.
+- **Unban lets the person back in.** A ban covers the account and the address, and Unban on the account left the address
+  banned. An old list's Unban button can no longer lift somebody else's ban.
+- **Interface scale: at any size the window is filled exactly.** Above 100% the chat box and the call's buttons were below the
+  edge and Settings could not be closed; below 100% a strip stayed empty. Menus open where you click, and what you drag
+  (the sidebar's edge, people in the room, a zoomed share) follows the pointer.
+- Phones: a swipe that starts on the messages or the channel list opens the side panes too, and a slow one no longer needs
+  two thirds of the screen.
+- Ctrl+M (mute) and Ctrl+D (deafen) also work while you write a message, and holding them no longer switches back and
+  forth. On Windows your own mute and deafen keys also work while VoIPC is in front.
+- In the audio setup, picking another speaker while the voice plays moves the voice to it.
+- Your own speaking light goes off when the microphone stops bringing sound, and the warning that it did not open goes away when the
+  talk key works from another program.
+- Linux: a keyboard that comes back (KVM switch, Bluetooth, dock) has its talk and mute keys after about two seconds.
+- Linux: very large pictures can be shared (an 8K screen, or three 4K monitors as one desktop), and a share your system
+  refuses ends with the reason.
+- Switching the shared window keeps the resolution and frame rate you chose.
+- The update button shows how far the download is, and one that stands still fails after a minute.
+- A camera that stops sending says "No picture right now" instead of standing still.
+- Sounds play on the speaker chosen in Settings.
+- Several messages at once: the newest one is still notified, two seconds later.
+- A refusal by the server, such as "Permission denied", no longer offers to tell the developer.
+- Android: switching the navigation buttons or bold text no longer throws you out of a call. The volume button talks only in
+  a call with push to talk, a mention in the background sounds once, and the word that a phone call muted you stays until
+  you unmute.
+- **Muted on a phone: tap "Unmute to talk" and you are back.** The Modern layout's phone bar has a mute button.
+- Phone browsers: your camera goes off when you leave the page and comes back with you, and pulling down no longer reloads it.
+- **The move from Discord: who left there between two runs loses the groups they had from it**, as long as nobody opened their
+  account yet. Only when Discord's member list came whole. The end screen counts opened accounts of people no longer there.
+- **Server Booster and the roles of Twitch, YouTube or Patreon subscribers come over from Discord.** On a server moved before, a
+  later run makes the group; add it to the channel by hand.
+- Names in Cyrillic, Greek, Japanese and other scripts may be 32 characters long, as the field says. They were refused as too
+  long from 17 letters on, or 11.
+- An invite that no longer works says so, and goes away when its channel is deleted. Who loses the last free place in a room to
+  somebody else reads why they are in General.
+- An admin's click and a guest's sign-in get an answer when the server's database fails, and an emote the server could not
+  save is refused with the reason. It looked fine until the next restart.
+- Stored direct messages to somebody whose account the operator gave back to them can be read by them again.
+- Browser: cancelling a sign-in says so, and a browser that could not store its key (a full disk, a private window) says that it
+  will not be remembered.
+- After a restored backup you can change your blocked list and your choice about cloud copies again.
+- Relay: the log and the Load tab say from 14 days before when the server's certificate ends. The Load tab counts dropped
+  UDP datagrams under the systemd unit from the guide; it always showed 0 there.
+- Relay: browsers whose clock is behind the server's connect right after a server restart, and a server that slept for a week
+  lets browsers in again.
+- The server setup page: on Fedora, RHEL and relatives a relay that updates itself starts, Docker can read its folder, and
+  certbot's renewal is switched on. The script no longer says "Done" when the server does not answer.
+- A phone held upright sends its camera in full size: 360 pixels wide, not 202. In a wide tile all of it shows, where only a
+  strip across the middle did.
+- **The app never gives a server up by itself.** After five minutes without a connection it closed the server for good and
+  asked you to connect by hand; a laptop that slept through a wait gave up as it woke, without one try. Now it tries
+  about once a minute for as long as it takes, at once when the network or the window comes back, and there is a "Try
+  now". You are told once. The call is rejoined only after a cut of under five minutes, counted from the server's last
+  answer, so no microphone opens hours later: the app names the room instead. Connecting by hand meanwhile counts at
+  once; it was ignored before.
+- **A restart of the server no longer throws browsers out of the call.** They reconnected but stayed outside the voice
+  room; the apps went back in. Now both do.
+- **After a lost connection the app says that your camera or screen share is off now.** You were back in the call, both were
+  off, and the message said only "Reconnected to server", so you could go on presenting to nobody.
+- **Linux: a screen share carries the computer's sound again.** With newer PipeWire systems it went out silent, and nobody
+  was told. It is off until you tick "Share this computer's sound (the call is in it)". On every system a share whose
+  sound fails now says so.
+- **A microphone that does not open is tried again every 5 seconds.** It stayed off for the whole call while the bar said
+  "always on". If the system or the browser blocks it, VoIPC says where to allow it and offers "Try again".
+- **"Talking" and "Microphone always on" show only while your microphone is open and heard**, in every mode, never while muted.
+- **A short hiccup of the sound system no longer restarts your microphone or speakers.** Each restart was up to a second
+  of silence in the call.
+- One message for each microphone or speaker problem, gone when the device is back.
+- Linux on Wayland: the settings say when the talk key works only inside the window, and why.
+- Shorter device lists on Linux, without names that are no real device.
+- The screen stays on while you watch a share or a camera.
+- Closing the screen picker no longer shows an error.
+- **Android: a call survives a lost connection with the screen off.** The app stopped its call service at the drop, and
+  Android lets no app start one from the background: the phone slept and the call was gone, or the app crashed. The service
+  now stays up while the call is being got back, and its notification says "Reconnecting to #room".
+- Android: a microphone you allow later in the system settings opens when you come back to VoIPC, without a press.
+- Android: "Volume key as push-to-talk" is remembered after the app was closed.
+- Android: the settings say that messages wait until you open VoIPC when you left it outside a call.
+- **Two-factor codes can be set up on a remembered device.** It answered every code with "Sign in with your password first".
+  The setup now asks for the password where it is needed.
+- **A connection that ends while a new recovery key, password or codes are on their way no longer closes the dialog without
+  a word.** The new key stays on screen, with how to find out which one works.
+- **A ban by address cannot lock out the admin who sets it.** With two people behind one router the ban is refused, with the
+  reason.
+- **An account's history keeps what matters.** Sign-ins pushed bans and group changes out of the newest 100.
+- Admin, Users: a group's box shows what the server holds, also when the change was refused.
+- The move from Discord: "Check again" works after the bot was invited, without pasting the token a second time. The invite
+  link has "Copy" and "Open in browser". A check that takes too long is ended, so the next one starts, and an old error is
+  not shown again as a new one.
+- **Relay in Docker: people with IPv6 keep their own address.** The setup page, the guide and the README now use
+  `--network host` for ports from 1024 up. With `-p`, Docker hands every IPv6 caller over under one address, so one ban or
+  limit hit them all.
+- Relay: an update whose download broke is tried again after an hour. It was given up until the next version.
+- Relay: it names a setting in `channels.json` it does not know, and says so when a `server.toml` lies in the folder but was
+  not given with `--config`.
+- Relay: the minute's log line counts the sessions over the TCP fallback, and the guide says how to test UDP. The health
+  check alone does not.
+- **An answer that no further try changes is asked about at once.** A changed certificate, a ban, a server that now needs
+  an account or a device it no longer remembers was tried again for five minutes, with advice for a button that was not
+  on screen. The connect dialog now opens on that server with the reason and the right buttons.
+- **A changed password no longer locks your other devices out with a warning about links.** They were told that the
+  sign-in "was not made on this connection", again and again. They now ask for the password, on the right server.
+- **A server with its own certificate can be reached in one press.** The first connect ended in TLS words and a box to
+  find. The dialog now says what it is and offers "Trust it and connect". A certificate that ran out, or one for another
+  address, is named as that.
+- **A server this device reached with a public certificate is no longer trusted unseen with another one.** Somebody
+  between you and it could show one of their own. The app now remembers such servers beside the pinned certificates and
+  warns; "Accept self-signed certificates" alone does not get past it.
+- **One VoIPC at a time.** Starting it again brings the running one to the front. Before, closing it to the tray and
+  clicking the icon started a second one, and the two overwrote each other's settings and history. (A second one with a
+  settings folder of its own still starts.)
+- **Linux desktops that show no tray icons** (GNOME without its extension): closing the window no longer makes the app
+  vanish with the call and the microphone on. In a call it is minimized, otherwise it quits.
+- A server whose IPv6 address does not answer is reached over IPv4: the first address used up all the time there was.
+- A click on a server's icon signs in with your account there, not as a guest.
+- The address field takes a pasted link, and the invite field a plain server address.
+- "Continue with Discord" (and other providers) survives a connection lost while you are in the browser.
+- F5 and Ctrl+R in the Windows app no longer end the call and leave every server.
+- Browser: on an iPhone or iPad that cannot run VoIPC, the text no longer sends you off to install another browser there.
+- Stage layout: "· TCP" stands beside the round trip while a server is reached over the TCP fallback, as in Modern.
+- **A half-written message stays in its chat** while you look at another one, and when the connection drops.
+- **A long text is no longer cut at 2,000 characters without a word.** The box says how long it is and waits until it fits.
+- **Chat history or settings that cannot be saved are said**, with the folder and the reason, until it works again.
+  Settings that could not be read are kept beside the new ones.
+- Messages in the open chat count, sound and notify while you look at another window.
+- Notifications show no name and no text while you share your screen.
+- Someone you blocked can no longer make the taskbar flash.
+- **Several files sent at once stay in their chat.** If you opened another conversation while they went, the rest was
+  posted there, a file for one person into a channel for instance. Now the rest stops, and the app says so.
+- A file that failed to upload after you changed the chat says so, and its caption stays in the chat it was for.
+- Enter that picks a word in a Japanese, Chinese or Korean input method no longer sends the message.
+- Your own direct message, sent from another place while a different chat was open, took that other chat's timer.
+- The words for keys that are missing, posts the server refused, a forgotten history password and a reset account say what
+  happens and what to do.
+- Browsers on phones no longer offer notifications they cannot show.
+- **Errors say what happened and what to do next**, in one set of words for the whole app. Before, many showed the
+  program's own text ("os error 111"). A message can now carry a button: try again, open the settings, tell the
+  developer.
+- **A view that breaks no longer leaves a blank window.** It says so, offers to try again and to tell the developer. A
+  desktop app that cannot start at all shows a message box with the reason.
+- **The problem report leaves out more:** Windows user names with a space in them, names without quotes, the address of
+  a failed connect, folder and file names, device names and channel descriptions.
+- **The `.deb` installs on Debian 13 and Ubuntu 26.04.** It asked for a package that those systems call
+  `libturbojpeg0`. Every release is now installed and started on Debian 13, Ubuntu 26.04, Fedora and Arch before it goes
+  out.
+- "Check now" for updates says when the check failed; it used to say you are up to date. When a server needs a newer
+  app and the update cannot be fetched, the connect dialog has a button that opens the download page.
+- Stage layout: the bar that turns a sound the browser paused back on is there too, and so are the reasons why you can
+  only listen.
+- In a channel where you may only listen, the talk button says so and why, on the phone too.
+- An invite link into a voice channel asks its question after the first-run steps, not on top of them. Copying an
+  invite names the text channel you are reading, not the voice room you sit in.
+- A greyed-out camera button says why it is greyed out when you press it.
+- A video or a sound the device cannot play says so. In the Linux AppImage the player stayed empty, without a word.
+- The red of error texts and dangerous buttons is easier to read in the Navy, Slate and AMOLED themes.
+- **Linux AppImage: sound, screen share and cameras work outside Ubuntu and Debian.** It carried Ubuntu's ALSA and
+  PipeWire libraries, which look for their plugins in Ubuntu's folders. On Arch or Fedora with PipeWire's default setup
+  nothing was heard, the microphone did not open, and no screen or camera could be captured. It now uses the system's
+  own. The `.deb` never had this.
+- **The desktop camera works on Linux.** In 1.17.0 it never did, for three reasons. It looked for the camera once,
+  before the desktop portal had let it be seen ("No camera was found."). The camera's pictures came in a kind of
+  buffer that PipeWire does not hand between programs, so the camera opened but sent no picture. And every portal
+  refusal read as the browser's "The camera was not allowed. Allow it for this page", with no dialog ever shown.
+  Now an installed app outside a sandbox (.deb, AppImage) opens the camera through the session's PipeWire, with no
+  portal (Flatpak and Snap keep the portal), and still keeps GNOME's camera privacy switch: when it is off, the
+  button says so. The app picks the camera's size and rate as on Windows, and asks for buffers it can read. An open
+  answers once the first picture came, within 5 s, and a camera that stops sending for 5 s is turned off with the
+  reason. Each failure has its own words (the privacy switch, a camera gone), and the problem report gains a "Linux camera" line: the PipeWire and WirePlumber versions
+  and the cameras seen. Run for real on CachyOS (KDE, PipeWire 1.6) with a USB camera: 20 opens of 20, the first
+  picture after about 340 ms; in the release app, one click on, a camera picked while on, off (its device closed),
+  the Settings test, and a browser in the same call drew it (1015 of 1017 pictures). Ubuntu 24.04 and Windows: not
+  run yet.
+- **A double click on the voice room you are in no longer breaks the call.** Since 1.17.0 a join of the room you
+  stand in was sent to the relay: a double click on its row in the channel list, in both layouts.
+  The relay left the room first and joined it again, which took your seat out of the room's keys. From then on you
+  heard and saw nobody and nobody heard or saw you (voice, cameras, a screen share stuck on "Waiting for the
+  stream…"), with nothing on screen to say so, until you left the call and joined again. The desktop app also
+  stopped its own screen share at that click while the room still listed it as live. Now the app sends no such join
+  and ends nothing, and the relay answers one from an older app with the room's list and changes nothing else.
+- **Sound and pictures that do not open are said, and the app mends them.** When someone's voice, camera or
+  share arrives and this device holds no key that opens it, after 3 seconds their tile shows a lock, the share
+  viewer says so in place of "Waiting for the stream…", and one line names who it is and what to do if it stays.
+  Meanwhile the app asks for the room's keys again every 5 seconds: the relay answers with the room's head and its
+  whole list of seats, and a seat that was lost is given again. Run against a relay still on 1.18.0-rc.1: pictures
+  were back 4 seconds after the seat was lost, where before they stayed gone for the rest of the call.
+- **One viewer who cannot open a camera or a share no longer costs it its quality.** A tile with no picture
+  asked its sender for a keyframe every second, so a camera watched by one such viewer sent a keyframe a second to
+  everyone, and its sender stepped the quality down or paused it as on a weak link. A viewer whose pictures do not
+  open asks for none.
+- **A text channel's keys no longer get stuck after its keyholders change.** An account that keeps a channel's
+  history is seated ahead of time. When its desktop then offered to hold the channel's keys before it had fetched
+  them, the relay queued its seat to be seated a second time. No commit can seat a seat twice, so every Join that
+  keyholder was asked failed the relay's own check, once every 30 seconds, for as long as the relay ran, and its
+  deadlines counted as missed. The relay now promotes by the seat the offer names, and never asks a keyholder to
+  seat a seat the channel already holds.
+- **Your own share's preview costs what it shows.** The desktop app drew the preview at the stream's full size
+  ten times a second whatever its box: a 1920x1080 JPEG for the 280-pixel card, about 2 MB a second through the
+  page, beside your camera's and everyone's pictures. It is now drawn no wider than its box (in steps of 160
+  pixels, at least 320), and at the stream's size only when you show it big: about a seventeenth of the bytes
+  for the card, a fifth for a tile.
+- In the Stage layout the call keeps at least 320 pixels beside the channel list when the room's chat is open:
+  at the window's first size (800 pixels wide) the chat took all but a sliver of it.
+- Linux camera: MJPEG pictures are read too. Most USB cameras send more than 640x480 at a fluid rate only that way, and
+  one that sends nothing else could not be used at all.
+- Linux camera: an AppImage started from a snap (a browser's downloads, a terminal inside a snap editor) no longer
+  counts as a snap and so no longer asks the camera portal, whose answer for it was "No camera was found.": only a
+  snap's own program does. A camera node that shows no role on PipeWire's registry is taken by its device name
+  (`v4l2_input.…`, `libcamera_input.…`), and when no camera is found the log says what video PipeWire does show and
+  which way the app asked. The released 1.18.0-rc.1 AppImage was run on Ubuntu 24.04's own PipeWire 1.0.5 and
+  WirePlumber 0.4.17 with a USB camera: it lists the camera and picks its mode, so neither is why one Ubuntu
+  machine found none; that machine's log is still to be read.
+- A click on your own share's small tile shows it big, and the tile carries its "Your screen" name again: the
+  picture lay over both (only the keyboard reached the button).
+- A camera tile keeps its picture when the room's list arrives again: it put the avatar back over a picture that
+  was still playing.
+- The app's kept log now carries what the channel keys said (their state per channel, the room keys taken, each
+  time media did not open and when it opened again), with no names and no keys, so a call that went wrong can be
+  read afterwards.
+- The desktop app's own reasons reach the page as they are, no longer turned into the browser's.
+- A camera tile with no marks no longer shows an empty dark pill on its corner.
+- In the Stage layout, a toast no longer covers the voice bar. At the bottom right it sat on the camera button and
+  the volume, and a click there hit the toast instead.
+- The performance check no longer tells a Linux user to start VoIPC with WebKit's DMA-BUF renderer on, which
+  crashes on NVIDIA under Wayland. It says that the app decodes video itself there. A webcam under 24 fps is
+  now said to be the camera's own rate, which most cameras lower in dim light.
+- **The browser client loads in a sixth of the bytes.** The relay sent its page uncompressed, 10.7 MB with 3 MB
+  of function names in it, and dropped a page connection after a minute at most: on a link under about
+  1.4 Mbit/s the page could never finish loading. It is now about 1.7 MB (Brotli).
+- A relay that runs out of file handles says so once and tries again ten times a second. It used to try without
+  a pause: 850,000 log lines and 125 MB in seven seconds, on the machine that was also carrying the voice.
+- **A watch the server refuses leaves the share you are watching as it is.** Before, the picture went away and
+  nothing took its place. The view now changes when the server confirms the new share.
+- **Your own share ends only when it should, and then whole.** Stopping a share you watched that had just ended
+  could end your own as well. When the server ended your share, the browser went on capturing the screen and refused
+  to share again. A room you could not join (a wrong password, a full room) left your share live and frozen. And a
+  share whose sound failed lost its picture too.
+- **Windows: a share ends when its window or monitor is gone**, with a line that says so. It stood frozen, still
+  "live", for everyone watching. On Linux and Windows a capture that fails, or whose source went away before anyone
+  watched, now ends the share too and says why.
+- Stopping a share right after toggling mute or deafen many times in a row ends it: the server used to drop that
+  stop, and then refused every new share as "already screen sharing". A start it drops for the same reason now says so.
+- Browser: leaving the call ends your own share at once, not when the server answers.
+- A second click on a share that is still starting no longer starts it over.
+- "Switch source" still open when your share ends by itself now starts a new share, where it failed at every pick.
+- The browser's own "Stop sharing" bar says that your share ended, and the share you watch goes on.
+- Toasts go to the top of the window while a dialog is open: two of them lay over "Start sharing" and took its click.
+- In a window under 720 pixels high, the desktop app's own 800x600 among them, toasts are at the bottom right again
+  while no dialog is open. At the top an error that stays until closed lay over the Call, mixer and member buttons.
+- A share's small tile beside a big one says whose it is, and its "Watch stream" button is no longer cut off.
+- Desktop app: watching the same share again no longer reports the pictures in between as lost to its sharer.
+- After a move or a leave the desktop app stops fetching the old share's pictures: it asked four times a second and
+  kept a decoder open for as long as it ran.
+- A person kicked out of a voice room, or put out by a gate change, gets their own row of the lobby and no longer
+  everyone's: on a relay with 10,000 people online that was about 700 KB for each of them.
+- The browser no longer makes a new canvas for every camera or share frame it scales down (up to 60 a second).
+- **Container image:** `:latest`, `:<major>` and `:<major>.<minor>` never move back to an older release, and an
+  image goes out only after it started and passed its own health check.
+- **A click on a channel, a direct message or Message shows the chat again** in the Modern layout while the call,
+  the mixer or the room is in the centre: before, nothing on screen changed. Beside a watched share it opens the
+  docked chat.
+- The chat docked under a share leaves the share its picture in a small window: at the desktop app's own 800x600
+  only a strip a few pixels high was left of it.
+- **Messages that arrive while the call hides the chat, or a share covers the whole window, count as unread and
+  make their sound**, in both layouts.
+  Modern's Call button shows a dot for them.
+- "Show everyone" leaves full window and fullscreen. On a phone's browser the picture kept the whole screen with
+  no button left to get out.
+- On a phone in the Modern layout, a share in full window shows its whole picture and all its buttons again.
+- Android: Back on a big share gives the grid back first, then stops watching. On a phone, "Watch" in a channel or
+  member drawer closes the drawer, so the share is on screen and Back does not have to pass it.
+- Looking at another channel no longer marks your own room's messages as read.
+- Browser: a camera that another program holds no longer turns your camera off when you pick it. The one that was on
+  goes on, and the app says why it did not switch.
+- A camera test stopped right after it was started no longer leaves the camera on.
+- The keyboard's focus stays on a share's tile when it goes big or small.
+- The desktop app makes no preview of your own camera while nothing on screen shows it.
+- **Voice no longer runs late behind a screen share started right after connecting** (browser, small uplink).
+  The page timed its link with one ping while it was still starting up, which read 80 to 100 ms on a 45 ms link,
+  and looked for a full uplink only past twice that. The share then filled the uplink unseen for 20 to 31
+  seconds, with voice 50 to 80 ms later than it needed to be. The page now pings five more times, a second apart.
+  The latency it shows is right from the first second too.
+- **Cameras no longer shrink and pause on a healthy connection.** A viewer's Wi-Fi delay of 50 ms made the relay
+  refuse every camera frame for 2 seconds, and the sender counted that one moment several times: three steps down,
+  half a minute below full quality, many times in a call. Now a short delay stops no camera, and one lost moment
+  lowers the picture by one step at most. On a test link with Wi-Fi delays every 4 to 8 seconds: no refusal, no step
+  and no pause in 55 seconds, where before there were 4, 8 and 5, and 1,170 camera frames sent instead of 434.
+  And when nobody talked, one hiccup kept every camera still until somebody did, up to half a minute: now 2 seconds.
+  The price falls on a link too small for any camera (200 kbit/s), where the relay now takes longer to see that: in
+  a four-minute call 5 % of the voice came more than 60 ms late, where it was under 3 %. Most of that is in the first
+  minute; after two minutes it is about as before.
+- **Cameras come back after a screen share ends.** For a viewer whose link could not carry the share they stayed
+  dark until that viewer reconnected.
+- A viewer with a slow link stays on a media edge that works, instead of being moved off it after 10 seconds.
+- On the TCP fallback, other people's cameras no longer run seconds late.
+- Switching the camera in a phone's browser works where the phone opens only one camera at a time.
+- A screen share no longer waits at the relay for a late frame of the same person's camera.
+- Desktop app: more cameras fit beside a share over a long distance (96 frame streams at once, was 24).
+- The server's Load tab counts cameras in the video the server sends. A camera watched counts 1.25 Mbit/s against
+  `video_egress_mbit` with one or two on in the room, 0.95 with three or four and 0.7 with more (0.7 always before).
+- The app's log says why a camera's level changed.
+- **Coming back to a voice room quickly no longer leaves you or the room without keys.** Leaving and rejoining within
+  a moment, or leaving just as you were made one of the room's keyholders, could leave people unheard for 5 seconds
+  to a minute, or until they joined again. A new test plays 200 random runs of joins, leaves, kicks and lost
+  connections against the relay: 26 of them ended with somebody without keys before, none now.
+- **A voice room whose keyholder misses a request asks again after 3 seconds**, not 30.
+- **A microphone switch that fails is tried again every second** in the browser, and a second pick made while the
+  first is still opening counts. Before, you looked live and nobody heard you.
+- **A dead connection over the TCP fallback is noticed within about 30 seconds** in the browser, not after two and a
+  half minutes.
+- A camera alone over the TCP fallback now times its link, so its quality steps down on a slow one and your voice no
+  longer waits behind it.
+- A relay whose database refuses a write waits longer between tries, up to a minute, instead of asking the apps again
+  without a pause. When only the database's answer is lost, the relay looks again until it knows: a channel's keys
+  used to stay stuck until the relay was restarted.
+
 ## [1.17.0] - 2026-12-18
 
 Protocol 28: a 1.17 relay admits only 1.16 and 1.17 apps, so update the apps first. A 1.17 app still talks to

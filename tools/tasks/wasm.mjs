@@ -26,7 +26,9 @@ export default function wasm() {
   // From inside the crate: its .cargo/config.toml sets the getrandom backend.
   run('cargo', ['build', '--release', '--locked', '--target', 'wasm32-unknown-unknown'], { cwd: crate });
   const target = resolve(crate, process.env.CARGO_TARGET_DIR || 'target');
-  run('wasm-bindgen', ['--target', 'web', '--out-dir', join(CLIENT, 'src', 'lib', 'wasm'),
+  // Without the function names, 3 MB of the 8: a panic keeps its file and line, a wasm stack
+  // trace shows numbers.
+  run('wasm-bindgen', ['--target', 'web', '--remove-name-section', '--out-dir', join(CLIENT, 'src', 'lib', 'wasm'),
     '--out-name', 'voipc_web', join(target, 'wasm32-unknown-unknown', 'release', 'voipc_web.wasm')]);
 
   // Every web build passes through here (`npm run build:web` runs this task

@@ -268,9 +268,9 @@ pub(super) async fn handle(
 
 /// An answer whatever came of it: an `Err` from here is only logged by the read loop, and the
 /// panel would wait on, or never ask for the rest of an undo.
-fn answered(r: Result<AccountReply>) -> AccountReply {
+pub(super) fn answered(r: Result<AccountReply>) -> AccountReply {
     r.unwrap_or_else(|e| {
-        tracing::warn!("a step of the move: {e:#}");
+        tracing::warn!("an admin's step: {e:#}");
         refused("Admin", "That did not go through. Try it again.")
     })
 }

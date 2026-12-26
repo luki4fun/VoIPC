@@ -16,10 +16,10 @@
 //! (`ClientMessage::EdgeFailed`), which moves it elsewhere:
 //! - at once when the connect, the hello or `Ready` fails, or when the view the relay
 //!   sent is not one to dial at all (`valid_edge_view`);
-//! - after [`EDGE_SILENT_MS`] with no whole, decrypted frame of the share. The video
-//!   receiver stamps `last_good_frame_ms` when one is put together; records, screen
-//!   audio and frames that do not decrypt never do, so an edge that forwards audio or
-//!   garbage alone is caught too;
+//! - after [`EDGE_SILENT_MS`] with no whole, decrypted frame of the share, or
+//!   [`EDGE_STALLED_MS`] with none after one. The video receiver stamps
+//!   `last_good_frame_ms` when one is put together; records, screen audio and frames that
+//!   do not decrypt never do, so an edge that forwards audio or garbage alone is caught too;
 //! - [`ENDED_GRACE_MS`] after the edge ended the link itself, if the relay has not said
 //!   where to go by then (it usually has: it revoked the ticket first);
 //! - and once more every [`EDGE_SILENT_MS`] while the relay does not answer, which it
@@ -50,10 +50,16 @@ use voipc_protocol::types::EdgeView;
 use crate::network::ControlTx;
 use crate::transport::{self, Quic, VideoIn};
 
-/// No whole, decrypted frame of the share for this long from an edge that said `Ready`:
-/// the relay is told, and told again after as long once more while it does not answer.
-/// A still screen still sends a keyframe every 4 s, so this is over two of them.
+/// No first whole, decrypted frame of the share for this long from an edge that said
+/// `Ready`: the relay is told, and told again after as long once more while it does not
+/// answer. The edge asks for a keyframe as it says `Ready`, so a first frame is a matter
+/// of a round trip and its own transfer.
 pub const EDGE_SILENT_MS: u64 = 10_000;
+/// The same once the edge delivered a frame. It works then, and a viewer whose link cannot
+/// carry the share still gets a keyframe and nothing more until the sharer's next one, up to
+/// 30 s later (`voipc_share::keys::PERIODIC_KEY`), which itself takes a while over such a
+/// link. An edge that dies ends the link before that (its QUIC connection times out).
+pub const EDGE_STALLED_MS: u64 = 45_000;
 /// At most one edge connect per this long on a connection. A relay that keeps sending
 /// the app elsewhere gets one handshake every 5 s out of it, no more.
 pub const CONNECT_SPACING_MS: u64 = 5_000;
@@ -97,13 +103,22 @@ pub(crate) fn valid_edge_view(view: &EdgeView) -> bool {
         && view.ticket.len() <= MAX_TICKET_BYTES
 }
 
-/// Whether the edge in force has gone silent: no whole, decrypted frame of the share for
-/// [`EDGE_SILENT_MS`] since `since_ms` (the later of its `Ready` and the last good frame),
-/// nor since the last `EdgeFailed` about it, so a relay that does not answer hears it
-/// again only after as long once more.
-pub(crate) fn edge_failed_due(now_ms: u64, since_ms: u64, failed_ms: Option<u64>) -> bool {
-    let quiet_since = failed_ms.map_or(since_ms, |failed| failed.max(since_ms));
-    now_ms.saturating_sub(quiet_since) >= EDGE_SILENT_MS
+/// Whether the edge in force has gone silent. After its `Ready` (`ready_ms`) or the last
+/// `EdgeFailed` about it (`failed_ms`, so a relay that does not answer hears it again), no
+/// whole, decrypted frame of the share for [`EDGE_SILENT_MS`]; after a frame (`good_ms`, the
+/// last one), none for [`EDGE_STALLED_MS`].
+pub(crate) fn edge_failed_due(
+    now_ms: u64,
+    ready_ms: u64,
+    good_ms: u64,
+    failed_ms: Option<u64>,
+) -> bool {
+    let asked = failed_ms.map_or(ready_ms, |failed| failed.max(ready_ms));
+    if good_ms > asked {
+        now_ms.saturating_sub(good_ms) >= EDGE_STALLED_MS
+    } else {
+        now_ms.saturating_sub(asked) >= EDGE_SILENT_MS
+    }
 }
 
 // ── The receivers' side ──────────────────────────────────────────────────
@@ -379,7 +394,7 @@ impl Rules {
                     view: want.view.clone(),
                 }];
             }
-            Phase::Ready { since } => edge_failed_due(now, since.max(good_frame), want.failed_at),
+            Phase::Ready { since } => edge_failed_due(now, since, good_frame, want.failed_at),
             Phase::Ended { at } if now.saturating_sub(at) >= ENDED_GRACE_MS && may_fail => {
                 want.phase = Phase::Failed;
                 true

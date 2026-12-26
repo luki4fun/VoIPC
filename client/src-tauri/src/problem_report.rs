@@ -1,13 +1,15 @@
 //! The problem report's native half: its Tauri commands, which answer what the page cannot see
-//! (this machine's facts, the app's kept log, Windows' crash events) and open the report's
-//! GitHub issue page, nothing else.
+//! (this machine's facts, the app's kept log, Windows' crash events, whether the last run
+//! crashed) and open the report's GitHub issue page, nothing else.
 //!
-//! Nothing here sends anything: the page assembles the report, blanks names and addresses in
-//! it (`problem-report-rules.ts`), and the person saves it and attaches it themselves.
+//! The page assembles the report and blanks names and addresses in it
+//! (`problem-report-rules.ts`). It leaves this device when the person attaches it to an issue,
+//! or presses Send (`send.rs`), to the one built-in address. Nothing goes by itself.
 
 #[cfg(any(target_os = "windows", test))]
 mod crashes;
 mod facts;
+pub(crate) mod send;
 #[cfg(test)]
 mod tests;
 
@@ -68,6 +70,37 @@ pub async fn problem_report_log() -> LogReport {
         another_running: crate::app_log::another_running(),
         crashes,
     }
+}
+
+/// What the run before this one broke on, as one line: a panic in its log, or on Windows the
+/// crash the system wrote down while it ran. `None` where nothing proves one: a log that only
+/// stops is a machine switched off as often as a crash.
+#[tauri::command]
+pub async fn problem_report_crash() -> Option<String> {
+    if crate::app_log::another_running() {
+        return None;
+    }
+    let previous = tauri::async_runtime::spawn_blocking(|| {
+        crate::app_log::previous_run(crate::app_log::PREVIOUS_LINES)
+    })
+    .await
+    .ok()?;
+    if let Some(panic) = previous.iter().rev().find(|l| is_panic(l)) {
+        return Some(panic.clone());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let this = crate::app_log::this_run();
+        crashes::between(&crashes::recent().await, previous.first()?, this.first()?)
+    }
+    #[cfg(not(target_os = "windows"))]
+    None
+}
+
+/// A line [`crate::app_log::panic_line`] wrote: the words stand where a level stands in others.
+fn is_panic(line: &str) -> bool {
+    line.split_once(' ')
+        .is_some_and(|(_, rest)| rest.starts_with("PANIC thread "))
 }
 
 /// Opens the report's issue form in the browser, and no other page: the page cannot make the

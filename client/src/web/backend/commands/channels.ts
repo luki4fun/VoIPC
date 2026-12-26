@@ -2,8 +2,9 @@
 // Each entry mirrors the Tauri command of the same name.
 
 import { audio } from "../audio";
-import { voiceSession } from "../call";
+import { standsIn, voiceSession } from "../call";
 import { setMetered } from "../page";
+import { share } from "../share";
 import { bool, byteLength, fail, ids, need, optStr, proximityMode, str, u32 } from "./args";
 import type { Handler } from "./args";
 
@@ -33,9 +34,16 @@ export const channelsCommands: Record<string, Handler> = {
     // Subscribing to a text channel is not a move, so it costs no share and no
     // viewer: only a voice join does (roster.ts onUserList tears down the rest).
     if (!s.roster.isTextChannel(channel)) {
-      s.watch.clearWatching();
-      // Leaving the call: the camera's device closes here, as the microphone below
-      if (channel === 0 && voiceSession() === s) s.camera.stop();
+      // The room we stand in, the call on this session: no move, nothing sent, nothing ends
+      if (standsIn(s, channel)) return;
+      // Leaving the call ends what we watch here. A move to another room ends it once the relay
+      // confirms it (roster.ts), since one it refuses leaves us where we are
+      if (channel === 0) s.watch.stopWatchingScreenShare();
+      // Leaving the call: our share and the camera's device end here, as the microphone below
+      if (channel === 0 && voiceSession() === s) {
+        share.stop();
+        s.camera.stop();
+      }
       if (channel !== 0) s.askVoice();
       // Leaving the call: the microphone shuts here, not when the relay answers, and stays
       // shut until it does (dive 6 F10). The room's state still waits for the answer
@@ -128,7 +136,6 @@ export const channelsCommands: Record<string, Handler> = {
     }),
   accept_invite: ({ server, channelId }) => {
     const s = need(server);
-    s.watch.clearWatching();
     s.askVoice();
     s.sendControl({ AcceptInvite: { channel_id: u32(channelId, "channelId") } });
   },

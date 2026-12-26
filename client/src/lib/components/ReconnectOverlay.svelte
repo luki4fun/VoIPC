@@ -5,7 +5,7 @@
   // usable while this one retries.
 
   import { connectionState, serverAddress } from "../stores/connection.js";
-  import { cancelReconnect, reconnectInfo } from "../connect.js";
+  import { cancelReconnect, reconnectInfo, tryNow } from "../connect.js";
 
   // What it covers is out of reach while it is up, for the keyboard and a
   // screen reader as for the mouse: Tab used to walk into the pane under it.
@@ -27,7 +27,7 @@
 <!-- Always there, so a screen reader hears the pane go away and come back;
      without the attempt count, which would be read out at every retry -->
 <span class="sr-only" role="status" data-reconnect-status
-  >{#if $connectionState === "reconnecting"}Connection lost, reconnecting{:else if $connectionState === "connecting"}Connecting{/if}</span
+  >{#if $connectionState === "reconnecting"}{$reconnectInfo.elsewhere ? "Signed in on another device" : "Connection lost, reconnecting"}{:else if $connectionState === "connecting"}Connecting{/if}</span
 >
 
 {#if $connectionState === "reconnecting" || $connectionState === "connecting"}
@@ -36,14 +36,26 @@
       <div class="spinner"></div>
       {#if $connectionState === "connecting"}
         <h2>Connecting</h2>
+      {:else if $reconnectInfo.elsewhere}
+        <h2>Signed in on another device</h2>
+        <p class="message">VoIPC looks about once a minute, and comes back here when you leave there.</p>
       {:else}
         <h2>Connection lost</h2>
-        <p class="message">Reconnecting... attempt #{$reconnectInfo.attempt}</p>
+        <p class="message">
+          {$reconnectInfo.slow ? "Trying again about once a minute" : `Reconnecting… attempt #${$reconnectInfo.attempt}`}
+        </p>
       {/if}
       {#if $reconnectInfo.error}
         <p class="error-detail">{$reconnectInfo.error}</p>
       {/if}
-      <button class="cancel-btn" onclick={() => cancelReconnect($serverAddress)}>Cancel</button>
+      <div class="buttons">
+        {#if $connectionState === "reconnecting"}
+          <button class="btn btn-secondary" onclick={() => tryNow($serverAddress)}>{$reconnectInfo.elsewhere ? "Come back here" : "Try now"}</button>
+        {/if}
+        <button class="cancel-btn" onclick={() => cancelReconnect($serverAddress)}>
+          {$connectionState === "reconnecting" ? "Disconnect" : "Cancel"}
+        </button>
+      </div>
     </div>
   </div>
 {/if}
@@ -97,6 +109,7 @@
     font-size: var(--fs-md);
     color: var(--text-secondary);
     margin: 0;
+    text-align: center;
   }
 
   .error-detail {
@@ -104,6 +117,13 @@
     color: var(--danger);
     margin: 0;
     text-align: center;
+  }
+
+  .buttons {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
   }
 
   .cancel-btn {

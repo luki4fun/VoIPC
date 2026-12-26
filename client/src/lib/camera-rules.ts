@@ -6,23 +6,35 @@
 
 /**
  * The face ladder (camera-c0 "Sender"): a face keeps its frame rate and gives up size first,
- * then half its frames, then the camera pauses ("paused: weak link"). Level 0 is the top.
+ * then half its frames, then the camera pauses ("paused: weak link"). The first CAMERA_QUALITIES
+ * rungs are the qualities a person picks from: a camera starts at the one picked (`cameraTop`) and
+ * never climbs above it. The best one stays within what every relay since 1.17.0 lets a camera
+ * send (150 fragments a second, some 1.4 Mbit/s).
  */
 export const CAMERA_LEVELS = [
+  { width: 1280, height: 720, fps: 30, kbps: 1100 },
+  { width: 960, height: 540, fps: 30, kbps: 850 },
   { width: 640, height: 360, fps: 30, kbps: 600 },
   { width: 480, height: 270, fps: 30, kbps: 350 },
   { width: 320, height: 180, fps: 30, kbps: 200 },
   { width: 320, height: 180, fps: 15, kbps: 120 },
 ] as const;
-/** The level past the last rung: nothing is encoded, the tile says "paused: weak link". */
+/** The level past the last rung: nothing is encoded, our own tile says "paused: weak link". */
 export const CAMERA_PAUSED = CAMERA_LEVELS.length;
+/** How many of the ladder's first rungs a person may pick as their camera's quality. */
+export const CAMERA_QUALITIES = 3;
+/** The quality of a camera nobody picked one for: 960x540. */
+export const CAMERA_DEFAULT_TOP = 1;
 
-/** The safety net: a keyframe at least this often while encoding (never the share's 4 s). */
+/** The safety net: a keyframe at least this often while encoding (the share has its own, 30 s). */
 export const CAMERA_KEY_NET_MS = 20_000;
 /** Forced keyframes (viewers' asks) at most this often: 9 tiles joining are not 9 keys. */
 export const CAMERA_KEY_SPACING_MS = 500;
 /** A step down waits this long after the last change, so one trouble is one step. */
 export const CAMERA_STEP_HOLD_MS = 2_000;
+/** Trouble seen this soon after a change is still the trouble that made it: the relay says one
+ *  drop at its next tick or two, before the lower rung had time to help. */
+export const CAMERA_STEP_SETTLE_MS = 1_500;
 /** A climb (or a paused camera's return) needs this long without trouble since the last one. */
 export const CAMERA_CLIMB_AFTER_MS = 8_000;
 /** The most cameras a viewer watches at once: the relay's default cap (`cameras_watched`). */
@@ -34,19 +46,52 @@ export const CAMERA_IN_FLIGHT_MAX = 8;
 /** How much later than the link's least round trip a frame's ack may come before it is a queue. */
 export const CAMERA_ACK_MARGIN_MS = 50;
 
+/** The rung a camera starts at and climbs back to for the quality picked, given by its picture's
+ *  height: CAMERA_DEFAULT_TOP for none picked, or one that is not offered. */
+export function cameraTop(height: unknown): number {
+  const at = CAMERA_LEVELS.slice(0, CAMERA_QUALITIES).findIndex((r) => r.height === height);
+  return at < 0 ? CAMERA_DEFAULT_TOP : at;
+}
+
+/** What a person picks from, best first: each quality's picture height, and the megabytes an hour
+ *  it takes, rounded, to send it and for each person who watches it. */
+export const CAMERA_CHOICES: readonly { resolution: number; mbPerHour: number }[] = CAMERA_LEVELS.slice(
+  0,
+  CAMERA_QUALITIES,
+).map((r) => ({ resolution: r.height, mbPerHour: Math.round((r.kbps * 0.45) / 10) * 10 }));
+
+/** The picture asked of a browser's camera for the quality `top`: its size and rate, or the nearest
+ *  the camera has (the desktop's is `camera_capture::pick_mode`). */
+export function cameraAsked(top: number): MediaTrackConstraints {
+  const { width, height, fps } = CAMERA_LEVELS[top];
+  return { width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: fps } };
+}
+
+/**
+ * The top of a camera picked at `picked` while `camerasOn` cameras are on in its room, ours
+ * included. Every viewer decodes them all, in tiles the smaller the more there are: two go out at
+ * 1280x720 at most, three or four at 960x540, more at 640x360, so they never cost a viewer more
+ * than nine cameras at 640x360 do.
+ */
+export function cameraTopAmong(picked: number, camerasOn: number): number {
+  return Math.max(picked, camerasOn <= 2 ? 0 : camerasOn <= 4 ? 1 : 2);
+}
+
 /** The rung a level encodes at; null while paused. */
 export function cameraRung(level: number): (typeof CAMERA_LEVELS)[number] | null {
   return level >= 0 && level < CAMERA_PAUSED ? CAMERA_LEVELS[level] : null;
 }
 
 /**
- * The size a camera sends at `level`: the source's shape within the rung's box, never larger
- * than the source, in even numbers (H.264's 4:2:0 needs them); [0, 0] while paused.
+ * The size a camera sends at `level`: the source's shape within the rung's box, which stands for
+ * a picture that does (a phone held upright), never larger than the source, in even numbers
+ * (H.264's 4:2:0 needs them); [0, 0] while paused.
  */
 export function cameraSize(sourceWidth: number, sourceHeight: number, level: number): [number, number] {
   const rung = cameraRung(level);
   if (!rung || sourceWidth <= 0 || sourceHeight <= 0) return [0, 0];
-  const scale = Math.min(1, rung.width / sourceWidth, rung.height / sourceHeight);
+  const [boxWidth, boxHeight] = sourceHeight > sourceWidth ? [rung.height, rung.width] : [rung.width, rung.height];
+  const scale = Math.min(1, boxWidth / sourceWidth, boxHeight / sourceHeight);
   const even = (n: number) => Math.max(2, 2 * Math.round((n * scale) / 2));
   return [even(sourceWidth), even(sourceHeight)];
 }
@@ -55,13 +100,15 @@ export function cameraSize(sourceWidth: number, sourceHeight: number, level: num
  * The camera's next level. `sinceTroubleMs`: since the last sign that the camera is too much
  * (its viewers' links dropped or fell behind, `CameraLinkSummary`; our uplink queued; a frame
  * that had to yield to the share); `sinceChangeMs`: since the level last changed. Trouble steps
- * it down one rung (to the pause at most), at most once per CAMERA_STEP_HOLD_MS; a quiet
- * CAMERA_CLIMB_AFTER_MS climbs one rung.
+ * it down one rung (to the pause at most), at most once per CAMERA_STEP_HOLD_MS and only if it
+ * went on past CAMERA_STEP_SETTLE_MS after the last change; a quiet CAMERA_CLIMB_AFTER_MS climbs
+ * one rung, up to `top`, which a camera above it goes down to at once (cameraTopAmong).
  */
-export function cameraNextLevel(level: number, sinceTroubleMs: number, sinceChangeMs: number): number {
-  const fresh = sinceTroubleMs < sinceChangeMs;
+export function cameraNextLevel(level: number, top: number, sinceTroubleMs: number, sinceChangeMs: number): number {
+  if (level < top) return top;
+  const fresh = sinceChangeMs - sinceTroubleMs >= CAMERA_STEP_SETTLE_MS;
   if (fresh && level < CAMERA_PAUSED && sinceChangeMs >= CAMERA_STEP_HOLD_MS) return level + 1;
-  if (level > 0 && sinceTroubleMs >= CAMERA_CLIMB_AFTER_MS && sinceChangeMs >= CAMERA_CLIMB_AFTER_MS) {
+  if (level > top && sinceTroubleMs >= CAMERA_CLIMB_AFTER_MS && sinceChangeMs >= CAMERA_CLIMB_AFTER_MS) {
     return level - 1;
   }
   return level;
@@ -83,11 +130,15 @@ export function cameraInFlightCap(fps: number, leastMs: number): number {
 
 /**
  * Whether the camera's link summary counts as trouble: most of its viewers' links dropped for or
- * behind (as a share's), or most of them reported loss.
+ * behind (as a share's), or most of them reported loss while the relay says so of at least one.
+ * Reports alone never count (a share's do from two viewers on, share-rules.ts reportsStepDown): a
+ * viewer reports the gap a drop left up to 2 s after the relay counted the drop, and the relay
+ * keeps that report for 2 s more, so one drop walked a camera down to its pause; and a lone lost
+ * frame is a keyframe's to repair.
  */
 export function cameraLinkTrouble(viewers: number, reporters: number, dropped: number, behind: number): boolean {
-  if (viewers <= 0) return false;
-  return 2 * Math.max(dropped, behind, reporters) > viewers;
+  const said = Math.max(dropped, behind);
+  return viewers > 0 && said > 0 && 2 * Math.max(said, reporters) > viewers;
 }
 
 /**

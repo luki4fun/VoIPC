@@ -133,6 +133,10 @@ pub struct Holders {
     /// seat limit: `CLOCK`, `PLATFORM`): not online for any due, a promotion or a new
     /// start, until the session ends (dive 2 F2).
     pub unable: HashSet<UserId>,
+    /// By raw KX: a voice room's entries whose member left it. Its app let go of the room's
+    /// keys as it went, so one back before its removal landed is no keyholder online, and the
+    /// removal goes on: asked, it could build nothing, and a due waited out its deadline.
+    pub left: HashSet<[u8; 32]>,
     /// By raw KX: candidates a keyholder declined as such (`CANDIDATE`), not proposed again
     /// while this set stands: one refused volunteer stops no other due (dive 2 F3).
     pub refused: HashSet<[u8; 32]>,
@@ -177,6 +181,7 @@ impl Holders {
         self.device.retain(|kx, _| set.iter().any(|k| k.kx == *kx));
         self.forced
             .retain(|r| set.iter().any(|k| HolderRef::of(k) == *r));
+        self.left.retain(|kx| set.iter().any(|k| k.kx == *kx));
         // Another set may take a candidate this one refused
         if self.set.iter().map(|k| k.kx).ne(set.iter().map(|k| k.kx)) {
             self.refused.clear();
@@ -191,6 +196,7 @@ impl Holders {
         self.rank.clear();
         self.device.clear();
         self.forced.clear();
+        self.left.clear();
     }
 
     /// The entries of `account` made on `device`: proposed for removal (plan 2d "device
@@ -213,11 +219,13 @@ impl Holders {
         self.set.iter().find(|k| k.kx == kx && k.m == v.m)
     }
 
-    /// Online entries: the volunteers among the followers whose pair is an entry.
+    /// Online entries: the volunteers among the followers whose pair is an entry they still
+    /// hold the keys of.
     pub fn online<'a>(&self, vols: &'a HashMap<UserId, Volunteer>) -> Vec<&'a Volunteer> {
         let mut on: Vec<&Volunteer> = vols
             .values()
-            .filter(|v| !self.unable.contains(&v.sid) && self.entry_of(v).is_some())
+            .filter(|v| !self.unable.contains(&v.sid) && !self.left.contains(&v.pair.kx()))
+            .filter(|v| self.entry_of(v).is_some())
             .collect();
         on.sort_by_key(|v| v.sid);
         on

@@ -45,6 +45,7 @@ interface Open {
   device: string | undefined;
   cap: { closed: boolean; close(): void; onended: (() => void) | null };
   land(): void;
+  fail(e?: Error): void;
 }
 
 /** An engine in a voice room, with `devices` listed, and every device open held until landed. */
@@ -61,9 +62,10 @@ function inRoom(devices: { label: string; deviceId: string }[], chosen: string |
   e.inputDevice = chosen;
   const opens: Open[] = [];
   e.openDevice = (_ac: unknown, device: string | undefined) =>
-    new Promise((resolve) => {
-      const cap = { closed: false, onended: null, close() { this.closed = true; } };
-      opens.push({ device, cap, land: () => resolve(cap) });
+    new Promise((resolve, reject) => {
+      const cap = { closed: false, onended: null, close() { this.closed = true; }, latencyS: () => null };
+      const busy = new DOMException("Could not start audio source", "NotReadableError");
+      opens.push({ device, cap, land: () => resolve(cap), fail: (e = busy) => reject(e) });
     });
   return { e, opens, list };
 }
@@ -79,7 +81,12 @@ function told() {
     subscribe("audio-device-error", (p) => said.push({ name: "error", payload: p })),
     subscribe("audio-device-restored", (p) => said.push({ name: "restored", payload: p })),
   ];
-  return { said, stop: () => off.forEach((f) => f()) };
+  // Each names its device: a toast nobody can take back would stand for good (WEB-4)
+  const stop = () => {
+    for (const f of off) f();
+    for (const s of said) assert.ok(["mic", "speaker"].includes(s.payload?.device), JSON.stringify(s));
+  };
+  return { said, stop };
 }
 
 async function start(e: any, opens: Open[]): Promise<void> {
@@ -158,7 +165,7 @@ test("F8: the chosen microphone gone, the retry opens no other, says so, and tak
   }
 });
 
-test("F8: while the chosen one is gone, another chosen in Settings is what the retry opens", async () => {
+test("F8: while the chosen one is gone, another chosen in Settings opens at once, in the retry's place", async () => {
   const builtIn = { label: "Built-in", deviceId: "bi" };
   const { e, opens, list } = inRoom([{ label: "Headset", deviceId: "hs" }, builtIn], "Headset");
   mock.timers.enable({ apis: ["setTimeout"] });
@@ -168,12 +175,14 @@ test("F8: while the chosen one is gone, another chosen in Settings is what the r
     opens[0].cap.onended!();
     mock.timers.tick(1000);
     await flush();
-    await e.setInputDevice("Built-in");
-    mock.timers.tick(1000);
+    const pick = e.setInputDevice("Built-in");
     await flush();
     assert.deepEqual(opens.map((o) => o.device), ["hs", "bi"]);
     opens[1].land();
+    await pick;
+    mock.timers.tick(1000);
     await flush();
+    assert.equal(opens.length, 2, "and the retry is over");
     await e.stopTransmit();
     assert.ok(opens[0].cap.closed);
     assert.equal(e.capture, opens[1].cap, "push-to-talk keeps the new one open between presses");
@@ -182,6 +191,146 @@ test("F8: while the chosen one is gone, another chosen in Settings is what the r
   } finally {
     mock.timers.reset();
   }
+});
+
+// Review of 1.18.0-rc.3: the retry opened on a graph whose worklets had not loaded. Every try
+// failed after its microphone was open, and none was closed.
+test("a retry after an audio graph that did not load makes the graph again first", async () => {
+  const { e, opens } = inRoom([{ label: "Mic", deviceId: "m" }]);
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    e.voiceMode = "vad";
+    await start(e, opens);
+    let loads = false;
+    e.ensureGraph = async () => {
+      if (!loads) throw new Error("the worklet did not load");
+      return e.audioContext;
+    };
+    opens[0].cap.onended!();
+    mock.timers.tick(1000);
+    await flush();
+    assert.equal(opens.length, 1, "no microphone without a graph to take it");
+    loads = true;
+    mock.timers.tick(1000);
+    await flush();
+    assert.equal(opens.length, 2);
+    await e.stopTransmit();
+    opens[1].land();
+    await flush();
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a microphone whose capture cannot be built is closed again", async () => {
+  const { Capture } = await import("./capture.ts");
+  const track = { stopped: false, stop() { this.stopped = true; } };
+  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+  Object.defineProperty(navigator, "mediaDevices", { value: { getUserMedia: async () => stream }, configurable: true });
+  const was = (globalThis as any).AudioWorkletNode;
+  (globalThis as any).AudioWorkletNode = class {
+    constructor() {
+      throw new Error("no processor of that name");
+    }
+  };
+  try {
+    const ac = { createMediaStreamSource: () => ({}), createGain: () => ({ gain: {} }) };
+    await assert.rejects(Capture.open(ac as any, undefined, false, 1, () => {}), /no processor/);
+    assert.ok(track.stopped);
+  } finally {
+    (globalThis as any).AudioWorkletNode = was;
+  }
+});
+
+// Review of 1.18.0-rc.2: the open that failed was never tried again, and as nothing was captured
+// from then on, no later pick opened anything either. The page went on showing us live.
+test("a microphone switch that fails is said and tried again, and another pick opens at once", async () => {
+  const { e, opens } = inRoom([{ label: "Headset", deviceId: "hs" }, { label: "Built-in", deviceId: "bi" }], "Built-in");
+  e.voiceMode = "vad";
+  const { said, stop } = told();
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await start(e, opens);
+    const pick = e.setInputDevice("Headset");
+    await flush();
+    opens[1].fail();
+    await pick;
+    assert.deepEqual(said.map((s) => [s.name, s.payload?.retrying]), [["error", true]]);
+    mock.timers.tick(1000);
+    await flush();
+    assert.deepEqual(opens.map((o) => o.device), ["bi", "hs", "hs"], "tried again a second later");
+    opens[2].fail();
+    await flush();
+    // Back to the one that worked: now, not at the next try
+    const back = e.setInputDevice("Built-in");
+    await flush();
+    assert.deepEqual(opens.map((o) => o.device), ["bi", "hs", "hs", "bi"]);
+    opens[3].land();
+    await back;
+    assert.equal(e.capture, opens[3].cap);
+    mock.timers.tick(5000);
+    await flush();
+    assert.equal(opens.length, 4, "nothing is tried any more");
+    e.voiceMode = "ptt";
+    await e.closeForLeave();
+    assert.ok(opens.slice(3).every((o) => o.cap.closed));
+  } finally {
+    mock.timers.reset();
+    stop();
+  }
+});
+
+test("a second pick while the first is still opening is the one that is used", async () => {
+  const { e, opens } = inRoom([
+    { label: "Built-in", deviceId: "bi" },
+    { label: "Slow", deviceId: "s" },
+    { label: "Headset", deviceId: "hs" },
+  ]);
+  e.voiceMode = "always_on";
+  await start(e, opens);
+  const slow = e.setInputDevice("Slow");
+  await flush();
+  const headset = e.setInputDevice("Headset");
+  await flush();
+  assert.deepEqual(opens.map((o) => o.device), [undefined, "s", "hs"]);
+  opens[2].land();
+  await headset;
+  opens[1].land();
+  await slow;
+  assert.equal(e.capture, opens[2].cap, "Settings shows the headset, and it is what we are heard through");
+  assert.deepEqual(opens.map((o) => o.cap.closed), [true, true, false]);
+  // The same while the call's first open is on its way
+  await e.closeForLeave();
+  e.onChannelChanged("off");
+  const first = e.startTransmit();
+  await flush();
+  const pick = e.setInputDevice("Built-in");
+  await flush();
+  opens[4].land();
+  await pick;
+  opens[3].land();
+  await first;
+  assert.deepEqual(opens.map((o) => o.device).slice(3), ["hs", "bi"]);
+  assert.equal(e.capture, opens[4].cap);
+  assert.ok(opens[3].cap.closed);
+  await e.closeForLeave();
+});
+
+test("push-to-talk pressed while the microphone is opening again is heard once it is there", async () => {
+  const { e, opens } = inRoom([{ label: "Built-in", deviceId: "bi" }, { label: "Headset", deviceId: "hs" }], "Built-in");
+  e.audioContext.currentTime = 10;
+  await start(e, opens);
+  await e.stopTransmit(); // between presses: the microphone stays open
+  const pick = e.setInputDevice("Headset");
+  await flush();
+  await e.startTransmit();
+  assert.ok(e.pttHeld, "the press counts, though nothing is captured yet");
+  opens[1].land();
+  await pick;
+  const pcm = new Float32Array(960).fill(0.5);
+  assert.ok(!e.pttGate(pcm.slice(), 9.99), "nothing from before the press");
+  assert.ok(e.pttGate(pcm, 10.1), "what comes after it goes out");
+  await e.closeForLeave();
 });
 
 test("F8: at a start, a chosen microphone that is not there gives way to the default, and is said", async () => {
@@ -293,9 +442,62 @@ test("F7: a move to another room needs an ask on the connection carrying the cal
   assert.equal(seatNeedsAsk(0, false, 0), false);
 });
 
+// 1.18.0-rc.2 (ivy, 2026-12-22): a second click on the room's row sent its join again. The relay
+// took it as a leave and a join, which exited our seat in the room's keys: no voice, camera or
+// share to or from us for the rest of the call, and nothing on screen said so.
+test("a join of the room the call stands in moves nobody and is not sent", async () => {
+  const { joinMovesNobody } = await import("./types.ts");
+  assert.equal(joinMovesNobody(7, true, 7), true);
+  assert.equal(joinMovesNobody(8, true, 7), false, "another room");
+  assert.equal(joinMovesNobody(0, true, 0), false, "the lobby is the leave");
+  assert.equal(joinMovesNobody(7, false, 7), false, "the way back to a call held elsewhere");
+  const commands = read(new URL("./commands/channels.ts", import.meta.url), "utf8");
+  assert.match(commands, /join_channel: async[^]*?if \(standsIn\(s, channel\)\) return;[^]*?s\.sendControl\(\{ JoinChannel:/, "asked before anything is sent or ended");
+  const call = read(new URL("./call.ts", import.meta.url), "utf8");
+  assert.match(call, /return joinMovesNobody\(channelId, voiceOwner === s, s\.channelId\);/);
+});
+
 test("F10 and F7: the browser closes the microphone at a leave, and at a move it refused", () => {
   const commands = read(new URL("./commands/channels.ts", import.meta.url), "utf8");
   assert.match(commands, /join_channel: async[^]*?if \(channel !== 0\) s\.askVoice\(\);[^]*?else if \(voiceSession\(\) === s\) await audio\.closeForLeave\(\);/);
   const roster = read(new URL("./roster.ts", import.meta.url), "utf8");
   assert.match(roster, /if \(seatNeedsAsk\(channelId, voiceOwner === this\.s, this\.s\.channelId\) && !this\.s\.takeVoiceAsk\(\)\) \{\n.*\n\s*if \(voiceOwner === this\.s\) void audio\.closeForLeave\(\);/);
+});
+
+test("a refused start says the same words as its event, which the page's rules know", async () => {
+  const { e, opens } = inRoom([]);
+  const heard = told();
+  const p = e.startTransmit();
+  await flush();
+  opens[0].fail(new DOMException("Permission denied", "NotAllowedError"));
+  await assert.rejects(p, { message: "Microphone access denied" });
+  heard.stop();
+  assert.equal(heard.said[0].payload.error, "Microphone access denied");
+});
+
+test("the permission taken back in a call: the retry stops and says so, instead of asking for ever", async () => {
+  const { e, opens } = inRoom([]);
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const heard = told();
+  try {
+    await start(e, opens);
+    opens[0].cap.onended!();
+    mock.timers.tick(1000);
+    await flush();
+    opens[1].fail(new DOMException("Permission denied", "NotAllowedError"));
+    await flush();
+    mock.timers.tick(60_000);
+    await flush();
+  } finally {
+    mock.timers.reset();
+    heard.stop();
+  }
+  assert.equal(opens.length, 2, "nothing asks again by itself");
+  assert.deepEqual(heard.said.at(-1)!.payload, { device: "mic", error: "Microphone access denied", retrying: false });
+  // Allowed again: the next press opens it, it does not find a call "sending" from nothing
+  const again = e.startTransmit();
+  await flush();
+  opens[2].land();
+  await again;
+  assert.equal(e.capture, opens[2].cap);
 });

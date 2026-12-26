@@ -2,7 +2,7 @@
 // palette, at a desktop, a tablet and a phone width, against a scratch server
 // with a curated channels.json and four people in it.
 //
-//   node tools/screenshots.mjs [--out DIR] [--layouts modern,classic,stage]
+//   node tools/screenshots.mjs [--out DIR] [--layouts modern,stage]
 //                              [--palettes id,id] [--website] [--port N]
 //
 // What it needs is what test-web.sh needs: a release server with the web
@@ -36,7 +36,7 @@ const flag = (name) => args.includes(`--${name}`);
 const PORT = Number(opt("port", "29987"));
 const CDP = PORT + 1000;
 const OUT = resolve(opt("out", join(tmpdir(), `voipc-shots-${process.pid}`)));
-const LAYOUTS = opt("layouts", "modern,classic,stage").split(",");
+const LAYOUTS = opt("layouts", "modern,stage").split(",");
 // empty = every one the app offers; the website shows the default, and day
 // once (README: the app opens in it on a light system)
 const PALETTES = opt("palettes", flag("website") ? "voipc-night,voipc-day" : "").split(",").filter(Boolean);
@@ -267,7 +267,7 @@ async function appearance(tab, layout, palette) {
   await waitFor(tab, `document.querySelector(".panel .tabs")`);
   await tab.evaluate(`[...document.querySelectorAll(".panel .tab")].find((t) => t.textContent.trim() === "Appearance")?.click() ?? false`);
   await waitFor(tab, `document.querySelector(".layout-choice")`);
-  await tab.evaluate(click(`.layout-choice[data-layout="${layout}"]`));
+  if (!(await tab.evaluate(click(`.layout-choice[data-layout="${layout}"]`)))) die(`the app has no layout "${layout}"`);
   await sleep(300);
   // The settings panel survives a layout switch (App.svelte owns it)
   await tab.evaluate(`(() => { const b = [...document.querySelectorAll(".swatch")]
@@ -362,7 +362,7 @@ if (WEBSITE) {
   // the browser's capture API, overridden the way device-run tests do it.
   const code = readFileSync(join(ROOT, "crates/voipc-server/src/main.rs"), "utf8").split("\n").slice(0, 46);
   await tom.send("Page.bringToFront");
-  await tom.evaluate(`(() => {
+  await tom.evaluate(String.raw`(() => {
     const lines = ${q(code)};
     const c = document.createElement("canvas");
     c.width = 1600; c.height = 900;
@@ -393,11 +393,44 @@ if (WEBSITE) {
   // Mira, on the stage, watches it
   await mira.send("Page.bringToFront");
   await mira.resize(1280, 800);
-  await waitFor(mira, `document.querySelector("[data-stage-tile] .live")`, 20_000);
-  await mira.evaluate(`(() => { const b = [...document.querySelectorAll("[data-stage-tile] .live")][0]; b?.click(); return !!b; })()`);
-  await waitFor(mira, `document.querySelector(".stream-stage")`, 20_000);
+  await waitFor(mira, `document.querySelector("[data-share-watch]")`);
+  await mira.evaluate(click("[data-share-watch]"));
+  await waitFor(mira, `document.querySelector("[data-share-tile] .viewer:not(.compact)")`);
   await sleep(4000);
   await shoot(mira, `stage-${p}-share.png`);
+
+  // The call view in Modern: that share playing small among the people, Tom's and Mira's cameras
+  // on. A camera's picture is a drawn figure: the fake camera Chromium has is a test card
+  const camera = (wall, shirt) => `(() => {
+    const c = document.createElement("canvas");
+    c.width = 1280; c.height = 720;
+    const g = c.getContext("2d");
+    const draw = () => {
+      g.fillStyle = "${wall}"; g.fillRect(0, 0, 1280, 720);
+      g.fillStyle = "rgba(255, 255, 255, 0.07)"; g.fillRect(90, 80, 300, 380); g.fillRect(900, 60, 230, 300);
+      g.fillStyle = "${shirt}"; g.beginPath(); g.ellipse(640, 760, 330, 270, 0, 0, 7); g.fill();
+      g.fillStyle = "#d8a583"; g.fillRect(590, 440, 100, 110);
+      g.beginPath(); g.ellipse(640, 340, 120, 150, 0, 0, 7); g.fill();
+      g.fillStyle = "#3a2c26"; g.beginPath(); g.ellipse(640, 270, 134, 105, 0, 3.1, 6.33); g.fill();
+    };
+    draw();
+    setInterval(draw, 100);
+    const stream = c.captureStream(15), real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async (want) => (want.video ? stream : real(want));
+    return true; })()`;
+  for (const [tab, wall, shirt] of [[tom, "#33424f", "#5b7f95"], [mira, "#4a3d52", "#7fb29a"]]) {
+    await tab.send("Page.bringToFront");
+    await tab.evaluate(camera(wall, shirt));
+    await waitFor(tab, `document.querySelector("[data-camera-button]")`);
+    await tab.evaluate(click("[data-camera-button]"));
+    await waitFor(tab, `document.querySelector('[data-camera-button][aria-pressed="true"]')`);
+  }
+  await appearance(mira, "modern", palettes.find((x) => x.id === p));
+  await closeSettings(mira);
+  await waitFor(mira, `document.querySelector(".call-pane .viewer-header [data-tile-focus]")`);
+  await mira.evaluate(click(".call-pane .viewer-header [data-tile-focus]"));
+  await sleep(4000);
+  await shoot(mira, `modern-${p}-call.png`);
 
   // The link card
   const card = await newTab({ width: 1200, height: 630, scale: 1 });
@@ -410,7 +443,7 @@ if (WEBSITE) {
     [`stage-${p}-share.png`, "share.png"],
     [`stage-${p}-mixer.png`, "mixer.png"],
     [`modern-${p}-desktop.png`, "modern.png"],
-    [`classic-${p}-desktop.png`, "classic.png"],
+    [`modern-${p}-call.png`, "call.png"],
     [`modern-${p}-phone.png`, "phone.png"],
     [`stage-${p}-phone.png`, "phone-stage.png"],
     [`modern-${p}-settings.png`, "appearance.png"],
@@ -422,11 +455,11 @@ if (WEBSITE) {
     copyFileSync(join(OUT, from), join(dir, to));
     // A WebP beside every PNG the page shows, at the widths its srcset asks
     // for: the PNGs are 2560 px and up to a quarter of a megabyte each.
-    // README takes the PNGs. Classic is only ever a 320 px thumbnail.
+    // README takes the PNGs.
     const base = to.replace(/\.png$/, "");
     const widths = {
       stage: [960, 1920], share: [960, 1920], mixer: [960, 1920], modern: [960, 1920],
-      classic: [960], "phone-stage": [390, 780],
+      "phone-stage": [390, 780],
     }[base] ?? [];
     for (const w of widths) {
       execFileSync("magick", [join(dir, to), "-resize", `${w}x`, "-quality", "82", join(dir, `${base}-${w}.webp`)]);

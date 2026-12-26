@@ -7,6 +7,7 @@
 import { get, writable } from "svelte/store";
 import { scoped } from "./scoped.ts";
 import type { AccountInfo, RelayAccounts } from "../types.js";
+import type { ConfirmRequest } from "./confirm.js";
 import { toHex } from "../hex.ts";
 
 /** The relay has accounts (from `Authenticated.accounts`), or null. */
@@ -17,11 +18,45 @@ export const relayAccounts = scoped<RelayAccounts | null>(() => null);
 export const shareRight = scoped<boolean>(() => false);
 
 /** The account this connection signed in with, or null for a guest; `cloud`
- *  is its choice to keep messages on the relay (from its vault). */
-export const account = scoped<{ name: string; relayId: string; info: AccountInfo; cloud: boolean } | null>(() => null);
+ *  is its choice to keep messages on the relay (from its vault), `remembered` a sign-in with
+ *  this device's key, where no password was typed. */
+export const account = scoped<{ name: string; relayId: string; info: AccountInfo; cloud: boolean; remembered?: boolean } | null>(() => null);
 
 /** An account id as the backends print it. */
 export const accountHex = (id: number[]) => toHex(id);
+
+/** An account on a server, as `refusedKeys` names it. */
+export const accountAt = (server: string, name: string): string => `${server} ${name.trim().toLowerCase()}`;
+
+/** The accounts (`accountAt`) whose key from this device their server refused: the list of
+ *  remembered devices, which keeps it, is behind there. Only another way signs in, which was not
+ *  offered: a member with no password went round in a circle. */
+export const refusedKeys = writable<ReadonlySet<string>>(new Set());
+
+export function keyRefused(server: string, name: string): void {
+  refusedKeys.update((all) => new Set(all).add(accountAt(server, name)));
+}
+/** This device has a key the server takes. */
+export function keyTaken(server: string, name: string): void {
+  refusedKeys.update((all) => new Set([...all].filter((a) => a !== accountAt(server, name))));
+}
+
+/** What pressing "Forget" on this device asks first, and says after: without a password it takes
+ *  more than one to get back in. Null asks nothing. */
+export function forgetWords(name: string, hasPassword: boolean): { ask: ConfirmRequest | null; done: string } {
+  if (hasPassword) return { ask: null, done: "this device is forgotten: the password is needed next time" };
+  return {
+    ask: {
+      title: "Forget this device?",
+      body:
+        `${name} has no password here. Without this device you need your recovery key to get back in, or another device ` +
+        "that is signed in. With none of them, your messages here are lost.",
+      confirm: "Forget this device",
+      danger: true,
+    },
+    done: "this device is forgotten: you need your recovery key or another device next time",
+  };
+}
 
 /** What the account dialogs show, one at a time. */
 export type AccountPrompt =
@@ -55,6 +90,9 @@ export type AccountPrompt =
   | { kind: "totp-setup"; server: string; secret: string; uri: string; sealed: string; why: "required" | "chosen" }
   /** Codes are on: the recovery codes, shown once. */
   | { kind: "recovery-codes"; server: string; codes: string[] }
+  /** The connection ended with a step sent and no answer: it may or may not have happened, and
+   *  this says how to find out. `key`: the new recovery key, which may be the one that counts. */
+  | { kind: "cut"; server: string; step: SentStep["step"] | "codes"; key?: string }
   /** The safety number with someone, to compare with them out of band. */
   | { kind: "safety"; server: string; name: string; number: string }
   /** Keep copies on the server? Asked once per account (the setup), and
@@ -67,11 +105,14 @@ export type AccountPrompt =
   /** Deleting this account's kept messages, or the account itself. */
   | { kind: "delete"; server: string; what: "kept" | "account" };
 
+/** A step that changes how the account is reached, sent to the relay. */
+export type SentStep = { step: "password" | "delete" } | { step: "recovery-key"; key: string };
+
 /** The prompt on screen; set through `showPrompt` / `closePrompt`. */
 export const accountPrompt = writable<AccountPrompt | null>(null);
 
 /** Shown once and never again: nothing replaces them while they are open. */
-const ONCE: AccountPrompt["kind"][] = ["recovery", "recovery-codes"];
+const ONCE: AccountPrompt["kind"][] = ["recovery", "recovery-codes", "cut"];
 /** A sign-in waiting on the person, which fails unseen when its wait runs out. */
 const WAITS: AccountPrompt["kind"][] = ["totp", "provider-name", "provider-choice", "provider-key", "pair-wait", "pair-same"];
 /** A yes on these must not catch a click meant for what came before them, and the
@@ -137,6 +178,19 @@ export function codesTurnedOn(server: string, codes: string[]): boolean {
   return true;
 }
 
+/** Steps the relay has not answered yet. */
+const sent = new Map<string, SentStep>();
+export function stepSent(server: string, step: SentStep): void {
+  sent.set(server, step);
+}
+/** The relay's yes or no to `step`: what was sent, or null if nothing waited for it. */
+export function stepAnswered(server: string, step: SentStep["step"]): SentStep | null {
+  const was = sent.get(server);
+  if (was?.step !== step) return null;
+  sent.delete(server);
+  return was;
+}
+
 /** The code the new device shows, for its window on screen or waiting behind another prompt. */
 export function pairCodeCame(server: string, code: string): void {
   const withCode = (p: AccountPrompt | null | undefined) => (p?.kind === "pair-wait" && p.server === server ? { ...p, code } : null);
@@ -188,9 +242,12 @@ export function lookOver(server: string): void {
 /** Whether a look was pending, as the connection ends: the person hears it once. */
 export const takeLook = (server: string): boolean => looks.delete(server);
 
-/** A server gone: its prompts go with it, but not a once-only one on screen. */
+/** A server gone: its prompts go with it, but not a once-only one on screen. A step the relay
+ *  had and never answered is said, since only the person can find out what became of it. */
 export function dropPrompts(server: string): void {
-  setups.delete(server);
+  const codes = setups.delete(server);
+  const step = sent.get(server);
+  sent.delete(server);
   providerFlows.delete(server);
   flowNumbers.delete(server);
   for (let i = waiting.length - 1; i >= 0; i--) {
@@ -198,6 +255,8 @@ export function dropPrompts(server: string): void {
   }
   const now = get(accountPrompt);
   if (now && now.server === server && !ONCE.includes(now.kind)) closePrompt();
+  if (codes) showPrompt({ kind: "cut", server, step: "codes" });
+  if (step) showPrompt({ kind: "cut", server, ...step });
 }
 
 /** Our own account on `server` (hex), which names what we wrote across connects. */

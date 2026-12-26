@@ -30,6 +30,7 @@
     searchBans,
     showAdminLogin,
     showAdminPanel,
+    adminPanelAt,
     stepUp,
     stepUpSays,
     submitAdminLogin,
@@ -57,6 +58,11 @@
   // A chat picture's "Make an emote or sticker…": straight to the importer
   $effect(() => {
     if ($pendingImport) tab = "emotes";
+  });
+  $effect(() => {
+    if (!$adminPanelAt) return;
+    tab = $adminPanelAt;
+    adminPanelAt.set(null);
   });
   /** The tabs this account's privileges open; users and groups need a relay
    *  with accounts of 1.7 or later. */
@@ -313,13 +319,13 @@
     border: 1px solid var(--border);
     border-radius: var(--r-lg, 8px);
     box-shadow: var(--shadow-dialog);
-    width: min(420px, 92vw);
+    width: min(420px, 92%);
     display: flex;
     flex-direction: column;
     font-size: var(--fs-body);
     color: var(--text-primary);
     /* The window can be 640×480: the dialog fits, its body scrolls */
-    max-height: calc(100dvh - 32px);
+    max-height: calc(100% - 32px);
   }
 
   .admin-dialog.login {
@@ -329,8 +335,8 @@
 
   /* One size for every tab, so switching does not make it jump */
   .admin-dialog.panel {
-    width: min(640px, 92vw);
-    height: min(660px, calc(100dvh - 32px));
+    width: min(640px, 92%);
+    height: min(660px, calc(100% - 32px));
   }
 
   .admin-heading {

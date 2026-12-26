@@ -1,5 +1,8 @@
 // Watching someone's share on one connection: whose, from where (the relay or an edge,
 // edge-view.ts), and its frames on to video.ts. Sharing our own is share.ts.
+//
+// A watch starts when the relay confirms it (`WatchingScreenShare`): asking changes nothing here,
+// so a refused one leaves the share watched before as it is. network/share.rs does the same.
 
 import { wasm } from "./wasm";
 import { openEdgeView } from "./transport";
@@ -19,56 +22,49 @@ export class ShareWatch {
     this.s = s;
   }
 
-  /** The sharer we are watching (0 = none). */
+  /** The sharer the relay sends us (0 = none). */
   private watchingUserId = 0;
+
+  /** We asked for a watch and did not stop since: one the relay confirms without it is stopped. */
+  private wanted = false;
 
   /** The media edge the watched share comes from, when the relay placed us on one (protocol 26). */
   edge: EdgeView | null = null;
 
-  /**
-   * join_channel / accept_invite: clear the viewer state before the server
-   * moves us. Channel id, media key and sender-key state switch only when the
-   * server confirms the move (UserList), so a rejected join (wrong password,
-   * channel full) leaves the current channel's voice working.
-   */
-  /** A move to another room: what we watched belonged to the old one. Told to the relay and
-   *  the page. */
+  /** A confirmed move to another room: what we watched belonged to the old one. Told to the
+   *  relay and the page. */
   forceStop(): void {
-    if (this.watchingUserId !== 0) {
-      this.watchingUserId = 0;
-      this.closeEdge();
-      this.s.sendControl("StopWatchingScreenShare");
-      this.s.emit("screen-share-force-stopped");
-      if (this.s === voiceOwner) video.stopWatching();
-    }
+    if (!this.stopWatching()) return;
+    this.s.emit("screen-share-force-stopped");
+    if (this.s === voiceOwner) video.stopWatching();
   }
 
-  clearWatching(): void {
+  /** The watch is over here, whoever ended it. Whether there was one. */
+  private clearWatching(): boolean {
+    const was = this.watchingUserId !== 0;
     this.watchingUserId = 0;
     this.closeEdge();
+    return was;
   }
 
   watchScreenShare(sharerUserId: number): void {
+    this.wanted = true;
     // decodes (protocol 28): nothing said of our decoders, since no sharer picks AV1 yet
     this.s.sendControl({ WatchScreenShare: { sharer_user_id: sharerUserId, decodes: 0 } });
-    // Watching the same share again keeps its edge until the relay's next WatchAt
-    if (sharerUserId !== this.watchingUserId) this.closeEdge();
-    this.watchingUserId = sharerUserId;
   }
 
-  /** No-op if not watching. */
+  /** Not watching, it only takes back an ask still out. */
   stopWatchingScreenShare(): void {
-    if (this.watchingUserId === 0) return;
-    this.stopWatching();
-    if (this.s.carriesVoice()) video.stopWatching();
+    if (this.stopWatching() && this.s.carriesVoice()) video.stopWatching();
   }
 
-  /** SessionContext: used by the video module when it gives up on a stream. */
-  stopWatching(): void {
-    if (this.watchingUserId === 0) return;
+  /** SessionContext: used by the video module when it gives up on a stream. Whether there was
+   *  a watch to stop. */
+  stopWatching(): boolean {
+    this.wanted = false;
+    if (!this.clearWatching()) return false;
     this.s.sendControl("StopWatchingScreenShare");
-    this.watchingUserId = 0;
-    this.closeEdge();
+    return true;
   }
 
   /**
@@ -116,7 +112,11 @@ export class ShareWatch {
   }
 
   handleWatchingScreenShare(b: Body): void {
-    // An edge of the share watched before is not this one's
+    this.watchingUserId = b.sharer_user_id;
+    // Stopped, or the call left, while the ask was out
+    if (!this.wanted) return void this.stopWatching();
+    // An edge of the share watched before is not this one's; the same share watched again keeps
+    // its edge until the relay's next WatchAt
     if (this.edge && this.edge.sharer !== b.sharer_user_id) this.closeEdge();
     this.s.emit("watching-screenshare", { sharer_user_id: b.sharer_user_id, codec: b.codec });
     if (this.s.carriesVoice()) {
@@ -127,7 +127,7 @@ export class ShareWatch {
   }
 
   handleStoppedWatchingScreenShare(b: Body): void {
-    this.closeEdge();
+    this.clearWatching();
     this.s.emit("stopped-watching-screenshare", { reason: b.reason });
     if (this.s.carriesVoice()) video.stopWatching();
   }

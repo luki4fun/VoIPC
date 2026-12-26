@@ -32,7 +32,7 @@ the unit below does.
 
 A relay without accounts writes `bans.json`, the bans that outlast a restart, and the file
 cache in `files/`: blobs of files posted in chat, which the clients encrypted before they sent
-them (§11). With `[files] enabled = false` it writes nothing else.
+them (§11). With `[files] enabled = false` it writes only `bans.json`, and `channels.json` when a channel from it is changed in the app.
 
 ## 3. systemd
 
@@ -110,7 +110,9 @@ WantedBy=multi-user.target
   1.12 still gets in there with its old secret, and cannot move to its login key.
 - The certificate and key are read once, at start; there is no reload. A certbot deploy hook
   therefore restarts the service (`systemctl restart voipc`). That drops calls in progress, so
-  schedule the renewal for a quiet hour.
+  schedule the renewal for a quiet hour. On Fedora, RHEL and relatives certbot's timer is off after
+  the install: `systemctl enable --now certbot-renew.timer`. The end of the certificate is in the log at each
+  start; from 14 days before it the log says so once a day and the Load tab shows it.
 - With a self-signed certificate, apps trust it the first time they see it. Tell your users
   its fingerprint, so they can compare it with the one the app shows at first contact:
 
@@ -122,10 +124,14 @@ WantedBy=multi-user.target
 
 - Open TCP **and** UDP on the port (9987 by default). TCP serves the page, the file transfers
   (`/f/`, §11) and the fallback; UDP carries QUIC.
-- **If UDP is blocked** in front of the server, the page loads but nobody connects.
-  `sudo tools/udp-diag.sh` shows where the packets are dropped. If you cannot open UDP, set
+- **If UDP is blocked** in front of the server, the page loads but nobody connects. The usual
+  cause is the provider's own firewall, set in its console. The relay cannot see this, and
+  `voipc-server health` asks over TCP only: join once from another network after setting it up.
+  [`udp-diag.sh`](https://github.com/luki4fun/voipc/blob/main/tools/udp-diag.sh), run with sudo on
+  the server, shows where the packets are dropped. If you cannot open UDP, set
   `tcp_fallback = true`; clients then carry everything over the TCP port. Keep `tcp_port` equal
-  to `udp_port`.
+  to `udp_port`. With the fallback on, the relay's minute line counts who came that way
+  (`tcp fallback: session 3`, §10a): on a server that means to serve UDP, that says it is closed.
 - IPv6 and hosts with several addresses: see the notes under the config sample in §13.
 
 ## 6. Accounts
@@ -247,7 +253,10 @@ WantedBy=multi-user.target
   for a copy older than the channel's current generation it cannot check that, and only warns in the Load tab ("a member
   reports it ahead of this database"), and it warns the same for a header signed by a keyholder the copy does not hold
   or no longer counts among them. What kept history the copy
-  holds stays readable.
+  holds stays readable. The command also moves the number of the next stored message far ahead: an app goes on reading from
+  the number it read last, and would pass over new messages that got an old number again.
+- **After a restore the apps warn once per connect** that settings came back older than the device saw them. Their keys for voice
+  rooms and kept channels heal by themselves. "Forget" under Settings, Privacy, Remembered accounts and a new sign-in ends the warning.
 - **A restore puts back whoever left or was removed since the copy.** Their seat returns with the rest. On the live path
   writers' apps hand them keys again at their next post, each named as it happens; under the group key they are seated
   again in the new generation, and in a gated channel named to its writers, until someone removes them again.
@@ -431,7 +440,8 @@ migrated, by design. Release candidates (`-rc.N`) are for testing on a relay you
 ## 10. Monitoring and the container
 
 `voipc-server --config … health` exits 0 when the relay answers on its TCP port, and 1 when it
-does not. Use it from a monitoring check. The container image uses it as its HEALTHCHECK.
+does not. Use it from a monitoring check. It says nothing about UDP (§5). The container image
+uses it as its HEALTHCHECK.
 
 The container image is static and runs as the non-root user 65532. Its working directory and
 volume is `/data`. `/data` holds `server.toml`, the certificate and the key, with paths
@@ -443,9 +453,17 @@ The simplest way is a host directory that user 65532 owns:
 
     install -d -o 65532 -g 65532 -m 0700 /srv/voipc
     install -o 65532 -g 65532 -m 0600 server.toml cert.pem key.pem /srv/voipc/
-    docker run -d --name voipc -v /srv/voipc:/data \
-      -p 9987:9987/tcp -p 9987:9987/udp ghcr.io/luki4fun/voipc-server:1.17.0
+    docker run -d --name voipc -v /srv/voipc:/data:Z \
+      --network host ghcr.io/luki4fun/voipc-server:1.18.0-rc.8
     docker exec voipc /voipc-server --config /data/server.toml admin grant <name> admin
+
+`:Z` gives the directory the label a container needs where SELinux is on (Fedora, RHEL and relatives);
+elsewhere it does nothing. `--network host` because, through `-p`, everyone who comes over IPv6 reaches the relay as one
+address, so one limit, one mute and one ban hold for all of them. The host's firewall then has to
+let the relay's TCP and UDP port in, as Docker no longer opens them. For a port below 1024 use
+`-p 443:443/tcp -p 443:443/udp` instead: the image's user may not open such a port on the host.
+IPv6 users then count as one address, unless the container is on a network made with
+`docker network create --ipv6` (Docker 27 or newer).
 
 With a named volume instead, copy the files in with a throwaway container first, then run the
 relay with `-v voipc:/data`:
@@ -773,9 +791,10 @@ HD viewers on 10 Gbit/s (§10a). Two things keep that in hand.
 - A viewer past either is told the share is full, or that the server is sending all the video it can, with a Retry.
   Nothing else changes, and the sharer's own share goes on.
 - **Cameras** (1.17): `cameras_per_channel` (16) cameras on at once in a voice room, and `cameras_watched` (9) cameras
-  one viewer watches at once. Each camera a viewer watches counts 0.7 Mbit/s against `video_egress_mbit`; cameras take
-  what the shares leave (a share's viewer is never refused for cameras), and a camera past it is simply not sent to that
-  viewer. Anyone who may speak in a room may turn a camera on while the room's cameras option is on. No edge carries a
+  one viewer watches at once. Each camera a viewer watches counts against `video_egress_mbit`: 1.25 Mbit/s with one
+  or two on in the room, 0.95 with three or four, 0.7 with more, as the apps send smaller pictures then (0.7 always
+  before 1.18). Cameras take what the shares leave (a share's viewer is never refused for cameras), and a camera past it
+  is simply not sent to that viewer. Anyone who may speak in a room may turn a camera on while the room's cameras option is on. No edge carries a
   camera: a viewer gets its cameras from the relay, wherever it watches a share from.
 
 **Media edges** (`[pool]`, 1.14) carry more. An edge is the same `voipc-server` binary, run as `voipc-server -c edge.toml
@@ -800,9 +819,12 @@ one to each viewer there.
   users); an edge logs viewer addresses at `debug` only.
 - **When one goes away.** A stopped edge tells its viewers and the relay at once; a crashed or cut-off one the relay
   notices within 6 s. Either way its viewers go to another edge or back to the relay at once, and only those nobody has
-  room for are refused (6.1 s back on the relay, 7.2 s on another edge, in §10a). A viewer whose edge sends no whole
-  frame for 10 s asks the relay to move it, and is not sent to that edge again for 60 s; while the share itself sends
-  nothing (its sharer's network stalls), nobody is moved. Nobody is moved back to an edge that returns.
+  room for are refused (6.1 s back on the relay, 7.2 s on another edge, in §10a). A viewer whose edge sends no first
+  whole frame within 10 s, or none for 45 s after one, asks the relay to move it, and is not sent to that edge again
+  for 60 s. The long wait is for a viewer whose own link is too small for the share: it sees one frame in up to 30 s
+  from an edge that works, and stays on it. Where only the way between a viewer and its edge fails, the app moves once
+  that connection times out (about 30 s). While the share itself sends nothing (its sharer's network stalls), nobody
+  is moved. Nobody is moved back to an edge that returns.
 - **What edges do not carry:** voice (it never leaves the relay), and the sharer's upload. An edge is picked by its
   room, not by where it or the viewer is.
 
@@ -1084,12 +1106,13 @@ release_candidates = false # also take release candidates
 
 > **UDP blocked?** Some hosts drop UDP in front of the server (a provider firewall, an
 > anti-DDoS filter): the page loads, but every client times out connecting over QUIC.
-> `sudo tools/udp-diag.sh` finds where the packets die. Where UDP cannot be opened, set
+> [`udp-diag.sh`](https://github.com/luki4fun/voipc/blob/main/tools/udp-diag.sh), run with
+> sudo on the server, finds where the packets die. Where UDP cannot be opened, set
 > `tcp_fallback = true` (or pass `--tcp-fallback`): a client that does not get through over
 > QUIC within two seconds then carries the whole session — control, voice, video — through
 > a WebSocket on `tcp_port`, the port the page already uses. TCP waits for every lost packet,
-> so on a lossy network voice lags more than over QUIC; the status bar says **· TCP** while
-> it is in use. Desktop and Android clients dial the fallback on the port they were given,
+> so on a lossy network voice lags more than over QUIC; the app says **· TCP** next to the
+> round trip of a call while it is in use. Desktop and Android clients dial the fallback on the port they were given,
 > so keep `tcp_port` equal to `udp_port`.
 
 > **VPN / multi-homed setups:** If clients connect via a domain name that resolves to a specific IP, set `host` to that IP. Otherwise the server may send QUIC packets from the wrong interface and the handshake never completes. Some options can also be passed as CLI flags (`--host`, `--tcp-port`, `--udp-port`, etc.; `voipc-server --help` lists them).
@@ -1147,7 +1170,7 @@ The [setup page](https://voipc.l4f.cc/config.html) shows the same list.
 | `[media] video_egress_mbit` (1.14) | `1000` |  | Video this relay sends, all shares together, counted at each share's resolution. 7.5 Mbit/s a viewer at 1080p, 4 at 720p, 2 below, one copy per edge fed. Give it what the port carries with room for voice: about 8000 on a 10 Gbit port. [more](#10b-big-screen-shares) |
 | `[media] voice_room` (1.14) | `250` |  | People in a voice room that names no limit of its own; 0 for none. Each joiner trades keys with every member and every voice packet goes to each: 250 is a 15 s join. Routed rooms keep no such cap. [more](#13-configuration-files) |
 | `[media] cameras_per_channel` (1.17) | `16` |  | Cameras on at once in one voice room; one more is refused. Anyone who may speak in a room may turn a camera on while the room's cameras option is on. [more](#10b-big-screen-shares) |
-| `[media] cameras_watched` (1.17) | `9` |  | Cameras one viewer watches at once, the tiles a screen shows. Each camera watched costs up to 0.7 Mbit/s of video_egress_mbit; a viewer's cameras take what the shares leave, and no edge carries them. [more](#10b-big-screen-shares) |
+| `[media] cameras_watched` (1.17) | `9` |  | Cameras one viewer watches at once, the tiles a screen shows. Each camera watched costs 0.7 to 1.25 Mbit/s of video_egress_mbit, the more the fewer are on in the room; a viewer's cameras take what the shares leave, and no edge carries them. [more](#10b-big-screen-shares) |
 | `[accounts] mode` | `"off"` | off, optional, required | off: no database at all. optional: accounts beside guests. required: everybody signs in. With accounts the relay keeps a database: names, sign-ins, who wrote where and when, and ciphertext it cannot open. `--accounts` overrides it. [more](ACCOUNTS.md#turning-accounts-on) |
 | `[accounts] database` | `"sqlite://voipc.db"` |  | sqlite://<file> for a small server, postgres://user:password@host/db for a big one. Give a SQLite file a full path, or start the relay in its directory: from another working directory a relative one opens a new, empty database. Use sslmode=verify-full when Postgres is on another host. `--database` overrides it. [more](ACCOUNTS.md#turning-accounts-on) |
 | `[accounts] registration` | `"invite"` | open, invite, closed; with accounts on | Who may make an account: anyone, with an admin's invite code, or only with a code made for that one name. `voipc-server admin invite` prints a code, `--for <name>` one for a closed server. [more](ACCOUNTS.md#the-first-admin) |
@@ -1201,7 +1224,7 @@ The [setup page](https://voipc.l4f.cc/config.html) shows the same list.
 
 <!-- config-reference:end -->
 
-**Persistent channels** (optional): drop a `channels.json` in the directory the server runs from (or pass `--channels <path>`) to pre-create long-lived rooms that survive restarts. See [channels.example.json](../channels.example.json) — plaintext `password` fields are hashed to SHA-256 on first load and the file is rewritten atomically. A holder of `voipc:channels` standing in such a room can change its password, and can invite someone past it. Per channel:
+**Persistent channels** (optional): drop a `channels.json` in the directory the server runs from (or pass `--channels <path>`) to pre-create long-lived rooms that survive restarts. See [channels.example.json](../channels.example.json) — plaintext `password` fields are hashed (Argon2id) on first load and the file is rewritten atomically. A holder of `voipc:channels` standing in such a room can change its password, and can invite someone past it. What is changed in the app on such a channel (password, proximity, options) is written back into the file: what you typed there meanwhile stays, and a plain `password` you typed goes before one set in the app. Where the relay cannot write the file, whoever made the change is told that it lasts until the restart. Per channel:
 
 | Option | Default | Effect |
 |---|---|---|
@@ -1275,8 +1298,10 @@ release_candidates = false # true: also take release candidates (rc.N), and thei
    drop; the apps reconnect within seconds.
 
 A release that changes the protocol is taken like any other: apps older than the new protocol
-are refused until they update (§8). A step that fails is logged, that version is listed in
-`voipc-server.failed` and not tried again, and the relay keeps running.
+are refused until they update (§8). When a step fails, the relay logs it and keeps running. A
+download that broke or a full disk is tried again an hour later. A release whose signature is
+wrong, or that does not run on this host, is listed in `voipc-server.failed` and not tried
+again. Delete its line there to have it tried once more.
 
 **What it needs.**
 - The linux-x86_64 build (the release binary), not the container (§10).
@@ -1287,6 +1312,12 @@ are refused until they update (§8). A step that fails is logged, that version i
       install -d -o voipc -g voipc -m 0700 /var/lib/voipc/bin
       install -o voipc -g voipc -m 0755 voipc-server-linux-x86_64 /var/lib/voipc/bin/voipc-server
       ln -sf /var/lib/voipc/bin/voipc-server /usr/local/bin/voipc-server
+
+  With SELinux on (Fedora, RHEL and relatives), systemd starts no program from there until it has the
+  right label:
+
+      semanage fcontext -a -t bin_t '/var/lib/voipc/bin(/.*)?'
+      restorecon -R /var/lib/voipc/bin
 
   and in the unit, `ExecStart=/var/lib/voipc/bin/voipc-server --config …`. The rest of §3
   stays as it is; `StateDirectory=voipc` keeps that directory writable for the relay under

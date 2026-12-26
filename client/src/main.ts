@@ -1,4 +1,4 @@
-import { mount } from "svelte";
+import { mount, type Component } from "svelte";
 import "./app.css";
 import { buildLine } from "./lib/build-info";
 import { paintRememberedTheme } from "./lib/theme-cache";
@@ -15,6 +15,40 @@ installPageLog({ console: !__SELFTEST__ });
 paintRememberedTheme();
 
 const params = new URLSearchParams(window.location.search);
+const app = document.getElementById("app")!;
+
+// The app has no pages to reload: F5 or Ctrl+R in the Windows app took the call and every server
+// with it (the menu's "Reload" is gone too, lib/context-menu.ts)
+if (!__WEB__) {
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "F5" || (e.ctrlKey && e.key.toLowerCase() === "r")) e.preventDefault();
+  });
+}
+
+/** The app could not be drawn: a sentence and a button where an empty window would be. In plain
+ *  DOM, since what failed may be anything the app is made of. */
+function sayBroken(e: unknown) {
+  console.error("VoIPC could not start:", e);
+  const box = document.createElement("div");
+  box.className = "starting";
+  const words = document.createElement("p");
+  words.textContent = `VoIPC could not start. ${__WEB__ ? "Check your connection and reload the page." : "Try again, or start VoIPC anew."} (${e instanceof Error ? e.message : String(e)})`;
+  const again = document.createElement("button");
+  again.textContent = __WEB__ ? "Reload" : "Try again";
+  again.onclick = () => location.reload();
+  box.append(words, again);
+  app.replaceChildren(box);
+}
+
+/** Draws a window's component in place of the page's "is loading" line. */
+function start<P extends Record<string, any>>(load: Promise<{ default: Component<P> }>, props: P) {
+  load
+    .then(({ default: Comp }) => {
+      app.replaceChildren();
+      mount(Comp, { target: app, props });
+    })
+    .catch(sayBroken);
+}
 
 // Says which build is running before anything else can fail. In the browser
 // this is the quickest answer to "did that reload actually serve the new
@@ -52,23 +86,17 @@ async function startAppearance(loadOwnConfig = false) {
   }
 }
 
+/** Without it the window has the default colours, which is no reason to show none. */
+const noAppearance = (e: unknown) => console.warn("Could not apply the appearance settings:", e);
+
 if (__SELFTEST__ && params.has("selftest")) {
   // Headless end-to-end test of the web client (see test-web.sh); test builds
   // only — in a release a crafted link would otherwise drive a hidden session
   import("./web/selftest").then((m) => m.run(params));
 } else if (params.get("popout") === "screenshare") {
-  startAppearance(true);
-  import("./lib/components/ScreenSharePopout.svelte").then(({ default: Comp }) => {
-    mount(Comp, {
-      target: document.getElementById("app")!,
-      props: { sharerName: params.get("sharer_name") || "Unknown" },
-    });
-  });
+  startAppearance(true).catch(noAppearance);
+  start(import("./lib/components/ScreenSharePopout.svelte"), { sharerName: params.get("sharer_name") || "Unknown" });
 } else {
-  startAppearance();
-  import("./App.svelte").then(({ default: App }) => {
-    mount(App, {
-      target: document.getElementById("app")!,
-    });
-  });
+  startAppearance().catch(noAppearance);
+  start(import("./App.svelte"), {});
 }

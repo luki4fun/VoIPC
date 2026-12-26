@@ -817,7 +817,19 @@ fn a_roles_row_is_raw_bits_and_never_everyone_or_a_bots() {
         1
     );
     assert!(role_row(&role(r#"{"id":"9"}"#), GUILD).is_none());
-    assert!(role_row(&role(r#"{"id":"5","managed":true}"#), GUILD).is_none());
+    assert!(role_row(
+        &role(r#"{"id":"5","managed":true,"tags":{"bot_id":"7"}}"#),
+        GUILD
+    )
+    .is_none());
+    // Discord hands these out too, and to people
+    for people in [
+        r#"{"id":"5","managed":true,"tags":{"premium_subscriber":null}}"#,
+        r#"{"id":"5","managed":true,"tags":{"integration_id":"7"}}"#,
+        r#"{"id":"5","managed":true}"#,
+    ] {
+        assert!(role_row(&role(people), GUILD).is_some(), "{people}");
+    }
     let long = format!(r#"{{"id":"5","name":"{}"}}"#, "\u{e9}".repeat(150));
     assert_eq!(
         role_row(&role(&long), GUILD).unwrap().name.chars().count(),

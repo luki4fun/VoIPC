@@ -52,6 +52,7 @@
   import MemberName from "../MemberName.svelte";
   import type { UserInfo } from "../../types.js";
   import { camerasMarkedNow } from "../../stores/camera.js";
+  import { pagePoint } from "../../ui-scale.js";
 
   // The lobby on a big relay (protocol 25): its rows come a page at a time as the list
   // scrolls, how many stand there comes counted, and a search asks the relay by name.
@@ -124,7 +125,8 @@
   function menu(user: UserInfo, e: MouseEvent, idle: boolean) {
     e.preventDefault();
     e.stopPropagation();
-    openUserMenu(user, e.clientX, e.clientY, idle);
+    const { x, y } = pagePoint(e);
+    openUserMenu(user, x, y, idle);
   }
 </script>
 
@@ -174,7 +176,7 @@
   {/if}
 
   {#if $isPreviewing}
-    <div class="preview-hint">Click the channel to join</div>
+    <div class="preview-hint">Press Join to talk here</div>
   {/if}
 </aside>
 

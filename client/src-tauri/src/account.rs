@@ -18,8 +18,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 use voipc_crypto::account::{
-    normalize_name, password_ok, provider_ask, provider_page_ok, recovery_parse, stretch_salted,
-    DeviceKey, Method, SignIn, Step, Zeroizing,
+    normalize_name, password_ok, provider_ask, provider_page_ok, recovery_parse, sign_in_version,
+    stretch_salted, DeviceKey, Method, SignIn, Step, Zeroizing,
 };
 use voipc_crypto::account_session::{memory_key, AccountSession, Actions};
 use voipc_crypto::sync::Prefs;
@@ -52,8 +52,12 @@ pub enum AccountArgs {
         password: String,
         invite: Option<String>,
     },
-    /// With the key this device was given here before.
-    Device,
+    /// With the key this device was given here before. `auto`: the app's own reconnect, which
+    /// leaves another device in use alone.
+    Device {
+        #[serde(default)]
+        auto: bool,
+    },
     /// A forgotten password: the recovery key (as shown) and the new one.
     /// Ends with the error `RESET_DONE`, never signed in.
     Reset { recovery: String, password: String },
@@ -289,7 +293,7 @@ impl AccountArgs {
             AccountArgs::Reset { recovery, password } => {
                 drop((Zeroizing::new(recovery), Zeroizing::new(password)))
             }
-            AccountArgs::Device | AccountArgs::Provider { .. } => {}
+            AccountArgs::Device { .. } | AccountArgs::Provider { .. } => {}
         }
     }
 }
@@ -456,6 +460,10 @@ pub async fn sign_in<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
     } else {
         normalize_name(username)?
     };
+    let version = sign_in_version(
+        APP_VERSION,
+        matches!(args, AccountArgs::Device { auto: true }),
+    );
     let method = match args {
         AccountArgs::Provider { ticket, invite } => Method::Provider { ticket, invite },
         AccountArgs::Login { password } => Method::Password {
@@ -468,7 +476,7 @@ pub async fn sign_in<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
                 invite,
             }
         }
-        AccountArgs::Device => {
+        AccountArgs::Device { .. } => {
             let chat = state.chat.read().await;
             let rec = chat
                 .archive
@@ -497,7 +505,7 @@ pub async fn sign_in<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
         }
     };
     let password_based = !matches!(method, Method::Device { .. });
-    let (mut machine, first) = SignIn::start(&name, method, proto, APP_VERSION);
+    let (mut machine, first) = SignIn::start(&name, method, proto, &version);
     // Without one, a relay at 22 or later gets no proof (W1-24)
     if let Some(x) = binding {
         machine.bind(voipc_crypto::bind::Binding::Tls(x));
@@ -1008,10 +1016,11 @@ pub async fn send_kept_dm(
     file: Option<serde_json::Value>,
     fwd: Option<serde_json::Value>,
     event: Option<serde_json::Value>,
+    message_id: Option<String>,
 ) -> Result<String, String> {
     let connections = state.connections.read().await;
     let (connection, link) = signed_in(&connections, &server)?;
-    let id = crate::crypto::new_message_id();
+    let id = crate::network::messaging::id_to_send(message_id)?;
     let extras = crate::network::messaging::checked_extras(reply_to, thread, file, fwd, event)?;
     let payload = crate::crypto::envelope_with(&id, &content, ttl_secs, &extras);
     // A report kept for this one message: the dialog asked. Anything else needs
@@ -1323,6 +1332,26 @@ pub async fn account_recovery_key_new(
     Ok(key)
 }
 
+/// Turns two-factor codes on: what `TotpSetup` sealed, a first code, and the password where
+/// this device signed in with its own key ("" where it need not be proven again). `TotpEnabled`
+/// answers as `account-reply`.
+#[tauri::command]
+pub async fn account_totp_enable(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    server: String,
+    sealed: String,
+    code: String,
+    password: String,
+) -> Result<(), String> {
+    let master = stretched(&state, &server, password).await?;
+    let connections = state.connections.read().await;
+    let (connection, link) = signed_in(&connections, &server)?;
+    let a = link.session().totp_enable(sealed, code, master.as_deref());
+    run(&app, &server, &connection.tcp_tx, a).await;
+    Ok(())
+}
+
 /// An account request on a signed-in connection (codes, the vault).
 #[tauri::command]
 pub async fn account_request(
@@ -1555,5 +1584,15 @@ mod tests {
         assert!(matches!(same, ProviderAnswer::Same { yes: true }));
         let saved: ProviderAnswer = serde_json::from_str(r#"{"kind":"keysaved"}"#).unwrap();
         assert!(matches!(saved, ProviderAnswer::KeySaved));
+    }
+
+    #[test]
+    fn a_reconnect_says_that_nobody_asked_for_it() {
+        let read = |json: &str| match serde_json::from_str(json).unwrap() {
+            AccountArgs::Device { auto } => auto,
+            _ => panic!("not a device sign-in"),
+        };
+        assert!(read(r#"{"kind":"device","auto":true}"#));
+        assert!(!read(r#"{"kind":"device"}"#), "by hand");
     }
 }

@@ -3429,8 +3429,8 @@ dependencies = [
 
 [[package]]
 name = "l4f-audio"
-version = "0.1.0"
-source = "git+https://github.com/luki4fun/l4f-audio.git?tag=v0.1.1#3559b88d7f7b1526d263b228f9c77e45047ac6a2"
+version = "0.1.2"
+source = "git+https://github.com/luki4fun/l4f-audio.git?tag=v0.1.2#e2b278e1f707f67dd78b264844597d3ad723d761"
 dependencies = [
  "anyhow",
  "audiopus",
@@ -3460,8 +3460,8 @@ dependencies = [
 
 [[package]]
 name = "l4f-video"
-version = "0.1.0"
-source = "git+https://github.com/luki4fun/l4f-video.git?tag=v0.1.1#9fb30c6e03caf10abd1b3bbef5a6ef772f27f8fc"
+version = "0.1.2"
+source = "git+https://github.com/luki4fun/l4f-video.git?tag=v0.1.2#a30617fdc674d87c57c21c0ab60108f5fa5708a3"
 dependencies = [
  "anyhow",
  "ffmpeg-next",
@@ -7123,6 +7123,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tauri-plugin-single-instance"
+version = "2.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "726b6da0dd5bd1344f84f4108a622c07d01923baacb5c803a605189672c5352f"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "tauri-plugin-updater"
 version = "2.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7912,7 +7928,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voipc-client"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -7945,6 +7961,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-notification",
  "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tokio",
  "tokio-rustls",
@@ -7965,7 +7982,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-crypto"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7980,6 +7997,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "signal-crypto",
  "thiserror 2.0.21",
  "tracing",
  "uuid",
@@ -7989,7 +8007,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-game"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "anyhow",
  "l4f-audio",
@@ -8001,7 +8019,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-import"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "postcard",
  "serde",
@@ -8012,7 +8030,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-protocol"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "bytes",
  "postcard",
@@ -8025,7 +8043,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-accounts"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -8052,7 +8070,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-control"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "anyhow",
  "bytes",
@@ -8063,7 +8081,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-files"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "bytes",
  "rand 0.10.4",
@@ -8079,7 +8097,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-gk"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -8097,11 +8115,11 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-rate"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 
 [[package]]
 name = "voipc-server"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -8143,12 +8161,13 @@ dependencies = [
  "voipc-relay-rate",
  "webpki-roots",
  "wtransport",
+ "x509-parser",
  "zeroize",
 ]
 
 [[package]]
 name = "voipc-share"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "anyhow",
  "ffmpeg-next",

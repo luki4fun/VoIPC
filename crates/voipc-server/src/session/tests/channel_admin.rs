@@ -203,3 +203,81 @@ async fn a_channel_editor_cannot_switch_anonymity_off() {
         )
         .await;
 }
+
+/// A start on `path` as channels.json: with accounts on `db`, or without.
+async fn start_on(path: &std::path::Path, db: Option<&TempDb>) -> Arc<ServerState> {
+    let entries = crate::channels::load_and_prepare_channels(path).unwrap();
+    let mut state = match db {
+        Some(db) => layouts::restart(db, entries).await,
+        None => Arc::new(ServerState::new(
+            &legacy_config(),
+            ServerSettings::default(),
+            entries,
+            "test-admin-token".into(),
+        )),
+    };
+    crate::layout::keep_in(Arc::get_mut(&mut state).unwrap(), path.to_path_buf()).await;
+    state
+}
+
+/// REL-1: a password and an option set in the app on a channel from channels.json were gone
+/// with the next restart, and the room stood open with nobody told. Where the file cannot be
+/// written, whoever changed it hears that.
+#[tokio::test]
+async fn a_change_on_a_channel_from_the_file_survives_a_restart() {
+    let db = TempDb(std::env::temp_dir().join(format!(
+        "voipc-relay-{}.db",
+        hex::encode(rand::random::<[u8; 8]>())
+    )));
+    for db in [None, Some(&db)] {
+        let path = std::env::temp_dir().join(format!(
+            "voipc-channels-{}.json",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::write(&path, r#"[{"name": "staff"}]"#).unwrap();
+        let state = start_on(&path, db).await;
+        let mut ann = connect(&state, "ann#1234", IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
+        settled(&mut ann).await;
+        grant(&state, 1, &["voipc:channels"]);
+        ann.send(&ClientMessage::SetChannelPassword {
+            channel_id: 1,
+            password: Some("secret".into()),
+        })
+        .await;
+        let slower = |secs| ClientMessage::SetChannelOptions {
+            channel_id: 1,
+            options: ChannelOptions {
+                slow_mode_secs: Some(secs),
+                ..Default::default()
+            },
+        };
+        ann.send(&slower(30)).await;
+        ann.expect(
+            "both changes",
+            |m| matches!(m, ServerMessage::ChannelUpdated { channel } if channel.slow_mode_secs == 30),
+        )
+        .await;
+        // Read-only from here on: said, and not kept
+        let mut only_read = std::fs::metadata(&path).unwrap().permissions();
+        only_read.set_readonly(true);
+        std::fs::set_permissions(&path, only_read).unwrap();
+        ann.send(&slower(60)).await;
+        let ServerMessage::ChannelError { reason } = ann
+            .expect("the notice", |m| {
+                matches!(m, ServerMessage::ChannelError { .. })
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        assert!(reason.starts_with("This change lasts only until the server restarts"));
+
+        let again = start_on(&path, db).await;
+        let staff = again.channels.read().await[&1].info.clone();
+        assert!(staff.has_password, "the room stands open");
+        assert_eq!(staff.slow_mode_secs, 30);
+        let hash = again.channels.read().await[&1].password.clone().unwrap();
+        assert!(crate::channels::verify_password("secret", &hash));
+        std::fs::remove_file(&path).unwrap();
+    }
+}

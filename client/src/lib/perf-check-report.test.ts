@@ -109,12 +109,13 @@ test("a skipped draw step, a failed encode and a refused webcam each say so", ()
   const t = perfCheckText(
     run({
       encode: { error: "No share encoder opened: no device" },
-      draw: { windows: [], restarts: 0, skipped: "start VoIPC with WEBKIT_DISABLE_DMABUF_RENDERER=0 to measure drawing here" },
+      draw: { windows: [], restarts: 0, skipped: "the app decodes video itself on this system, and this step times this window's own decoder" },
       webcam: { error: "No camera was found." },
     }),
   );
   assert.match(t, /Encoding: failed: No share encoder opened: no device/);
-  assert.match(t, /skipped: start VoIPC with WEBKIT_DISABLE_DMABUF_RENDERER=0/);
+  assert.match(t, /skipped: the app decodes video itself on this system/);
+  assert.doesNotMatch(t, /WEBKIT_DISABLE_DMABUF_RENDERER/);
   assert.match(t, /Webcam: No camera was found\./);
   assert.ok(!t.includes("result:"), "no verdict without windows");
 });

@@ -10,18 +10,19 @@ import {
   previewUsers,
   channelNameById,
 } from "../stores/channels.js";
-import { addNotification } from "../stores/notifications.js";
+import { refused } from "../stores/notifications.js";
 import { openTextChannel } from "../stores/chat.js";
 import { activeTextChannelId, joinedTextChannelIds } from "../stores/chat-state.js";
 import { clearChannelUnread, noteChannelLogNames } from "../stores/chat-unread.js";
 import type { ChannelInfo } from "../types.js";
 import { fromServer } from "../connect.js";
 import { channelRosters } from "../stores/rosters.js";
+import { pendingInvites } from "../stores/invites.js";
 import { olderRelay } from "../stores/relay.js";
 import { livePath } from "../relay-rules.js";
 import { askArchiveChannels } from "../stores/imported.js";
 import { noteMade } from "../stores/sweep.js";
-import { channelRenamed, forgetAutoJoinAsk } from "../stores/channel-ui.js";
+import { channelRenamed, forgetAutoJoinAsk, ownChannelMade, passwordRefused } from "../stores/channel-ui.js";
 import { cleanLayout, type ChannelLayout } from "../channel-groups.js";
 import { channelErrorText } from "../chat-rules.js";
 import { upsertById } from "../stores/upsert.js";
@@ -31,6 +32,7 @@ export const channelsListeners = {
   "channel-created": (server: string, created: ChannelInfo) => {
     // Idempotent: the channel list snapshot may already contain it
     channels.of(server).update((chs) => upsertById(chs, created, (c) => c.channel_id).list);
+    if (created.created_by !== null && created.created_by === get(userId.peek(server))) ownChannelMade(server, created.name);
     if (created.text && created.created_by !== null && created.created_by === get(userId.peek(server))) {
       noteMade(server, created.channel_id);
     }
@@ -47,6 +49,8 @@ export const channelsListeners = {
     // they threw away straight back to them.
     if (goneName) clearChannelUnread(server, goneName);
     channels.of(server).update((chs) => chs.filter((ch) => ch.channel_id !== goneId));
+    // An invite to it leads nowhere now
+    pendingInvites.update((inv) => inv.filter((i) => i.server !== server || i.channel_id !== goneId));
     // Nobody is in a channel that does not exist, and the id will be handed
     // out again — a roster left here would be drawn under whatever gets it.
     channelRosters.of(server).update((m) => {
@@ -72,7 +76,9 @@ export const channelsListeners = {
   },
   "channel-error": (server: string, data: { reason: string }) => {
     // A post past 16 KiB, said plainly (one the composer never let by: a forward, say)
-    addNotification(`${fromServer(server)}${channelErrorText(data.reason)}`, "error");
+    const reason = channelErrorText(data.reason);
+    // In the prompt it answers, where one is open
+    if (!passwordRefused(server, reason)) refused(`${fromServer(server)}${reason}`);
   },
   "channel-layout": (server: string, layout: ChannelLayout) => {
     channelLayout.of(server).set(cleanLayout(layout));

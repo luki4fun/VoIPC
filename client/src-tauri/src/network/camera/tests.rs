@@ -141,12 +141,9 @@ impl Scene {
 }
 
 #[test]
-fn the_desktop_sends_and_views_cameras_android_only_views() {
+fn a_machine_that_opens_cameras_sends_and_every_one_views() {
     let s = support();
-    assert_eq!(
-        s.send,
-        cfg!(any(target_os = "linux", target_os = "windows"))
-    );
+    assert_eq!(s.send, crate::camera_capture::ready().is_ok());
     assert!(s.view, "every app views cameras");
 }
 
@@ -179,18 +176,23 @@ fn the_refusal_words_of_a_relay_without_cameras_are_the_pages() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_camera_is_on_only_after_the_preview_and_turn_on() {
-    // Privacy rules 1-2: no device, no start; the preview opens the device and tells nobody
+    // Privacy rule 1: no device, no start; opening the device (the camera button's one click
+    // opens it, then turns it on) tells nobody
     let mut s = scene();
     assert_eq!(
         s.camera.turn_on(),
         Err("Open the camera preview first".to_string())
     );
     assert!(s.sent().is_empty());
+    // Before a first picture: the box of the quality picked
+    assert_eq!(s.camera.start_size(camera::DEFAULT_TOP), (960, 540));
     let closed = s.open();
     assert_eq!(s.own()["preview"], true);
     assert_eq!(s.own()["on"], false);
     assert!(s.sent().is_empty(), "a preview tells the relay nothing");
     assert!(!closed.load(Ordering::Relaxed));
+    let pictured = || s.camera.shared.source.load(Ordering::Relaxed) != 0;
+    assert!(came_within(Duration::from_secs(5), pictured));
     s.camera.turn_on().unwrap();
     let sent = s.sent();
     assert!(
@@ -198,6 +200,7 @@ async fn a_camera_is_on_only_after_the_preview_and_turn_on() {
             sent.as_slice(),
             [ClientMessage::StartCamera {
                 codec: VideoCodec::H264,
+                // The stand-in's own, never scaled up
                 width: 640,
                 height: 360,
                 same_clock: false,
@@ -233,7 +236,7 @@ async fn out_of_voice_no_camera_opens() {
     let s = scene();
     s.is_voice.store(false, Ordering::Relaxed);
     assert_eq!(
-        s.camera.open_preview(None).await,
+        s.camera.open_preview(None, 2).await,
         Err("Join a voice channel first".to_string())
     );
     assert_eq!(s.own()["preview"], false);
@@ -338,6 +341,131 @@ async fn a_preview_closed_while_on_keeps_the_camera_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_phones_open_camera_closes_before_the_next_and_the_camera_stays_on() {
+    let mut s = scene();
+    let closed = s.open();
+    s.camera.turn_on().unwrap();
+    s.sent();
+    s.camera.close_for_the_next().await;
+    assert!(
+        closed.load(Ordering::Relaxed),
+        "the next one's open finds it closed"
+    );
+    assert_eq!(s.own()["on"], true);
+    assert!(s.sent().is_empty(), "the room was told of a switch");
+    // The next one opens in its place
+    let next = s.open();
+    assert_eq!(s.own()["preview"], true);
+    assert!(!next.load(Ordering::Relaxed));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_device_starts_at_full_quality_and_is_not_said_to_be_paused() {
+    let s = scene();
+    s.open();
+    s.camera.turn_on().unwrap();
+    // The link was too weak for the one that is on
+    s.camera.shared.paused.store(true, Ordering::Relaxed);
+    assert_eq!(s.own()["paused"], true);
+    s.open();
+    assert_eq!(s.own()["paused"], false);
+    assert_eq!(s.last_event("camera-own").unwrap()["paused"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_whose_next_device_does_not_open_goes_off_and_says_so() {
+    let mut s = scene();
+    s.open();
+    s.camera.turn_on().unwrap();
+    s.sent();
+    // On a desktop the first one stays open beside the try: it goes on
+    let gen = s.camera.inner().gen;
+    s.camera.did_not_open(gen);
+    assert_eq!(s.own()["on"], true);
+    // On a phone nothing is left to show
+    s.camera.close_for_the_next().await;
+    s.camera.did_not_open(gen - 1);
+    assert_eq!(
+        s.own()["on"],
+        true,
+        "an open that was overtaken decides nothing"
+    );
+    s.camera.did_not_open(gen);
+    assert_eq!(s.own()["on"], false);
+    assert!(matches!(s.sent()[..], [ClientMessage::StopCamera]));
+}
+
+/// Opens `device` at `top` while the scene's devices are stand-ins that open unless they are in
+/// `broken`, as (camera, quality). What was asked for, each with whether another was open then.
+async fn open_while(
+    s: &Scene,
+    device: Option<&str>,
+    top: usize,
+    broken: &[(Option<&str>, usize)],
+) -> (Result<(), String>, Vec<(Option<String>, usize, bool)>) {
+    let asked = Mutex::new(Vec::new());
+    let opened = s
+        .camera
+        .open_with(device.map(str::to_owned), top, |device, top, slot| {
+            let beside = s.camera.inner().device.is_some();
+            let refused = broken.contains(&(device.as_deref(), top));
+            asked.lock().unwrap().push((device.clone(), top, beside));
+            async move {
+                match refused {
+                    true => Err("no more input formats".to_string()),
+                    false => Ok(stand_in(slot).0.opened_as(device, top)),
+                }
+            }
+        })
+        .await;
+    (opened, asked.into_inner().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_camera_at_another_quality_closes_before_it_opens_again() {
+    let mut s = scene();
+    for (on, next, beside) in [
+        (None, None, false),
+        (Some("a"), Some("a"), false),
+        // The system's choice may be the one picked
+        (None, Some("a"), false),
+        (Some("a"), None, false),
+        // Another camera opens beside the one that is on, which goes on until then
+        (Some("a"), Some("b"), true),
+    ] {
+        open_while(&s, on, 1, &[]).await.0.unwrap();
+        s.camera.turn_on().unwrap();
+        s.sent();
+        let (opened, asked) = open_while(&s, next, 0, &[]).await;
+        assert_eq!(opened, Ok(()));
+        assert_eq!(asked, [(next.map(str::to_owned), 0, beside)]);
+        assert_eq!(s.own()["on"], true);
+        assert!(s.sent().is_empty(), "the room was told of a switch");
+        s.camera.stop(true);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_that_does_not_open_at_the_quality_picked_goes_on_at_the_one_before() {
+    let mut s = scene();
+    open_while(&s, None, 1, &[]).await.0.unwrap();
+    s.camera.turn_on().unwrap();
+    s.sent();
+    let (opened, asked) = open_while(&s, None, 0, &[(None, 0)]).await;
+    assert_eq!(opened, Err("no more input formats".to_string()));
+    assert_eq!(asked, [(None, 0, false), (None, 1, false)]);
+    let was = s.camera.inner().device.as_ref().map(run::Device::opened_as);
+    assert_eq!(was, Some((None, 1)));
+    assert_eq!(s.own()["on"], true);
+    assert!(s.sent().is_empty());
+    // Nor at the one before: off, and the room told
+    let (opened, _) = open_while(&s, None, 0, &[(None, 0), (None, 1)]).await;
+    assert!(opened.is_err());
+    assert_eq!(s.own()["on"], false);
+    assert!(matches!(s.sent()[..], [ClientMessage::StopCamera]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_device_opened_after_a_stop_closes_at_once() {
     // The portal asked while the camera was turned off: the late device is not kept
     let s = scene();
@@ -425,15 +553,10 @@ async fn viewer_counts_before_turn_on_and_link_trouble_are_taken_as_the_page_tak
     s.camera.on_viewer_count(3);
     assert_eq!(s.own()["viewers"], 0, "not on: no viewers");
     s.camera.on_link_summary(2, 1, 0, 0);
-    assert_eq!(
-        s.camera.shared.signals.trouble_ms.load(Ordering::Relaxed),
-        0
-    );
-    s.camera.on_link_summary(3, 0, 2, 0);
-    assert_ne!(
-        s.camera.shared.signals.trouble_ms.load(Ordering::Relaxed),
-        0
-    );
+    assert_eq!(s.camera.shared.signals.last_trouble(), None);
+    s.camera.on_link_summary(3, 1, 2, 0);
+    let (_, why) = s.camera.shared.signals.last_trouble().expect("trouble");
+    assert_eq!(why, "of 3 viewers 2 dropped, 0 behind, 1 reports");
     s.camera.on_keyframe_requested();
     assert!(s.camera.shared.signals.key_asked.load(Ordering::Relaxed));
 }
@@ -451,13 +574,33 @@ async fn an_unplugged_camera_turns_off_and_says_so() {
     s.camera.adopt(gen, capture, slot.clone()).unwrap();
     s.camera.turn_on().unwrap();
     assert!(!s.camera.device_dead());
-    // The device goes away under us: its slot closes
-    slot.close();
+    // The device goes away under us: its capture says why, and the page is told that
+    slot.end("The camera went away.".into());
     assert!(s.camera.device_dead());
     s.camera.device_died();
     assert!(s.closes(&closed));
     assert_eq!(s.own()["on"], false);
-    assert!(s.last_event("camera-error").is_some());
+    assert_eq!(
+        s.last_event("camera-error").unwrap()["reason"],
+        "The camera went away."
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_that_died_without_a_word_is_said_in_ours() {
+    let s = scene();
+    let slot = PictureSlot::new();
+    let (capture, closed) = stand_in(slot.clone());
+    let gen = {
+        let mut inner = s.camera.inner();
+        inner.gen += 1;
+        inner.gen
+    };
+    s.camera.adopt(gen, capture, slot.clone()).unwrap();
+    slot.close();
+    s.camera.device_died();
+    assert!(s.closes(&closed));
+    assert_eq!(s.last_event("camera-error").unwrap()["reason"], DIED);
 }
 
 #[test]
@@ -503,6 +646,30 @@ fn the_camera_lane_yields_to_the_share_and_to_its_cap() {
     assert!(!lane2.room(8));
 }
 
+/// A phone's encoder that was late gives two frames with one call, and one that takes a picture's
+/// whole time asks for the next before the sender task ran: refused, either stepped the camera
+/// down on a good link.
+#[test]
+fn frames_not_yet_taken_by_the_sender_count_as_on_their_way() {
+    use voipc_share::camera_send::CameraSink;
+    let (tx, mut rx) = mpsc::channel(FRAMES_QUEUED);
+    let (share_tx, _share_rx) = mpsc::channel(4);
+    let lane = CameraLane {
+        tx,
+        share_tx,
+        share_in_flight: Arc::new(VideoInFlight::default()),
+        in_flight: Arc::new(VideoInFlight::default()),
+        way: Way::Streams,
+    };
+    assert!(lane.send(vec![vec![1]]));
+    assert!(lane.send(vec![vec![2]]));
+    assert!(lane.room(3));
+    lane.in_flight.written(Instant::now());
+    assert!(!lane.room(3), "two in our queue and one on the link");
+    rx.try_recv().unwrap();
+    assert!(lane.room(3));
+}
+
 /// The tunnel's side of a camera lane, and what a test reads of it: its video lane, its probes,
 /// where its pings went.
 struct TunnelSide {
@@ -532,7 +699,7 @@ fn tunnel_side() -> TunnelSide {
 #[test]
 fn on_the_tcp_fallback_a_camera_frame_goes_only_into_an_empty_lane() {
     use voipc_share::camera_send::CameraSink;
-    let (tx, _rx) = mpsc::channel(FRAMES_QUEUED);
+    let (tx, mut rx) = mpsc::channel(FRAMES_QUEUED);
     let (share_tx, _share_rx) = mpsc::channel(4);
     let TunnelSide {
         way,
@@ -556,6 +723,15 @@ fn on_the_tcp_fallback_a_camera_frame_goes_only_into_an_empty_lane() {
     // Its frame waiting for the sender task: no second one
     assert!(lane.send(vec![vec![0x17]]));
     assert!(!lane.room(3));
+    rx.try_recv().unwrap();
+    assert!(lane.room(3));
+    // Taken a moment later, by a sender task that had not run yet
+    let looks = std::cell::Cell::new(0);
+    assert!(lane::soon(|| {
+        looks.set(looks.get() + 1);
+        looks.get() == 3
+    }));
+    assert!(!lane::soon(|| false));
 }
 
 #[test]

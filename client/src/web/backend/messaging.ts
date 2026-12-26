@@ -293,9 +293,8 @@ export class Messaging {
 
   /** A direct message for an account that is away (hex id): kept in the
    *  stored log only, which is the one way it reaches them. Returns its id. */
-  sendKeptDm(accountHex: string, content: string, ttlSecs?: number, refs?: MessageRefs): string {
+  sendKeptDm(accountHex: string, content: string, ttlSecs?: number, refs?: MessageRefs, messageId = wasm().newMessageId()): string {
     if (!this.s.account) throw new Error("Not signed in to an account on that server");
-    const messageId = wasm().newMessageId();
     // A report kept for this one message: the dialog asked. Anything else needs
     // cloud copies on.
     const once = !!refs?.fwd?.report;
@@ -304,15 +303,14 @@ export class Messaging {
   }
 
   /** Sender-key encrypted channel message; queued until a sender key was distributed. */
-  sendChannelMessage(content: string, channelId = this.s.channelId, ttlSecs?: number, refs?: MessageRefs): void {
+  sendChannelMessage(content: string, channelId = this.s.channelId, ttlSecs?: number, refs?: MessageRefs, messageId = wasm().newMessageId()): void {
     if (channelId === 0) throw new Error("Chat is not available in the lobby");
     // Under the group key a text channel's posts and a voice room's chat both go through it
     const text = this.s.roster.isTextChannel(channelId);
     const gk = gkPosts(this.s.gk.path) && (text || channelId === this.s.channelId);
 
-    // The id travels inside the ciphertext, so our own echo and every
-    // receiver's copy file the message under the same one.
-    const messageId = wasm().newMessageId();
+    // The id (a new one, or that of a message sent again) travels inside the ciphertext, so our
+    // own echo and every receiver's copy file the message under the same one.
     const envelope = wasm().envelope(messageId, content, ttlSecs, refs);
     const event = {
       channel_id: channelId,
@@ -425,12 +423,11 @@ export class Messaging {
   }
 
   /** Pairwise-encrypted DM; queued until the Signal session exists. */
-  sendDirectMessage(targetUserId: number, content: string, ttlSecs?: number, refs?: MessageRefs): void {
+  sendDirectMessage(targetUserId: number, content: string, ttlSecs?: number, refs?: MessageRefs, messageId = wasm().newMessageId()): void {
     // The same envelope a channel message uses since 0.9.0: a DM had nowhere to
     // put a destruction timer while it was raw text, and this also gives it the
     // id it never had. `openEnvelope` reads plain text as text, so a peer that
     // sends the old shape still arrives.
-    const messageId = wasm().newMessageId();
     // Between two accounts, and with cloud copies on, it is kept for them too.
     this.s.account?.outgoingDm(this.s, targetUserId, wasm().envelope(messageId, content, ttlSecs, refs), ttlSecs);
     let encrypted: { ciphertext: Uint8Array; message_type: number } | null = null;

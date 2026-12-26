@@ -29,6 +29,7 @@ const {
   wizardCut,
   wizardForget,
   wizardGoOn,
+  wizardLook,
   wizardOpen,
   wizardRead,
   wizardStart,
@@ -639,6 +640,52 @@ function twoChecks() {
     command === "import_open" ? new Promise((yes, no) => held.set(args.token!, { yes, no })) : undefined;
   return held;
 }
+
+test("the bot is invited with the token already given: one more look, and no token", async () => {
+  fresh();
+  const none = { ...opened, guilds: [] };
+  let guilds: object[] = [];
+  answers.__answer = (command) => (command === "import_open" ? none : command === "import_look" ? { ...opened, guilds } : undefined);
+  wizardStart(S);
+  await wizardOpen(S, "the-token");
+  assert.equal(wizard().guild, "");
+  await wizardLook(S);
+  assert.equal(wizard().step, "pick", "still on no server, and still here");
+  guilds = opened.guilds;
+  await wizardLook(S);
+  assert.equal(wizard().guild, "7", "Read it can be pressed");
+  assert.equal(wizard().looking, false);
+  assert.deepEqual(sent("import_look"), [{ server: S }, { server: S }]);
+  assert.deepEqual(sent("import_forget"), []);
+});
+
+test("a second look keeps the server picked, and says what went wrong", async () => {
+  fresh();
+  const two = { ...opened, guilds: [...opened.guilds, { id: "8", name: "h", admin: true }] };
+  answers.__answer = (command) => (command === "import_open" || command === "import_look" ? two : undefined);
+  wizardStart(S);
+  await wizardOpen(S, "t");
+  moveWizard.of(S).update((w) => ({ ...w, guild: "8" }));
+  await wizardLook(S);
+  assert.equal(wizard().guild, "8");
+  answers.__answer = () => Promise.reject("Discord did not answer.");
+  await wizardLook(S);
+  assert.deepEqual([wizard().step, wizard().error, wizard().looking], ["pick", "Discord did not answer.", false]);
+  answers.__answer = () => Promise.reject(NO_TOKEN);
+  await wizardLook(S);
+  assert.equal(wizard().step, "token", "its hour is over");
+});
+
+// MOVE-2
+test("a refusal during the read stops the importer's too, or the next Read it is refused", () => {
+  fresh();
+  moveWizard.of(S).update((w) => ({ ...w, step: "pick", guild: "7" }));
+  wizardRead(S);
+  adminError.of(S).set("Not done: that takes a code.");
+  moveRefused(S);
+  assert.equal(wizard().step, "pick");
+  assert.deepEqual(sent("import_stop"), [{ server: S }]);
+});
 
 test("a token check left behind cannot speak for the one after it", async () => {
   fresh();

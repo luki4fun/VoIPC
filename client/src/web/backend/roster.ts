@@ -266,6 +266,8 @@ export class Roster {
       // So did our camera (never on again by itself) and the cameras we watched
       this.s.camera.stop();
       this.s.cameras.forget();
+      // And whose media did not open there
+      this.s.keyHealth.forget();
     }
     // A fresh attach starts flat, so the room's mode is set even when the
     // channel id itself did not change.

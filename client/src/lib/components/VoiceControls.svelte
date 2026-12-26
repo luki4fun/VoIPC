@@ -15,11 +15,12 @@
     transmitHeldByGame,
   } from "../stores/connection.js";
   import { viewingVoice, voice, voiceChannel } from "../stores/channels.js";
-  import { voiceRestriction } from "../stores/restrictions.js";
-  import { heldLine } from "../restrict-rules.js";
+  import { unheard } from "../stores/unheard.js";
+  import { keyLabel } from "../keybind.js";
   import { serverEntries } from "../connect.js";
   import { volume, inputGain, pttKey, noiseSuppression } from "../stores/settings.js";
   import { micLane } from "../stores/mixer.js";
+  import { micFailed, tryMicAgain } from "../stores/mic-failed.js";
   import {
     audioLevel,
     headsetRoute,
@@ -45,7 +46,7 @@
   // In no voice channel on any server there is nothing to talk into
   let voiceDisabled = $derived($voice === null);
 
-  const heldBack = $derived($voiceRestriction?.voice ? heldLine($voiceRestriction, "voice", Date.now()) : "");
+  const heldBack = $derived($unheard?.why ?? "");
 
   // Whether the talk button holds a press of its own (not the hotkey's or the
   // game's): one still held when the button goes away without a blur is let
@@ -59,6 +60,10 @@
     pttHeld = false;
     void stopTransmit();
   }
+  // ...and one held while the button goes dead: a disabled button never hears its release
+  $effect(() => {
+    if (($isMuted || heldBack) && pttHeld) pttStop();
+  });
   function letGoOnRemove(_node: HTMLElement) {
     return {
       destroy() {
@@ -139,7 +144,7 @@
           class:active={$isTransmitting}
           class:by-game={$transmitHeldByGame}
           aria-pressed={$isTransmitting}
-          disabled={!!heldBack}
+          disabled={!!heldBack || $isMuted}
           onpointerdown={(e) => {
             if (e.button !== 0) return;
             (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
@@ -165,11 +170,23 @@
           use:letGoOnRemove
           title={heldBack ||
             ($transmitHeldByGame
-              ? "The game is holding your push-to-talk (Settings → Game Integration)"
+              ? "The game is holding your push-to-talk (Settings → Games)"
               : undefined)}
         >
-          {heldBack ? "Nobody hears you" : $transmitHeldByGame ? "Game is talking" : `Talk: ${$pttKey}`}
+          {heldBack
+            ? $unheard?.label
+            : $isMuted
+              ? "Unmute to talk"
+              : $transmitHeldByGame
+                ? "Game is talking"
+                : `Talk: ${keyLabel($pttKey)}`}
         </button>
+      {/if}
+    {:else if $micFailed}
+      <!-- Neither mode may claim a microphone that is not open -->
+      <span class="mode-label">Microphone off</span>
+      {#if $micFailed.why === "refused"}
+        <button class="btn btn-secondary" onclick={tryMicAgain}>Try again</button>
       {/if}
     {:else if $voiceMode === "vad"}
       <div class="vad-meter">
@@ -191,7 +208,7 @@
         />
       </div>
     {:else}
-      <span class="mode-label">Microphone always on</span>
+      <span class="mode-label">{$isMuted ? "Muted" : $isTransmitting ? "Microphone always on" : "Microphone off"}</span>
     {/if}
 
     <div class="divider"></div>
@@ -490,13 +507,13 @@
 
   /* A phone on its side: one row. Three rows took the height a watched share
      needs; the sliders are in the mixer, and in the bar in portrait. */
-  @media (max-height: 520px) and (pointer: coarse) {
-    .voice-controls.mobile .control-group {
+  @media (pointer: coarse) {
+    :global(html[data-low]) .voice-controls.mobile .control-group {
       order: 0;
       flex-basis: auto;
     }
 
-    .voice-controls.mobile .volume {
+    :global(html[data-low]) .voice-controls.mobile .volume {
       display: none;
     }
   }

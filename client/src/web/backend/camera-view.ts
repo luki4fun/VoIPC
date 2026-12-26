@@ -6,6 +6,7 @@
 
 import { probeCodec, VideoSink, type SinkHost } from "../../lib/video-sink";
 import { camerasToWatch, ShownFloors, type TileFloor } from "../../lib/camera-rules";
+import { cameraStalled } from "../../lib/camera-stage-rules";
 import { gapHoldsForKey } from "../../lib/share-rules";
 import { VideoFeed } from "./video-feed";
 import { wasm, type AssembledFrame } from "./wasm";
@@ -56,6 +57,10 @@ class Tile implements SinkHost {
   private windowDropped = 0;
   private windowReceived = 0;
   private lastKeyAsk = -Infinity;
+  /** When its latest whole frame came, drawn or not; before the first, when the tile was made. */
+  private lastFrame = performance.now();
+  /** Said to the page (`camera-stalled`). */
+  private stalled = false;
   /** The canvas whose first picture was told (`camera-frame`). */
   private announced: HTMLCanvasElement | null = null;
   private readonly timers: ReturnType<typeof setInterval>[] = [];
@@ -77,6 +82,7 @@ class Tile implements SinkHost {
     this.timers.push(
       setInterval(() => {
         if (this.sink.waitingForKey) this.requestKeyframe();
+        this.tellStalled(cameraStalled(this.lastFrame, performance.now()));
       }, KEYFRAME_REQUEST_INTERVAL_MS),
       setInterval(() => this.sendLossReport(), LOSS_REPORT_INTERVAL_MS),
     );
@@ -87,15 +93,18 @@ class Tile implements SinkHost {
     this.bytesReceived += bytes.length;
     const ids = cameraIds(bytes);
     if (ids !== null && this.floor.replayed(ids.stream, ids.frameId)) return; // shown already
-    if (!s.mediaKeys.hasChannel(s.channelId)) return; // no key: the fragment is dropped
+    // No key: the fragment is dropped, and said (`key-health.ts`)
+    if (!s.mediaKeys.hasChannel(s.channelId)) return s.keyHealth.failed(this.userId, "camera: no key");
     let r;
     try {
       r = this.feed.push(s.mediaKeys, s.channelId, bytes);
     } catch (e) {
+      s.keyHealth.failed(this.userId, "camera");
       console.warn(`camera ${this.userId}: decryption failed:`, e);
       this.framesDropped++;
       return;
     }
+    s.keyHealth.opened(this.userId);
     // It opened: its ids are the sender's own
     if (ids !== null) this.view.shown.handed(this.userId, ids.stream, ids.frameId);
     if (this.sink.waitingForKey && !r.is_keyframe) this.requestKeyframe();
@@ -109,12 +118,21 @@ class Tile implements SinkHost {
     }
     this.framesReceived++;
     this.windowReceived++;
+    this.lastFrame = performance.now();
+    this.tellStalled(false);
     // The sender's stamp (not authenticated) is only the playout clock's hint
     this.sink.push(f.frame, f.is_keyframe, f.timestamp * 1000, f.timestamp);
   }
 
+  private tellStalled(stalled: boolean): void {
+    if (stalled === this.stalled) return;
+    this.stalled = stalled;
+    this.view.s.emit("camera-stalled", { user_id: this.userId, stalled });
+  }
+
   close(): void {
     for (const t of this.timers) clearInterval(t);
+    this.tellStalled(false);
     this.feed.close();
     this.sink.close();
   }
@@ -122,6 +140,9 @@ class Tile implements SinkHost {
   // ── SinkHost ──
 
   requestKeyframe(): void {
+    // Its frames do not open here: a keyframe would not either. One viewer without the room's
+    // keys cost a camera a keyframe a second, for everyone who watched it (ivy, 2026-12-22)
+    if (this.view.s.keyHealth.isTold(this.userId)) return;
     const now = performance.now();
     if (now - this.lastKeyAsk < KEYFRAME_REQUEST_INTERVAL_MS) return;
     this.lastKeyAsk = now;

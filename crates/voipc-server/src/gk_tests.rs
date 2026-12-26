@@ -2571,13 +2571,21 @@ async fn a_batch_a_slow_due_carries_is_asked_of_no_other_keyholder() {
     );
 }
 
-/// C3c F6: a slow due asked with an exit batch that another keyholder's Fresh then dealt
-/// with is rebased without those exits; the relay checks it against its due trimmed the
-/// same way, so it is taken, not refused `CHECK`.
-#[tokio::test]
-async fn a_slow_due_rebased_after_a_fresh_dealt_its_exits_is_taken() {
-    let store = Store::memory();
-    let (mut g, k, mut hk, people, mut now) = seated_group(&store).await;
+/// A group with two keyholders and a due out to each: the first is asked the second's Remove
+/// (slow, with the exit of a member that left), and the second both exits, the next member's too.
+struct TwoDues {
+    g: GroupState,
+    k: Person,
+    hk: Holds,
+    v: Person,
+    hv: Holds,
+    remove: (u64, DuePiece),
+    exits: (u64, DuePiece),
+    now: u64,
+}
+
+async fn two_dues_out(store: &Store) -> TwoDues {
+    let (mut g, k, mut hk, people, mut now) = seated_group(store).await;
     // A second keyholder: seated, then promoted
     let v = Person::guest(5);
     let mut out = vec![];
@@ -2590,16 +2598,16 @@ async fn a_slow_due_rebased_after_a_fresh_dealt_its_exits_is_taken() {
     let b = join(&g, &k, &mut hk, &piece, now);
     let mut out = vec![];
     let t = send(&mut g, k.sid, due, &b, now, &mut out).expect("taken");
-    land(&mut g, &store, t, now, &mut out).await;
+    land(&mut g, store, t, now, &mut out).await;
     hk.took(b);
     let (due, piece) = dues(&out, k.sid).pop().expect("a Promote due");
     assert_eq!(piece.kind, gk::due::PROMOTE);
     let b = opening(&g, &k, &mut hk, &piece, now);
     let mut out = vec![];
     let t = send(&mut g, k.sid, due, &b, now, &mut out).expect("taken");
-    land(&mut g, &store, t, now, &mut out).await;
+    land(&mut g, store, t, now, &mut out).await;
     hk.took(b);
-    let mut hv = Holds {
+    let hv = Holds {
         ring: Keyring {
             base: hk.ring.base.clone(),
             buckets: hk.ring.buckets.clone(),
@@ -2616,8 +2624,7 @@ async fn a_slow_due_rebased_after_a_fresh_dealt_its_exits_is_taken() {
     g.tick(now, &mut out);
     let (slow, remove) = dues(&out, k.sid).pop().expect("the Remove");
     assert_eq!((remove.kind, remove.exits.len()), (gk::due::REMOVE, 1));
-    let first = opening(&g, &k, &mut hk, &remove, now);
-    // The next member leaves: both exits go to the other keyholder, whose Fresh lands first
+    // The next member leaves: both exits go to the other keyholder
     let mut out = vec![];
     g.leave(people[1].sid, cause::LEAVE, now, &mut out);
     now += 2_100;
@@ -2627,6 +2634,36 @@ async fn a_slow_due_rebased_after_a_fresh_dealt_its_exits_is_taken() {
         .pop()
         .expect("the batch, to the other keyholder");
     assert_eq!((piece.kind, piece.exits.len()), (gk::due::EXITS, 2));
+    TwoDues {
+        g,
+        k,
+        hk,
+        v,
+        hv,
+        remove: (slow, remove),
+        exits: (fresh, piece),
+        now,
+    }
+}
+
+/// C3c F6: a slow due asked with an exit batch that another keyholder's Fresh then dealt
+/// with is rebased without those exits; the relay checks it against its due trimmed the
+/// same way, so it is taken, not refused `CHECK`.
+#[tokio::test]
+async fn a_slow_due_rebased_after_a_fresh_dealt_its_exits_is_taken() {
+    let store = Store::memory();
+    let TwoDues {
+        mut g,
+        k,
+        mut hk,
+        v,
+        mut hv,
+        remove: (slow, remove),
+        exits: (fresh, piece),
+        now,
+    } = two_dues_out(&store).await;
+    let first = opening(&g, &k, &mut hk, &remove, now);
+    // The other keyholder's Fresh lands first
     let b = opening(&g, &v, &mut hv, &piece, now);
     let mut out = vec![];
     let t = send(&mut g, v.sid, fresh, &b, now, &mut out).expect("taken");
@@ -2646,6 +2683,40 @@ async fn a_slow_due_rebased_after_a_fresh_dealt_its_exits_is_taken() {
     assert_eq!(stales(&out, k.sid), Vec::<u8>::new(), "not refused CHECK");
     land(&mut g, &store, t.expect("taken"), now, &mut out).await;
     assert_eq!(g.holders.set.len(), 1, "the resigned entry is gone");
+}
+
+/// Nobody knows whether the first of two commits on one head landed: the second is not written,
+/// whichever it is, and what it was asked is asked again once that is known.
+#[tokio::test]
+async fn a_commit_that_comes_while_the_one_before_is_unsure_is_not_written() {
+    let store = Store::memory();
+    let TwoDues {
+        mut g,
+        k,
+        mut hk,
+        v,
+        mut hv,
+        remove: (slow, remove),
+        exits: (fresh, piece),
+        mut now,
+    } = two_dues_out(&store).await;
+    let first = opening(&g, &v, &mut hv, &piece, now);
+    let second = opening(&g, &k, &mut hk, &remove, now);
+    let mut out = vec![];
+    let t = send(&mut g, v.sid, fresh, &first, now, &mut out).expect("taken");
+    g.commit_unsure(t, now);
+    let mut out = vec![];
+    assert!(send(&mut g, k.sid, slow, &second, now, &mut out).is_none());
+    assert_eq!(stales(&out, k.sid), vec![stale::STORE]);
+    now += 1_000;
+    let t = g.unsure_due(now).expect("the first, looked for");
+    let mut out = vec![];
+    land(&mut g, &store, t, now, &mut out).await;
+    now += 2_000;
+    g.tick(now, &mut out);
+    let (_, piece) = dues(&out, k.sid).pop().expect("asked again");
+    assert_eq!(piece.kind, gk::due::REMOVE);
+    assert_eq!(g.missed_total, 0);
 }
 
 #[tokio::test]
@@ -5883,9 +5954,21 @@ async fn voice_room_of(
     people: Vec<Person>,
     anonymous: bool,
 ) -> (GroupState, Vec<Person>, Holds, u64) {
+    let (mut g, people, mut h, now, promote) = voice_room_promoting(store, people, anonymous).await;
+    voice_commit(&mut g, store, &people[0], &mut h, promote, now).await;
+    let us: Vec<Option<u32>> = g.holders.set.iter().map(|e| e.u).collect();
+    assert_eq!(us, vec![Some(people[0].sid), Some(people[1].sid)]);
+    (g, people, h, now)
+}
+
+/// `voice_room_of` with the promotion of its second keyholder still out: the due.
+async fn voice_room_promoting(
+    store: &Store,
+    people: Vec<Person>,
+    anonymous: bool,
+) -> (GroupState, Vec<Person>, Holds, u64, (u64, DuePiece)) {
     let mut g = voice_group();
     g.anonymous = anonymous;
-    let sids: Vec<UserId> = people.iter().map(|p| p.sid).collect();
     let mut now = now_ms();
     let mut out = vec![];
     for p in &people {
@@ -5914,10 +5997,17 @@ async fn voice_room_of(
     assert_eq!(promote.1.kind, gk::due::PROMOTE);
     let named = promote.1.promote.as_ref().map(|c| c.m);
     assert_eq!(named, Some(people[1].m().into()), "the next lowest");
-    voice_commit(&mut g, store, k, &mut h, promote, now).await;
-    let us: Vec<Option<u32>> = g.holders.set.iter().map(|e| e.u).collect();
-    assert_eq!(us, vec![Some(sids[0]), Some(sids[1])]);
-    (g, people, h, now)
+    (g, people, h, now, promote)
+}
+
+/// `p` follows and fetches; its Join is due 250 ms later, if one can be asked.
+fn comes_to_the_room(g: &mut GroupState, p: &Person, now: &mut u64) -> Vec<Out> {
+    let mut out = vec![];
+    g.follow(p.sid, p.account);
+    assert_eq!(g.fetch(p.sid, p.fetch(), *now, &mut out), Fetched::Not);
+    *now += 250;
+    g.tick(*now, &mut out);
+    out
 }
 
 /// A voice seat is the member's connection pair, named by its account, or by the connection
@@ -6050,6 +6140,333 @@ async fn a_voice_keyholders_leave_is_a_remove_asked_at_once_that_rolls_the_seed(
     assert_eq!((head.kind, head.seed), (Kind::KeyholdersRemove, seed + 1));
     assert_eq!(g.holders.set.len(), 1);
     assert!(!g.seats.contains_key(&people[1].seat()));
+}
+
+/// `p` follows and fetches while its old seat waits to exit: seated again after that. An
+/// answer as seated is taken as the actor takes one whose welcome went out (`lost`).
+fn comes_back(g: &mut GroupState, p: &Person, now: u64) {
+    g.follow(p.sid, p.account);
+    if let Fetched::Seated(_) = g.fetch(p.sid, p.fetch(), now, &mut vec![]) {
+        g.rejoin(p.sid, p.fetch(), now, &mut vec![]);
+    }
+}
+
+fn leaves_and_is_back(g: &mut GroupState, p: &Person, now: u64) {
+    g.leave(p.sid, cause::LEAVE, now, &mut vec![]);
+    comes_back(g, p, now);
+}
+
+/// The second member leaves while the only keyholder is asked to promote it: the promotion
+/// goes with it, and its commit, on its way already, is no miss. The keyholder is the only one
+/// there is, so whoever comes next is asked of it at once.
+#[tokio::test]
+async fn a_leave_while_it_is_being_made_keyholder_leaves_the_only_keyholder_to_ask() {
+    let store = Store::memory();
+    let two = [2, 3].map(Person::guest).into();
+    let (mut g, people, mut h, mut now, (due, piece)) =
+        voice_room_promoting(&store, two, false).await;
+    let k = &people[0];
+    let b = opening(&g, k, &mut h, &piece, now);
+    let mut out = vec![];
+    g.leave(3, cause::LEAVE, now, &mut out);
+    assert_eq!(stales(&out, 2), vec![stale::NOT_DUE], "taken back at once");
+    let mut out = vec![];
+    assert!(send(&mut g, 2, due, &b, now, &mut out).is_none());
+    let out = comes_to_the_room(&mut g, &Person::guest(4), &mut now);
+    let (_, piece) = dues(&out, 2).pop().expect("the next one's Join");
+    assert_eq!(piece.kind, gk::due::JOIN);
+    assert_eq!(g.missed_total, 0);
+}
+
+/// A keyholder that cannot promote a member (its pair does not check there) is not passed
+/// over for what else is due, and is not asked that promotion again.
+#[tokio::test]
+async fn the_only_voice_keyholder_refusing_a_candidate_is_still_asked_the_next_join() {
+    let store = Store::memory();
+    let two = [2, 3].map(Person::guest).into();
+    let (mut g, _, _, mut now, (due, _)) = voice_room_promoting(&store, two, false).await;
+    let mut out = vec![];
+    g.decline(2, due, gk::decline::CANDIDATE, now, &mut out);
+    assert!(dues(&out, 2).is_empty(), "not the same promotion again");
+    let out = comes_to_the_room(&mut g, &Person::guest(4), &mut now);
+    let (_, piece) = dues(&out, 2).pop().expect("the next one's Join");
+    assert_eq!(piece.kind, gk::due::JOIN);
+}
+
+/// A voice room whose only keyholder stalls past a Join's deadline asks it again 3 s later:
+/// who joined hears nobody until then.
+#[tokio::test]
+async fn a_voice_room_whose_only_keyholder_missed_a_join_asks_it_again_within_three_seconds() {
+    let store = Store::memory();
+    let two = [2, 3].map(Person::guest).into();
+    let (mut g, _, _, mut now, (due, _)) = voice_room_promoting(&store, two, false).await;
+    let mut out = vec![];
+    g.decline(2, due, gk::decline::CANDIDATE, now, &mut out);
+    let out = comes_to_the_room(&mut g, &Person::guest(4), &mut now);
+    assert_eq!(dues(&out, 2).len(), 1);
+    now += 5_000;
+    let mut out = vec![];
+    g.tick(now, &mut out);
+    assert_eq!(stales(&out, 2), vec![stale::TIMED_OUT]);
+    assert!(dues(&out, 2).is_empty());
+    assert_eq!(g.wake(now), Some(now + 3_000));
+    now += 3_000;
+    let mut out = vec![];
+    g.tick(now, &mut out);
+    let (_, piece) = dues(&out, 2).pop().expect("the Join again");
+    assert_eq!(piece.kind, gk::due::JOIN);
+}
+
+/// Out of the room and back while the Join that seats it is still out: the Join seats it, and
+/// the leave has nothing to take out any more.
+#[tokio::test]
+async fn a_member_back_before_its_own_join_landed_keeps_the_seat_that_join_gives_it() {
+    let store = Store::memory();
+    let (mut g, people, mut h, mut now) = voice_room(&store, &[2, 3]).await;
+    let x = Person::guest(4);
+    let out = comes_to_the_room(&mut g, &x, &mut now);
+    let ks = [&people[0], &people[1]];
+    let (k, due, piece) = asked(&out, &ks).expect("its Join");
+    g.leave(4, cause::LEAVE, now, &mut vec![]);
+    g.follow(4, None);
+    let back = g.fetch(4, x.fetch(), now, &mut vec![]);
+    assert_eq!(back, Fetched::Not, "it waits for its seat");
+    voice_commit(&mut g, &store, k, &mut h, (due, piece), now).await;
+    assert!(g.seats.contains_key(&x.seat()));
+    assert_eq!(g.exits.waiting(), 0, "nobody left");
+}
+
+/// Out of the room, its Join lands, and it is back before the exit that then waited was taken:
+/// its seat goes with that exit, so it is not answered as seated (its welcome is still there
+/// to be had) but seated again right after.
+#[tokio::test]
+async fn a_member_back_after_its_own_join_landed_without_it_is_seated_again() {
+    let store = Store::memory();
+    let (mut g, people, mut h, mut now) = voice_room(&store, &[2, 3]).await;
+    let x = Person::guest(4);
+    let out = comes_to_the_room(&mut g, &x, &mut now);
+    let ks = [&people[0], &people[1]];
+    let (k, due, piece) = asked(&out, &ks).expect("its Join");
+    g.leave(4, cause::LEAVE, now, &mut vec![]);
+    voice_commit(&mut g, &store, k, &mut h, (due, piece), now).await;
+    assert_eq!(g.exits.waiting(), 1, "it left, so it goes");
+    g.follow(4, None);
+    let back = g.fetch(4, x.fetch(), now, &mut vec![]);
+    assert_eq!(back, Fetched::Not, "its seat is about to go");
+    // The exit is taken, then its Join
+    for kind in [gk::due::EXITS, gk::due::JOIN] {
+        now += 2_000;
+        let mut out = vec![];
+        g.tick(now, &mut out);
+        let (k, due, piece) = asked(&out, &ks).expect("a due");
+        assert_eq!(piece.kind, kind);
+        voice_commit(&mut g, &store, k, &mut h, (due, piece), now).await;
+    }
+    assert!(g.seats.contains_key(&x.seat()));
+    assert_eq!(g.exits.waiting(), 0);
+}
+
+/// Out of the room, back, and out again before the first exit was taken: nobody waits for that
+/// seat, so nobody seats it.
+#[tokio::test]
+async fn a_member_back_and_gone_again_before_its_exit_is_seated_by_nobody() {
+    let store = Store::memory();
+    let (mut g, people, mut h, mut now) = voice_room(&store, &[2, 3, 4]).await;
+    let x = &people[2];
+    leaves_and_is_back(&mut g, x, now);
+    g.leave(4, cause::LEAVE, now, &mut vec![]);
+    now += 2_000;
+    let mut out = vec![];
+    g.tick(now, &mut out);
+    let ks = [&people[0], &people[1]];
+    let (k, due, piece) = asked(&out, &ks).expect("its exit");
+    assert_eq!(piece.kind, gk::due::EXITS);
+    voice_commit(&mut g, &store, k, &mut h, (due, piece), now).await;
+    assert!(!g.seats.contains_key(&x.seat()));
+    assert!(!g.joins.has(&x.seat()), "queued with nobody behind it");
+}
+
+/// A voice keyholder out of the room and back before anybody could be asked its removal: its
+/// app let go of the keys, so it is asked nothing, and its entry still goes, asked of the other.
+#[tokio::test]
+async fn a_voice_keyholder_back_before_its_removal_is_no_keyholder_and_is_still_removed() {
+    let store = Store::memory();
+    let (mut g, people, mut h, mut now) = voice_room(&store, &[2, 3, 4]).await;
+    // Within the gap after the last opening nothing is asked
+    let mut out = vec![];
+    g.leave(3, cause::LEAVE, now, &mut out);
+    assert!(dues(&out, 2).is_empty());
+    comes_back(&mut g, &people[1], now);
+    assert!(!g.is_keyholder(3));
+    now += 2_000;
+    let mut out = vec![];
+    g.tick(now, &mut out);
+    assert!(dues(&out, 3).is_empty(), "it could build nothing");
+    let (due, piece) = dues(&out, 2).pop().expect("its removal");
+    assert_eq!(piece.kind, gk::due::REMOVE);
+    assert_eq!(piece.remove.map(|r| r.m), Some(gk::GkMember::Conn(3)));
+    let k = &people[0];
+    voice_commit(&mut g, &store, k, &mut h, (due, piece), now).await;
+    assert!(g.joins.has(&people[1].seat()), "then it is seated again");
+}
+
+/// A member back in the room whose old seat still waits to go holds no key: it is not the one
+/// to promote when a keyholder leaves.
+#[tokio::test]
+async fn a_member_back_before_its_old_seat_went_is_not_made_keyholder() {
+    let store = Store::memory();
+    let people = &[2, 3, 4];
+    let (mut g, _, _, now) = voice_room(&store, people).await;
+    g.leave(3, cause::LEAVE, now, &mut vec![]);
+    assert_eq!(g.room_candidate().map(|v| v.sid), Some(4), "the control");
+    let (mut g, people, _, now) = voice_room(&store, people).await;
+    leaves_and_is_back(&mut g, &people[2], now);
+    g.leave(3, cause::LEAVE, now, &mut vec![]);
+    assert_eq!(g.room_candidate().map(|v| v.sid), None);
+}
+
+/// A member that waits for its own exit and a Join after it is shown no head meanwhile: not as
+/// somebody else's Join lands, nor by a push (`seated_sids`). It has no key at them, and with
+/// such a head in hand its app refused the answer it waited for.
+#[tokio::test]
+async fn a_member_waiting_to_be_seated_again_is_shown_no_head_before_that() {
+    let store = Store::memory();
+    let (mut g, people, mut h, mut now) = voice_room(&store, &[2, 3, 4]).await;
+    leaves_and_is_back(&mut g, &people[2], now);
+    let out = comes_to_the_room(&mut g, &Person::guest(5), &mut now);
+    let ks = [&people[0], &people[1]];
+    let (k, due, piece) = asked(&out, &ks).expect("the next one's Join");
+    let b = join(&g, k, &mut h, &piece, now);
+    let mut out = vec![];
+    let t = send(&mut g, k.sid, due, &b, now, &mut out).expect("taken");
+    store.commit(&g, &t, now).await.unwrap();
+    let told: Vec<UserId> = g.apply(t, now, &mut out).iter().map(|a| a.0).collect();
+    assert_eq!(told, vec![5]);
+    assert!(ins(&out, 4).is_empty());
+    assert!(!g.seated_sids().iter().any(|(s, _)| *s == 4));
+}
+
+/// Back in the room before its old seat went, and then the one to start the room anew: its own
+/// start seats it, so it waits for nothing and is answered like anybody seated.
+#[tokio::test]
+async fn a_member_back_that_starts_the_room_anew_is_seated_by_its_own_start() {
+    let store = Store::memory();
+    let (mut g, people, _, now) = voice_room(&store, &[2, 3]).await;
+    leaves_and_is_back(&mut g, &people[0], now);
+    let mut out = vec![];
+    g.leave(3, cause::LEAVE, now, &mut out);
+    let (due, piece) = dues(&out, 2)
+        .pop()
+        .expect("a Genesis of the only one there");
+    assert_eq!(piece.kind, gk::due::GENESIS);
+    let b = voice_genesis(&people[0], &piece, now);
+    let mut out = vec![];
+    let t = send(&mut g, 2, due, &b, now, &mut out).expect("taken");
+    let told = land(&mut g, &store, t, now, &mut out).await;
+    assert_eq!(told, vec![(2, false)]);
+    let seat = people[0].seat();
+    assert_eq!(g.seat_of(2), Some(seat));
+    let again = g.fetch(2, people[0].fetch(), now, &mut vec![]);
+    assert_eq!(again, Fetched::Seated(seat));
+}
+
+/// Two tabs of one account on one seat that waits to be given out again: the tab that asked it
+/// closes, before the seat's exit landed or after, or somebody else leaves then: the other tab
+/// still gets it.
+#[tokio::test]
+async fn a_seat_given_out_again_goes_to_the_tab_that_stayed() {
+    for (closes_first, closes_after) in [(Some(10), None), (None, Some(10)), (Some(10), Some(3))] {
+        given_out_again(closes_first, closes_after).await;
+    }
+}
+
+async fn given_out_again(closes_first: Option<UserId>, closes_after: Option<UserId>) {
+    let store = Store::memory();
+    let (mut g, k, mut h, _, mut now) = seated_group(&store).await;
+    let x = Person::account(9, [9; 16]);
+    g.follow(9, x.account);
+    g.fetch(9, x.fetch(), now, &mut vec![]);
+    now += 2_000;
+    let mut out = vec![];
+    g.tick(now, &mut out);
+    let (due, piece) = dues(&out, k.sid).pop().expect("its Join");
+    let b = join(&g, &k, &mut h, &piece, now);
+    let t = send(&mut g, k.sid, due, &b, now, &mut out).expect("taken");
+    land(&mut g, &store, t, now, &mut out).await;
+    h.took(b);
+    // The second tab's welcome went to the first
+    g.follow(10, x.account);
+    g.fetch(10, x.fetch(), now, &mut vec![]);
+    g.rejoin(10, x.fetch(), now, &mut vec![]);
+    if let Some(sid) = closes_first {
+        g.leave(sid, cause::DISCONNECT, now, &mut vec![]);
+    }
+    now += 60_000;
+    let mut out = vec![];
+    g.tick(now, &mut out);
+    let (due, piece) = dues(&out, k.sid).pop().expect("the exit");
+    assert_eq!(piece.kind, gk::due::EXITS);
+    let b = opening(&g, &k, &mut h, &piece, now);
+    let t = send(&mut g, k.sid, due, &b, now, &mut out).expect("taken");
+    land(&mut g, &store, t, now, &mut out).await;
+    if let Some(sid) = closes_after {
+        g.leave(sid, cause::DISCONNECT, now, &mut vec![]);
+    }
+    assert!(
+        g.joins.has(&x.seat()),
+        "queued for the tab that stayed: {closes_first:?}, {closes_after:?}"
+    );
+}
+
+/// A commit the store may hold or may not (its answer was lost): nothing else is asked until
+/// that is known, and an exit asked meanwhile of a seat it brings goes once it landed.
+#[tokio::test]
+async fn an_exit_asked_while_nobody_knows_whether_a_commit_landed_goes_once_it_did() {
+    let store = Store::memory();
+    let (mut g, k, mut h, _, mut now) = seated_group(&store).await;
+    let a = [9; 16];
+    let x = Person::account(9, a);
+    g.follow(9, x.account);
+    g.fetch(9, x.fetch(), now, &mut vec![]);
+    now += 2_000;
+    let mut out = vec![];
+    g.tick(now, &mut out);
+    let (due, piece) = dues(&out, k.sid).pop().expect("its Join");
+    let b = join(&g, &k, &mut h, &piece, now);
+    let t = send(&mut g, k.sid, due, &b, now, &mut out).expect("taken");
+    g.commit_unsure(t, now);
+    let mut out = vec![];
+    g.account_exit(&a, cause::BAN, now, &mut out);
+    g.tick(now + 999, &mut out);
+    assert!(g.unsure_due(now + 999).is_none());
+    now += 1_000;
+    g.tick(now, &mut out);
+    assert!(dues(&out, k.sid).is_empty(), "nothing on the old head");
+    let t = g.unsure_due(now).expect("looked for after 1 s");
+    land(&mut g, &store, t, now, &mut out).await;
+    assert!(g.seats.contains_key(&x.seat()));
+    assert_eq!(g.exits.waiting(), 1, "and it goes");
+}
+
+/// A version id the store has seen (rule 16): the next try takes others, so the first goes at
+/// once; used again and again, it waits as any commit the store refuses.
+#[tokio::test]
+async fn a_commit_whose_version_ids_were_used_is_asked_again_at_once_the_first_time() {
+    let store = Store::memory();
+    let two = [2, 3].map(Person::guest).into();
+    let (mut g, people, mut h, now, (due, piece)) = voice_room_promoting(&store, two, false).await;
+    let b = opening(&g, &people[0], &mut h, &piece, now);
+    let mut out = vec![];
+    let t = send(&mut g, 2, due, &b, now, &mut out).expect("taken");
+    g.versions_used(t, now, &mut out);
+    assert_eq!(stales(&out, 2), vec![stale::STORE]);
+    let (due, piece) = dues(&out, 2).pop().expect("asked again at once");
+    let b = opening(&g, &people[0], &mut h, &piece, now);
+    let mut out = vec![];
+    let t = send(&mut g, 2, due, &b, now, &mut out).expect("taken");
+    g.versions_used(t, now, &mut out);
+    assert!(dues(&out, 2).is_empty(), "then with a wait");
+    assert_eq!(g.missed_total, 0);
 }
 
 /// Every voice seat exits when its session ends, an account's too: going offline keeps an
@@ -7154,4 +7571,92 @@ async fn a_stored_group_moved_back_to_while_nobody_follows_starts_anew_after_a_r
     net.groups.on_purge(id);
     drop_db(&file);
     assert!(marked, "the store keeps that a new generation is due");
+}
+
+/// ivy, 2026-12-19 to 21 (1.18.0-rc.1's kept log: 19,494 `a commit went stale … "rule 10: a
+/// joiner already seated: a seat in two leaves"`, one every 30 s in each of three channels).
+/// An account that keeps a channel's history is seated eagerly, with no session of it there.
+/// Its desktop then offers to hold the keys before it ever fetched: the promotion looked for
+/// the seat its session holds, found none, and queued the account's seat as a joiner though
+/// it sat already. No Join seats it and none refuses it, so it stayed queued for good and
+/// every Join asked for it failed the relay's own check. The promotion goes by the seat
+/// the offer names.
+#[tokio::test]
+async fn a_volunteer_whose_seat_an_eager_join_seated_is_promoted_with_no_join() {
+    let store = Store::memory();
+    let (mut g, k, mut hk, _people, mut now) = seated_group(&store).await;
+    let a = [0xaa; 16];
+    let (desk, offer) = desktop(5, a);
+    let seat = offer.seat.clone().expect("the account's seat");
+    // The eager seat: nobody of the account is there
+    let mut out = vec![];
+    g.eager(seat.clone(), a, now, &mut out);
+    now += 2_000;
+    g.tick(now, &mut out);
+    let (due, piece) = dues(&out, k.sid).pop().expect("the eager seat's Join");
+    assert_eq!((piece.kind, piece.joins.len()), (gk::due::JOIN, 1));
+    let b = join(&g, &k, &mut hk, &piece, now);
+    let mut out = vec![];
+    let t = send(&mut g, k.sid, due, &b, now, &mut out).expect("taken");
+    land(&mut g, &store, t, now, &mut out).await;
+    hk.took(b);
+    assert!(g.seats.contains_key(&seat.seat), "seated eagerly");
+    // Its desktop comes and offers, and has not fetched
+    let mut out = vec![];
+    g.follow(desk.sid, Some(a));
+    g.volunteer(desk.sid, Some(offer), now, &mut out);
+    now += 2_000;
+    g.tick(now, &mut out);
+    assert!(!g.joins.has(&seat.seat), "a seat that sits is no joiner");
+    let asked = dues(&out, k.sid);
+    assert!(
+        asked.iter().all(|(_, p)| p.kind != gk::due::JOIN),
+        "no Join is asked for a seat that sits"
+    );
+    assert!(
+        asked.iter().any(|(_, p)| p.kind == gk::due::PROMOTE),
+        "the promotion is asked at once"
+    );
+}
+
+/// The same rule where a Join is asked, whatever queued the joiner: a seat the group holds
+/// is taken off the queue, never sent to a keyholder, whose commit seating it again the
+/// relay's own check refuses (rule 10) every time it is asked.
+#[tokio::test]
+async fn a_join_due_never_names_a_seat_the_group_holds() {
+    let store = Store::memory();
+    let (mut g, k, _hk, people, mut now) = seated_group(&store).await;
+    let seated = &people[0];
+    let newcomer = Person::guest(9);
+    g.joins.add(
+        Waiting {
+            joiner: seated.joiner(),
+            sids: vec![],
+            account: None,
+        },
+        now,
+    );
+    let mut out = vec![];
+    g.follow(newcomer.sid, None);
+    assert_eq!(
+        g.fetch(newcomer.sid, newcomer.fetch(), now, &mut out),
+        Fetched::Not
+    );
+    now += 2_000;
+    g.tick(now, &mut out);
+    let (_, piece) = dues(&out, k.sid).pop().expect("the newcomer's Join");
+    let asked: Vec<SeatRef> = piece
+        .joins
+        .iter()
+        .map(|j| Joiner::try_from(j).unwrap().seat)
+        .collect();
+    assert_eq!(
+        asked,
+        vec![newcomer.seat()],
+        "only the seat that does not sit"
+    );
+    assert!(
+        !g.joins.has(&seated.seat()),
+        "and the other is off the queue"
+    );
 }

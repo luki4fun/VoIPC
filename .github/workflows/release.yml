@@ -152,12 +152,13 @@ jobs:
           name: release-notes
           path: notes.md
 
-  # Nothing is built until the suite that covers it passes.
+  # The builds start beside it, which takes about 20 minutes off a release. Nothing is
+  # signed or published until it passes: `sign` and `publish` need it.
   test:
     uses: ./.github/workflows/test.yml
 
   linux:
-    needs: [meta, test]
+    needs: meta
     runs-on: ubuntu-24.04   # glibc 2.39: the AppImage runs on that and newer
     timeout-minutes: 45
     env:
@@ -204,12 +205,10 @@ jobs:
           path: ~/.local/share/voipc/ffmpeg-linux64
           key: voipc-ffmpeg-linux64-${{ hashFiles('tools/tasks/ffmpeg.mjs') }}
 
+      # No Rust cache in the release builds: a tag's is scoped to that tag, so no later release
+      # could read it, and its 2.4 GB push main's caches out of the store.
       - name: Rust toolchain
         run: rustup toolchain install && rustup target add x86_64-unknown-linux-musl wasm32-unknown-unknown
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: '. -> target'
 
       - name: Lockfiles match the manifests
         run: for d in . crates/voipc-web crates/voipc-opus-wasm crates/voipc-media-wasm; do (cd "$d" && cargo fetch --locked); done
@@ -285,6 +284,47 @@ jobs:
           if-no-files-found: error
           path: dist/*
 
+      # For linux-smoke, on a release candidate too, whose release leaves it out:
+      # `publish` copies only `linux`, `windows` and `signed`.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-deb
+          if-no-files-found: error
+          path: target/release/bundle/deb/*.deb
+
+  # The AppImage and the .deb on machines that never built them: each is started
+  # (the .deb installed with apt first) and has to stay up. Gates publish, as
+  # windows-smoke does. On the runner's own Ubuntu, and in the containers of what else people
+  # run: until 1.18 the .deb asked for a package Debian and newer Ubuntus do not have, and the
+  # AppImage had no sound on Arch and Fedora, with this job green on Ubuntu 24.04 alone. The
+  # tags follow the systems on purpose; nothing here holds a secret or makes what is published.
+  linux-smoke:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ["ubuntu:24.04 (the runner)", "ubuntu:26.04", "debian:trixie", "fedora:latest", "archlinux:latest"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+
+      - name: Start the AppImage, install and start the .deb
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          smoke=(bash tools/ci-linux-smoke.sh artifacts/linux artifacts/linux-deb)
+          case "$SYSTEM" in
+            *runner*) ;;
+            *) smoke=(docker run --rm --shm-size=1g -v "$PWD:/repo" -w /repo "docker.io/library/$SYSTEM" "${smoke[@]}") ;;
+          esac
+          bash tools/ci-run.sh "linux smoke, $SYSTEM" "${smoke[@]}"
+
   # Windows is cross-built from Linux, by the same task the maintainer runs at
   # home (`npm run build:windows`), so a red CI build can be reproduced in
   # minutes instead of guessed at.
@@ -298,7 +338,7 @@ jobs:
   # FFmpeg pin of tools/tasks/ffmpeg.mjs and verifies its ABI major before
   # compiling anything.
   windows:
-    needs: [meta, test]
+    needs: meta
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -329,10 +369,6 @@ jobs:
 
       - name: Rust toolchain
         run: rustup toolchain install && rustup target add x86_64-pc-windows-msvc
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: '. -> target'
 
       - name: Lockfiles match the manifests
         run: for d in . crates/voipc-web crates/voipc-opus-wasm crates/voipc-media-wasm; do (cd "$d" && cargo fetch --locked); done
@@ -431,13 +467,11 @@ jobs:
       # rights to read, annotations need none.
       - name: Install the app and check it stays up
         run: |
-          # Two things here were measured against a real silent install: the app
-          # lands at %LOCALAPPDATA%\VoIPC\voipc-client.exe, and the installer
-          # records that in its uninstall key (with literal quotes around the
-          # path). Everything else about a Windows runner is a guess, so nothing
-          # else is treated as a failure — the installer's exit code, whether a
-          # Tauri window survives this session, and stopping it again are all
-          # reported and carried on from.
+          # Measured against a real silent install: the app lands at
+          # %LOCALAPPDATA%\VoIPC\voipc-client.exe, and the installer records that
+          # in its uninstall key (with literal quotes around the path). An
+          # installer that reports a failure and an app that is gone after 20 s
+          # both fail the job: an app that dies at start cannot update itself.
           $ErrorActionPreference = 'Continue'
 
           function Note($level, $msg) {
@@ -458,8 +492,9 @@ jobs:
 
           $inst = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait -PassThru `
                     -ErrorAction SilentlyContinue
-          if ($inst -and $inst.ExitCode -ne 0) {
-            Note 'warning' "installer exited with $($inst.ExitCode)"
+          if (-not $inst -or $inst.ExitCode -ne 0) {
+            Note 'error' "the installer did not run, or exited with $($inst.ExitCode)"
+            exit 1
           }
 
           $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\VoIPC'
@@ -480,23 +515,19 @@ jobs:
           }
           Write-Host "[ok] installed $exe"
 
-          try {
-            $app = Start-Process -FilePath $exe -PassThru
-            Start-Sleep -Seconds 20
-            if ($app.HasExited) {
-              Note 'warning' "$exe exited after starting, code $($app.ExitCode)"
-            } else {
-              Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
-              Write-Host "[ok] app launched and stayed alive"
-            }
-          } catch {
-            Note 'warning' "could not launch $exe on this runner: $_"
+          $app = Start-Process -FilePath $exe -PassThru -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 20
+          if (-not $app -or $app.HasExited) {
+            Note 'error' "$exe did not start, or exited within 20 s, code $($app.ExitCode)"
+            exit 1
           }
+          Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+          Write-Host "[ok] app launched and stayed alive"
 
   # Built unsigned: the signing key never sits on a machine that runs npm,
   # cargo or Gradle build code. The sign job signs it.
   android:
-    needs: [meta, test]
+    needs: meta
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -520,10 +551,6 @@ jobs:
       - name: Rust toolchain
         run: rustup toolchain install && rustup target add aarch64-linux-android
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: '. -> target'
-
       - name: Lockfiles match the manifests
         run: for d in . crates/voipc-web crates/voipc-opus-wasm crates/voipc-media-wasm; do (cd "$d" && cargo fetch --locked); done
 
@@ -544,7 +571,10 @@ jobs:
           VITE_DEFAULT_SERVER: ${{ inputs.default_server }}
         run: |
           [ -n "$VITE_DEFAULT_SERVER" ] || unset VITE_DEFAULT_SERVER
-          bash tools/ci-run.sh "android build" node tools/voipc.mjs android release --unsigned --target aarch64
+          # Once more on a failure: v1.17.0's release stopped here on a Maven outage. The
+          # second run keeps what the first one compiled.
+          build() { bash tools/ci-run.sh "android build" node tools/voipc.mjs android release --unsigned --target aarch64; }
+          build || { sleep 60; build; }
 
       - name: Collect artifacts
         env: { v: '${{ needs.meta.outputs.version }}' }
@@ -575,7 +605,7 @@ jobs:
   #   with the same key, under "linux-x86_64-server" in the same feed
   #   (crates/voipc-server/src/update.rs).
   sign:
-    needs: [meta, linux, windows, android]
+    needs: [meta, test, linux, linux-smoke, windows, windows-smoke, android]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -694,9 +724,9 @@ jobs:
           path: signed/*
 
   publish:
-    # test too: a red gate skips the builds, which always() alone would
-    # still turn into an empty draft
-    needs: [meta, test, linux, windows, windows-smoke, android, sign]
+    # test too: the builds do not wait for it, and a red one only skips
+    # `sign`, which always() alone would still turn into a draft of untested builds
+    needs: [meta, test, linux, linux-smoke, windows, windows-smoke, android, sign]
     # Publish whatever built, as long as nothing outright failed.
     if: always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-24.04

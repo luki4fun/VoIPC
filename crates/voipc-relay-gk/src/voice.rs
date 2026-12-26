@@ -266,6 +266,22 @@ impl GroupState {
         seat
     }
 
+    /// The whole roster to `sid` again, at a fetch of a member that sits already: an app whose
+    /// media does not open asks the room's head again (`GroupKeying::voice_unreadable`), and a
+    /// roster it holds out of step is mended by that same ask. A fetch is on its own budget.
+    pub fn room_roster_again(&self, sid: UserId, out: &mut Vec<Out>) {
+        let has = self.members.get(&sid).is_some_and(|m| m.roster);
+        if self.kind != GroupKind::Voice || !has {
+            return;
+        }
+        let whole = VoiceSeatsPiece {
+            seats: self.room_seats(),
+            gone: vec![],
+            whole: true,
+        };
+        out.push(Out(sid, seats_frames(&self.id, whole)));
+    }
+
     /// `sid` left the room: every member who has the roster hears it.
     pub fn room_gone(&self, sid: UserId, out: &mut Vec<Out>) {
         let gone = VoiceSeatsPiece {
@@ -298,7 +314,8 @@ impl GroupState {
     }
 
     /// The member to promote, if the room wants one: fewer than 2 entries online, and the
-    /// lowest seated member that is no entry, if it is among the 4 lowest of the roster.
+    /// lowest seated member that is no entry, if it is among the 4 lowest of the roster. One
+    /// back in the room whose seat still goes first (`rejoin`) has no keys to hold yet.
     pub fn room_candidate(&self) -> Option<Volunteer> {
         let set = &self.holders.set;
         if set.is_empty()
@@ -311,7 +328,7 @@ impl GroupState {
             self.members
                 .get(&v.sid)
                 .and_then(|m| m.seat)
-                .is_some_and(|s| self.seats.contains_key(&s))
+                .is_some_and(|s| self.seats.contains_key(&s) && !self.exits.has(&s))
         };
         let lowest = self.room_roster();
         self.vols

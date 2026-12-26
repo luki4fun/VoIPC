@@ -7,9 +7,16 @@ use super::share::{video_egress_kbps, LinkCounts, LocalViewers};
 use super::*;
 use crate::video_stream::{FrameKey, Stream};
 
-/// What a camera may send each viewer (kbit/s), for `[media] video_egress_mbit`: its top,
-/// 640x360 at 30 fps (~600 kbit/s), with its headers.
-pub const CAMERA_CEILING_KBPS: u32 = 700;
+/// What a camera may send each viewer (kbit/s) while `cameras_on` are on in its room, for
+/// `[media] video_egress_mbit`: the best quality the apps send then (`top_among` in
+/// `voipc_share::camera`: 1100, 850 or 600 kbit/s), with its headers.
+pub(crate) fn camera_ceiling_kbps(cameras_on: usize) -> u64 {
+    match cameras_on {
+        0..=2 => 1250,
+        3..=4 => 950,
+        _ => 700,
+    }
+}
 
 /// Why a camera start is refused, in words the app shows as they are.
 pub const CAMERA_NOT_HERE: &str = "You can turn your camera on only in a voice room.";
@@ -186,9 +193,9 @@ impl ServerState {
                 }
                 if !before.contains(&camera) {
                     let so_far = *sent.get_or_insert_with(|| {
-                        video_egress_kbps(&channels) + camera_egress_kbps(&channels)
+                        video_egress_kbps(&channels) + Self::camera_egress_kbps(&channels)
                     });
-                    let more = so_far + CAMERA_CEILING_KBPS as u64;
+                    let more = so_far + camera_ceiling_kbps(channel.cameras.len());
                     if more > budget {
                         self.limits.count("camera watch", "video full");
                         continue;
@@ -221,6 +228,18 @@ impl ServerState {
             session.watching_cameras = now;
         }
         asks
+    }
+
+    /// What the cameras this relay sends cost it, all together (kbit/s), at each one's ceiling:
+    /// one copy per viewer (no edge carries a camera).
+    pub(crate) fn camera_egress_kbps(channels: &HashMap<ChannelId, Channel>) -> u64 {
+        channels
+            .values()
+            .map(|c| {
+                let watched: usize = c.cameras.values().map(|camera| camera.viewers.len()).sum();
+                watched as u64 * camera_ceiling_kbps(c.cameras.len())
+            })
+            .sum()
     }
 
     /// `viewer` stops watching `camera`, in whichever channel it is on: refanned.
@@ -453,16 +472,6 @@ impl CameraFormat {
             same_clock: self.same_clock,
         }
     }
-}
-
-/// What the cameras this relay sends cost it, all together (kbit/s), at each one's ceiling:
-/// one copy per viewer (no edge carries a camera).
-pub(crate) fn camera_egress_kbps(channels: &HashMap<ChannelId, Channel>) -> u64 {
-    channels
-        .values()
-        .flat_map(|c| c.cameras.values())
-        .map(|camera| camera.viewers.len() as u64 * CAMERA_CEILING_KBPS as u64)
-        .sum()
 }
 
 /// A camera's viewer reports count for this long (apps report every 2 s, as for a share).

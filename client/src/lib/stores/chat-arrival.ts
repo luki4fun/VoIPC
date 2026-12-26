@@ -3,9 +3,10 @@
 
 import { get } from "svelte/store";
 import { serverAddress, userId, username } from "./connection.js";
-import { groupStyles, channels, currentChannelId } from "./channels.js";
-import { activeDmUserId, activeTextChannelId } from "./chat-state.js";
+import { groupStyles, channels } from "./channels.js";
+import { activeDmUserId } from "./chat-state.js";
 import type { UserInfo } from "../types.js";
+import { displayChannelId } from "./roster.js";
 import { exchangedKey, currentRosterOf, rosterAccount, textSeats } from "./rosters.js";
 import { users } from "./users.js";
 import { blocked } from "./blocks.js";
@@ -15,6 +16,8 @@ import { community, livePath } from "../relay-rules.js";
 import { goesByList } from "../follow-rules.js";
 import { clearRing, moveRead } from "./marks.js";
 import type { PostFlags } from "./channel-ui.js";
+import { chatOnScreen } from "./platform.js";
+import { pageInFront } from "./page-shown.js";
 import { hasPower, ownMentionNames, powerTokens } from "../mention-rules.js";
 import { mentionPower } from "./powers.js";
 import { mentionsName, parse } from "../markdown.js";
@@ -58,7 +61,7 @@ export function noteArrival(server: string, channelId: number, uid: number, name
   if (!channel?.text) return;
   moveRead(server, channel, at);
   if (uid === get(userId.peek(server))) return;
-  if (viewingChannel(server, channelId)) clearRing(server, channelId);
+  if (channelOnScreen(server, channelId)) clearRing(server, channelId);
   if (!post) return;
   if (!goesByList(channel, get(textSeats.peek(server)).get(channelId)?.gated)) return;
   exchangedKey(server, channelId, bareRow(channelId, uid, name, writer, post));
@@ -80,13 +83,25 @@ export function bareRow(channelId: number, uid: number, name: string, account: n
   };
 }
 
-/** That channel's chat is on screen: this server, no DM over the pane,
- *  and this channel in it. */
+/** That channel's chat is being read: it is on screen, and the person has this window in front of
+ *  them. Else its posts count and sound as any other channel's. */
 export function viewingChannel(server: string, channelId: number): boolean {
+  return channelOnScreen(server, channelId) && get(pageInFront);
+}
+
+/** The same for the direct conversation with them. */
+export function viewingDm(server: string, uid: number): boolean {
+  return server === get(serverAddress) && get(chatOnScreen) && get(pageInFront) && get(activeDmUserId.peek(server)) === uid;
+}
+
+/** That channel's chat is on screen: this server, the chat shown at all, no DM over the pane,
+ *  and this channel in it. */
+export function channelOnScreen(server: string, channelId: number): boolean {
   return (
     server === get(serverAddress) &&
+    get(chatOnScreen) &&
     get(activeDmUserId.peek(server)) === null &&
-    channelId === (get(activeTextChannelId.peek(server)) ?? get(currentChannelId.peek(server)))
+    channelId === get(displayChannelId)
   );
 }
 

@@ -14,12 +14,14 @@
     audioSetupRequested,
   } from "../../stores/settings.js";
   import { voiceMode, setVoiceMode, type VoiceMode } from "../../stores/voice.js";
-  import { cameraSupport, incomingCameras } from "../../stores/camera.js";
+  import CameraSection from "./CameraSection.svelte";
   import { isDeafened } from "../../stores/connection.js";
   import { addNotification } from "../../stores/notifications.js";
   import { isMobile, isWeb, volumeKeyPtt } from "../../stores/platform.js";
   import {
+    bluetoothHint,
     deviceChoice,
+    deviceLabel,
     devicesLoaded,
     inputDevices,
     outputDevices,
@@ -27,7 +29,8 @@
     pickOutput,
   } from "../../stores/audio-devices.js";
   import { micTestLevel, micTesting, startMicTest, stopMicTest } from "../../stores/mic-test.js";
-  import { KeyCapture, shadows } from "../../keybind.js";
+  import { KeyCapture, TYPED_WITH_HINT, keyLabel, shadows, typedWith } from "../../keybind.js";
+  import { globalKeysProblem } from "../../stores/global-keys.js";
   // Settings, Voice & video tab: devices, the mic test, how you talk (push-to-talk, voice
   // activity, keys), effects, screen share, other people's cameras and spatial sound. The
   // spatial test is the panel's: it runs on while other tabs are open and stops when the panel
@@ -113,16 +116,18 @@
     isCapturingKey = false;
     capture = null;
     const targets = {
-      ptt: { store: pttKey, cmd: "set_ptt_key", label: "PTT key" },
-      mute: { store: muteKey, cmd: "set_mute_key", label: "mute hotkey" },
-      deafen: { store: deafenKey, cmd: "set_deafen_key", label: "deafen hotkey" },
+      ptt: { store: pttKey, cmd: "set_ptt_key" },
+      mute: { store: muteKey, cmd: "set_mute_key" },
+      deafen: { store: deafenKey, cmd: "set_deafen_key" },
     } as const;
     const t = targets[captureTarget];
-    t.store.set(binding);
-    invoke(t.cmd, { keyCode: binding }).catch((err: any) => {
-      console.error(`Failed to set ${t.label}:`, err);
-      addNotification(`Failed to set ${t.label}: ${err}`, "error");
-    });
+    invoke(t.cmd, { keyCode: binding })
+      // Shown once it is the key: a refused one used to stand here as if it were set
+      .then(() => t.store.set(binding))
+      .catch((err) => {
+        console.warn(`${t.cmd}:`, err);
+        addNotification(`VoIPC cannot use ${keyLabel(binding)}. Choose another key.`, "warning");
+      });
   }
 
   function clearToggleKey(target: "mute" | "deafen") {
@@ -236,17 +241,20 @@
     {#if mic.missing}
       <span class="toggle-hint device-missing" role="note">“{mic.missing}” is not connected. Plug it in, or pick another one.</span>
     {/if}
-    <select value={mic.value} onchange={changeInputDevice}>
+    <select value={mic.value} aria-label="Microphone" onchange={changeInputDevice}>
       {#if mic.missing}
         <option value={mic.missing} disabled>{mic.missing} (not connected)</option>
       {/if}
+      {#if $devicesLoaded && !mic.missing && !$inputDevices.length}
+        <option value="" disabled>No microphone found</option>
+      {/if}
       {#each $inputDevices as device}
-        <option value={device.name}>
-          {device.name}
-          {device.is_default ? " (Default)" : ""}
-        </option>
+        <option value={device.name}>{deviceLabel(device)}</option>
       {/each}
     </select>
+    {#if bluetoothHint($inputDevices)}
+      <span class="toggle-hint">{bluetoothHint($inputDevices)}</span>
+    {/if}
     <div class="mic-test">
       <button class="mic-test-btn" onclick={toggleMicTest}>
         {$micTesting ? "Stop test" : "Test microphone"}
@@ -278,15 +286,15 @@
     {#if speakers.missing}
       <span class="toggle-hint device-missing" role="note">“{speakers.missing}” is not connected. Plug it in, or pick another one.</span>
     {/if}
-    <select value={speakers.value} onchange={changeOutputDevice}>
+    <select value={speakers.value} aria-label="Speakers" onchange={changeOutputDevice}>
       {#if speakers.missing}
         <option value={speakers.missing} disabled>{speakers.missing} (not connected)</option>
       {/if}
+      {#if $devicesLoaded && !speakers.missing && !$outputDevices.length}
+        <option value="" disabled>No speakers found</option>
+      {/if}
       {#each $outputDevices as device}
-        <option value={device.name}>
-          {device.name}
-          {device.is_default ? " (Default)" : ""}
-        </option>
+        <option value={device.name}>{deviceLabel(device)}</option>
       {/each}
     </select>
     <button class="mic-test-btn" onclick={runAudioSetup}>Run audio setup again</button>
@@ -312,15 +320,21 @@
           {captureHint}
         </span>
       {:else}
-        <span class="current-key">{$pttKey}</span>
-        <button class="change-key-btn" onclick={() => startKeyCapture("ptt")}>Change</button>
+        <span class="current-key">{keyLabel($pttKey)}</span>
+        <button class="change-key-btn" onclick={() => startKeyCapture("ptt")} aria-label="Change the talk key">Change</button>
       {/if}
     </div>
     {#if shadows($pttKey)}
       <span class="toggle-hint">
-        {$pttKey} also toggles {shadows($pttKey) === "mute" ? "mute" : "deafen"}. Push to talk
+        {keyLabel($pttKey)} also toggles {shadows($pttKey) === "mute" ? "mute" : "deafen"}. Push to talk
         wins, so that shortcut stops working while this is your key.
       </span>
+    {/if}
+    {#if !isWeb && typedWith($pttKey)}
+      <span class="toggle-hint">{TYPED_WITH_HINT}</span>
+    {/if}
+    {#if $globalKeysProblem}
+      <span class="toggle-hint">Works only while this window is in front. {$globalKeysProblem}</span>
     {/if}
     <label class="toggle-row">
       <input type="checkbox" checked={$pttHoldMode} onchange={handleHoldModeChange} />
@@ -349,10 +363,10 @@
           use:autofocus
         >{captureHint}</span>
       {:else}
-        <span class="current-key">{$muteKey || "Not set"}</span>
-        <button class="change-key-btn" onclick={() => startKeyCapture("mute")}>Change</button>
+        <span class="current-key">{$muteKey ? keyLabel($muteKey) : "Not set"}</span>
+        <button class="change-key-btn" onclick={() => startKeyCapture("mute")} aria-label="Change the mute key">Change</button>
         {#if $muteKey}
-          <button class="change-key-btn" onclick={() => clearToggleKey("mute")}>Clear</button>
+          <button class="change-key-btn" onclick={() => clearToggleKey("mute")} aria-label="Clear the mute key">Clear</button>
         {/if}
       {/if}
     </div>
@@ -369,14 +383,18 @@
           use:autofocus
         >{captureHint}</span>
       {:else}
-        <span class="current-key">{$deafenKey || "Not set"}</span>
-        <button class="change-key-btn" onclick={() => startKeyCapture("deafen")}>Change</button>
+        <span class="current-key">{$deafenKey ? keyLabel($deafenKey) : "Not set"}</span>
+        <button class="change-key-btn" onclick={() => startKeyCapture("deafen")} aria-label="Change the deafen key">Change</button>
         {#if $deafenKey}
-          <button class="change-key-btn" onclick={() => clearToggleKey("deafen")}>Clear</button>
+          <button class="change-key-btn" onclick={() => clearToggleKey("deafen")} aria-label="Clear the deafen key">Clear</button>
         {/if}
       {/if}
     </div>
-    <span class="toggle-hint">Work system-wide, even while the window is unfocused or in the tray</span>
+    <span class="toggle-hint">
+      {$globalKeysProblem
+        ? "Work only while this window is in front, for the same reason as the talk key above."
+        : "Work system-wide, even while the window is unfocused or in the tray"}
+    </span>
   </div>
   {/if}
 {:else}
@@ -385,7 +403,7 @@
     <label class="toggle-row">
       <input type="checkbox" checked={$volumeKeyPtt} onchange={handleVolumeKeyPtt} />
       <span class="toggle-label">Use the volume button to talk</span>
-      <span class="toggle-hint">Hold Volume Down to talk (overrides normal volume control)</span>
+      <span class="toggle-hint">Hold Volume Down to talk, in a call with push to talk. Everywhere else it changes the volume.</span>
     </label>
   </div>
 {/if}
@@ -393,7 +411,7 @@
 {#if !isWeb}
 <div class="section">
   <h4>Screen share</h4>
-  <select value={$screenShareCodec} onchange={changeScreenShareCodec}>
+  <select value={$screenShareCodec} aria-label="Screen share video format" onchange={changeScreenShareCodec}>
     <option value="h264">H.264 — every viewer can watch</option>
     <option value="h265">H.265 — less bandwidth, desktop viewers only</option>
   </select>
@@ -403,19 +421,7 @@
 </div>
 {/if}
 
-{#if $cameraSupport.view}
-<div class="section">
-  <h4>Cameras</h4>
-  <label class="toggle-row">
-    <input type="checkbox" checked={!$incomingCameras} onchange={(e) => incomingCameras.set(!(e.target as HTMLInputElement).checked)} data-camera-saver />
-    <span class="toggle-label">Don't show other people's cameras</span>
-    <span class="toggle-hint">
-      Saves data on this device: their tiles show their avatar instead, and none of their cameras is sent to you.
-      Your own camera is not affected.
-    </span>
-  </label>
-</div>
-{/if}
+<CameraSection />
 
 <div class="section">
   <h4>Spatial audio</h4>
@@ -497,7 +503,7 @@
   <div class="section">
     <h4>Keyboard shortcuts</h4>
     <dl class="shortcuts">
-      <dt><kbd>{$pttKey}</kbd></dt><dd>Talk, while held (push to talk)</dd>
+      <dt><kbd>{keyLabel($pttKey)}</kbd></dt><dd>Talk, while held (push to talk)</dd>
       <dt><kbd>Ctrl</kbd> <kbd>M</kbd></dt><dd>Mute or unmute your microphone</dd>
       <dt><kbd>Ctrl</kbd> <kbd>D</kbd></dt><dd>Deafen or undeafen{#if isWeb} (in a browser this replaces its bookmark key){/if}</dd>
       <dt><kbd>Esc</kbd></dt><dd>Close a dialog, a menu or the room and mixer view</dd>

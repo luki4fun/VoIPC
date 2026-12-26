@@ -822,9 +822,50 @@ fn a_post_without_the_key_waits_then_is_dropped_as_late() {
         out.events,
         vec![GkEvent::PostDropped {
             channel_id: TEXT,
+            post_id: [1; 16],
             why: Dropped::Late
         }]
     );
+    // The next one waits too, and says so: the app shows the drop until it hears that
+    let late = GkEvent::State {
+        channel_id: TEXT,
+        state: GkState::Late { waiting: true },
+    };
+    let again = d.post(2, b"hi again", t + HOLD_MS + 1);
+    assert_eq!(again.events, vec![late], "a new wait is told");
+    let third = d.post(3, b"and more", t + HOLD_MS + 2);
+    assert!(third.events.is_empty(), "once: {:?}", third.events);
+}
+
+/// K6: nobody who holds the keys is online. A plain fetch says that and no more; with a post
+/// of ours waiting it says that too, and the post given up is named.
+#[test]
+fn nobody_with_the_keys_says_whether_a_post_waits() {
+    let mut d = Device::guest(20);
+    d.track(TEXT_ID, GroupKind::Text, VaultFloor::None);
+    let t = T0 * 1000;
+    let nobody = ServerMessage::EpochWait {
+        group: TEXT_ID.into(),
+        why: gk::wait::NO_KEYHOLDER,
+        detail: String::new(),
+    };
+    let state = |waiting| GkEvent::State {
+        channel_id: TEXT,
+        state: GkState::NoKeyholder { waiting },
+    };
+    assert_eq!(d.frame(&nobody, T0).events, vec![state(false)]);
+    assert_eq!(d.post(7, b"hi", t).events, vec![state(true)]);
+    assert!(d.frame(&nobody, T0).events.is_empty(), "still waiting");
+    assert_eq!(
+        d.tick(t + HOLD_MS).events,
+        vec![GkEvent::PostDropped {
+            channel_id: TEXT,
+            post_id: [7; 16],
+            why: Dropped::NoKeyholder
+        }]
+    );
+    let again = d.post(8, b"hi", t + HOLD_MS + 1).events;
+    assert_eq!(again, vec![state(true)], "a new wait is told");
 }
 
 /// U1: a held post dropped because the relay refused the group is told by the refusal's own
@@ -848,6 +889,7 @@ fn a_refused_post_is_told_with_its_reason_before_it_is_dropped() {
         out.events,
         vec![GkEvent::PostDropped {
             channel_id: TEXT,
+            post_id: [1; 16],
             why: Dropped::Refused
         }]
     );
@@ -1547,19 +1589,36 @@ fn events_reach_the_front_end_as_u1_names_them() {
     assert_eq!(
         w(GkEvent::State {
             channel_id: 4,
+            state: GkState::NoKeyholder { waiting: true }
+        })
+        .1,
+        json!({"channel_id": 4, "state": "no_keyholder", "why": "waiting"})
+    );
+    assert_eq!(
+        w(GkEvent::State {
+            channel_id: 4,
             state: GkState::Refused("No room.".into())
         })
-        .1["why"],
-        "No room."
+        .1,
+        json!({"channel_id": 4, "state": "refused", "why": "No room."})
+    );
+    assert_eq!(
+        w(GkEvent::State {
+            channel_id: 4,
+            state: GkState::PostRefused("slow down".into())
+        })
+        .1,
+        json!({"channel_id": 4, "state": "refused", "why": "slow down", "post": true})
     );
     assert_eq!(
         w(GkEvent::PostDropped {
             channel_id: 4,
+            post_id: [0xab; 16],
             why: Dropped::NoKeyholder
         }),
         (
             "gk-post-dropped",
-            json!({"channel_id": 4, "why": "no_keyholder"})
+            json!({"channel_id": 4, "message_id": "ab".repeat(16), "why": "no_keyholder"})
         )
     );
     assert_eq!(
@@ -1728,6 +1787,40 @@ fn an_opening_in_an_answer_ends_the_exit_hold_it_covers() {
     );
 }
 
+/// MISS-5: a post the relay's own rules refuse (too many at once, slow mode) comes back with
+/// its words: told as the post's refusal, not the keys', and the next post that goes ends it.
+#[test]
+fn a_post_the_relays_rules_refuse_is_not_told_as_the_keys_refusal() {
+    let mut w = World::text(false, false);
+    let mut d = seated_guest(&mut w, 20);
+    let t = w.now * 1000;
+    assert_eq!(posted(&d.post(1, b"one", t)).len(), 1);
+    let rule = ServerMessage::EpochRefused {
+        group: TEXT_ID.into(),
+        what: gk::refused_what::POST,
+        why: gk::refused_why::NOT_MEMBER,
+        detail: "sending too fast, slow down".into(),
+    };
+    let state = |state| GkEvent::State {
+        channel_id: TEXT,
+        state,
+    };
+    assert_eq!(
+        d.frame(&rule, w.now).events,
+        vec![
+            state(GkState::PostRefused("sending too fast, slow down".into())),
+            GkEvent::PostDropped {
+                channel_id: TEXT,
+                post_id: [1; 16],
+                why: Dropped::Refused
+            }
+        ]
+    );
+    let next = d.post(2, b"two", t + 1);
+    assert_eq!(posted(&next).len(), 1);
+    assert_eq!(next.events, vec![state(GkState::Ok)]);
+}
+
 /// Finding: a refused post that started a chain left that chain current, so every later post
 /// went with no blob under a chain no reader can open; and `RATE` was ignored outright. A
 /// refusal restarts the chain and drops the post that started it; `RATE` sends again.
@@ -1745,6 +1838,7 @@ fn a_refused_blob_post_restarts_the_chain_and_a_rate_refusal_sends_again() {
     );
     assert!(out.events.contains(&GkEvent::PostDropped {
         channel_id: TEXT,
+        post_id: [1; 16],
         why: Dropped::Refused
     }));
     let third = posted(&d.post(3, b"three", t + 2));

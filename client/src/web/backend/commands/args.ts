@@ -49,6 +49,12 @@ export function refs(replyTo: unknown, thread: unknown, file: unknown, fwd?: unk
   };
 }
 
+/** The id a message goes under again (messaging.rs `id_to_send`); none for a new one. */
+export function messageId(v: unknown): string | undefined {
+  if (v == null) return undefined;
+  return typeof v === "string" && /^[0-9a-f]{32}$/.test(v) ? v : fail("not a message id");
+}
+
 export function num(v: unknown, name: string): number {
   return typeof v === "number" && Number.isFinite(v) ? v : fail(`invalid ${name}`);
 }

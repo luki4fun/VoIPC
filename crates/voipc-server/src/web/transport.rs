@@ -126,7 +126,8 @@ impl WebTransport {
     /// connection holds one of `limits`' pre-authentication slots from its
     /// first packet on, and hands it to its route. The browser certificate is
     /// replaced every 7 days (`VOIPC_WT_ROTATE_SECS` overrides the interval
-    /// for testing); running sessions keep their old one.
+    /// for testing) by the clock on the wall (`renew_due`); running sessions
+    /// keep their old one.
     pub(crate) async fn serve(self, limits: Arc<ConnLimits>, routes: Arc<Routes>) {
         let rotate_every = std::env::var("VOIPC_WT_ROTATE_SECS")
             .ok()
@@ -134,7 +135,9 @@ impl WebTransport {
             .filter(|secs| *secs > 0)
             .map(Duration::from_secs)
             .unwrap_or(Duration::from_secs(7 * 24 * 60 * 60));
-        let mut rotate = tokio::time::interval(rotate_every);
+        let mut made = SystemTime::now();
+        let hour = Duration::from_secs(60 * 60);
+        let mut rotate = tokio::time::interval((rotate_every / 4).min(hour));
         rotate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         rotate.tick().await; // the first tick fires immediately
 
@@ -142,7 +145,10 @@ impl WebTransport {
             let incoming = tokio::select! {
                 incoming = self.endpoint.accept() => incoming,
                 _ = rotate.tick() => {
-                    self.rotate_certificate();
+                    let now = SystemTime::now();
+                    if renew_due(made, now, rotate_every) && self.rotate_certificate() {
+                        made = now;
+                    }
                     continue;
                 }
             };
@@ -214,12 +220,13 @@ impl WebTransport {
         }
     }
 
-    pub(super) fn rotate_certificate(&self) {
+    /// Whether there is a new one.
+    pub(super) fn rotate_certificate(&self) -> bool {
         let (key, cert_hash) = match browser_key(&self.sans) {
             Ok(fresh) => fresh,
             Err(e) => {
                 warn!("browser certificate rotation failed: {e}");
-                return;
+                return false;
             }
         };
         let hash: [u8; 32] = *cert_hash.as_ref();
@@ -239,6 +246,7 @@ impl WebTransport {
             *hashes = std::iter::once(hash).chain(previous).collect();
         });
         info!("rotated browser certificate");
+        true
     }
 }
 

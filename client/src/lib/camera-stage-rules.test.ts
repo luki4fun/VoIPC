@@ -9,12 +9,14 @@ import {
   CAMERA_PROTOCOL,
   NO_CAMERA_SUPPORT,
   cameraButton,
+  CAMERA_GONE,
+  cameraDeviceGone,
   cameraErrorWords,
+  cameraMenuItems,
   cameraSupportOf,
   camerasMarked,
   camerasShown,
   relayCarriesCameras,
-  splitByCamera,
   tilesToWatch,
   type CameraButtonInput,
 } from "./camera-stage-rules.ts";
@@ -90,14 +92,6 @@ test("our own camera mark is this device's camera, others' the relay's word", ()
   assert.deepEqual([...camerasMarked(new Set(), 1, false)], []);
 });
 
-test("beside a share the cameras go to the strip, the rest stay small, in the call's order", () => {
-  const members = [{ user_id: 4 }, { user_id: 1 }, { user_id: 7 }, { user_id: 2 }];
-  const { cameras, rest } = splitByCamera(members, new Set([2, 4]));
-  assert.deepEqual(cameras.map((m) => m.user_id), [4, 2]);
-  assert.deepEqual(rest.map((m) => m.user_id), [1, 7]);
-  assert.deepEqual(splitByCamera([], new Set([1])), { cameras: [], rest: [] });
-});
-
 test("the tiles on screen are asked for in their order, each once; none with the data saver on or the page hidden", () => {
   assert.deepEqual(tilesToWatch([5, 3, 5, 9], true, true, true), [5, 3, 9]);
   assert.deepEqual(tilesToWatch([5, 3], false, true, true), []);
@@ -106,14 +100,56 @@ test("the tiles on screen are asked for in their order, each once; none with the
   assert.deepEqual(tilesToWatch([5, 3], true, true, false), []);
 });
 
+test("the big tile's person goes first only when the cap would leave them out", () => {
+  const on = new Set([5, 3, 9]);
+  // Within the cap the page's order stays: the relay sees nothing of which tile is big
+  assert.deepEqual(tilesToWatch([5, 3, 9], true, true, true, { user: 9, on, own: 1 }), [5, 3, 9]);
+  // Past it the big one is kept
+  const many = Array.from({ length: 12 }, (_, i) => i + 10);
+  const all = new Set(many);
+  assert.deepEqual(tilesToWatch(many, true, true, true, { user: 21, on: all, own: 1 }).slice(0, 2), [21, 10]);
+  assert.deepEqual(tilesToWatch(many, true, true, true, { user: 12, on: all, own: 1 }).slice(0, 3), [10, 11, 12]);
+  // Not on screen, or no camera on: nothing moves
+  assert.deepEqual(tilesToWatch([5, 3], true, true, true, { user: 9, on, own: 1 }), [5, 3]);
+  assert.deepEqual(tilesToWatch(many, true, true, true, { user: 21, on: new Set(), own: 1 }), many);
+  assert.deepEqual(tilesToWatch([5, 3], false, true, true, { user: 3, on, own: 1 }), []);
+});
+
 test("the browser's refusals read as plain words; the relay's words stay as they are", () => {
-  assert.match(cameraErrorWords("Permission denied"), /not allowed/);
-  assert.match(cameraErrorWords("Permission dismissed"), /not allowed/);
-  assert.match(cameraErrorWords(Object.assign(new Error("x"), { name: "NotAllowedError" })), /not allowed/);
-  assert.equal(cameraErrorWords("Requested device not found"), "No camera was found.");
-  assert.match(cameraErrorWords("Could not start video source"), /busy/);
-  assert.equal(cameraErrorWords("Cameras are off in this channel."), "Cameras are off in this channel.");
-  assert.equal(cameraErrorWords(new Error("Join a voice channel first")), "Join a voice channel first");
+  assert.match(cameraErrorWords("Permission denied", true), /Allow it for this page/);
+  assert.match(cameraErrorWords("Permission dismissed", true), /not allowed/);
+  assert.match(cameraErrorWords(Object.assign(new Error("x"), { name: "NotAllowedError" }), true), /not allowed/);
+  assert.equal(cameraErrorWords("Requested device not found", true), "No camera was found.");
+  assert.match(cameraErrorWords("Could not start video source", true), /busy/);
+  assert.equal(cameraErrorWords("Cameras are off in this channel.", true), "Cameras are off in this channel.");
+  assert.equal(cameraErrorWords(new Error("Join a voice channel first"), true), "Join a voice channel first");
+});
+
+test("the desktop app's own words pass as they are, never as the browser's", () => {
+  // camera_capture/linux/access.rs and nodes.rs, camera_capture.rs: the reasons the app says
+  for (const words of [
+    "Camera access is off in your system's privacy settings (Settings › Privacy › Camera).",
+    "The camera was refused. If you were not asked, allow it in your system's privacy settings (Settings › Privacy › Camera).",
+    "The camera portal failed (Portal request didn't succeed: Other).",
+    "This camera is in use by another app.",
+    "The camera opened but sent no picture.",
+    "The camera could not start: no more input formats",
+    "No camera was found.",
+    // What the app said before 1.18, which the page turned into the browser's words
+    "The camera was not allowed.",
+    "Device in use",
+  ]) {
+    assert.equal(cameraErrorWords(words, false), words);
+    assert.equal(cameraErrorWords(new Error(words), false), words);
+  }
+  assert.doesNotMatch(cameraErrorWords("The camera was not allowed.", false), /this page/);
+});
+
+test("a reason that came as nothing is still said in words", () => {
+  for (const browser of [true, false]) {
+    assert.equal(cameraErrorWords("", browser), "The camera did not open, and no reason was given.");
+    assert.equal(cameraErrorWords(new Error(""), browser), "The camera did not open, and no reason was given.");
+  }
 });
 
 test("the words the button says when a channel's option is off are the relay's own reason", () => {
@@ -122,4 +158,34 @@ test("the words the button says when a channel's option is off are the relay's o
   const off = cameraButton({ ...ready, channelCameras: false });
   assert.ok(off.shown && off.off);
   assert.ok(relay.includes(`"${off.off}."`), "the relay refuses with the same words");
+});
+
+test("a camera that is gone is told apart from a refusal, on both hosts", () => {
+  assert.ok(cameraDeviceGone(CAMERA_GONE));
+  assert.ok(cameraDeviceGone(new Error(CAMERA_GONE)));
+  // The desktop app says the same words (camera_capture.rs GONE)
+  const rust = readFileSync(new URL("../../src-tauri/src/camera_capture.rs", import.meta.url), "utf8");
+  assert.ok(rust.includes(`pub(crate) const GONE: &str = "${CAMERA_GONE}";`));
+  assert.ok(!cameraDeviceGone(Object.assign(new Error("x"), { name: "NotAllowedError" })));
+  assert.ok(!cameraDeviceGone("Camera access is off in your system's privacy settings (Settings › Privacy › Camera)."));
+  assert.ok(!cameraDeviceGone("No camera was found."));
+});
+
+test("the device menu lists the system's choice first and checks the one picked", () => {
+  const devices = [
+    { deviceId: "a", label: "Front" },
+    { deviceId: "b", label: "" },
+  ];
+  assert.deepEqual(cameraMenuItems(devices, "b"), [
+    { id: null, label: "Default camera", checked: false },
+    { id: "a", label: "Front", checked: false },
+    { id: "b", label: "Camera 2", checked: true },
+  ]);
+  // Nothing picked, or the one picked is not there: the system's choice is what the button opens
+  assert.equal(cameraMenuItems(devices, null)[0].checked, true);
+  assert.equal(cameraMenuItems(devices, "gone")[0].checked, true);
+  // The browser before its permission lists cameras with no id: not choosable yet
+  assert.deepEqual(cameraMenuItems([{ deviceId: "", label: "" }], null), [
+    { id: null, label: "Default camera", checked: true },
+  ]);
 });

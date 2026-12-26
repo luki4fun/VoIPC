@@ -1153,8 +1153,8 @@ dependencies = [
 
 [[package]]
 name = "l4f-audio"
-version = "0.1.0"
-source = "git+https://github.com/luki4fun/l4f-audio.git?tag=v0.1.1#3559b88d7f7b1526d263b228f9c77e45047ac6a2"
+version = "0.1.2"
+source = "git+https://github.com/luki4fun/l4f-audio.git?tag=v0.1.2#e2b278e1f707f67dd78b264844597d3ad723d761"
 dependencies = [
  "anyhow",
  "audiopus",
@@ -2741,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-crypto"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2756,6 +2756,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "signal-crypto",
  "thiserror 2.0.21",
  "tracing",
  "uuid",
@@ -2780,7 +2781,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-game"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "anyhow",
  "l4f-audio",
@@ -2792,7 +2793,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-import"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "postcard",
  "serde",
@@ -2810,7 +2811,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-protocol"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "bytes",
  "postcard",
@@ -2821,7 +2822,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-web"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",

@@ -20,7 +20,8 @@ use tokio::time::{sleep, sleep_until, timeout, Duration, Instant};
 use voipc_protocol::discord;
 use voipc_protocol::messages::{AdminOp, AdminReply};
 use voipc_protocol::types::{
-    ImportFacts, ImportOptions, ImportThread, MoveFilter, THREAD_TAKEN_BACK,
+    ImportFacts, ImportMember, ImportOptions, ImportThread, MoveAccount, MoveFilter,
+    THREAD_TAKEN_BACK,
 };
 
 use crate::api::{Api, Fail, Transport};
@@ -46,6 +47,8 @@ const REPLY_WAIT: Duration = Duration::from_secs(120);
 const SLOW_DOWN: Duration = Duration::from_secs(1);
 /// `handle_request`'s refusal, ahead of any op: the one thing that sends a frame again.
 const SLOW_DOWN_SAYS: &str = "Too many requests";
+/// Rows of the member list asked for at once: Discord's most.
+const MEMBERS_PAGE: usize = 1000;
 /// Off by more than this against Discord's own count, in percent: worth a line.
 const COUNT_OFF_PERCENT: u64 = 2;
 /// How far ahead this machine's clock may be, against Discord's ids. Going back further only
@@ -251,6 +254,31 @@ pub async fn here_of<L: RelayLink>(
     })
 }
 
+/// All pages of `MoveAccounts` for one filter.
+async fn accounts_of<L: RelayLink>(
+    w: &mut Writer<'_, L>,
+    filter: MoveFilter,
+) -> Result<Vec<MoveAccount>, String> {
+    let mut all = Vec::new();
+    loop {
+        let reply = w
+            .ask(AdminOp::MoveAccounts {
+                search: String::new(),
+                offset: all.len() as u32,
+                filter,
+            })
+            .await?;
+        let AdminReply::MoveAccounts { rows, total, .. } = reply else {
+            return Err(ODD_REPLY.into());
+        };
+        let empty = rows.is_empty();
+        all.extend(rows);
+        if empty || all.len() >= total as usize {
+            return Ok(all);
+        }
+    }
+}
+
 /// Who no import takes, as the relay has it now.
 async fn excluded<L: RelayLink>(w: &mut Writer<'_, L>, names: &mut Names) -> Result<(), String> {
     let mut after = String::new();
@@ -407,6 +435,9 @@ async fn send_channels<L: RelayLink>(
 
 /// All of `/members`, whatever comes of it: telling a member from an ex-member takes it, and
 /// so does saying who a mention was. Nobody left out, no bot and nobody in screening is sent.
+/// True: that was the whole list, beyond doubt, so whoever is not in `names.members` is not
+/// on that server. Discord can fail with 200 and nothing, so an empty page ends the list only
+/// after one that was not full, and each row has to say who it is.
 async fn members<T: Transport, L: RelayLink>(
     api: &Api<T>,
     w: &mut Writer<'_, L>,
@@ -415,14 +446,15 @@ async fn members<T: Transport, L: RelayLink>(
     run: i64,
     names: &mut Names,
     report: &mut Report,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (send, anonymise) = (layout.options.members, layout.options.anonymise);
     if !send && !anonymise {
-        return Ok(());
+        return Ok(false);
     }
     let mut after = 0;
+    let (mut all_named, mut last_was_full) = (true, true);
     loop {
-        let path = format!("/guilds/{guild}/members?limit=1000&after={after}");
+        let path = format!("/guilds/{guild}/members?limit={MEMBERS_PAGE}&after={after}");
         let page: Vec<Member> = match api.get(&path).await {
             Ok(page) => page,
             Err(Fail::Stop(words)) => return Err(words),
@@ -433,7 +465,7 @@ async fn members<T: Transport, L: RelayLink>(
                     None,
                     format!("Some of the member list did not come. {note}"),
                 ));
-                return Ok(());
+                return Ok(false);
             }
         };
         let high = page
@@ -445,11 +477,15 @@ async fn members<T: Transport, L: RelayLink>(
             if after == 0 && anonymise {
                 return Err(NO_MEMBERS.into());
             }
-            return Ok(());
+            return Ok(page.is_empty() && all_named && !last_was_full);
         };
         for member in &page {
             names.add_member(member);
         }
+        all_named &= page
+            .iter()
+            .all(|m| m.user.as_ref().is_some_and(|u| u.id != 0));
+        last_was_full = page.len() >= MEMBERS_PAGE;
         if send {
             let rows = page.iter().filter_map(|m| member_row(m, names)).collect();
             for op in batch::members(run, rows) {
@@ -482,6 +518,78 @@ async fn members<T: Transport, L: RelayLink>(
         }
         after = high;
     }
+}
+
+/// Who an earlier run brought and who is not on the member list any more: they left, or were
+/// kicked, and what their roles opened here has to close. One still to be opened goes in again
+/// without roles, and the relay takes the groups. One opened since is a person here, who may
+/// have moved over for good: those are counted, for the owner to judge.
+///
+/// Only after the whole list (`members`): on part of one, everybody missing would lose theirs.
+async fn left_since<L: RelayLink>(
+    w: &mut Writer<'_, L>,
+    run: i64,
+    whole: bool,
+    names: &Names,
+    report: &mut Report,
+) -> Result<(), String> {
+    if !whole {
+        report.notes.push(Note::screen(
+            "members_not_read",
+            None,
+            "The member list may not be complete, so nobody lost a group for having left \
+             Discord. The next run looks again."
+                .to_string(),
+        ));
+        return Ok(());
+    }
+    // An id that does not read as one is nobody's, and no reason to take anything
+    let gone = |row: &MoveAccount| {
+        let id: u64 = row.dc_id.parse().ok()?;
+        (!names.members.contains_key(&id) && !names.excluded(id)).then_some(id)
+    };
+    let rows: Vec<ImportMember> = accounts_of(w, MoveFilter::Waiting)
+        .await?
+        .into_iter()
+        .filter_map(|row| {
+            Some(ImportMember {
+                dc_id: gone(&row)?,
+                username: row.user.name,
+                shown_as: String::new(),
+                joined_at: 0,
+                roles: Vec::new(),
+            })
+        })
+        .collect();
+    let waiting = rows.len();
+    for op in batch::members(run, rows) {
+        let AdminReply::ImportMembersDone { .. } = w.ask(op).await? else {
+            return Err(ODD_REPLY.into());
+        };
+    }
+    if waiting > 0 {
+        report.notes.push(Note::kept(
+            "left_waiting",
+            None,
+            format!(
+                "Still to sign in here, and not on this Discord server: {waiting}. Their \
+                 accounts stay, without the groups they had from it."
+            ),
+        ));
+    }
+    let opened = accounts_of(w, MoveFilter::Claimed).await?;
+    let opened = opened.iter().filter_map(gone).count();
+    if opened > 0 {
+        report.notes.push(Note::kept(
+            "left_opened",
+            None,
+            format!(
+                "Signed in here, and not on this Discord server: {opened}. They keep their \
+                 accounts and groups. If someone should not, take the groups away under Users."
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Bans, as an id each. Names and reasons stay on this screen. Someone no longer banned on
@@ -536,36 +644,19 @@ async fn bans<T: Transport, L: RelayLink>(
         }
     }
     let banned: HashSet<String> = list.iter().map(|b| b.user.id.to_string()).collect();
-    let mut offset = 0u32;
-    loop {
-        let reply = w
-            .ask(AdminOp::MoveAccounts {
-                search: String::new(),
-                offset,
-                filter: MoveFilter::Banned,
-            })
-            .await?;
-        let AdminReply::MoveAccounts { rows, total, .. } = reply else {
-            return Err(ODD_REPLY.into());
-        };
-        let empty = rows.is_empty();
-        offset = offset.saturating_add(rows.len() as u32);
-        for row in rows {
-            if !banned.contains(&row.dc_id) {
-                report.notes.push(Note::screen(
-                    "no_longer_banned",
-                    None,
-                    format!(
-                        "{}: no longer banned on Discord, still banned here. Lifting it is yours to do.",
-                        row.user.name
-                    ),
-                ));
-            }
-        }
-        if empty || offset >= total {
-            return Ok(());
+    for row in accounts_of(w, MoveFilter::Banned).await? {
+        if !banned.contains(&row.dc_id) {
+            report.notes.push(Note::screen(
+                "no_longer_banned",
+                None,
+                format!(
+                    "{}: no longer banned on Discord, still banned here. Lifting it is yours to do.",
+                    row.user.name
+                ),
+            ));
         }
     }
+    Ok(())
 }
 
 /// Each into the relay's store, and only then in the ledger: one that did not come is tried
@@ -1108,7 +1199,12 @@ async fn drive<T: Transport + 'static, L: RelayLink, E: EmoteSink>(
     let gone = send_channels(w, &layout, run, report).await?;
     job.say(Phase::Members, 0, 0, "");
     names.list_read = list_read_from_now();
-    members(api, w, guild, &layout, run, &mut names, report).await?;
+    let whole = members(api, w, guild, &layout, run, &mut names, report).await?;
+    // Before this server's first run nobody here has a group of its, and a row would only cost
+    // someone from another Discord server their nickname
+    if layout.options.members && here.last_started_ms.is_some() {
+        left_since(w, run, whole, &names, report).await?;
+    }
     if layout.options.bans {
         job.say(Phase::Bans, 0, 0, "");
         bans(api, w, guild, run, &names, report).await?;

@@ -1031,6 +1031,22 @@ fn a_relay_moving_the_call_needs_an_ask_too() {
     );
 }
 
+/// A join of the room the call stands in moves nobody and is not sent: until 1.18.0-rc.2 the
+/// relay took it as a leave and a join, which exited our seat in the room's keys (ivy,
+/// 2026-12-22: a second click on the room's row, and no voice, camera or share to or from us
+/// for the rest of the call). The lobby is the leave, and the same room while the call is
+/// on another server is the way back: both go out.
+#[test]
+fn a_join_of_the_room_the_call_stands_in_moves_nobody() {
+    assert!(super::seat::join_moves_nobody(7, 7, true));
+    assert!(!super::seat::join_moves_nobody(8, 7, true), "another room");
+    assert!(!super::seat::join_moves_nobody(0, 0, true), "the lobby");
+    assert!(
+        !super::seat::join_moves_nobody(7, 7, false),
+        "the way back to a call held elsewhere"
+    );
+}
+
 /// A keyframe leaves over two of the path's round trips, at most 100 ms (the browser's
 /// keySpreadMs): its first fragments at once, then each its share; a delta (no spread) at once.
 #[test]
@@ -1332,7 +1348,9 @@ async fn only_a_frame_that_decrypts_feeds_the_edge_watchdog() {
         ControlTx::new(tx.clone(), PROTOCOL_VERSION),
         watching,
         Arc::default(),
+        Arc::default(),
         no_cameras(tx),
+        super::key_health::KeyHealth::quiet(),
     ));
     gen.store(1, Ordering::Release);
 
@@ -1371,12 +1389,14 @@ async fn a_keyframe_after_a_gap_counts_the_loss_and_asks_for_no_other_key() {
     const CHANNEL: u32 = 3;
     const SHARER: u32 = 7;
     let key = MediaKey::new(CHANNEL, 1, SHARER, [5; 32]);
-    let frame = |frame_id: u32| {
-        let aad = voipc_crypto::build_aad(CHANNEL, 0x14, SHARER);
+    let packet = |frame_id: u32, is_key: bool| {
+        let kind = if is_key { 0x14 } else { 0x13 };
+        let aad = voipc_crypto::build_aad(CHANNEL, kind, SHARER);
         let sealed =
             voipc_crypto::media_encrypt(&key, 11, frame_id, 0, &aad, b"a keyframe").unwrap();
-        VideoPacket::encrypted_fragment(true, SHARER, frame_id, 0, 1, 0, 1, 11, sealed).to_bytes()
+        VideoPacket::encrypted_fragment(is_key, SHARER, frame_id, 0, 1, 0, 1, 11, sealed).to_bytes()
     };
+    let frame = |frame_id: u32| packet(frame_id, true);
     let mut ring = MediaKeyRing::default();
     assert!(ring.install(key.clone(), CHANNEL));
     let watching = Arc::new(AtomicU32::new(SHARER));
@@ -1384,6 +1404,7 @@ async fn a_keyframe_after_a_gap_counts_the_loss_and_asks_for_no_other_key() {
         out, gen, video_in, ..
     } = edge_view::Pipes::new(watching.clone());
     let dropped = Arc::new(AtomicU32::new(0));
+    let ended = Arc::new(AtomicU32::new(0));
     let (_core, core_rx) = mpsc::channel(8);
     let (decode_tx, mut decode_rx) = mpsc::channel(8);
     let (tx, mut control) = mpsc::unbounded_channel();
@@ -1399,8 +1420,10 @@ async fn a_keyframe_after_a_gap_counts_the_loss_and_asks_for_no_other_key() {
         Arc::default(),
         ControlTx::new(tx.clone(), PROTOCOL_VERSION),
         watching,
+        ended.clone(),
         Arc::default(),
         no_cameras(tx),
+        super::key_health::KeyHealth::quiet(),
     ));
     gen.store(1, Ordering::Release);
     let is_ask = |frame: Vec<u8>| {
@@ -1411,8 +1434,9 @@ async fn a_keyframe_after_a_gap_counts_the_loss_and_asks_for_no_other_key() {
     };
 
     out.video.send((1, vec![frame(1)])).await.unwrap();
-    let (_, key_1, gap_1) = decode_rx.recv().await.unwrap();
-    assert!(key_1 && !gap_1);
+    let first = decode_rx.recv().await.unwrap();
+    assert!(first.key && !first.gap);
+    assert_eq!(first.sharer, SHARER, "the decoder is told whose it is");
     // Past the second between two asks: an ask the gap made would go out at once
     tokio::time::sleep(Duration::from_millis(1100)).await;
     while let Ok(frame) = control.try_recv() {
@@ -1420,8 +1444,8 @@ async fn a_keyframe_after_a_gap_counts_the_loss_and_asks_for_no_other_key() {
     }
 
     out.video.send((1, vec![frame(3)])).await.unwrap(); // frame 2 lost on the way
-    let (_, key_3, gap_3) = decode_rx.recv().await.unwrap();
-    assert!(key_3 && gap_3, "handed on as a key after a gap");
+    let third = decode_rx.recv().await.unwrap();
+    assert!(third.key && third.gap, "handed on as a key after a gap");
     assert_eq!(dropped.load(Ordering::Relaxed), 1, "the lost frame counts");
     let asked = tokio::time::timeout(Duration::from_millis(300), async {
         while let Some(frame) = control.recv().await {
@@ -1432,6 +1456,20 @@ async fn a_keyframe_after_a_gap_counts_the_loss_and_asks_for_no_other_key() {
     })
     .await;
     assert!(asked.is_err(), "no other key asked for after a key");
+
+    // The watch ends. A late frame of it opens no decoder again, and the next watch of the same
+    // share starts on its keyframe: what went by between the two was not lost
+    ended.fetch_add(1, Ordering::SeqCst);
+    let late = packet(4, false);
+    out.video.send((1, vec![late])).await.unwrap();
+    out.video.send((1, vec![frame(9)])).await.unwrap();
+    let next = decode_rx.recv().await.unwrap();
+    assert!(next.key && !next.gap, "{next:?}");
+    assert_eq!(
+        dropped.load(Ordering::Relaxed),
+        1,
+        "nothing more counts as lost"
+    );
 }
 
 /// 2.3: a viewer that waits for a keyframe asks at once and again each second, also when no
@@ -1458,7 +1496,9 @@ async fn a_viewer_waiting_for_a_keyframe_asks_again_each_second_without_packets(
         ControlTx::new(tx.clone(), PROTOCOL_VERSION),
         watching,
         Arc::default(),
+        Arc::default(),
         no_cameras(tx),
+        super::key_health::KeyHealth::quiet(),
     ));
     let started = std::time::Instant::now();
     let mut asked = Vec::new();
@@ -1771,7 +1811,9 @@ async fn under_the_group_key_a_share_is_watched_under_its_sharers_own_key() {
         ControlTx::new(tx.clone(), PROTOCOL_VERSION),
         watching,
         Arc::default(),
+        Arc::default(),
         no_cameras(tx),
+        super::key_health::KeyHealth::quiet(),
     ));
 
     core.send(keyframe(&sharer, 1)).await.unwrap();
@@ -2096,7 +2138,9 @@ async fn a_cameras_fragments_go_to_its_tile_and_never_count_as_the_shares() {
         ControlTx::new(tx, PROTOCOL_VERSION),
         watching,
         Arc::default(),
+        Arc::default(),
         cameras.clone(),
+        super::key_health::KeyHealth::quiet(),
     ));
 
     let one = camera_key(CAMERA, 1);
@@ -2117,4 +2161,15 @@ async fn a_cameras_fragments_go_to_its_tile_and_never_count_as_the_shares() {
     assert_eq!(stamp.load(Ordering::Relaxed), 0);
     assert!(decode_rx.try_recv().is_err());
     assert_eq!(cameras.stats().len(), 1, "no tile for a camera not watched");
+}
+
+/// K2: a message sent again goes under the id it had, so who got it after all has it once.
+#[test]
+fn a_message_sent_again_keeps_its_id() {
+    use super::messaging::id_to_send;
+    let fresh = id_to_send(None).unwrap();
+    assert_eq!(fresh.len(), 32);
+    assert_ne!(fresh, id_to_send(None).unwrap());
+    assert_eq!(id_to_send(Some(fresh.clone())), Ok(fresh));
+    assert!(id_to_send(Some("no id".into())).is_err());
 }

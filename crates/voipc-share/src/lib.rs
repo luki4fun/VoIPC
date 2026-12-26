@@ -5,14 +5,17 @@
 //! (`examples/video_bench`) runs the share's on a virtual clock.
 
 pub mod camera;
+pub mod camera_send;
 pub mod codec;
 pub mod ladder;
 pub mod size;
 pub mod stats;
 pub mod viewer;
 
-#[cfg(not(target_os = "android"))]
-pub mod camera_send;
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub mod plain;
+
 #[cfg(not(target_os = "android"))]
 pub mod keys;
 #[cfg(not(target_os = "android"))]

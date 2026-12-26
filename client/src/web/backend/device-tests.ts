@@ -46,7 +46,7 @@ export class DeviceTests implements DeviceTestsApi {
   async startMicTest(monitor = false): Promise<void> {
     // A push-to-talk microphone open between presses lends the device to the test
     if (this.a.transmitting && this.a.ctx && this.a.voiceMode === "ptt" && !this.a.pttHeld) this.a.closeMic(this.a.ctx);
-    if (this.a.transmitting) throw new Error("Cannot test microphone while transmitting");
+    if (this.a.transmitting) throw new Error("Your microphone is in use by the call. Leave the voice channel to test it.");
     if (this.micTestActive) return;
     this.micTestActive = true;
     const gen = ++this.micTestGen;

@@ -1,6 +1,6 @@
 //! What the relay carries now, for its admin's Load view (protocol v25): who is here, the
-//! shares and the video they cost against `[media]`, memory, processor, the UDP socket's
-//! drops, the last minute's refusals, and plain warnings where a limit is near. With
+//! shares, the video they and the cameras cost against `[media]`, memory, processor, the UDP
+//! socket's drops, the last minute's refusals, and plain warnings where a limit is near. With
 //! `[pool]`, its media edges too (protocol v26).
 
 use std::cmp::Reverse;
@@ -44,7 +44,7 @@ pub(crate) fn own_usage() -> (u32, u64) {
 
 pub async fn report(state: &ServerState) -> LoadReport {
     let media = &state.media;
-    let (lobby, mut shares, rooms_full, video_kbps) = {
+    let (lobby, mut shares, rooms_full, share_kbps, camera_kbps) = {
         let channels = state.channels.read().await;
         let lobby = channels.get(&0).map_or(0, |c| c.members.len()) as u32;
         let mut shares = Vec::new();
@@ -77,11 +77,13 @@ pub async fn report(state: &ServerState) -> LoadReport {
             .map(|c| c.info.name.clone())
             .collect();
         // A viewer on an edge costs this relay nothing past the one copy that edge is sent
-        let video_kbps = crate::state::video_egress_kbps(&channels);
-        (lobby, shares, rooms_full, video_kbps)
+        let share_kbps = crate::state::video_egress_kbps(&channels);
+        let camera_kbps = ServerState::camera_egress_kbps(&channels);
+        (lobby, shares, rooms_full, share_kbps, camera_kbps)
     };
     shares.sort_by_key(|s| std::cmp::Reverse(s.viewers));
     let online = state.sessions.len() as u32;
+    let video_kbps = share_kbps + camera_kbps;
     let video_budget_kbps = media.video_egress_mbit as u64 * 1000;
     let (rss_mib, cpu_secs) = own_usage();
     let last_minute = state.limits.last_minute();
@@ -89,8 +91,9 @@ pub async fn report(state: &ServerState) -> LoadReport {
     let mut warnings = Vec::new();
     if video_budget_kbps > 0 && video_kbps * 10 >= video_budget_kbps * 9 {
         warnings.push(format!(
-            "Screen shares use {}% of the video this server may send ([media] video_egress_mbit): the next viewers are refused.",
-            video_kbps * 100 / video_budget_kbps
+            "Screen shares use {}% and cameras {}% of the video this server may send ([media] video_egress_mbit): the next cameras are refused, and share viewers too once the shares alone reach it.",
+            share_kbps * 100 / video_budget_kbps,
+            camera_kbps * 100 / video_budget_kbps
         ));
     }
     // The cap is of the viewers this relay serves itself: edges carry the rest
@@ -130,6 +133,13 @@ pub async fn report(state: &ServerState) -> LoadReport {
                 .into(),
         );
     }
+    let udp_dropped = crate::web::udp_drops(state.udp_port);
+    if udp_dropped.is_none() && cfg!(target_os = "linux") {
+        warnings.push(
+            "The server cannot read how many UDP datagrams the kernel dropped, so that count stays at 0."
+                .into(),
+        );
+    }
     let edges = match &state.pool {
         Some(pool) => {
             let (edges, said) = pool.report();
@@ -161,6 +171,11 @@ pub async fn report(state: &ServerState) -> LoadReport {
             "{more} more group key warnings: the server's log has each."
         ));
     }
+    warnings.extend(
+        state
+            .cert_end
+            .and_then(|end| end.warning(crate::bans::now_secs())),
+    );
     if state.sqlite_accounts && state.max_users > 10_000 {
         warnings.push(
             "Accounts are on SQLite, which signs people in one at a time: above 10,000 use Postgres."
@@ -178,7 +193,7 @@ pub async fn report(state: &ServerState) -> LoadReport {
         video_budget_kbps,
         rss_mib,
         cpu_secs,
-        udp_dropped: crate::web::udp_drops(state.udp_port).unwrap_or(0),
+        udp_dropped: udp_dropped.unwrap_or(0),
         last_minute,
         warnings,
         edges,
@@ -288,5 +303,39 @@ mod tests {
         assert!(load
             .warnings
             .contains(&"10 more group key warnings: the server's log has each.".to_string()));
+    }
+
+    /// Cameras are most of what a busy room's video costs: the Load view counts them, and says
+    /// so when they bring the relay near what it may send.
+    #[tokio::test]
+    async fn load_counts_what_cameras_cost_beside_the_shares() {
+        use crate::state::test_support::{add_user, make_state, put_in_channel};
+        use voipc_protocol::types::VideoCodec;
+        let mut state = make_state();
+        state.media.video_egress_mbit = 9;
+        let (alice, _) = add_user(&state, "alice");
+        let (bob, _) = add_user(&state, "bob");
+        put_in_channel(&state, 5, &[(alice, alice), (bob, bob)]).await;
+        state
+            .start_screen_share(alice, alice, 5, VideoCodec::H264, 1080)
+            .await
+            .unwrap();
+        state.watch_screen_share(bob, bob, alice, 5).await.unwrap();
+        let share = report(&state).await;
+        assert!(share.warnings.is_empty(), "{:?}", share.warnings);
+        let camera = crate::state::CameraFormat {
+            codec: VideoCodec::H264,
+            width: 640,
+            height: 360,
+            same_clock: false,
+        };
+        state.start_camera(alice, 5, camera).await.unwrap();
+        state.watch_cameras(bob, 5, &[alice], 1).await;
+        let both = report(&state).await;
+        assert_eq!(both.video_kbps, share.video_kbps + 1250);
+        assert_eq!(
+            both.warnings,
+            ["Screen shares use 83% and cameras 13% of the video this server may send ([media] video_egress_mbit): the next cameras are refused, and share viewers too once the shares alone reach it."]
+        );
     }
 }

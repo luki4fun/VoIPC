@@ -58,6 +58,17 @@ const CONNECT_TIMEOUT_MS = 10_000;
 /** The server pings every 60 s on the control channel; two missed pings plus margin. */
 const IDLE_TIMEOUT_MS = 150_000;
 /**
+ * On the TCP fallback nothing at all this long after a ping of ours went out is a dead link: a
+ * changed network leaves the WebSocket open with nobody to tell the page, where QUIC gives up by
+ * itself. The keepalive's ping every 10 s makes it 30 s at most (native: transport.rs
+ * TUNNEL_IDLE_TIMEOUT). By the ping and not by the clock alone, since a hidden tab's pings can
+ * be a minute apart.
+ */
+const PING_ANSWER_MS = 20_000;
+/** ...and one more look after this: a page that wakes from a freeze runs its timers before what
+ *  came meanwhile. */
+const PING_ANSWER_AGAIN_MS = 1_000;
+/**
  * Video frames allowed to be in flight at once while sharing. About a second
  * at 30 fps, matching the native sender's queue depth (network.rs): past it the
  * uplink is the bottleneck and dropping a frame beats growing a backlog.
@@ -246,8 +257,8 @@ export interface Transport {
   uplinkReset(): void;
   /**
    * The sharer's clock, a worker's: judges what is still out and applies the pacer's rate.
-   * True when a ping is due through this link to time it (`sendProbe`): the TCP fallback,
-   * whose queue is the socket's and shows in no ack.
+   * True when a ping is due through this link to time it (`sendProbe`), while the share's or
+   * our camera's video goes: the TCP fallback, whose queue is the socket's and shows in no ack.
    */
   uplinkTick(): boolean;
   /** A ping (`Ping` datagram) to time the uplink with; `stamp` is the sequence its Pong echoes. */
@@ -296,6 +307,16 @@ interface BridgeInfo {
   tcp: boolean;
 }
 
+/** "This browser …", and what to use instead. Every browser on an iPhone or an iPad runs on the
+ *  same engine, and an iPad calls itself a Mac with a touch screen: naming others there sends
+ *  people off to install one that fails the same way. */
+export function cannotRun(why: string, nav: { userAgent: string; maxTouchPoints?: number } = navigator): string {
+  const apple = /iPhone|iPad|iPod/.test(nav.userAgent) || (/Macintosh/.test(nav.userAgent) && (nav.maxTouchPoints ?? 0) > 1);
+  return apple
+    ? "This browser cannot run VoIPC, and another browser on an iPhone or iPad will not help. Use a computer or an Android phone."
+    : `This browser ${why}`;
+}
+
 type Opened = { tcp: false; wt: WebTransport } | { tcp: true; ws: WebSocket };
 
 /**
@@ -313,7 +334,7 @@ export async function connect(host: string, port: number, handlers: TransportHan
     if (!info.tcp) {
       throw new Error(
         noWebTransport
-          ? "This browser has no WebTransport support (VoIPC needs Chrome 97+, Edge 98+, Firefox 130+ or Safari 26.4+)"
+          ? cannotRun("has no WebTransport support (VoIPC needs Chrome 97+, Edge 98+ or Firefox 130+)")
           : `${origin} has no TCP fallback (its operator can turn on tcp_fallback)`,
       );
     }
@@ -400,14 +421,18 @@ async function openQuic(urlHost: string, origin: string, info: BridgeInfo): Prom
 /** The session over an open WebTransport: its control stream, datagrams and video streams. */
 async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promise<Transport> {
   let bidi: WebTransportBidirectionalStream;
+  let datagramWriter: WritableStreamDefaultWriter<Uint8Array>;
   try {
     bidi = await withTimeout(wt.createBidirectionalStream(), CONNECT_TIMEOUT_MS, "Timed out opening the control stream");
+    // The specification's createWritable() took the place of `writable`: Safari has only the
+    // new one, Chromium and Firefox so far only the old
+    const datagrams = wt.datagrams as { createWritable?(): WritableStream<Uint8Array>; writable: WritableStream<Uint8Array> };
+    datagramWriter = (datagrams.createWritable?.() ?? datagrams.writable).getWriter();
   } catch (e) {
     wt.close();
     throw e;
   }
   const controlWriter = (bidi.writable as WritableStream<Uint8Array>).getWriter();
-  const datagramWriter = (wt.datagrams.writable as WritableStream<Uint8Array>).getWriter();
   /** Datagrams written and not taken by the connection yet (`datagramsPending`). */
   let datagramsPending = 0;
 
@@ -751,11 +776,14 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
   let closed = false;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
   let idleMs = IDLE_TIMEOUT_MS;
+  /** Runs from the oldest ping nothing came after yet (`awaitAnswer`). */
+  let unanswered: ReturnType<typeof setTimeout> | undefined;
 
   const finish = (reason: string) => {
     if (closed) return;
     closed = true;
     clearTimeout(watchdog);
+    clearTimeout(unanswered);
     try {
       ws.close();
     } catch {
@@ -766,6 +794,18 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
   const armWatchdog = () => {
     clearTimeout(watchdog);
     watchdog = setTimeout(() => finish("Connection timed out (no data from server)"), idleMs);
+  };
+  /** Something came (or the server may be quiet): no ping is waited for. */
+  const answered = () => {
+    clearTimeout(unanswered);
+    unanswered = undefined;
+  };
+  /** A ping of ours went out. One already waited for goes on: the next must not push it out. */
+  const awaitAnswer = () => {
+    if (closed || unanswered !== undefined || idleMs > IDLE_TIMEOUT_MS) return;
+    unanswered = setTimeout(() => {
+      unanswered = setTimeout(() => finish("Connection timed out (no data from server)"), PING_ANSWER_AGAIN_MS);
+    }, PING_ANSWER_MS);
   };
   const pushControl = controlFramer(handlers.onControl, finish);
   // A frame's packets, one message each as the relay forwards them, as the pacer lets them out
@@ -779,7 +819,8 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
   let sentVideo = 0;
   /** ...and when the first of it since the last ping was (NaN: none yet). */
   let firstSince = NaN;
-  let lastFrameAt = -Infinity;
+  /** When a frame of the share's or our camera's last came to be sent. */
+  let lastVideoAt = -Infinity;
   let lastProbeAt = -Infinity;
   /**
    * Pings out and not answered, oldest first: their stamp, when, the video sent before them,
@@ -872,6 +913,7 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
 
   ws.onmessage = (ev: MessageEvent<ArrayBuffer>) => {
     armWatchdog();
+    answered();
     const bytes = new Uint8Array(ev.data);
     if (bytes.length === 0) return;
     if (bytes[0] === 0x00) pushControl(bytes.subarray(1));
@@ -933,17 +975,18 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
       // A ping goes anyway: it times the link, the stall included
       if (bytes[0] !== PING && stuck(performance.now())) return;
       send(bytes);
+      if (bytes[0] === PING) awaitAnswer();
     },
     sendVideoFrame(body, key) {
       if (closed) return false;
       // The socket's own backlog only: what the pacer holds is bounded in time by the sharer
       // (PACE_GATE_MS), and counted in bytes it refused deltas on a link with room
       if (ws.bufferedAmount > (key ? TUNNEL_MAX_KEY_BACKLOG : TUNNEL_MAX_DELTA_BACKLOG)) return false;
-      lastFrameAt = performance.now();
+      lastVideoAt = performance.now();
       // A keyframe that is a burst among the share's frames leaves over two of the link's round
       // trips (its pings' least), not at once
-      pacer.push(body, null, key ? keySpreadMs(uplink.least(), body.length, handed.meanBytes(lastFrameAt)) : 0);
-      handed.add(body.length, lastFrameAt);
+      pacer.push(body, null, key ? keySpreadMs(uplink.least(), body.length, handed.meanBytes(lastVideoAt)) : 0);
+      handed.add(body.length, lastVideoAt);
       pace();
       return true;
     },
@@ -961,6 +1004,7 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
       socketWaitMs(performance.now()) <= CAMERA_ACK_MARGIN_MS,
     sendCameraFrame(body) {
       if (closed || !camera.empty()) return false;
+      lastVideoAt = performance.now();
       camera.push(body);
       pace();
       return true;
@@ -987,7 +1031,7 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
       );
       pace();
       // Timed while video goes out, not over a still screen
-      return now - lastFrameAt < 1000 && now - lastProbeAt >= PROBE_EVERY_MS;
+      return now - lastVideoAt < 1000 && now - lastProbeAt >= PROBE_EVERY_MS;
     },
     sendProbe(bytes, stamp) {
       if (closed) return;
@@ -997,13 +1041,14 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
       firstSince = NaN;
       if (probes.length > 16) probes.shift();
       send(bytes);
+      awaitAnswer();
     },
     uplinkPong(stamp, rttMs) {
       const now = performance.now();
       const i = probes.findIndex((p) => p.stamp === stamp);
       if (i < 0) {
         // The keepalive's: with no video of ours ahead of it, the link's least
-        if (now - lastFrameAt > 2000) uplink.base(rttMs, now);
+        if (now - lastVideoAt > 2000) uplink.base(rttMs, now);
         return false;
       }
       const probe = probes[i];
@@ -1020,11 +1065,13 @@ function wrapSocket(ws: WebSocket, handlers: TransportHandlers): Transport {
       if (closed) return;
       idleMs = Math.max(ms, IDLE_TIMEOUT_MS);
       armWatchdog();
+      answered();
     },
     async close() {
       if (closed) return;
       closed = true;
       clearTimeout(watchdog);
+      clearTimeout(unanswered);
       // Messages already queued (the Disconnect) go out ahead of the Close
       ws.onclose = null;
       ws.close(1000);

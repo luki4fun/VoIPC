@@ -2,9 +2,13 @@ import { get, writable } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 
 import { voice, voiceServer } from "./channels.js";
-import { isMuted, isTransmitting, setSelfDeafened, setSelfMuted } from "./connection.js";
+import { isDeafened, isMuted, isTransmitting, setSelfDeafened, setSelfMuted } from "./connection.js";
+import type { DeviceTrouble } from "../device-notice-rules.js";
+import { failureOf } from "../failure-rules.js";
+import { deviceFailed } from "./device-notice.js";
+import { micFailed, micLost, micNotOpened, micOpened, micSeatChanged, tryMicAgain } from "./mic-failed.js";
 import { clearMixer } from "./mixer.js";
-import { addNotification } from "./notifications.js";
+import { addNotification, removeNotification } from "./notifications.js";
 import { resetRoom } from "./room.js";
 import { resetScreenShareState } from "./screenshare.js";
 import { voiceRestriction } from "./restrictions.js";
@@ -17,6 +21,9 @@ export type VoiceMode = "ptt" | "vad" | "always_on";
 
 /** Current voice activation mode. */
 export const voiceMode = writable<VoiceMode>("ptt");
+
+// The Android app's volume key is the talk key only where a press talks (MainActivity)
+voiceMode.subscribe((mode) => (globalThis as any).__VoIPC?.setPushToTalk?.(mode === "ptt"));
 
 /** VAD threshold in dB (typically -60 to 0). */
 export const vadThreshold = writable<number>(-40);
@@ -91,6 +98,7 @@ export async function leaveVoice(): Promise<void> {
   const now = get(voice);
   if (now?.server !== seat.server || now.channelId !== seat.channelId) return;
   voice.set(null);
+  dropPhoneCallNote();
   // The cue the lobby's confirmation used to play: that one now finds no call to end
   playChannelSwitchSound();
 }
@@ -106,6 +114,7 @@ voiceServer.subscribe((server) => {
   if (server === lastVoiceServer) return;
   lastVoiceServer = server;
   isTransmitting.set(false);
+  tryMicAgain();
   resetRoom();
   clearMixer();
   resetScreenShareState();
@@ -119,20 +128,40 @@ const transmit = transmitOrder(
     try {
       await invoke("start_transmit");
       isTransmitting.set(true);
+      micOpened();
     } catch (e) {
       console.error("Failed to start transmit:", e);
+      // Push to talk asks again by itself, at the next press
+      if (get(voiceMode) !== "ptt") micNotOpened(e);
     }
   },
   async () => {
     if (!get(isTransmitting)) return;
     try {
       await invoke("stop_transmit");
+      // With it ends the opening of a lost one again, so nobody would say that it is back.
+      // Only the desktop app holds the microphone, and goes on, between two presses
+      const holds = !__WEB__ && !(globalThis as any).__VoIPC && get(voiceMode) === "ptt";
+      if (get(micFailed)?.why === "lost" && !holds) tryMicAgain();
       isTransmitting.set(false);
     } catch (e) {
       console.error("Failed to stop transmit:", e);
     }
   },
 );
+
+/** A microphone or speaker in trouble, as the backend or the phone says it. */
+export function deviceTrouble(trouble: DeviceTrouble): void {
+  deviceFailed(trouble, get(voiceMode) === "ptt", tryMicAgain);
+  if (trouble.device !== "mic") return;
+  if (trouble.retrying) micLost();
+  else if (get(micFailed)?.why === "lost" && failureOf(trouble.error).code === "mic_refused") {
+    // Taken back in the middle of the call: the backend has given up. Said before the stop,
+    // or voice activation would ask again at once
+    micNotOpened(trouble.error);
+    void stopTransmit();
+  }
+}
 
 export async function startTransmit(): Promise<void> {
   // Muted, both backends treat a start as done without opening anything, and
@@ -159,6 +188,24 @@ export async function toggleMute(): Promise<void> {
   }
 }
 
+/** The phone's talk button while a mute or a deafen keeps the microphone shut: both go off. */
+export async function unsilence(): Promise<void> {
+  if (get(isDeafened)) await toggleDeafen();
+  if (get(isMuted)) await toggleMute();
+}
+
+/** The word that a phone call muted us. It waits for the person, who is on the phone as it comes,
+ *  until they unmute or leave the call; not for the connection, which the phone call may cut. */
+let phoneCallNote: number | null = null;
+
+function dropPhoneCallNote(): void {
+  if (phoneCallNote !== null) removeNotification(phoneCallNote);
+  phoneCallNote = null;
+}
+isMuted.subscribe((muted) => {
+  if (!muted) dropPhoneCallNote();
+});
+
 /**
  * Android: a phone call took the microphone. Mutes, and only ever mutes: no
  * path from here unmutes, the user does that when they are back. Through the
@@ -170,7 +217,7 @@ export async function muteForPhoneCall(): Promise<void> {
     const now = await invoke<boolean>("set_mute", { muted: true });
     const was = get(isMuted);
     setSelfMuted(now);
-    if (now && !was) addNotification("Muted for the phone call. Unmute when you are back.", "info");
+    if (now && !was) phoneCallNote = addNotification("Muted for the phone call. Unmute when you are back.", "info", 0);
   } catch (e) {
     console.error("Failed to mute for the phone call:", e);
   }
@@ -219,6 +266,8 @@ export async function setVoiceMode(mode: VoiceMode): Promise<void> {
   } catch (e) {
     console.error("Failed to set voice mode:", e);
   }
+  // A microphone that failed in the mode before starts afresh in this one
+  micSeatChanged();
   // Reset transmit state on a mode change: if the key was held across the
   // switch its release event never arrives, because the handler it would have
   // reached is no longer registered.

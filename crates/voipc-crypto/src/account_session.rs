@@ -287,6 +287,8 @@ impl AccountSession {
             "recovery": signed.recovery,
             "prefs": sync.prefs(),
             "blocks": sync.blocks(),
+            // No password was typed: turning codes on asks for it (`totp_enable`)
+            "remembered": !password_based,
         });
         let s = AccountSession {
             sync,
@@ -579,6 +581,25 @@ impl AccountSession {
         )
     }
 
+    /// Turns two-factor codes on, with what the setup sealed and a first code from the app.
+    /// The relay wants a password proven shortly before: `master`, where this session signed in
+    /// without one or too long ago. An account that is not keyed cannot prove it here, and the
+    /// relay's refusal says so. `TotpEnabled` answers as `account-reply`.
+    pub fn totp_enable(
+        &mut self,
+        sealed: String,
+        code: String,
+        master: Option<&[u8; 32]>,
+    ) -> Actions {
+        let enable = ClientMessage::Account(AccountRequest::TotpEnable { sealed, code });
+        match master {
+            Some(m) if self.may_be_keyed() => {
+                self.step_up_then(m, (None, None), "TotpEnable", enable.clone(), enable)
+            }
+            _ => Actions::sending(vec![enable]),
+        }
+    }
+
     /// A request that wants the password again (`master`, stretched) and the second
     /// factor where there is one. On an account that is keyed at 22, or may be, the password
     /// never goes: a challenge, `KeyStepUp` with the login key and the codes, then the
@@ -619,8 +640,11 @@ impl AccountSession {
     /// account that signs in only by a remembered device or a provider gets there too. The
     /// relay takes it only once that request held (`by_secret`); refused, it stays as it was.
     fn move_to_key(&mut self, key: &LoginKey, request: &str) -> Option<ClientMessage> {
-        // A new password moves with its own key; a deleted account has none to move
-        if matches!(request, "PasswordChange" | "DeleteAccount") || self.key_set.is_some() {
+        // A new password moves with its own key; a deleted account has none to move; turning
+        // codes on carries no secret that would prove it
+        if matches!(request, "PasswordChange" | "DeleteAccount" | "TotpEnable")
+            || self.key_set.is_some()
+        {
             return None;
         }
         let b = self.binding?;
@@ -835,7 +859,9 @@ impl AccountSession {
             }
             AccountReply::Info(info) => {
                 self.needs_2fa = info.needs_2fa;
-                if !info.needs_2fa && self.password_based && !self.remembered {
+                // Also where it signed in with the device's key: `remembered` is off there only
+                // once codes went on, which dropped that key
+                if !info.needs_2fa && !self.remembered {
                     self.start_enrol(&mut a);
                 }
                 let right = may_share_history(self.proto, true, Some(&info.scopes));

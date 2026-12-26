@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   datedFileName,
+  deviceModel,
   ISSUE_BASE,
   ISSUE_URL_MAX,
   issueUrl,
@@ -75,8 +76,81 @@ test("home folders lose their owner's name and keep the rest", () => {
     shapes(String.raw`C:\Users\Robert\AppData\Roaming\VoIPC\logs\voipc.log`),
     String.raw`C:\Users\<user>\AppData\Roaming\VoIPC\logs\voipc.log`,
   );
-  assert.equal(shapes(String.raw`"C:\\Users\\Robert\\x"`), String.raw`"C:\\Users\\<user>\\x"`);
+  assert.equal(shapes(String.raw`"C:\\Users\\Robert\\x"`), String.raw`"C:\\Users\\<user>\\<path>"`);
   assert.equal(shapes("/home/robert/.config/VoIPC/logs"), "/home/<user>/.config/VoIPC/logs");
+});
+
+test("a home folder's owner can have a space, and what lies in it is the person's too", () => {
+  assert.equal(
+    shapes(String.raw`C:\Users\Max Mustermann\AppData\Roaming\VoIPC\settings.json does not read`),
+    String.raw`C:\Users\<user>\AppData\Roaming\VoIPC\settings.json does not read`,
+  );
+  assert.equal(
+    shapes(String.raw`Failed to open C:\Users\Max Mustermann\Music\Anna und ich.wav: not found`),
+    String.raw`Failed to open C:\Users\<user>\<path>: not found`,
+  );
+  assert.equal(shapes(String.raw`C:\Users\Max`), String.raw`C:\Users\<user>`);
+  assert.equal(shapes("cannot read /home/robert/Taxes 2025/letter.pdf: gone"), "cannot read /home/<user>/<path>: gone");
+  assert.equal(shapes("/home/robert/.local/share/VoIPC/logs/voipc.log"), "/home/<user>/.local/share/VoIPC/logs/voipc.log");
+});
+
+test("a person's name without quotes goes to the next field", () => {
+  assert.equal(shapes("signed in account=Max Mustermann server=x.org tries=2"), "signed in account=<blanked> server=<blanked> tries=2");
+  assert.equal(shapes("left username=Max Mustermann"), "left username=<blanked>");
+  // The control: a server's field ends at the space
+  assert.equal(shapes("server=nas answered in 5 ms"), "server=<blanked> answered in 5 ms");
+});
+
+test("names in a script without spaces are found inside a sentence", () => {
+  const known: KnownThing[] = [
+    { kind: "user", values: ["田中"] },
+    { kind: "user", values: ["林"] },
+    { kind: "user", values: ["anna"] },
+  ];
+  assert.equal(redact("田中さんの声が出ない、林も", known), "user-1さんの声が出ない、user-2も");
+  assert.equal(redact("annabel", known), "annabel");
+});
+
+test("in the person's own words a name counts however it is written", () => {
+  assert.equal(redact("ALICE kicked Alice", KNOWN, true), "user-1 kicked user-1");
+});
+
+test("a server of one word is blanked with its port, a time is not", () => {
+  assert.equal(shapes("Could not connect to nas:9987 (<ip>:9987): refused"), "Could not connect to <host>:9987 (<ip>:9987): refused");
+  assert.equal(shapes("fingerprint changed for nas:9987."), "fingerprint changed for <host>:9987.");
+  assert.equal(shapes("at 20:31 from 08:15:02 to frame:7"), "at 20:31 from 08:15:02 to frame:7");
+  assert.equal(redact("connect to 203.0.113.7:9987", KNOWN), "connect to server-2");
+});
+
+test("an invite's code goes without its address too", () => {
+  assert.equal(shapes("I used #join=Zm9vYmFy and #channel=Raid&p=secret"), "I used #<invite> and #<invite>");
+});
+
+test("a device keeps its model and loses its owner", () => {
+  assert.equal(deviceModel("Anna's AirPods Pro"), "<user>'s AirPods Pro");
+  assert.equal(deviceModel("Anna Marie’s iPhone Microphone"), "<user>'s iPhone Microphone");
+  assert.equal(deviceModel("AirPods Pro von Anna"), "AirPods Pro von <user>");
+  for (const keep of ["USB PnP Audio Device", "Headset (Jabra Evolve 65)", "HD Pro Webcam C920", "Built-in Audio Analog Stereo"]) {
+    assert.equal(deviceModel(keep), keep);
+  }
+  // In the log lines as in the list of devices, and nowhere else in them
+  assert.equal(
+    shapes(`starting audio capture device="Anna's AirPods Pro" rate=48000`),
+    `starting audio capture device="<user>'s AirPods Pro" rate=48000`,
+  );
+  assert.equal(
+    shapes("WASAPI loopback: device=Speakers (Anna's AirPods Pro), rate=48000Hz, channels=2"),
+    "WASAPI loopback: device=Speakers (<user>'s AirPods Pro), rate=48000Hz, channels=2",
+  );
+  assert.equal(shapes("the server's certificate"), "the server's certificate");
+});
+
+test("a wildcard certificate's name is a host too", () => {
+  assert.equal(
+    shapes('certificate not valid for name "192.0.2.5"; certificate is only valid for DnsName("*.example.org")'),
+    'certificate not valid for name "<ip>"; certificate is only valid for DnsName("<host>")',
+  );
+  assert.equal(shapes("every *.json there"), "every *.json there");
 });
 
 test("the log's name fields are blanked, a placeholder in one kept", () => {
@@ -85,6 +159,8 @@ test("the log's name fields are blanked, a placeholder in one kept", () => {
     "joined name=<blanked> account=<blanked> host=<blanked> server=<blanked> addr=<blanked> username=<blanked>",
   );
   assert.equal(redact('host=voice.example.org name="alice#1234"', KNOWN), 'host=server-1 name="user-1"');
+  // The call moved between two servers, one a single word that no shape tells (seat.rs)
+  assert.equal(shapes('voice moved to another server from=Some("nas:9987") to=nas:9987'), "voice moved to another server from=<blanked> to=<blanked>");
   // A field whose name only ends the same is not one of them
   assert.equal(shapes("file_name=report.txt codec_name=h264"), "file_name=report.txt codec_name=h264");
 });
@@ -118,7 +194,7 @@ test("a host name is blanked by its shape, file names and versions stay", () => 
   );
   assert.equal(
     shapes('voice moved from=Some("relay.my-server.de") to="chat.example.net:4433"'),
-    'voice moved from=Some("<host>") to="<host>:4433"',
+    'voice moved from=<blanked> to=<blanked>',
   );
   assert.equal(shapes("a host VOIP.Example.ORG. And more"), "a host <host>. And more");
   const keep = [
@@ -167,6 +243,9 @@ test("a long hex run is blanked: a key never reaches a report", () => {
     "Identity key <hex> is not trusted for remote address user_5.1",
   );
   assert.equal(shapes(`base key: ${key.toUpperCase()}, counter 3`), "base key: <hex>, counter 3");
+  // A certificate's fingerprint as transport.rs writes it: public scan data finds the server by it
+  const print = "3F:A1:0B:22:".repeat(8).slice(0, -1);
+  assert.equal(shapes(`(remembered SHA-256 ${print}; offered SHA-256 ${print})`), "(remembered SHA-256 <hex>; offered SHA-256 <hex>)");
   // Shorter ones are ids and offsets, and stay
   const short = "offset 0x00000000000a1b2c build a1b2c3d hash 0123456789abcdef0123456789abcde";
   assert.equal(shapes(short), short);

@@ -117,7 +117,8 @@ pub(super) async fn handle_set_channel_password(
             if locks {
                 crate::accounts::locked_log(state, channel_id).await;
             }
-            channel_updated(state, updated_info).await;
+            let kept = channel_updated(state, updated_info).await;
+            say_if_not_kept(kept, tx).await;
             if locks {
                 crate::layout::welcome_locked(state, channel_id).await;
             }
@@ -151,7 +152,8 @@ pub(super) async fn handle_set_channel_proximity(
         // None: the mode it was already in — see the password handler above.
         Ok(None) => {}
         Ok(Some(updated_info)) => {
-            channel_updated(state, updated_info).await;
+            let kept = channel_updated(state, updated_info).await;
+            say_if_not_kept(kept, tx).await;
         }
         Err(e) => {
             channel_error(tx, e.to_string()).await;
@@ -222,7 +224,8 @@ pub(super) async fn handle_set_channel_options(
             // to every session on the server: a client re-sending the options
             // a channel already has must not cost a fan-out each time.
             if changed.any {
-                channel_updated(state, updated_info).await;
+                let kept = channel_updated(state, updated_info).await;
+                say_if_not_kept(kept, tx).await;
             }
 
             // Switching sharing off stops the shares already running: leaving
@@ -438,14 +441,13 @@ pub(super) async fn after_kick(
             .get(&target_session_id)
             .is_some_and(|s| s.channel_id == 0);
     if still_there {
-        let general_users = state.users_in_channel_for(0, target_session_id).await;
-
+        // Their own row, as a join of General answers with
+        let user_info = user_info_for(state, target_id, target_session_id, 0);
         if let Some(session) = state.sessions.get(&target_session_id) {
-            send_roster(&session.control_tx, 0, general_users, user_list);
+            send_roster(&session.control_tx, 0, vec![user_info.clone()], user_list);
         }
 
         // Broadcast UserJoined (to General) to everyone
-        let user_info = user_info_for(state, target_id, target_session_id, 0);
         broadcast_user_joined(state, user_info).await;
     }
 
@@ -482,9 +484,12 @@ pub(crate) async fn evict(state: &Arc<ServerState>, channel_id: ChannelId, targe
 }
 
 /// A channel change that went through: every session that sees the channel
-/// hears of it.
-pub(crate) async fn channel_updated(state: &Arc<ServerState>, channel: ChannelInfo) {
-    crate::layout::keep_through(state, channel.channel_id).await;
+/// hears of it. Whether the next start will know it.
+pub(crate) async fn channel_updated(state: &Arc<ServerState>, channel: ChannelInfo) -> bool {
+    let kept = crate::layout::keep_through(state, channel.channel_id)
+        .await
+        .inspect_err(|e| warn!(channel = %channel.name, "keeping a channel's change: {e:#}"))
+        .is_ok();
     let gate = {
         let channels = state.channels.read().await;
         channels
@@ -504,17 +509,30 @@ pub(crate) async fn channel_updated(state: &Arc<ServerState>, channel: ChannelIn
                 );
             }
         }
-        return;
+        return kept;
     }
     let Ok(data) =
         encode_server_msg(&ServerMessage::ChannelUpdated { channel }).map(bytes::Bytes::from)
     else {
-        return;
+        return kept;
     };
     for entry in state.sessions.iter() {
         if crate::gates::passes(entry.value(), &gate) {
             let _ = entry.value().control_tx.try_send(data.clone());
         }
+    }
+    kept
+}
+
+/// To whoever made a change that `channel_updated` could not keep: a room they locked would
+/// stand open after the next restart, with nobody told.
+async fn say_if_not_kept(kept: bool, tx: &ControlTx) {
+    if !kept {
+        channel_error(
+            tx,
+            "This change lasts only until the server restarts: the server could not save it. Tell whoever runs the server.",
+        )
+        .await;
     }
 }
 

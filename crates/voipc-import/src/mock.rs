@@ -132,7 +132,7 @@ impl Mock {
         let mut role_rows = vec![
             json!({ "id": id(BIG_GUILD), "name": "@everyone", "permissions": id(basics), "position": 0 }),
             json!({ "id": id(BIG_MANAGED_ROLE), "name": "Importer", "permissions": "8",
-                    "position": 1, "managed": true }),
+                    "position": 1, "managed": true, "tags": { "bot_id": id(BIG_BOT) } }),
         ];
         let mut counts = serde_json::Map::new();
         for i in 0..roles {

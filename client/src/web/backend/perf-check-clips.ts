@@ -4,7 +4,7 @@
 // (video-encode.ts), each frame's time from the picture taken to its chunk out, kept in memory.
 // Asked between pictures whether to stop (the page stopped the check, a call started).
 
-import { CAMERA_LEVELS } from "../../lib/camera-rules";
+import { CAMERA_DEFAULT_TOP, CAMERA_LEVELS } from "../../lib/camera-rules";
 import { rungOf } from "../../lib/share-rules";
 import type { ClipResult, Figures } from "../../lib/perf-check-report";
 import { cameraEncoderConfig, closeEncoder, shareEncoderConfig } from "./video-encode";
@@ -231,10 +231,10 @@ export function shareClip(pick: { codec: VideoCodec; webCodec: string }, stopped
   return encodeClip(config, pick.codec, SHARE_FPS, SHARE_FRAMES, (ctx, n) => drawScreen(ctx, w, h, n, noise), stopped);
 }
 
-/** The camera's clip: 2 seconds of the face at the face ladder's top rung, with the camera's
- *  encoder settings. */
+/** The camera's clip: 2 seconds of the face at the size a camera goes out at by default, with the
+ *  camera's encoder settings. */
 export function cameraClip(pick: { codec: VideoCodec; webCodec: string }, stopped: () => boolean) {
-  const rung = CAMERA_LEVELS[0];
+  const rung = CAMERA_LEVELS[CAMERA_DEFAULT_TOP];
   const config = cameraEncoderConfig(pick.codec, pick.webCodec, rung.width, rung.height, rung);
   return encodeClip(
     config,

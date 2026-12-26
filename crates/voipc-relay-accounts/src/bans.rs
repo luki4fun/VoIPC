@@ -35,6 +35,13 @@ pub struct Ban {
     pub alias: Option<String>,
 }
 
+/// A new ban's number, over the `highest` in the list. The time in it, so the number of a ban
+/// that was lifted or ran out never comes back: an Unban button in a list read before that would
+/// lift whoever got it.
+pub fn next_id(highest: u64) -> u64 {
+    (highest + 1).max(crate::log::now_ms().max(0) as u64)
+}
+
 impl Ban {
     pub fn active(&self, now: i64) -> bool {
         self.expires_at.is_none_or(|t| t > now)
@@ -104,7 +111,8 @@ impl Relay {
                     sqlx::query(q).bind(a).execute(&mut *tx).await?;
                 }
             }
-            let id: i64 = sqlx::query_scalar("SELECT CAST(COALESCE(MAX(id), 0) + 1 AS BIGINT) FROM voipc_bans").fetch_one(&mut *tx).await?;
+            let highest: i64 = sqlx::query_scalar("SELECT CAST(COALESCE(MAX(id), 0) AS BIGINT) FROM voipc_bans").fetch_one(&mut *tx).await?;
+            let id = next_id(highest.max(0) as u64) as i64;
             sqlx::query(
                 "INSERT INTO voipc_bans (id, addr_key, account, label, reason, by_name, created_at, expires_at, alias)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",

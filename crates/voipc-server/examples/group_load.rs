@@ -1146,7 +1146,7 @@ impl<'a> Life<'a> {
                     }
                 }
                 GkEvent::State {
-                    state: GkState::Refused(why),
+                    state: GkState::Refused(why) | GkState::PostRefused(why),
                     ..
                 } => {
                     let before = t.refused.fetch_add(1, Relaxed);

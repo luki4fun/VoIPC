@@ -2,15 +2,16 @@
   // The server name across the top of the sidebar, with its dropdown.
 
   import { serverAddress } from "../../stores/connection.js";
-  import { copyInviteLink } from "../../stores/channel-ui.js";
-  import { openAdminPanel, panelAllowed, showAdminLogin } from "../../stores/admin-ui.js";
-  import { currentChannelId } from "../../stores/channels.js";
+  import { copyInviteLink, copyServerLink, inviteChannelId } from "../../stores/channel-ui.js";
+  import { mayInvite, openAdminPanel, panelAllowed, showAdminLogin } from "../../stores/admin-ui.js";
   import { disconnectServer, serverEntries } from "../../connect.js";
   import { playDisconnectedSound } from "../../sounds.js";
-  import { account, showPrompt } from "../../stores/account.js";
+  import { account, relayAccounts, showPrompt } from "../../stores/account.js";
+  import { inviteWay } from "../../invite.js";
   import { serverProfile } from "../../stores/profiles.js";
   import { cleanServerName } from "../../profile-rules.js";
   import Icon from "../Icons.svelte";
+  import RelayNote from "./RelayNote.svelte";
   import { menu } from "../../actions/menu.js";
 
   interface Props {
@@ -32,6 +33,8 @@
       $serverEntries.filter((e) => !e.active).flatMap((e) => [e.name, e.host]),
     ),
   );
+
+  const invite = $derived(inviteWay($inviteChannelId, $relayAccounts, $mayInvite));
 
   // This server only: the others, and the call if it is on one of them, stay
   async function disconnect() {
@@ -80,16 +83,18 @@
       {#if $serverProfile?.description}
         <p class="server-description">{$serverProfile.description}</p>
       {/if}
-      {#if $currentChannelId !== 0}
+      {#if invite}
         <button
           class="menu-item"
           onclick={() => {
             open = false;
-            copyInviteLink();
+            if (invite === "channel") void copyInviteLink();
+            else if (invite === "server") void copyServerLink();
+            else openAdminPanel("users");
           }}
         >
           <Icon name="user-plus" size={16} />
-          <span>Invite people</span>
+          <span>{invite === "server" ? "Copy server link" : "Invite people"}</span>
         </button>
       {/if}
       {#if $account}
@@ -135,6 +140,8 @@
     </div>
   {/if}
 </div>
+
+<RelayNote />
 
 <style>
   .server-header {

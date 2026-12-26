@@ -18,6 +18,7 @@
     type PullEvents,
   } from "../native-view.js";
   import ShareViewPill from "./ShareViewPill.svelte";
+  import { keepAwake } from "../stores/keep-awake.js";
 
   let { sharerName = "Unknown" }: { sharerName: string } = $props();
 
@@ -28,6 +29,8 @@
   let audioReceiving = $state(false);
   /** The WebView's decoder has put its first picture on the canvas. */
   let canvasShown = $state(false);
+
+  $effect(() => keepAwake());
 
   // Where the WebView decodes the share, this window draws it to its own canvas (native-view.ts)
   let canvasEl = $state<HTMLCanvasElement | null>(null);
@@ -161,7 +164,7 @@
   .popout-viewer {
     display: flex;
     flex-direction: column;
-    height: 100vh;
+    height: 100%;
     background: #000;
   }
 

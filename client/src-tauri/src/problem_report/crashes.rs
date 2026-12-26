@@ -64,6 +64,19 @@ pub(crate) async fn recent() -> Vec<String> {
     }
 }
 
+/// The app's own crash among `lines` ([`recent`]'s) that fell between two log lines, each of
+/// which starts with its time: the first of the run before and the first of this one.
+pub(crate) fn between(lines: &[String], from: &str, to: &str) -> Option<String> {
+    let second = |line: &str| line.get(..19).map(str::to_owned);
+    let (from, to) = (second(from)?, second(to)?);
+    lines
+        .iter()
+        .find(|l| {
+            l.contains("Z voipc-client.exe ") && second(l).is_some_and(|at| from <= at && at <= to)
+        })
+        .cloned()
+}
+
 /// `wevtutil`'s output: UTF-16 where it writes that (a byte-order mark, or NULs between ASCII
 /// letters), else UTF-8.
 pub(crate) fn decode(bytes: &[u8]) -> String {

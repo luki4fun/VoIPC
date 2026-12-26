@@ -45,3 +45,33 @@ async fn http1_is_offered_next_to_h2() {
     assert!(refused.contains("NoApplicationProtocol"), "{refused}");
     assert_eq!(alpn_protocols()[0], b"h2", "page loads would get HTTP/1.1");
 }
+
+/// OP5: the relay never said that its certificate was running out, and then nobody got in.
+#[test]
+fn a_certificate_near_its_end_is_said_and_one_that_ended_too() {
+    use wtransport::tls::self_signed::time::{Duration as Days, OffsetDateTime};
+    let day = 24 * 3600;
+    let now = crate::bans::now_secs();
+    // One made so many days ago for so many days
+    let said = |ago: i64, life: i64| {
+        let from = OffsetDateTime::from_unix_timestamp(now - ago * day).unwrap();
+        let made = wtransport::Identity::self_signed_builder()
+            .subject_alt_names(["localhost"])
+            .validity_period(from, from + Days::days(life))
+            .build()
+            .unwrap();
+        let der = made.certificate_chain().as_slice()[0].der().to_vec();
+        CertEnd::of(&CertificateDer::from(der))
+            .expect("it reads")
+            .warning(now)
+    };
+    assert_eq!(said(30, 90), None, "60 days left");
+    let ending = said(80, 90).expect("10 days left");
+    assert!(ending.contains("ends in 10 days"), "{ending}");
+    let ended = said(92, 90).expect("it ended");
+    assert!(ended.contains("has ended"), "{ended}");
+    // A certificate of a few days is always near its end: only once its renewal is late
+    assert_eq!(said(3, 6), None);
+    assert!(said(5, 6).is_some());
+    assert!(CertEnd::of(&CertificateDer::from(vec![1, 2, 3])).is_none());
+}

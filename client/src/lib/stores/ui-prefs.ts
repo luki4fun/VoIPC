@@ -19,6 +19,7 @@ import {
   type StreamChatPrefs,
   type UiPrefs,
 } from "../ui-prefs.js";
+import { applyScale } from "../ui-scale.js";
 
 export const uiPrefs = writable<UiPrefs>(defaultUiPrefs());
 
@@ -201,9 +202,7 @@ export function startTheming(): void {
 
     if (typeof document !== "undefined") {
       const root = document.documentElement;
-      // `zoom` rather than a transform: a transform would take the fixed-position
-      // overlays out of the viewport and move every hit-test with them.
-      root.style.setProperty("zoom", p.zoom === 1 ? "" : String(p.zoom));
+      applyScale(p.zoom);
       root.style.setProperty("--chat-font-size", `${p.chat_font_size}px`);
       root.dataset.density = p.density;
     }

@@ -1793,7 +1793,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-crypto"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1808,6 +1808,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "signal-crypto",
  "thiserror",
  "tracing",
  "uuid",
@@ -1817,7 +1818,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-protocol"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "bytes",
  "postcard",
@@ -1828,7 +1829,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-web"
-version = "1.17.0"
+version = "1.18.0-rc.8"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",

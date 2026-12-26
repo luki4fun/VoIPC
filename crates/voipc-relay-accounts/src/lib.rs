@@ -22,6 +22,7 @@ macro_rules! db {
 }
 
 pub mod at_connect;
+pub mod audit;
 pub mod bans;
 pub mod bootstrap;
 pub mod config;

@@ -115,6 +115,13 @@
   --sidebar-width: 220px;
   --memberlist-width: 180px;
 
+  /* The room of the system bars (a phone's notch, status and navigation bars), which do not
+     grow with the interface scale as page px do (lib/ui-scale.ts) */
+  --safe-top: calc(env(safe-area-inset-top, 0px) / var(--ui-scale, 1));
+  --safe-right: calc(env(safe-area-inset-right, 0px) / var(--ui-scale, 1));
+  --safe-bottom: calc(env(safe-area-inset-bottom, 0px) / var(--ui-scale, 1));
+  --safe-left: calc(env(safe-area-inset-left, 0px) / var(--ui-scale, 1));
+
   /* Icon button sizing */
   --icon-btn-size: 36px;
   --icon-btn-size-sm: 28px;
@@ -208,6 +215,12 @@
     U+1F9C0-1F9C3,U+1F9C7,U+1F9E1,U+1F9E8,U+1FA79;
 }
 
+/* A pull down on a phone reloads no page: that ends the call in it */
+html,
+body {
+  overscroll-behavior-y: none;
+}
+
 body {
   /* system-ui first: on Linux that is the desktop's own UI font, where the
      list below would otherwise land on Roboto or Arial. The emoji fonts
@@ -218,8 +231,14 @@ body {
   background-color: var(--bg-primary);
   color: var(--text-primary);
   overflow: hidden;
-  height: 100vh;
-  height: 100dvh;
+}
+
+/* The window's height is handed down as 100 %, to the shells too: under the interface scale
+   100dvh is that many times the window in most engines (lib/ui-scale.ts) */
+html,
+body,
+#app {
+  height: 100%;
 }
 
 /* WebKitGTK paints native (white) selects unless appearance is disabled —
@@ -258,8 +277,6 @@ button, .channel-list .header, .user-list .header {
 }
 
 #app {
-  height: 100vh;
-  height: 100dvh;
   display: flex;
   flex-direction: column;
 }
@@ -322,6 +339,12 @@ input,
 textarea,
 select {
   font-family: inherit;
+}
+
+/* A text box wraps its lines. Without this WebKitGTK gave an empty one two scroll bars at any
+   interface scale but 100%: it takes the placeholder for too wide then */
+textarea {
+  overflow-x: hidden;
 }
 
 /* The browser's own grey is 3.6:1 on the night chat; a placeholder often

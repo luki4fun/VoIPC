@@ -2,9 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { PROVE_FIRST, adminOps, chatEvents, emoteTokenHex, missing, moderation, moves, packMoves, newRecoveryKey, relayBanner } from "./relay-rules.ts";
+import { PASSWORD_FIRST, PROVE_FIRST, adminOps, chatEvents, emoteTokenHex, missing, moderation, moves, packMoves, newRecoveryKey, relayBanner } from "./relay-rules.ts";
 
-test("the words that bring up a setup's proof are the ones the relay says", () => {
+test("the words that bring up a setup's proof, or its password, are the ones the relay says", () => {
   // The handler of `AccountRequest::TotpEnable`
   const relay = readFileSync(
     join(import.meta.dirname, "../../../crates/voipc-server/src/accounts/requests/credentials.rs"),
@@ -13,6 +13,7 @@ test("the words that bring up a setup's proof are the ones the relay says", () =
   const at = relay.indexOf("fn on_totp_enable(");
   assert.ok(at >= 0, "the handler was found at all");
   assert.ok(relay.slice(at).includes(`"${PROVE_FIRST}"`), "or the prompt offers no way on");
+  assert.ok(relay.slice(at).includes(`"${PASSWORD_FIRST}"`), "or it never asks for the password");
 });
 
 test("a relay of our own protocol holds nothing back", () => {

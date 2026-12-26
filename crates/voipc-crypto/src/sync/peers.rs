@@ -38,6 +38,8 @@ impl AccountSync {
             // Keys learned under the old identity are not good any more.
             self.peers.remove(account);
             self.asked_keys.remove(account);
+            // Nor is our key for the DM, which went to the old one
+            self.own_epochs.remove(&dm_conv(&self.me, account));
         }
         (check, out)
     }

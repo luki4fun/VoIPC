@@ -14,6 +14,7 @@ import { FX_NONE, effectFromId, preset } from "./worklets/mixer-worklet.js";
 import { SAMPLE_RATE, FRAME_US } from "./capture";
 import type { AudioEngine } from "./audio";
 import { traceShareHeardAt } from "./share-trace";
+import { cannotRun } from "./transport";
 
 /** One scalable effect's level, rounded and clamped to its scale. */
 export const clamp10 = (v: number, max: number) => Math.min(Math.max(Math.round(v), 0), max);
@@ -227,14 +228,18 @@ export class Mixer implements MixerApi {
 
   onVoicePacket(bytes: Uint8Array): void {
     const c = this.a.ctx;
-    if (!c?.mediaKeys.hasChannel(c.channelId)) return; // never feed undecryptable audio anywhere
+    if (!c) return;
+    // Never feed undecryptable audio anywhere: no key for the room, or none that fits
+    if (!c.mediaKeys.hasChannel(c.channelId)) return c.keyHealth.failed(wasm().mediaSender(bytes), "voice: no key");
     let info;
     try {
       info = wasm().decryptVoicePacket(c.mediaKeys, c.channelId, bytes);
     } catch (e) {
+      c.keyHealth.failed(wasm().mediaSender(bytes), "voice");
       console.warn("voice decryption failed:", e);
       return;
     }
+    c.keyHealth.opened(info.session_id);
     this.feedSource(info.session_id, info.sequence, info.opus);
     const order = this.eotOrder.get(info.session_id);
     const seq = info.sequence >>> 0;
@@ -281,14 +286,17 @@ export class Mixer implements MixerApi {
 
   onScreenAudioPacket(bytes: Uint8Array): void {
     const c = this.a.ctx;
-    if (!c?.mediaKeys.hasChannel(c.channelId)) return;
+    if (!c) return;
+    if (!c.mediaKeys.hasChannel(c.channelId)) return c.keyHealth.failed(wasm().mediaSender(bytes), "share sound: no key");
     let info;
     try {
       info = wasm().parseScreenAudioPacket(c.mediaKeys, c.channelId, bytes);
     } catch (e) {
+      c.keyHealth.failed(wasm().mediaSender(bytes), "share sound");
       console.warn("screen audio decryption failed:", e);
       return;
     }
+    c.keyHealth.opened(info.session_id);
     this.feedSource((info.session_id | SCREEN_AUDIO_FLAG) >>> 0, info.sequence, info.opus, info.timestamp);
     this.screenAudioRecv++;
   }
@@ -306,7 +314,8 @@ export class Mixer implements MixerApi {
       if (!this.noDecoderEmitted) {
         this.noDecoderEmitted = true;
         emit("audio-device-error", {
-          error: "This browser has no WebCodecs audio decoder (needs Chrome/Edge 94+, Firefox 130+ or Safari 17+)",
+          device: "speaker",
+          error: cannotRun("has no WebCodecs audio decoder (needs Chrome/Edge 94+ or Firefox 130+)"),
         });
       }
       return;

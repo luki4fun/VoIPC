@@ -65,17 +65,19 @@ fn an_edge_view_is_checked_before_it_is_dialled() {
 #[test]
 fn edge_failed_due_counts_good_frames_only_and_again_after_10_s_more() {
     let ready = 1_000;
-    assert!(!edge_failed_due(ready + EDGE_SILENT_MS - 1, ready, None));
-    assert!(edge_failed_due(ready + EDGE_SILENT_MS, ready, None));
-    // A good frame at 8 s puts it off to 18 s
+    assert!(!edge_failed_due(ready + EDGE_SILENT_MS - 1, ready, 0, None));
+    assert!(edge_failed_due(ready + EDGE_SILENT_MS, ready, 0, None));
+    // A frame from before the Ready (the relay's own, or another edge's) is none of this edge's
+    assert!(edge_failed_due(ready + EDGE_SILENT_MS, ready, 999, None));
+    // A good frame at 8 s puts it off to 53 s
     let good = 8_000;
-    assert!(!edge_failed_due(17_999, good.max(ready), None));
-    assert!(edge_failed_due(18_000, good.max(ready), None));
-    // Told at 18 s and nothing since: again at 28 s, not before
-    assert!(!edge_failed_due(27_999, good, Some(18_000)));
-    assert!(edge_failed_due(28_000, good, Some(18_000)));
+    assert!(!edge_failed_due(52_999, ready, good, None));
+    assert!(edge_failed_due(53_000, ready, good, None));
+    // Told at 53 s and nothing since: again at 63 s, not before
+    assert!(!edge_failed_due(62_999, ready, good, Some(53_000)));
+    assert!(edge_failed_due(63_000, ready, good, Some(53_000)));
     // A frame after the word starts the count over from it
-    assert!(!edge_failed_due(28_000, 20_000, Some(18_000)));
+    assert!(!edge_failed_due(63_000, ready, 55_000, Some(53_000)));
 
     // The same through the rules: datagrams and records leave the stamp alone, so
     // only frames keep it quiet
@@ -89,6 +91,32 @@ fn edge_failed_due_counts_good_frames_only_and_again_after_10_s_more() {
     assert!(
         fails(&rules.tick(30_000, 29_000, 7)).is_empty(),
         "a frame came"
+    );
+}
+
+/// A viewer whose link cannot carry the share gets a keyframe and then nothing until the
+/// sharer's next one, up to 30 s later: its edge works, and moving it would cost everybody.
+#[test]
+fn a_slow_viewer_of_a_working_edge_waits_past_the_sharers_periodic_keyframe() {
+    let mut rules = Rules::new(false);
+    rules.open(0, 7, 1, view("edge.example.net"));
+    rules.ready(500);
+    let first = 3_000;
+    assert!(fails(&rules.tick(first + 30_000, first, 7)).is_empty());
+    let next = first + 30_500;
+    assert!(fails(&rules.tick(next + EDGE_STALLED_MS - 1, next, 7)).is_empty());
+    let told = next + EDGE_STALLED_MS;
+    assert_eq!(fails(&rules.tick(told, next, 7)), [1], "it stopped");
+    // The relay does not answer: again after the short bound, not the long one
+    assert!(fails(&rules.tick(told + EDGE_SILENT_MS - 1, next, 7)).is_empty());
+    assert_eq!(fails(&rules.tick(told + EDGE_SILENT_MS, next, 7)), [1]);
+
+    // On another edge the first frame counts afresh: what the last one brought says nothing
+    rules.open(told + 20_000, 7, 2, view("other.example.net"));
+    rules.ready(told + 20_500);
+    assert_eq!(
+        fails(&rules.tick(told + 20_500 + EDGE_SILENT_MS, next, 7)),
+        [2]
     );
 }
 

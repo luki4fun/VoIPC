@@ -2,6 +2,7 @@
 //! move or a loss, the room's proximity, and what a connection leaving voice lets go of (the
 //! microphone, our share, how we heard people).
 
+use super::share::leave_shares;
 use super::*;
 
 /// Forget that `server` holds voice, if it does. Returns whether it did.
@@ -29,18 +30,6 @@ pub(crate) fn release_holds(app: &tauri::AppHandle) {
         let _ = app.emit("sdk-transmit", serde_json::json!({ "held": false }));
     }
     PTT_KEYS.set(false);
-}
-
-/// Our side of a screen share on a connection that is leaving voice. The
-/// capture stops on its flag by itself (nobody here may wait for it), and the
-/// portal session goes with it, so the system's "sharing your screen"
-/// indicator does not outlive the call. Returns whether a share was running.
-pub(super) fn end_screen_share(c: &mut ActiveConnection) -> bool {
-    c.screen.active.store(false, Ordering::Relaxed);
-    c.screen_capture_task = None;
-    c.capture_session = None;
-    c.watching_user_id = None;
-    std::mem::replace(&mut c.is_screen_sharing, false)
 }
 
 /// How we hear each person, on a connection leaving voice: a user id is somebody
@@ -89,12 +78,7 @@ pub(super) async fn claim_voice(app: &tauri::AppHandle, server: &str, is_voice: 
             let eot = end_of_transmission(other.session_id, &other.voice_sequence, &other.voice_tx);
             let _ = other.voice_tx.try_send(eot);
         }
-        if end_screen_share(other) {
-            let _ = send_tcp_message(&other.tcp_tx, &ClientMessage::StopScreenShare).await;
-        }
-        if other.screen.watching_user_id.swap(0, Ordering::Relaxed) != 0 {
-            let _ = send_tcp_message(&other.tcp_tx, &ClientMessage::StopWatchingScreenShare).await;
-        }
+        leave_shares(other).await;
         // Only the connection that carries the call watches cameras, or has one on: our camera's
         // device closes with the call it was on (privacy rule 3)
         other.cameras.forget();
@@ -157,7 +141,7 @@ pub(super) async fn leave_voice(
         .get_mut(server)
         .filter(|c| Arc::ptr_eq(&c.is_voice, is_voice))
     {
-        end_screen_share(c);
+        leave_shares(c).await;
         c.cameras.forget();
         // Leaving voice closes our camera's device (privacy rule 3)
         c.camera.stop(true);
@@ -170,8 +154,9 @@ pub(super) async fn leave_voice(
 
 /// The user's own leave (`join_channel` to the lobby) ends the call on this
 /// connection here and now, as a disconnect does: the microphone, the
-/// speakers, the holds on them, and voice itself, so nothing opens the
-/// microphone again before the server seats us anew (which takes an ask).
+/// speakers, the holds on them, our share, what we watch, and voice itself,
+/// so nothing opens the microphone again before the server seats us anew
+/// (which takes an ask).
 /// It used to close only when the server's answer came, and a server that
 /// never answered kept a voice-activated microphone open after the user
 /// pressed Leave (dive 6 F10). A leave the server refuses (its join budget)
@@ -190,6 +175,7 @@ pub(crate) async fn leave_voice_now(state: &AppState, app: &tauri::AppHandle, se
             return; // the call is elsewhere, or there is none
         };
         c.is_voice.store(false, Ordering::Relaxed);
+        leave_shares(c).await;
         c.cameras.forget();
         c.camera.stop(true);
         let was = c.transmitting.swap(false, Ordering::Relaxed);
@@ -222,6 +208,25 @@ pub(super) const VOICE_ASK_TTL_MS: u64 = 10_000;
 
 /// We are about to ask this connection's server for a voice seat. Called
 /// before the request goes out, so the answer cannot beat it.
+/// Whether a join of `channel_id` would move nobody: this connection stands in that voice
+/// room and carries the call. Such a join is not sent: a relay before 1.18.0-rc.2 took it as
+/// a leave and a join, which exited our seat in the room's keys and left us deaf and unheard
+/// there. Standing in the room while the call is on another server, the join is our way back
+/// and does go out. The browser's `call.ts` `standsIn`.
+pub(crate) fn stands_in(c: &ActiveConnection, channel_id: u32) -> bool {
+    join_moves_nobody(
+        channel_id,
+        c.current_channel_id.load(Ordering::Relaxed),
+        c.is_voice.load(Ordering::Relaxed),
+    )
+}
+
+/// [`stands_in`]'s rule: a join of the room the call stands in (`current`, `holds_voice`).
+/// Never the lobby: that join is the leave.
+pub(super) fn join_moves_nobody(channel_id: u32, current: u32, holds_voice: bool) -> bool {
+    channel_id != 0 && holds_voice && channel_id == current
+}
+
 /// Asks for a voice seat not answered yet, oldest first: one ask a seat, so two joins
 /// clicked within one round trip both land (the browser keeps the same list, session.ts).
 /// Since dive 6 F7 a move on the connection that carries the call needs an ask as well, and

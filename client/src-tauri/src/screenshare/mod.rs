@@ -106,10 +106,48 @@ mod video_tx_tests {
     }
 }
 
+/// Our capture ended though nobody stopped it: its source is gone, or it failed (`failed`, the
+/// error in words). The page ends the share as a Stop would (relay, portal) and says why. Said
+/// once, and not at all once a stop, a source switch or a leave cleared `active`.
+#[cfg(not(target_os = "android"))]
+fn capture_ended(app: &tauri::AppHandle, active: &AtomicBool, failed: Option<&str>) {
+    if active.swap(false, Ordering::Relaxed) {
+        let _ = app.emit(
+            "screenshare-source-ended",
+            serde_json::json!({ "reason": failed }),
+        );
+    }
+}
+
+/// The share's sound did not start, or it stopped: the picture goes on without it and the sound
+/// counts as off, so the page's switch shows what is so. Said once, and not when it was off.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn share_sound_failed(app: &tauri::AppHandle, audio_enabled: &AtomicBool, why: &str) {
+    warn!("the share goes out without its sound: {why}");
+    if audio_enabled.swap(false, Ordering::Relaxed) {
+        let _ = app.emit("share-sound-failed", serde_json::json!({ "reason": why }));
+    }
+}
+
+/// Whether the running share's sound is gone for good. Linux opens it anew at each switch.
+pub(crate) fn share_sound_gone() -> bool {
+    #[cfg(target_os = "windows")]
+    return windows::sound_gone();
+    #[cfg(not(target_os = "windows"))]
+    false
+}
+
+/// Whether a share sends this computer's sound unless the sharer said otherwise. Off on Linux:
+/// what is captured there is the whole output, the call included, so the people in it would
+/// hear themselves. Windows leaves VoIPC's own playback out.
+pub(crate) const SHARE_SOUND_DEFAULT: bool = !cfg!(target_os = "linux");
+
 // ── Platform-specific capture backends ───────────────────────────────────
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod linux_sound;
 #[cfg(target_os = "linux")]
 pub use linux::{
     enumerate_displays, enumerate_windows, share_session, spawn_capture_task, x11_parent,

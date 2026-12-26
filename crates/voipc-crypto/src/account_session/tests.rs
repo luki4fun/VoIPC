@@ -957,6 +957,76 @@ fn a_password_proven_the_old_way_moves_to_its_login_key() {
     );
 }
 
+/// A device's key is no proof of the password, which the relay wants shortly before codes go
+/// on: the step-up goes first, and the same code behind it (ACC-2).
+#[test]
+fn codes_go_on_behind_the_password_where_a_device_signed_in() {
+    let session = || {
+        let signed = SignedIn {
+            relay_id: RELAY,
+            name: "me".into(),
+            vault: Vault::create(RELAY, "me"),
+            identity: IdentityKeyPair::generate(&mut crate::rng()),
+            recovery: None,
+            binding: Some(crate::bind::Binding::Tls([5; 32])),
+            keyed: false,
+            login_key: None,
+            blobs: Vec::new(),
+        };
+        AccountSession::start(signed, &info(false), LogMemory::default(), false, false, 22)
+    };
+    let enable = |a: &Actions| {
+        matches!(
+            &a.send[..],
+            [ClientMessage::Account(AccountRequest::TotpEnable { sealed, code })]
+                if sealed == "sealed" && code == "123456"
+        )
+    };
+    let on = |s: &mut AccountSession, master: Option<&[u8; 32]>| {
+        s.totp_enable("sealed".into(), "123456".into(), master)
+    };
+    let (mut s, first) = session();
+    let (_, signed_in) = first
+        .emit
+        .iter()
+        .find(|(n, _)| *n == "account-signed-in")
+        .unwrap();
+    assert_eq!(signed_in["remembered"], true, "the page asks for it");
+    let a = on(&mut s, Some(&[3; 32]));
+    assert!(matches!(
+        &a.send[..],
+        [ClientMessage::Account(AccountRequest::KeyChallenge)]
+    ));
+    let a = s.on_reply(&AccountReply::KeyChallenge {
+        challenge: "tok".into(),
+    });
+    assert!(matches!(
+        &a.send[..],
+        [ClientMessage::Account(AccountRequest::KeyStepUp { .. })]
+    ));
+    assert!(enable(&s.on_reply(&AccountReply::SteppedUp)));
+
+    // A wrong password reaches the page as the setup's own refusal
+    on(&mut s, Some(&[4; 32]));
+    let a = s.on_reply(&AccountReply::Error {
+        request: "KeyChallenge".into(),
+        reason: "Too many tries.".into(),
+    });
+    let (_, page) = a.emit.iter().find(|(n, _)| *n == "account-reply").unwrap();
+    assert_eq!(page["Error"]["request"], "TotpEnable");
+
+    // Not keyed: it goes as it is, with no key behind it, and the relay says what it wants
+    let (mut s, _) = session();
+    on(&mut s, Some(&[3; 32]));
+    assert!(enable(&s.on_reply(&AccountReply::Error {
+        request: "KeyChallenge".into(),
+        reason: voipc_protocol::messages::NOT_KEYED.into(),
+    })));
+    // No password typed: as ever
+    let (mut s, _) = session();
+    assert!(enable(&on(&mut s, None)));
+}
+
 /// After a sign-in with a remembered device or a provider the session does not know
 /// whether the password is a login key yet: it asks, and a relay that says no gets the
 /// request with the secret, once; a challenge says yes.
@@ -1315,6 +1385,26 @@ fn a_device_key_sign_in_never_enrols() {
         ),
         0
     );
+}
+
+/// Codes turned on from a remembered device (MOV-1): the relay dropped every device key with
+/// them, this one's too, so it is remembered again, whatever it signed in with.
+#[test]
+fn a_remembered_device_that_turns_codes_on_is_remembered_again() {
+    let (mut s, _) = session(false, true);
+    assert_eq!(sends(&s.after_connect(), "DeviceChallenge"), 0);
+    s.on_reply(&AccountReply::TotpEnabled {
+        recovery_codes: Vec::new(),
+    });
+    let codes_on = AccountReply::Info(info(false));
+    assert_eq!(sends(&s.on_reply(&codes_on), "DeviceChallenge"), 1);
+    assert_eq!(sends(&s.on_reply(&codes_on), "DeviceChallenge"), 0, "once");
+    s.on_reply(&AccountReply::DeviceChallenge {
+        challenge: "c".into(),
+    });
+    let a = s.on_reply(&AccountReply::DeviceAdded);
+    assert!(a.remember.is_some(), "the new key to keep");
+    assert_eq!(sends(&a, "DeviceForget"), 0, "the old one is gone already");
 }
 
 #[test]

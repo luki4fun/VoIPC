@@ -134,9 +134,9 @@ pub async fn connect_to_server(
 
     // Video decode channel — assembled video frames sent to a blocking decode task
     // to avoid stalling the UDP receiver (which also handles voice).
-    // Tuple: (frame_data, is_keyframe, gap_before), in order, so the decode task
-    // sees each loss exactly where it happened.
-    let (video_decode_tx, video_decode_rx) = mpsc::channel::<(Vec<u8>, bool, bool)>(64);
+    // Each is a `receive::ToDecode`, in order, so the decode task sees each loss
+    // exactly where it happened.
+    let (video_decode_tx, video_decode_rx) = mpsc::channel(64);
 
     // Per-user volume control — shared between voice mixer and commands
     let user_volumes: Arc<std::sync::Mutex<HashMap<u32, f32>>> =
@@ -344,13 +344,17 @@ pub async fn connect_to_server(
         super::camera_view::emit_of(&app_handle, &server),
         super::camera_view::picture_out(&app_handle, &server),
     );
+    // Media that does not open: told to the page, and the room's keys asked again
+    let key_health = Arc::new(super::key_health::KeyHealth::of(
+        gk.clone(),
+        cameras.clone(),
+    ));
     let cameras_handle = tokio::spawn(super::camera_view::tick_task(cameras.clone()));
     // How long the TCP fallback's socket holds our video: the camera's lane times it with
     // pings, whose pongs the datagram receiver hands back (camera/probe.rs)
     let tunnel_probes = Arc::new(super::camera::probe::TunnelProbes::default());
     // Our own camera (1.17): its frames on their own lane under the share's, and the watch on
     // its device
-    #[cfg(not(target_os = "android"))]
     let (camera, camera_handles) = {
         use super::camera::{camera_stream_task, camera_tunnel_task, CameraLane, Tunnel, Way};
         let (camera_tx, camera_rx) = mpsc::channel(super::camera::FRAMES_QUEUED);
@@ -395,16 +399,6 @@ pub async fn connect_to_server(
         let watch = tokio::spawn(super::camera::device_task(camera.clone()));
         (camera, [send, watch])
     };
-    #[cfg(target_os = "android")]
-    let (camera, camera_handles) = (
-        super::camera::OwnCamera::new(
-            super::camera_view::emit_of(&app_handle, &server),
-            tcp_tx.clone(),
-            is_voice.clone(),
-            current_channel_id.clone(),
-        ),
-        [],
-    );
     let cx = ConnCtx {
         app: app_handle.clone(),
         server: server.clone(),
@@ -425,6 +419,7 @@ pub async fn connect_to_server(
         files: files.clone(),
         edge_cmd,
         gk: gk.clone(),
+        key_health: key_health.clone(),
         voice_quality: voice_quality.clone(),
     };
     let reader_handle = tokio::spawn(control_reader_task(control_recv, buf, cx));
@@ -444,7 +439,6 @@ pub async fn connect_to_server(
     }
     let video_decode_handle = tokio::task::spawn_blocking({
         let app_handle = app_handle.clone();
-        let watching_uid = screen.watching_user_id.clone();
         let watch_codec = screen.watching_codec.clone();
         let video_res = screen.video_resolution.clone();
         let needs_kf = screen.needs_keyframe.clone();
@@ -453,7 +447,6 @@ pub async fn connect_to_server(
             video_decode_render_task(
                 video_decode_rx,
                 app_handle,
-                watching_uid,
                 watch_codec,
                 video_res,
                 needs_kf,
@@ -476,6 +469,7 @@ pub async fn connect_to_server(
         server.clone(),
         is_voice.clone(),
         tunnel.then_some(tunnel_probes),
+        key_health.clone(),
     ));
     let video_recv_handle = tokio::spawn(video_stream_receiver_task(
         video_in,
@@ -489,8 +483,10 @@ pub async fn connect_to_server(
         screen.video_bytes_received.clone(),
         tcp_tx.clone(),
         screen.watching_user_id.clone(),
+        screen.watches_ended.clone(),
         screen.needs_keyframe.clone(),
         cameras.clone(),
+        key_health.clone(),
     ));
 
     // A ping every 10 s on the media path, either transport: its pong is
@@ -580,7 +576,6 @@ pub async fn connect_to_server(
         is_screen_sharing: false,
         screen_share_codec: voipc_protocol::types::VideoCodec::H264,
         screen_capture_task: None,
-        watching_user_id: None,
         capture_session: None,
         screen,
         cameras,

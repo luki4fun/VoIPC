@@ -16,7 +16,7 @@ pub(super) const CSP: &str = "default-src 'self'; connect-src 'self' https: wss:
     img-src 'self' data: blob:; media-src blob:; style-src 'self' 'unsafe-inline'; \
     frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-/// The built web client (`./build-web.sh`), embedded at compile time.
+/// The built web client (`npm run web`), embedded at compile time.
 #[derive(Embed)]
 #[folder = "../../client/dist-web/"]
 pub(super) struct WebAssets;
@@ -40,7 +40,7 @@ pub struct WtInfo {
 ///
 /// shortcut: a fixed lifetime, not an idle timer — re-dialling is bounded by
 /// the connect rate, and these connections sit in the pre-authentication pool
-/// (`ConnLimits`). An idle timer if a real page load (a 2.4 MB wasm on a slow
+/// (`ConnLimits`). An idle timer if a real page load (about 1.7 MB in all, packed, on a slow
 /// phone) ever takes longer than the lifetime plus the same again for the
 /// requests in flight.
 pub(super) const PAGE_CONN_LIFETIME: Duration = Duration::from_secs(30);
@@ -118,7 +118,8 @@ pub(super) async fn handle_request(
     {
         provider::page::callback(state, path, req.uri().query().unwrap_or_default())
     } else if req.method() == Method::GET || head_only {
-        route(req.uri().path(), wt)
+        let accept = req.headers().get(header::ACCEPT_ENCODING);
+        route(req.uri().path(), takes_br(accept), wt)
     } else if req.method() == Method::POST && req.uri().path() == GAME_ROUTES_PATH {
         game_routes(req, state, peer_ip).await
     } else {
@@ -228,7 +229,8 @@ where
     resp
 }
 
-pub(super) fn route(path: &str, wt: &WtInfo) -> Response<Full<Bytes>> {
+/// `br`: the browser takes Brotli (`takes_br`).
+pub(super) fn route(path: &str, br: bool, wt: &WtInfo) -> Response<Full<Bytes>> {
     if path == "/wt.json" {
         let hash = wt.cert_hash.read().unwrap_or_else(PoisonError::into_inner);
         let hash: &[u8; 32] = hash.as_ref();
@@ -268,24 +270,61 @@ pub(super) fn route(path: &str, wt: &WtInfo) -> Response<Full<Bytes>> {
 
     match WebAssets::get(rel) {
         Some(file) => {
-            let body = match file.data {
-                Cow::Borrowed(bytes) => Bytes::from_static(bytes),
-                Cow::Owned(vec) => Bytes::from(vec),
-            };
-            let mut resp = Response::new(Full::new(body));
-            let mime = HeaderValue::from_str(file.metadata.mimetype())
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-            let headers = resp.headers_mut();
-            headers.insert(header::CONTENT_TYPE, mime);
-            headers.insert(header::CACHE_CONTROL, cache_policy(rel));
-            resp
+            // Written beside the file by the web build (client/vite.config.ts)
+            let packed = br.then(|| WebAssets::get(&format!("{rel}.br"))).flatten();
+            let packed = packed.map(|f| embedded(f.data));
+            asset(rel, file.metadata.mimetype(), embedded(file.data), packed)
         }
         None if rel == "index.html" && WebAssets::iter().next().is_none() => plain(
             StatusCode::NOT_FOUND,
-            "web client not built: run ./build-web.sh",
+            "web client not built: run npm run web",
         ),
         None => plain(StatusCode::NOT_FOUND, "not found"),
     }
+}
+
+fn embedded(data: Cow<'static, [u8]>) -> Bytes {
+    match data {
+        Cow::Borrowed(bytes) => Bytes::from_static(bytes),
+        Cow::Owned(vec) => Bytes::from(vec),
+    }
+}
+
+/// A bundle file, as `packed` (its Brotli form) where there is one to send.
+pub(super) fn asset(
+    rel: &str,
+    mime: &str,
+    plain: Bytes,
+    packed: Option<Bytes>,
+) -> Response<Full<Bytes>> {
+    let br = packed.is_some();
+    let mut resp = Response::new(Full::new(packed.unwrap_or(plain)));
+    let headers = resp.headers_mut();
+    // The file's own type, packed or not: the browser compiles the wasm as it streams in
+    let mime = HeaderValue::from_str(mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::CONTENT_TYPE, mime);
+    headers.insert(header::CACHE_CONTROL, cache_policy(rel));
+    headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    if br {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
+    }
+    resp
+}
+
+/// Whether an `Accept-Encoding` names Brotli and does not refuse it (`br;q=0`).
+pub(super) fn takes_br(accept: Option<&HeaderValue>) -> bool {
+    let Some(accept) = accept.and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    accept.split(',').any(|coding| {
+        let mut parts = coding.split(';').map(str::trim);
+        let named = parts.next().is_some_and(|c| c.eq_ignore_ascii_case("br"));
+        let refused = parts
+            .filter_map(|p| p.strip_prefix("q="))
+            .any(|q| q.parse::<f32>().is_ok_and(|q| q <= 0.0));
+        named && !refused
+    })
 }
 
 /// How long a bundle file may be reused without asking us again.
