@@ -148,40 +148,74 @@ impl OwnCamera {
         self.inner().on
     }
 
-    /// Opens the camera `device` (None: the system's choice) for the local preview: nothing
-    /// goes out until [`Self::turn_on`]. Another device while on replaces the picture the
-    /// viewers get. A phone opens one of its cameras at a time, so there the open one closes
-    /// first, and a camera on whose other one does not open goes off.
-    pub(crate) async fn open_preview(&self, device: Option<String>) -> Result<(), String> {
+    /// Opens the camera `device` (None: the system's choice) at the quality `top`
+    /// (`voipc_share::camera::top`) for the local preview: nothing goes out until
+    /// [`Self::turn_on`]. Another device or quality while on replaces the picture the viewers get.
+    /// The open one closes first where the two may be the same (a camera sends one size at a time)
+    /// and on a phone, which opens one of its cameras at a time; it opens again if the new one does
+    /// not.
+    pub(crate) async fn open_preview(
+        &self,
+        device: Option<String>,
+        top: usize,
+    ) -> Result<(), String> {
+        self.open_with(device, top, crate::camera_capture::open)
+            .await
+    }
+
+    /// [`Self::open_preview`], its devices opened with `open` (a test's stand-ins).
+    async fn open_with<O, F>(
+        &self,
+        device: Option<String>,
+        top: usize,
+        open: O,
+    ) -> Result<(), String>
+    where
+        O: Fn(Option<String>, usize, Arc<crate::camera_capture::PictureSlot>) -> F,
+        F: std::future::Future<Output = Result<crate::camera_capture::Capture, String>>,
+    {
         if !self.in_voice() {
             return Err("Join a voice channel first".into());
         }
-        let gen = {
+        let (gen, in_the_way) = {
             let mut inner = self.inner();
             inner.gen += 1;
-            inner.gen
+            let open = inner.device.as_ref().map(|d| d.opened_as().0);
+            // The system's choice may be any of them
+            let same = open.is_some_and(|o| o.is_none() || device.is_none() || o == device);
+            (inner.gen, same || cfg!(target_os = "android"))
         };
-        if cfg!(target_os = "android") {
-            self.close_for_the_next();
-        }
+        let before = match in_the_way {
+            true => self.close_for_the_next().await,
+            false => None,
+        };
         let slot = crate::camera_capture::PictureSlot::new();
-        match crate::camera_capture::open(device, slot.clone()).await {
-            Ok(capture) => self.adopt(gen, capture, slot),
-            Err(e) => {
-                self.did_not_open(gen);
-                Err(e)
+        let failed = match open(device, top, slot.clone()).await {
+            Ok(capture) => return self.adopt(gen, capture, slot),
+            Err(e) => e,
+        };
+        // Back to the one that was open, unless a stop or another open came meanwhile
+        if let Some((device, top)) = before.filter(|_| self.inner().gen == gen) {
+            let slot = crate::camera_capture::PictureSlot::new();
+            if let Ok(capture) = open(device, top, slot.clone()).await {
+                let _ = self.adopt(gen, capture, slot);
             }
         }
+        self.did_not_open(gen);
+        Err(failed)
     }
 
-    /// The device open now closes, on a thread of its own, which the next one's open waits for
-    /// (`camera_capture/android.rs`); the camera stays on, its viewers waiting for that one's
-    /// picture.
-    fn close_for_the_next(&self) {
-        let open = self.inner().device.take();
-        if let Some(capture) = open.and_then(run::Device::finish) {
-            crate::camera_capture::close_apart(capture, CLOSE_WITHIN, |_| {});
-        }
+    /// The device open now closes, waited for up to [`CLOSE_WITHIN`]; the camera stays on, its
+    /// viewers waiting for the next one's picture. What it was opened as, None when none was.
+    async fn close_for_the_next(&self) -> Option<(Option<String>, usize)> {
+        let open = self.inner().device.take()?;
+        let was = open.opened_as();
+        let (closed_tx, closed) = tokio::sync::oneshot::channel();
+        crate::camera_capture::close_apart(open.finish()?, CLOSE_WITHIN, move |_| {
+            let _ = closed_tx.send(());
+        });
+        let _ = closed.await;
+        Some(was)
     }
 
     /// The open numbered `gen` failed: a camera on that has no device left goes off.
@@ -219,7 +253,7 @@ impl OwnCamera {
         if let Some(capture) = old.and_then(run::Device::finish) {
             self.close_apart(capture);
         }
-        // The new one starts at the top rung, whatever the link did to the one before
+        // The new one starts at its quality's rung, whatever the link did to the one before
         self.shared.paused.store(false, Ordering::Relaxed);
         info!("camera preview open");
         self.emit_state();
@@ -291,13 +325,13 @@ impl OwnCamera {
         if inner.on {
             return Ok(());
         }
-        if inner.device.is_none() {
+        let Some(top) = inner.device.as_ref().map(run::Device::top) else {
             return Err("Open the camera preview first".into());
-        }
+        };
         if !self.in_voice() {
             return Err("Join a voice channel first".into());
         }
-        let (width, height) = self.start_size();
+        let (width, height) = self.start_size(top);
         // same_clock false: its frames are stamped on the camera's own clock, not the voice's.
         // Sent under the lock with `on` set, so the relay's answer finds the camera on; a start
         // that cannot go (a relay below protocol 28 lacks the message, or the writer is gone)
@@ -329,14 +363,14 @@ impl OwnCamera {
         Ok(())
     }
 
-    /// The size it starts at: the device's picture in the top rung's box (640x360 before the
-    /// first picture came).
-    fn start_size(&self) -> (u16, u16) {
+    /// The size it starts at: the device's picture in the box of its quality's rung (that box
+    /// before the first picture came).
+    fn start_size(&self, top: usize) -> (u16, u16) {
         let source = match self.shared.source.load(Ordering::Relaxed) {
-            0 => (640, 360),
+            0 => (camera::LEVELS[top].width, camera::LEVELS[top].height),
             s => (s >> 16, s & 0xffff),
         };
-        let (w, h) = camera::size(source, 0);
+        let (w, h) = camera::size(source, top);
         (w as u16, h as u16)
     }
 
@@ -415,6 +449,13 @@ impl OwnCamera {
             "camera-refused",
             serde_json::json!({ "reason": reason, "no_cameras": no_cameras }),
         );
+    }
+
+    /// Cameras came on or went off in our room: `count` are on now, ours included. Ours goes out
+    /// smaller while there are many (`camera::top_among`).
+    pub(crate) fn on_cameras_on(&self, count: usize) {
+        let on = u32::try_from(count).unwrap_or(u32::MAX);
+        self.shared.signals.cameras_on.store(on, Ordering::Relaxed);
     }
 
     /// `CameraViewerCount`: encode only while someone watches.
@@ -602,14 +643,15 @@ pub async fn camera_devices() -> Vec<serde_json::Value> {
 
 /// The device opens for our own tile (or switches while on): nothing goes out until
 /// `start_camera`, which the camera button asks for at once. `facing` asks for a camera that
-/// looks that way (a phone's): `device_id` if it does. A camera test in Settings gives the device up
-/// first.
+/// looks that way (a phone's): `device_id` if it does. `resolution`: the quality picked, by its
+/// picture's height (none: the default). A camera test in Settings gives the device up first.
 #[tauri::command]
 pub async fn open_camera_preview(
     state: State<'_, AppState>,
     test: State<'_, crate::camera_test::CameraTest>,
     device_id: Option<String>,
     facing: Option<Facing>,
+    resolution: Option<u32>,
 ) -> Result<(), String> {
     let picked = self::device_id(device_id)?;
     let device = facing
@@ -617,7 +659,7 @@ pub async fn open_camera_preview(
         .or(picked);
     let camera = own(&state).await?;
     test.close().await;
-    camera.open_preview(device).await
+    camera.open_preview(device, camera::top(resolution)).await
 }
 
 /// Whether the call's camera holds a device now (opening, or on): the camera test is refused

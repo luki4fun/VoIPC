@@ -441,6 +441,7 @@ pub(super) fn on_camera_started(
     height: u16,
 ) {
     cx.cameras.started(user_id, codec, width, height);
+    cx.camera.on_cameras_on(cx.cameras.cameras_on().len());
     if user_id == cx.own_user_id {
         cx.camera.on_started();
     }
@@ -449,6 +450,7 @@ pub(super) fn on_camera_started(
 /// `ServerMessage::CameraStopped`: ours too, which the relay ended (`camera.rs`).
 pub(super) fn on_camera_stopped(cx: &ConnCtx, user_id: UserId) {
     cx.cameras.stopped(user_id);
+    cx.camera.on_cameras_on(cx.cameras.cameras_on().len());
     if user_id == cx.own_user_id {
         // The device closes apart from the control reader (`OwnCamera::stop`)
         cx.camera.on_stopped_by_relay();

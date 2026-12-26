@@ -21,6 +21,11 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   is locked, and comes on again when you return to the same call; after a lost connection it stays off, and the app
   says so. The screen stays on while your camera is on. The test in Settings works there as well.
 - Phone browsers have the same button to turn the camera round, and start with the front camera.
+- **Camera quality.** Settings, Voice & video, Cameras: 720p, 540p or 360p, on the phone, in the desktop app and in the
+  browser, also while the camera is on. 540p is the default; until now every camera sent 360p, which looked coarse shown
+  big. It takes about 500, 380 or 270 MB an hour. With three or four cameras on in the room yours goes out at 540p at
+  most, with five or more at 360p, so a full room costs nobody more than before. A weak link steps the picture down as it
+  did, and back up to your pick.
 - **"Send again" for a message that may not have arrived.** When the connection drops as you write, the message says so.
   Before, it stood there as if it had been sent.
 - **The apps have sounds of their own.** Join, leave, message, poke and the rest play a built-in tone on Windows, Linux
@@ -168,8 +173,7 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   portal (Flatpak and Snap keep the portal), and still keeps GNOME's camera privacy switch: when it is off, the
   button says so. The app picks the camera's size and rate as on Windows, and asks for buffers it can read. An open
   answers once the first picture came, within 5 s, and a camera that stops sending for 5 s is turned off with the
-  reason. Each failure has its own words (the privacy switch, a camera gone, a camera that sends only MJPEG, which
-  Linux cannot read yet), and the problem report gains a "Linux camera" line: the PipeWire and WirePlumber versions
+  reason. Each failure has its own words (the privacy switch, a camera gone), and the problem report gains a "Linux camera" line: the PipeWire and WirePlumber versions
   and the cameras seen. Run for real on CachyOS (KDE, PipeWire 1.6) with a USB camera: 20 opens of 20, the first
   picture after about 340 ms; in the release app, one click on, a camera picked while on, off (its device closed),
   the Settings test, and a browser in the same call drew it (1015 of 1017 pictures). Ubuntu 24.04 and Windows: not
@@ -204,6 +208,8 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   for the card, a fifth for a tile.
 - In the Stage layout the call keeps at least 320 pixels beside the channel list when the room's chat is open:
   at the window's first size (800 pixels wide) the chat took all but a sliver of it.
+- Linux camera: MJPEG pictures are read too. Most USB cameras send more than 640x480 at a fluid rate only that way, and
+  one that sends nothing else could not be used at all.
 - Linux camera: an AppImage started from a snap (a browser's downloads, a terminal inside a snap editor) no longer
   counts as a snap and so no longer asks the camera portal, whose answer for it was "No camera was found.": only a
   snap's own program does. A camera node that shows no role on PipeWire's registry is taken by its device name
@@ -297,7 +303,8 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
 - Switching the camera in a phone's browser works where the phone opens only one camera at a time.
 - A screen share no longer waits at the relay for a late frame of the same person's camera.
 - Desktop app: more cameras fit beside a share over a long distance (96 frame streams at once, was 24).
-- The server's Load tab counts cameras in the video the server sends.
+- The server's Load tab counts cameras in the video the server sends. A camera watched counts 1.25 Mbit/s against
+  `video_egress_mbit` with one or two on in the room, 0.95 with three or four and 0.7 with more (0.7 always before).
 - The app's log says why a camera's level changed.
 - **Coming back to a voice room quickly no longer leaves you or the room without keys.** Leaving and rejoining within
   a moment, or leaving just as you were made one of the room's keyholders, could leave people unheard for 5 seconds

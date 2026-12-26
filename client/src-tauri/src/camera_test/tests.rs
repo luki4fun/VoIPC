@@ -125,6 +125,6 @@ fn stopping_is_quiet() {
     let stopping = AtomicBool::new(true);
     let (tell, seen) = told();
     slot.close();
-    pictures(&slot, &stopping, &tell);
+    pictures(&slot, 2, &stopping, &tell);
     assert!(seen.lock().unwrap().is_empty());
 }

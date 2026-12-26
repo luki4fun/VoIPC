@@ -1,5 +1,5 @@
-//! Our own camera's preview in the app (1.17): the device's picture at the size it goes
-//! out at the top rung, as a JPEG for our own main window (our tile, the camera test), at
+//! Our own camera's preview in the app (1.17): the device's picture at the size its quality
+//! goes out at, as a JPEG for our own main window (our tile, the camera test), at
 //! most every [`PREVIEW_INTERVAL`], and none while the page draws it nowhere (`set_own_picture_shown`).
 //! A picture it cannot make is said once, not every tick. The browser shows its stream instead.
 
@@ -33,10 +33,11 @@ pub fn set_own_picture_shown(on: bool) {
     SHOWN.store(on, Ordering::Relaxed);
 }
 
-/// Our own preview: the picture at the size it goes out at the top rung, as a JPEG, at most
-/// every [`PREVIEW_INTERVAL`].
-#[derive(Default)]
+/// Our own preview: the picture at the size its quality goes out at, as a JPEG, at most every
+/// [`PREVIEW_INTERVAL`].
 pub(crate) struct OwnPreview {
+    /// The quality its device was opened at (`voipc_share::camera::top`).
+    top: usize,
     converter: Option<CameraConverter>,
     jpeg: Option<turbojpeg::Compressor>,
     at: Option<Instant>,
@@ -56,6 +57,17 @@ struct Shape {
 }
 
 impl OwnPreview {
+    pub(crate) fn new(top: usize) -> Self {
+        OwnPreview {
+            top,
+            converter: None,
+            jpeg: None,
+            at: None,
+            unconvertible: None,
+            warned: false,
+        }
+    }
+
     pub(crate) fn show(&mut self, frame: &CameraFrame) -> Option<String> {
         self.show_if(SHOWN.load(Ordering::Relaxed), frame)
     }
@@ -68,7 +80,7 @@ impl OwnPreview {
             return None;
         }
         self.at = Some(Instant::now());
-        let size = camera::size((frame.width, frame.height), 0);
+        let size = camera::size((frame.width, frame.height), self.top);
         if !self
             .converter
             .as_ref()

@@ -16,6 +16,7 @@ import { addNotification } from "./notifications.js";
 import { isMobile, isWeb } from "./platform.js";
 import { pageShown } from "./page-shown.js";
 import { setNativeCameraCanvas } from "../native-camera-view.js";
+import { CAMERA_LEVELS, cameraTop } from "../camera-rules.js";
 import { CameraBlocked, CameraRefused, cameraAllowed, openAppSettings } from "../android-camera.js";
 import {
   NO_CAMERA_SUPPORT,
@@ -230,6 +231,22 @@ function rememberCameraDevice(id: string | null): void {
   }
 }
 
+const QUALITY_KEY = "voipc.cameraQuality";
+
+function storedQuality(): number {
+  let kept: string | null = null;
+  try {
+    if (typeof localStorage !== "undefined") kept = localStorage.getItem(QUALITY_KEY);
+  } catch {
+    // None here: the default
+  }
+  return CAMERA_LEVELS[cameraTop(Number(kept))].height;
+}
+
+/** The quality our camera opens at, by its picture's height (camera-rules.ts CAMERA_CHOICES).
+ *  Remembered on this device only. */
+export const cameraQuality = writable<number>(storedQuality());
+
 export interface CameraDevice {
   deviceId: string;
   label: string;
@@ -244,8 +261,8 @@ export async function cameraDevices(): Promise<CameraDevice[]> {
 }
 
 /**
- * Opens the camera picked on this device with `command` (the call's `open_camera_preview`, or the
- * Settings test's `open_camera_test`); one that is gone gives way to the system's choice, and stays
+ * Opens the camera picked on this device, at the quality picked, with `command` (the call's
+ * `open_camera_preview`, or the Settings test's `open_camera_test`); one that is gone gives way to the system's choice, and stays
  * picked for when it is back. `facing` asks for a camera that looks that way, the picked one if it
  * does; a phone with none picked starts with its front one, and asks for its permission first.
  * `stale`: the caller gave up meanwhile (nothing opens then).
@@ -259,13 +276,27 @@ export async function openPickedCamera(
   if (stale()) return;
   const wanted = rememberedCameraDevice();
   const looks = facing ?? (wanted === null && get(isMobile) ? "user" : null);
-  if (looks) return invoke(command, { deviceId: wanted, facing: looks });
+  if (looks) return openCamera(command, { deviceId: wanted, facing: looks });
   try {
-    return await invoke(command, { deviceId: wanted });
+    return await openCamera(command, { deviceId: wanted });
   } catch (e) {
     if (wanted === null || !cameraDeviceGone(e) || stale()) throw e;
-    return invoke(command, { deviceId: null });
+    return openCamera(command, { deviceId: null });
   }
+}
+
+/** Which camera: this one, or the system's choice, where it is asked for one that looks `facing`. */
+type Which = { deviceId: string | null; facing?: Facing };
+
+/** What the call's camera was opened with last: what is on, while it is on. */
+let opened: (Which & { resolution: number }) | null = null;
+
+/** Opens `which` at the quality picked. */
+async function openCamera(command: string, which: Which): Promise<unknown> {
+  const asked = { ...which, resolution: get(cameraQuality) };
+  const answer = await invoke(command, asked);
+  if (command === "open_camera_preview") opened = asked;
+  return answer;
 }
 
 /** Counts what is done to the camera: an opening overtaken (turned off, cancelled, or the seat
@@ -302,6 +333,8 @@ export async function turnCameraOn(facing: Facing | null = null): Promise<boolea
     await openPickedCamera("open_camera_preview", () => mine !== turn, facing);
     if (mine !== turn) return false;
     await invoke("start_camera");
+    // Another quality picked while it opened
+    if (mine === turn && opened?.resolution !== get(cameraQuality)) await switchCamera(null);
     return mine === turn;
   } catch (e) {
     if (mine !== turn) return false;
@@ -337,19 +370,53 @@ export async function pickCameraDevice(deviceId: string | null): Promise<void> {
   if (get(ownCamera).on) await switchCamera({ deviceId });
 }
 
-/** Counts the switches: only the last one's camera is wanted. */
-let switches = 0;
+/** A quality picked: remembered on this device, and while the camera is on, the same camera opens
+ *  again at it. */
+export async function pickCameraQuality(resolution: number): Promise<void> {
+  rememberCameraQuality(resolution);
+  if (get(ownCamera).on) await switchCamera(null);
+}
 
-/** Another camera takes the place of the one that is on. */
-async function switchCamera(to: { deviceId: string | null; facing?: Facing }): Promise<void> {
-  const mine = turn;
-  const nth = ++switches;
+function rememberCameraQuality(resolution: number): void {
+  cameraQuality.set(resolution);
   try {
-    await invoke("open_camera_preview", to);
-  } catch (e) {
-    // Turned off, the call left, or yet another one picked while this one opened: nothing went wrong
-    if (mine === turn && nth === switches) addNotification(`Could not switch the camera: ${cameraErrorWords(e, isWeb)}`, "error");
+    if (typeof localStorage !== "undefined") localStorage.setItem(QUALITY_KEY, String(resolution));
+  } catch {
+    // Only a preference
   }
+}
+
+/** The switch to make next: the camera to take (null: the one that is on, again), and the turn it
+ *  was asked in. */
+let next: { to: Which | null; turn: number } | null = null;
+let switching = false;
+
+/** Another camera, or the one that is on (null) at another quality, takes its place. One opens at a
+ *  time, then only the last one asked for: two at once are in each other's way (one camera sends
+ *  one size). */
+async function switchCamera(to: Which | null): Promise<void> {
+  next = { to: to ?? next?.to ?? null, turn };
+  if (switching) return;
+  switching = true;
+  for (let now = takeNext(); now; now = takeNext()) {
+    if (now.turn !== turn) continue;
+    try {
+      await openCamera("open_camera_preview", now.to ?? opened ?? { deviceId: rememberedCameraDevice() });
+    } catch (e) {
+      // Turned off, the call left, or yet another one picked while this one opened: nothing went wrong
+      if (now.turn !== turn || next) continue;
+      // The one before goes on, at its quality
+      if (opened) rememberCameraQuality(opened.resolution);
+      addNotification(`Could not switch the camera: ${cameraErrorWords(e, isWeb)}`, "error");
+    }
+  }
+  switching = false;
+}
+
+function takeNext(): typeof next {
+  const now = next;
+  next = null;
+  return now;
 }
 
 let flipping = false;

@@ -184,11 +184,15 @@ async fn a_camera_is_on_only_after_the_preview_and_turn_on() {
         Err("Open the camera preview first".to_string())
     );
     assert!(s.sent().is_empty());
+    // Before a first picture: the box of the quality picked
+    assert_eq!(s.camera.start_size(camera::DEFAULT_TOP), (960, 540));
     let closed = s.open();
     assert_eq!(s.own()["preview"], true);
     assert_eq!(s.own()["on"], false);
     assert!(s.sent().is_empty(), "a preview tells the relay nothing");
     assert!(!closed.load(Ordering::Relaxed));
+    let pictured = || s.camera.shared.source.load(Ordering::Relaxed) != 0;
+    assert!(came_within(Duration::from_secs(5), pictured));
     s.camera.turn_on().unwrap();
     let sent = s.sent();
     assert!(
@@ -196,6 +200,7 @@ async fn a_camera_is_on_only_after_the_preview_and_turn_on() {
             sent.as_slice(),
             [ClientMessage::StartCamera {
                 codec: VideoCodec::H264,
+                // The stand-in's own, never scaled up
                 width: 640,
                 height: 360,
                 same_clock: false,
@@ -231,7 +236,7 @@ async fn out_of_voice_no_camera_opens() {
     let s = scene();
     s.is_voice.store(false, Ordering::Relaxed);
     assert_eq!(
-        s.camera.open_preview(None).await,
+        s.camera.open_preview(None, 2).await,
         Err("Join a voice channel first".to_string())
     );
     assert_eq!(s.own()["preview"], false);
@@ -341,8 +346,11 @@ async fn a_phones_open_camera_closes_before_the_next_and_the_camera_stays_on() {
     let closed = s.open();
     s.camera.turn_on().unwrap();
     s.sent();
-    s.camera.close_for_the_next();
-    assert!(came_within(Duration::from_secs(1), || closed.load(Ordering::Relaxed)));
+    s.camera.close_for_the_next().await;
+    assert!(
+        closed.load(Ordering::Relaxed),
+        "the next one's open finds it closed"
+    );
     assert_eq!(s.own()["on"], true);
     assert!(s.sent().is_empty(), "the room was told of a switch");
     // The next one opens in its place
@@ -375,7 +383,7 @@ async fn a_camera_whose_next_device_does_not_open_goes_off_and_says_so() {
     s.camera.did_not_open(gen);
     assert_eq!(s.own()["on"], true);
     // On a phone nothing is left to show
-    s.camera.close_for_the_next();
+    s.camera.close_for_the_next().await;
     s.camera.did_not_open(gen - 1);
     assert_eq!(
         s.own()["on"],
@@ -383,6 +391,76 @@ async fn a_camera_whose_next_device_does_not_open_goes_off_and_says_so() {
         "an open that was overtaken decides nothing"
     );
     s.camera.did_not_open(gen);
+    assert_eq!(s.own()["on"], false);
+    assert!(matches!(s.sent()[..], [ClientMessage::StopCamera]));
+}
+
+/// Opens `device` at `top` while the scene's devices are stand-ins that open unless they are in
+/// `broken`, as (camera, quality). What was asked for, each with whether another was open then.
+async fn open_while(
+    s: &Scene,
+    device: Option<&str>,
+    top: usize,
+    broken: &[(Option<&str>, usize)],
+) -> (Result<(), String>, Vec<(Option<String>, usize, bool)>) {
+    let asked = Mutex::new(Vec::new());
+    let opened = s
+        .camera
+        .open_with(device.map(str::to_owned), top, |device, top, slot| {
+            let beside = s.camera.inner().device.is_some();
+            let refused = broken.contains(&(device.as_deref(), top));
+            asked.lock().unwrap().push((device.clone(), top, beside));
+            async move {
+                match refused {
+                    true => Err("no more input formats".to_string()),
+                    false => Ok(stand_in(slot).0.opened_as(device, top)),
+                }
+            }
+        })
+        .await;
+    (opened, asked.into_inner().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_camera_at_another_quality_closes_before_it_opens_again() {
+    let mut s = scene();
+    for (on, next, beside) in [
+        (None, None, false),
+        (Some("a"), Some("a"), false),
+        // The system's choice may be the one picked
+        (None, Some("a"), false),
+        (Some("a"), None, false),
+        // Another camera opens beside the one that is on, which goes on until then
+        (Some("a"), Some("b"), true),
+    ] {
+        open_while(&s, on, 1, &[]).await.0.unwrap();
+        s.camera.turn_on().unwrap();
+        s.sent();
+        let (opened, asked) = open_while(&s, next, 0, &[]).await;
+        assert_eq!(opened, Ok(()));
+        assert_eq!(asked, [(next.map(str::to_owned), 0, beside)]);
+        assert_eq!(s.own()["on"], true);
+        assert!(s.sent().is_empty(), "the room was told of a switch");
+        s.camera.stop(true);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_that_does_not_open_at_the_quality_picked_goes_on_at_the_one_before() {
+    let mut s = scene();
+    open_while(&s, None, 1, &[]).await.0.unwrap();
+    s.camera.turn_on().unwrap();
+    s.sent();
+    let (opened, asked) = open_while(&s, None, 0, &[(None, 0)]).await;
+    assert_eq!(opened, Err("no more input formats".to_string()));
+    assert_eq!(asked, [(None, 0, false), (None, 1, false)]);
+    let was = s.camera.inner().device.as_ref().map(run::Device::opened_as);
+    assert_eq!(was, Some((None, 1)));
+    assert_eq!(s.own()["on"], true);
+    assert!(s.sent().is_empty());
+    // Nor at the one before: off, and the room told
+    let (opened, _) = open_while(&s, None, 0, &[(None, 0), (None, 1)]).await;
+    assert!(opened.is_err());
     assert_eq!(s.own()["on"], false);
     assert!(matches!(s.sent()[..], [ClientMessage::StopCamera]));
 }

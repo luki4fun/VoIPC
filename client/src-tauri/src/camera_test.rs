@@ -52,17 +52,18 @@ struct Running {
 }
 
 impl CameraTest {
-    /// Opens `device` (None: the system's choice) for the test, in place of one that runs, and
+    /// Opens `device` (None: the system's choice) at the quality `top` for the test, in place of one that runs, and
     /// answers once its first picture came: which way its camera looks, where that is known. Err in
     /// the person's words.
     pub(crate) async fn open(
         &self,
         device: Option<String>,
+        top: usize,
         tell: Tell,
     ) -> Result<Option<Facing>, String> {
         let gen = self.begin().await;
         let slot = PictureSlot::new();
-        let capture = camera_capture::open(device, slot.clone()).await?;
+        let capture = camera_capture::open(device, top, slot.clone()).await?;
         let facing = capture.facing();
         self.start(gen, capture, slot, tell)?;
         Ok(facing)
@@ -97,7 +98,8 @@ impl CameraTest {
             .name("camera-test".into())
             .spawn({
                 let (slot, stopping, tell) = (slot.clone(), stopping.clone(), tell.clone());
-                move || pictures(&slot, &stopping, &tell)
+                let top = capture.top();
+                move || pictures(&slot, top, &stopping, &tell)
             });
         let thread = match thread {
             Ok(t) => t,
@@ -168,8 +170,8 @@ async fn finish(running: Running) {
 }
 
 /// The test's pictures to the window until it stops; a device that stops by itself is said.
-fn pictures(slot: &PictureSlot, stopping: &AtomicBool, tell: &Tell) {
-    let mut preview = OwnPreview::default();
+fn pictures(slot: &PictureSlot, top: usize, stopping: &AtomicBool, tell: &Tell) {
+    let mut preview = OwnPreview::new(top);
     loop {
         if let Some(frame) = slot.take(WAIT) {
             if let Some(url) = preview.show(&frame) {
@@ -209,20 +211,22 @@ fn to_window(app: &tauri::AppHandle) -> Tell {
     })
 }
 
-/// Opens the camera test on `device_id` (none or empty: the system's choice). Answers which way
-/// the camera looks: a front one's picture is shown mirrored, a back one's as it is.
+/// Opens the camera test on `device_id` (none or empty: the system's choice) at the quality
+/// `resolution` (its picture's height; none: the default). Answers which way the camera looks: a front one's picture is shown mirrored, a back one's as it is.
 #[tauri::command]
 pub async fn open_camera_test(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     test: State<'_, CameraTest>,
     device_id: Option<String>,
+    resolution: Option<u32>,
 ) -> Result<Option<Facing>, String> {
     let device = crate::network::camera::device_id(device_id)?;
     if crate::network::camera::call_holds_device(&state).await {
         return Err(IN_CALL.into());
     }
-    test.open(device, to_window(&app)).await
+    let top = voipc_share::camera::top(resolution);
+    test.open(device, top, to_window(&app)).await
 }
 
 /// Ends the camera test: its device closes.

@@ -6,14 +6,11 @@
 
 use pipewire::types::ObjectType;
 
-use super::super::{pick_mode, CameraDevice, Mode, GONE};
-use super::pods::{Listed, RawMode, READ};
+use super::super::{pick_mode, CameraDevice, Mode, Want, GONE};
+use super::pods::{Layout, Listed, NodeMode, READ};
 
 /// The words when no camera node is there.
 pub(super) const NONE_FOUND: &str = "No camera was found.";
-/// The words for a camera that only sends Motion JPEG.
-pub(super) const MJPEG_ONLY: &str =
-    "This camera only sends MJPEG pictures, which VoIPC cannot read on Linux yet.";
 /// The words for a camera that sends no layout we read (an IR camera's GREY, say).
 pub(super) const NO_LAYOUT: &str = "This camera sends no picture format VoIPC can read.";
 
@@ -54,10 +51,8 @@ pub(super) struct Camera {
     pub serial: Option<String>,
     /// `priority.session`: the session manager's preference among cameras.
     pub priority: i64,
-    /// The raw modes it lists in layouts we read.
-    pub modes: Vec<RawMode>,
-    /// It lists Motion JPEG.
-    pub mjpeg: bool,
+    /// The modes it lists in layouts we read.
+    pub modes: Vec<NodeMode>,
     /// It lists raw video we could not read as one mode (a range): it may suit us.
     pub unparsed: bool,
 }
@@ -66,8 +61,7 @@ impl Camera {
     /// One `EnumFormat` entry it listed.
     pub(super) fn add(&mut self, listed: Listed) {
         match listed {
-            Listed::Raw(mode) => self.modes.push(mode),
-            Listed::Mjpeg => self.mjpeg = true,
+            Listed::Modes(modes) => self.modes.extend(modes),
             Listed::Unparsed => self.unparsed = true,
             Listed::Other => {}
         }
@@ -76,15 +70,6 @@ impl Camera {
     /// Whether it may send a layout we read.
     pub(super) fn readable(&self) -> bool {
         !self.modes.is_empty() || self.unparsed
-    }
-
-    /// Why it cannot be opened, when it lists nothing we read.
-    fn unreadable_words(&self) -> &'static str {
-        if self.mjpeg {
-            MJPEG_ONLY
-        } else {
-            NO_LAYOUT
-        }
     }
 }
 
@@ -106,13 +91,17 @@ pub(super) fn devices(cameras: &[Camera]) -> Vec<CameraDevice> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Choice {
     pub index: usize,
-    pub mode: Option<RawMode>,
+    pub mode: Option<NodeMode>,
 }
 
 /// The camera to open: the one `wanted` (its name; one that is gone is an error, never another
 /// opened in its place, as `camera_capture::choose` says), else the most preferred of those we
-/// read, the first listed winning a tie.
-pub(super) fn choose(cameras: &[Camera], wanted: Option<&str>) -> Result<Choice, String> {
+/// read, the first listed winning a tie; and its mode for the picture `want`ed.
+pub(super) fn choose(
+    cameras: &[Camera],
+    wanted: Option<&str>,
+    want: Want,
+) -> Result<Choice, String> {
     let index = match wanted {
         Some(name) => {
             let i = cameras
@@ -120,7 +109,7 @@ pub(super) fn choose(cameras: &[Camera], wanted: Option<&str>) -> Result<Choice,
                 .position(|c| c.name == name)
                 .ok_or_else(|| GONE.to_string())?;
             if !cameras[i].readable() {
-                return Err(cameras[i].unreadable_words().into());
+                return Err(NO_LAYOUT.into());
             }
             i
         }
@@ -135,26 +124,26 @@ pub(super) fn choose(cameras: &[Camera], wanted: Option<&str>) -> Result<Choice,
                 .map(|(i, _)| i);
             match (best, cameras.first()) {
                 (Some(i), _) => i,
-                (None, Some(first)) => return Err(first.unreadable_words().into()),
+                (None, Some(_)) => return Err(NO_LAYOUT.into()),
                 (None, None) => return Err(NONE_FOUND.into()),
             }
         }
     };
     Ok(Choice {
         index,
-        mode: best_mode(&cameras[index].modes),
+        mode: best_mode(&cameras[index].modes, want),
     })
 }
 
 /// The mode to ask for among `modes`: one entry per size and rate, in the layout we prefer
-/// ([`READ`]), then `pick_mode`'s choice.
-pub(super) fn best_mode(modes: &[RawMode]) -> Option<RawMode> {
-    let rank = |m: &RawMode| {
+/// ([`READ`], then JPEG, which has to be decoded), then `pick_mode`'s choice.
+pub(super) fn best_mode(modes: &[NodeMode], want: Want) -> Option<NodeMode> {
+    let rank = |m: &NodeMode| {
         READ.iter()
-            .position(|f| *f == m.format)
+            .position(|f| m.layout == Layout::Raw(*f))
             .unwrap_or(READ.len())
     };
-    let mut each: Vec<RawMode> = Vec::new();
+    let mut each: Vec<NodeMode> = Vec::new();
     for m in modes {
         match each.iter_mut().find(|e| {
             e.width == m.width
@@ -175,7 +164,7 @@ pub(super) fn best_mode(modes: &[RawMode]) -> Option<RawMode> {
             fps: m.fps(),
         })
         .collect();
-    pick_mode(&listed).map(|i| each[i])
+    pick_mode(&listed, want).map(|i| each[i])
 }
 
 #[cfg(test)]

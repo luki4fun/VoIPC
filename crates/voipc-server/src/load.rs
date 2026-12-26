@@ -320,10 +320,10 @@ mod tests {
         state.start_camera(alice, 5, camera).await.unwrap();
         state.watch_cameras(bob, 5, &[alice], 1).await;
         let both = report(&state).await;
-        assert_eq!(both.video_kbps, share.video_kbps + 700);
+        assert_eq!(both.video_kbps, share.video_kbps + 1250);
         assert_eq!(
             both.warnings,
-            ["Screen shares use 83% and cameras 7% of the video this server may send ([media] video_egress_mbit): the next cameras are refused, and share viewers too once the shares alone reach it."]
+            ["Screen shares use 83% and cameras 13% of the video this server may send ([media] video_egress_mbit): the next cameras are refused, and share viewers too once the shares alone reach it."]
         );
     }
 }

@@ -131,7 +131,7 @@ test("the desktop app's own words pass as they are, never as the browser's", () 
     "Camera access is off in your system's privacy settings (Settings › Privacy › Camera).",
     "The camera was refused. If you were not asked, allow it in your system's privacy settings (Settings › Privacy › Camera).",
     "The camera portal failed (Portal request didn't succeed: Other).",
-    "This camera only sends MJPEG pictures, which VoIPC cannot read on Linux yet.",
+    "This camera is in use by another app.",
     "The camera opened but sent no picture.",
     "The camera could not start: no more input formats",
     "No camera was found.",

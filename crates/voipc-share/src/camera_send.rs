@@ -5,7 +5,7 @@
 //!
 //! A picture is converted straight from the device's YUV to the encoder's (no RGB round trip),
 //! a full-range one compressed to limited range on the way, which is what l4f-video tags every
-//! stream as (`sws.rs`; `crate::plain` on Android). It is encoded by the software encoder (640x360
+//! stream as (`sws.rs`; `crate::plain` on Android). It is encoded by the software encoder (a face
 //! is cheap, and a camera then never opens or closes a hardware session beside the share's,
 //! camera-c0 "NVIDIA"), on Android by the phone's own, sealed on the
 //! camera's packet types (0x16/0x17, its own nonce domain) under a frame counter of its own, and
@@ -165,8 +165,8 @@ fn in_blocks(size: (u32, u32), source: (u32, u32)) -> (u32, u32) {
 
 #[cfg(not(target_os = "android"))]
 impl CameraEncoder for l4f_video::encoder::Encoder {
-    /// The software encoder by name: a face at 640x360 costs a few percent of one core, and no
-    /// hardware session opens or closes beside the share's (camera-c0, NVIDIA).
+    /// The software encoder by name: a face costs a few percent of one core at 640x360, some four
+    /// times that at 1280x720, and no hardware session opens or closes beside the share's (camera-c0, NVIDIA).
     fn open_camera(
         codec: VideoCodec,
         width: u32,
@@ -190,6 +190,8 @@ impl CameraEncoder for l4f_video::encoder::Encoder {
 pub struct CameraSignals {
     /// A viewer asked for a keyframe (`CameraKeyframeRequested`).
     pub key_asked: AtomicBool,
+    /// The cameras on in our room, ours included (`camera::top_among`).
+    pub cameras_on: AtomicU32,
     /// The last trouble seen outside the sender: when (epoch ms), and what it was, for the log
     /// line of the step it causes.
     trouble: Mutex<Option<(u64, String)>>,
@@ -267,6 +269,8 @@ pub struct CameraSender<S, E = l4f_video::encoder::Encoder> {
     /// The size and level the encoder is open at.
     enc_size: (u32, u32),
     enc_level: usize,
+    /// The rung of the quality picked: where it starts, and as high as it climbs.
+    top: usize,
     level: usize,
     level_changed_ms: u64,
     /// Our own trouble: frames that had to yield, enough of them in a second.
@@ -287,10 +291,12 @@ pub struct CameraSender<S, E = l4f_video::encoder::Encoder> {
 pub const MAX_ENCODER_FAILURES: u32 = 3;
 
 impl<S: CameraSink, E: CameraEncoder> CameraSender<S, E> {
+    /// A sender for a device opened at the quality `top` (`camera::top`).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         sink: S,
         codec: VideoCodec,
+        top: usize,
         session_id: u32,
         media_key: Arc<Mutex<voipc_crypto::MediaKeyRing>>,
         channel_id: Arc<AtomicU32>,
@@ -298,9 +304,9 @@ impl<S: CameraSink, E: CameraEncoder> CameraSender<S, E> {
         counts: Arc<CameraCounts>,
         now_ms: u64,
     ) -> Self {
-        // A new device's sender starts at the top rung: the level the stats show is its own
+        // A new device's sender starts at its quality's rung: the level the stats show is its own
         // from here (the one writer of `counts.level`), whatever an earlier device's left there
-        counts.level.store(0, Ordering::Relaxed);
+        counts.level.store(top as u32, Ordering::Relaxed);
         CameraSender {
             sink,
             codec,
@@ -313,7 +319,8 @@ impl<S: CameraSink, E: CameraEncoder> CameraSender<S, E> {
             converter: None,
             enc_size: (0, 0),
             enc_level: 0,
-            level: 0,
+            top,
+            level: top,
             level_changed_ms: now_ms,
             own_trouble_ms: None,
             yield_times: Default::default(),
@@ -385,8 +392,11 @@ impl<S: CameraSink, E: CameraEncoder> CameraSender<S, E> {
             .flatten()
             .max_by_key(|&(at, _)| at);
         let since_change = now_ms.saturating_sub(self.level_changed_ms);
+        let on = self.signals.cameras_on.load(Ordering::Relaxed) as usize;
+        let top = camera::top_among(self.top, on);
         let next = camera::next_level(
             self.level,
+            top,
             trouble.as_ref().map(|&(at, _)| now_ms.saturating_sub(at)),
             since_change,
         );
@@ -394,6 +404,7 @@ impl<S: CameraSink, E: CameraEncoder> CameraSender<S, E> {
             return false;
         }
         let why = match trouble {
+            _ if self.level < top => format!("{on} cameras are on"),
             Some((_, why)) if next > self.level => why,
             _ => "quiet".to_string(),
         };

@@ -19,8 +19,22 @@ pub struct Rung {
 
 /// The face ladder (camera-c0 "Sender", `CAMERA_LEVELS` on the page): a face keeps its frame
 /// rate and gives up size first, then half its frames, then the camera pauses ("paused: weak
-/// link"). Level 0 is the top.
-pub const LEVELS: [Rung; 4] = [
+/// link"). The first [`QUALITIES`] rungs are the qualities a person picks from: a camera starts at
+/// the one picked ([`top`]) and never climbs above it. The best one stays within what every relay
+/// since 1.17.0 lets a camera send (150 fragments a second, some 1.4 Mbit/s).
+pub const LEVELS: [Rung; 6] = [
+    Rung {
+        width: 1280,
+        height: 720,
+        fps: 30,
+        kbps: 1100,
+    },
+    Rung {
+        width: 960,
+        height: 540,
+        fps: 30,
+        kbps: 850,
+    },
     Rung {
         width: 640,
         height: 360,
@@ -46,8 +60,12 @@ pub const LEVELS: [Rung; 4] = [
         kbps: 120,
     },
 ];
-/// The level past the last rung: nothing is encoded, the tile says "paused: weak link".
+/// The level past the last rung: nothing is encoded, our own tile says "paused: weak link".
 pub const PAUSED: usize = LEVELS.len();
+/// How many of the ladder's first rungs a person may pick as their camera's quality.
+pub const QUALITIES: usize = 3;
+/// The quality of a camera nobody picked one for: 960x540 (`CAMERA_DEFAULT_TOP` on the page).
+pub const DEFAULT_TOP: usize = 1;
 
 /// The safety net: a keyframe at least this often while encoding (the share has its own, 30 s).
 pub const KEY_NET_MS: u64 = 20_000;
@@ -73,6 +91,27 @@ pub const ACK_MARGIN_MS: u64 = 50;
 /// `YIELDS_FOR_TROUBLE`, web/backend/camera.ts): a share's keyframe spread over two round trips
 /// holds a frame or two, which is no trouble.
 pub const YIELDS_FOR_TROUBLE: usize = 5;
+
+/// The rung a camera starts at and climbs back to for the quality picked, given by its picture's
+/// height (`cameraTop` on the page): [`DEFAULT_TOP`] for none picked, or one that is not offered.
+pub fn top(height: Option<u32>) -> usize {
+    LEVELS[..QUALITIES]
+        .iter()
+        .position(|r| Some(r.height) == height)
+        .unwrap_or(DEFAULT_TOP)
+}
+
+/// The top of a camera picked at `picked` while `cameras_on` cameras are on in its room, ours
+/// included (`cameraTopAmong` on the page). Every viewer decodes them all, in tiles the smaller the
+/// more there are: two go out at 1280x720 at most, three or four at 960x540, more at 640x360, so
+/// they never cost a viewer more than nine cameras at 640x360 do.
+pub fn top_among(picked: usize, cameras_on: usize) -> usize {
+    picked.max(match cameras_on {
+        0..=2 => 0,
+        3..=4 => 1,
+        _ => 2,
+    })
+}
 
 /// The rung a level encodes at; None while paused.
 pub fn rung(level: usize) -> Option<Rung> {
@@ -109,14 +148,23 @@ pub fn size(source: (u32, u32), level: usize) -> (u32, u32) {
 /// `CameraLinkSummary`; our uplink queued; frames that had to yield to the share); None: never.
 /// `since_change_ms`: since the level last changed. Trouble steps it down one rung (to the pause
 /// at most), at most once per [`STEP_HOLD_MS`] and only if it went on past [`STEP_SETTLE_MS`]
-/// after the last change; a quiet [`CLIMB_AFTER_MS`] climbs one rung.
-pub fn next_level(level: usize, since_trouble_ms: Option<u64>, since_change_ms: u64) -> usize {
+/// after the last change; a quiet [`CLIMB_AFTER_MS`] climbs one rung, up to `top`, which a camera
+/// above it goes down to at once ([`top_among`]).
+pub fn next_level(
+    level: usize,
+    top: usize,
+    since_trouble_ms: Option<u64>,
+    since_change_ms: u64,
+) -> usize {
+    if level < top {
+        return top;
+    }
     let fresh = since_trouble_ms.is_some_and(|t| since_change_ms >= t + STEP_SETTLE_MS);
     if fresh && level < PAUSED && since_change_ms >= STEP_HOLD_MS {
         return level + 1;
     }
     let quiet = since_trouble_ms.is_none_or(|t| t >= CLIMB_AFTER_MS);
-    if level > 0 && quiet && since_change_ms >= CLIMB_AFTER_MS {
+    if level > top && quiet && since_change_ms >= CLIMB_AFTER_MS {
         return level - 1;
     }
     level

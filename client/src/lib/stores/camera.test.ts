@@ -246,9 +246,84 @@ test("a camera asked for by where it looks takes the picked one along; a phone s
     isMobile.set(false);
   }
   assert.deepEqual(sent, [
-    { deviceId: null },
-    { deviceId: null, facing: "user" },
-    { deviceId: "2" },
-    { deviceId: "2", facing: "environment" },
+    { deviceId: null, resolution: 540 },
+    { deviceId: null, facing: "user", resolution: 540 },
+    { deviceId: "2", resolution: 540 },
+    { deviceId: "2", facing: "environment", resolution: 540 },
   ]);
+});
+
+test("a quality picked is remembered, and a camera that is on opens again at it", async () => {
+  const sent: unknown[] = [];
+  answer((c, a) => void (c === "open_camera_preview" && sent.push(a)));
+  await camera.pickCameraQuality(720);
+  assert.deepEqual(sent, [], "a camera that is off opens nothing");
+  assert.equal(kept.get("voipc.cameraQuality"), "720");
+  // The one that is on stays the one that is on: a phone's back camera, turned round to from the
+  // one picked here
+  await camera.pickCameraDevice("cam-1");
+  await camera.openPickedCamera("open_camera_preview", () => false);
+  camera.ownCameraOf.of(SERVER).set({ preview: true, on: true, viewers: 0, level: 0, paused: false, facing: "user" });
+  await camera.flipCamera();
+  await camera.pickCameraQuality(360);
+  assert.deepEqual(sent, [
+    { deviceId: "cam-1", resolution: 720 },
+    { deviceId: null, facing: "environment", resolution: 720 },
+    { deviceId: null, facing: "environment", resolution: 360 },
+  ]);
+  // One picked here that is gone, the system's choice on in its place: that one again
+  sent.length = 0;
+  answer((c, a) => {
+    if (c === "open_camera_preview" && a.deviceId === "cam-1") throw new Error(GONE);
+    if (c === "open_camera_preview") sent.push(a);
+  });
+  await camera.openPickedCamera("open_camera_preview", () => false);
+  await camera.pickCameraQuality(540);
+  assert.deepEqual(sent, [{ deviceId: null, resolution: 360 }, { deviceId: null, resolution: 540 }]);
+  assert.deepEqual(toasts(), []);
+});
+
+test("a quality the camera does not open at is said, and the select goes back to the one that is on", async () => {
+  await camera.openPickedCamera("open_camera_preview", () => false);
+  const was = get(camera.cameraQuality);
+  camera.ownCameraOf.of(SERVER).set({ preview: true, on: true, viewers: 0, level: 0, paused: false, facing: null });
+  answer(() => Promise.reject("The camera could not start: no more input formats"));
+  await camera.pickCameraQuality(was === 720 ? 360 : 720);
+  assert.equal(get(camera.cameraQuality), was);
+  assert.equal(kept.get("voipc.cameraQuality"), String(was));
+  assert.deepEqual(toasts(), ["Could not switch the camera: The camera could not start: no more input formats"]);
+});
+
+test("qualities picked one after another open one at a time, and only the last", async () => {
+  camera.ownCameraOf.of(SERVER).set({ preview: true, on: true, viewers: 0, level: 0, paused: false, facing: null });
+  const first = held();
+  const sent: unknown[] = [];
+  answer(async (c, a) => {
+    if (c !== "open_camera_preview") return;
+    sent.push(a.resolution);
+    if (sent.length === 1) await first.done;
+  });
+  const picks = [720, 540, 360].map((q) => camera.pickCameraQuality(q));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(sent, [720], "the second one waits for the first");
+  first.release();
+  await Promise.all(picks);
+  assert.deepEqual(sent, [720, 360]);
+});
+
+test("a quality picked while the camera still opens is applied once it is on", async () => {
+  const open = held();
+  const sent: unknown[] = [];
+  answer(async (c, a) => {
+    if (c === "open_camera_preview") sent.push(a.resolution);
+    if (sent.length === 1) await open.done;
+  });
+  const before = get(camera.cameraQuality);
+  const on = camera.turnCameraOn();
+  await new Promise((r) => setImmediate(r));
+  const picked = before === 720 ? 360 : 720;
+  await camera.pickCameraQuality(picked);
+  open.release();
+  assert.equal(await on, true);
+  assert.deepEqual(sent, [before, picked]);
 });

@@ -6,16 +6,25 @@
 
 /**
  * The face ladder (camera-c0 "Sender"): a face keeps its frame rate and gives up size first,
- * then half its frames, then the camera pauses ("paused: weak link"). Level 0 is the top.
+ * then half its frames, then the camera pauses ("paused: weak link"). The first CAMERA_QUALITIES
+ * rungs are the qualities a person picks from: a camera starts at the one picked (`cameraTop`) and
+ * never climbs above it. The best one stays within what every relay since 1.17.0 lets a camera
+ * send (150 fragments a second, some 1.4 Mbit/s).
  */
 export const CAMERA_LEVELS = [
+  { width: 1280, height: 720, fps: 30, kbps: 1100 },
+  { width: 960, height: 540, fps: 30, kbps: 850 },
   { width: 640, height: 360, fps: 30, kbps: 600 },
   { width: 480, height: 270, fps: 30, kbps: 350 },
   { width: 320, height: 180, fps: 30, kbps: 200 },
   { width: 320, height: 180, fps: 15, kbps: 120 },
 ] as const;
-/** The level past the last rung: nothing is encoded, the tile says "paused: weak link". */
+/** The level past the last rung: nothing is encoded, our own tile says "paused: weak link". */
 export const CAMERA_PAUSED = CAMERA_LEVELS.length;
+/** How many of the ladder's first rungs a person may pick as their camera's quality. */
+export const CAMERA_QUALITIES = 3;
+/** The quality of a camera nobody picked one for: 960x540. */
+export const CAMERA_DEFAULT_TOP = 1;
 
 /** The safety net: a keyframe at least this often while encoding (the share has its own, 30 s). */
 export const CAMERA_KEY_NET_MS = 20_000;
@@ -36,6 +45,37 @@ export const CAMERA_IN_FLIGHT_MIN = 3;
 export const CAMERA_IN_FLIGHT_MAX = 8;
 /** How much later than the link's least round trip a frame's ack may come before it is a queue. */
 export const CAMERA_ACK_MARGIN_MS = 50;
+
+/** The rung a camera starts at and climbs back to for the quality picked, given by its picture's
+ *  height: CAMERA_DEFAULT_TOP for none picked, or one that is not offered. */
+export function cameraTop(height: unknown): number {
+  const at = CAMERA_LEVELS.slice(0, CAMERA_QUALITIES).findIndex((r) => r.height === height);
+  return at < 0 ? CAMERA_DEFAULT_TOP : at;
+}
+
+/** What a person picks from, best first: each quality's picture height, and the megabytes an hour
+ *  it takes, rounded, to send it and for each person who watches it. */
+export const CAMERA_CHOICES: readonly { resolution: number; mbPerHour: number }[] = CAMERA_LEVELS.slice(
+  0,
+  CAMERA_QUALITIES,
+).map((r) => ({ resolution: r.height, mbPerHour: Math.round((r.kbps * 0.45) / 10) * 10 }));
+
+/** The picture asked of a browser's camera for the quality `top`: its size and rate, or the nearest
+ *  the camera has (the desktop's is `camera_capture::pick_mode`). */
+export function cameraAsked(top: number): MediaTrackConstraints {
+  const { width, height, fps } = CAMERA_LEVELS[top];
+  return { width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: fps } };
+}
+
+/**
+ * The top of a camera picked at `picked` while `camerasOn` cameras are on in its room, ours
+ * included. Every viewer decodes them all, in tiles the smaller the more there are: two go out at
+ * 1280x720 at most, three or four at 960x540, more at 640x360, so they never cost a viewer more
+ * than nine cameras at 640x360 do.
+ */
+export function cameraTopAmong(picked: number, camerasOn: number): number {
+  return Math.max(picked, camerasOn <= 2 ? 0 : camerasOn <= 4 ? 1 : 2);
+}
 
 /** The rung a level encodes at; null while paused. */
 export function cameraRung(level: number): (typeof CAMERA_LEVELS)[number] | null {
@@ -62,12 +102,13 @@ export function cameraSize(sourceWidth: number, sourceHeight: number, level: num
  * that had to yield to the share); `sinceChangeMs`: since the level last changed. Trouble steps
  * it down one rung (to the pause at most), at most once per CAMERA_STEP_HOLD_MS and only if it
  * went on past CAMERA_STEP_SETTLE_MS after the last change; a quiet CAMERA_CLIMB_AFTER_MS climbs
- * one rung.
+ * one rung, up to `top`, which a camera above it goes down to at once (cameraTopAmong).
  */
-export function cameraNextLevel(level: number, sinceTroubleMs: number, sinceChangeMs: number): number {
+export function cameraNextLevel(level: number, top: number, sinceTroubleMs: number, sinceChangeMs: number): number {
+  if (level < top) return top;
   const fresh = sinceChangeMs - sinceTroubleMs >= CAMERA_STEP_SETTLE_MS;
   if (fresh && level < CAMERA_PAUSED && sinceChangeMs >= CAMERA_STEP_HOLD_MS) return level + 1;
-  if (level > 0 && sinceTroubleMs >= CAMERA_CLIMB_AFTER_MS && sinceChangeMs >= CAMERA_CLIMB_AFTER_MS) {
+  if (level > top && sinceTroubleMs >= CAMERA_CLIMB_AFTER_MS && sinceChangeMs >= CAMERA_CLIMB_AFTER_MS) {
     return level - 1;
   }
   return level;

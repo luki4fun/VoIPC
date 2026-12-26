@@ -1,6 +1,6 @@
 //! The camera on Linux: a camera node of PipeWire opened as a stream on a thread of its own, its
 //! pictures into the slot. Where the nodes come from is `access`, which node and mode `nodes`,
-//! the pods `pods`, a buffer into a picture `buffer`. Every failure after the open ends the
+//! the pods `pods`, a buffer into a picture `buffer`, or `jpeg` where it holds one. Every failure after the open ends the
 //! capture with its words (the stream's state, a node that goes), so nothing fails in silence.
 
 use std::cell::{Cell, RefCell};
@@ -15,10 +15,11 @@ use pipewire::stream::StreamState;
 use tracing::{info, warn};
 use voipc_share::camera_send::CameraFrame;
 
-use super::{remember_devices, CameraDevice, Capture, PictureSlot};
+use super::{remember_devices, CameraDevice, Capture, PictureSlot, Want};
 
 mod access;
 mod buffer;
+mod jpeg;
 mod nodes;
 mod pods;
 mod survey;
@@ -40,6 +41,7 @@ const WENT_AWAY: &str =
 
 pub(super) async fn open(
     device: Option<String>,
+    want: Want,
     slot: Arc<PictureSlot>,
 ) -> Result<Capture, String> {
     let remote = access::remote().await?;
@@ -51,7 +53,7 @@ pub(super) async fn open(
             let (slot, stop) = (slot.clone(), stop.clone());
             move || {
                 let mut ready = Some(ready_tx);
-                if let Err(e) = run(remote, device, &slot, &stop, &mut ready) {
+                if let Err(e) = run(remote, device, want, &slot, &stop, &mut ready) {
                     warn!("camera capture: {e}");
                     match ready.take() {
                         Some(tx) => {
@@ -84,6 +86,7 @@ pub(super) async fn open(
 fn run(
     remote: Remote,
     wanted: Option<String>,
+    want: Want,
     slot: &Arc<PictureSlot>,
     stop: &AtomicBool,
     ready: &mut Option<tokio::sync::oneshot::Sender<Result<Vec<CameraDevice>, String>>>,
@@ -258,7 +261,6 @@ fn run(
             node = c.id,
             name = %c.name,
             modes = c.modes.len(),
-            mjpeg = c.mjpeg,
             unparsed = c.unparsed,
             priority = c.priority,
             "camera: node"
@@ -268,7 +270,7 @@ fn run(
         return Err("PipeWire did not list the cameras in time.".into());
     }
     let devices = nodes::devices(&cameras);
-    let choice = nodes::choose(&cameras, pick.as_deref())?;
+    let choice = nodes::choose(&cameras, pick.as_deref(), want)?;
     let camera = &cameras[choice.index];
     let node = camera.id;
     // Its lists are read: the proxies go
@@ -323,7 +325,7 @@ fn run(
                         info!(
                             width = f.width,
                             height = f.height,
-                            pixels = ?f.pixels,
+                            pictures = ?f.pictures,
                             full_range = f.full_range,
                             "camera format"
                         );
@@ -343,12 +345,13 @@ fn run(
         .process({
             let (format, drops, first_buffer) =
                 (format.clone(), drops.clone(), first_buffer.clone());
+            let mut jpeg = jpeg::Jpeg::new()?;
             move |stream, slot| {
                 let Some(mut buf) = stream.dequeue_buffer() else {
                     return;
                 };
                 let f = format.get();
-                let Some(pixels) = f.pixels else { return };
+                let Some(pictures) = f.pictures else { return };
                 let datas = buf.datas_mut();
                 if first_buffer.replace(false) {
                     if let Some(d) = datas.first() {
@@ -378,8 +381,16 @@ fn run(
                         }
                     })
                     .collect();
-                match buffer::pack(&blocks, pixels, f.width, f.height) {
-                    Ok(data) => slot.put(CameraFrame {
+                let picture = match pictures {
+                    pods::Pictures::Raw(pixels) => {
+                        buffer::pack(&blocks, pixels, f.width, f.height).map(|data| (data, pixels))
+                    }
+                    pods::Pictures::Jpeg => {
+                        buffer::whole(&blocks).and_then(|data| jpeg.decode(data, f.width, f.height))
+                    }
+                };
+                match picture {
+                    Ok((data, pixels)) => slot.put(CameraFrame {
                         data,
                         width: f.width,
                         height: f.height,
@@ -406,14 +417,14 @@ fn run(
                 width = mode.width,
                 height = mode.height,
                 fps = mode.fps(),
-                format = ?mode.format,
+                layout = ?mode.layout,
                 "camera: mode chosen"
             );
             pods::exact_format(mode)?
         }
         None => {
             info!(node, "camera: its modes could not be read, asking a range");
-            pods::range_format()?
+            pods::range_format(want)?
         }
     };
     let pod = spa::pod::Pod::from_bytes(&format_pod).ok_or("PipeWire format")?;

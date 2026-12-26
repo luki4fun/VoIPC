@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use voipc_share::camera::{Rung as Want, LEVELS};
 use voipc_share::camera_send::CameraFrame;
 
 #[cfg(target_os = "android")]
@@ -26,13 +27,6 @@ mod windows;
 
 #[cfg(test)]
 mod tests;
-
-/// The size and rate a camera is asked for: the face ladder's top rung (camera-c0, the
-/// browser's `getUserMedia` ideal).
-pub(crate) const WANT_WIDTH: u32 = 640;
-pub(crate) const WANT_HEIGHT: u32 = 360;
-#[cfg_attr(target_os = "windows", allow(dead_code))]
-pub(crate) const WANT_FPS: u32 = 30;
 
 /// Which way a phone's camera looks, in the browser's words (`facingMode`).
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -286,6 +280,10 @@ pub(crate) struct Capture {
     thread: Option<std::thread::JoinHandle<()>>,
     slot: Arc<PictureSlot>,
     facing: Option<Facing>,
+    /// The camera it was opened as; None: the system's choice.
+    asked: Option<String>,
+    /// The quality it was opened at.
+    top: usize,
 }
 
 impl Capture {
@@ -300,7 +298,25 @@ impl Capture {
             thread: Some(thread),
             slot,
             facing: None,
+            asked: None,
+            top: voipc_share::camera::DEFAULT_TOP,
         }
+    }
+
+    /// What it was opened as: the camera asked for, and the quality.
+    pub(crate) fn opened_as(mut self, asked: Option<String>, top: usize) -> Self {
+        (self.asked, self.top) = (asked, top);
+        self
+    }
+
+    /// The camera it was opened as; None: the system's choice.
+    pub(crate) fn asked(&self) -> Option<&str> {
+        self.asked.as_deref()
+    }
+
+    /// The quality it was opened at: a rung of the face ladder (`voipc_share::camera::top`).
+    pub(crate) fn top(&self) -> usize {
+        self.top
     }
 
     /// Which way its camera looks.
@@ -390,24 +406,28 @@ pub(crate) fn close_apart(
     }
 }
 
-/// Opens the camera `device` (None: the system's choice) for `slot`, and answers once its first
+/// Opens the camera `device` (None: the system's choice) for `slot`, asking it for the size and
+/// rate of the quality `top` (`voipc_share::camera::top`; the browser's `getUserMedia` ideal), and answers once its first
 /// picture came ([`FIRST_PICTURE`]): a camera that opens but sends nothing is an error with
 /// words, never a picture that stays black. Err with the words the person reads, also on a
 /// machine that lacks what the camera needs ([`ready`]).
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
 pub(crate) async fn open(
     device: Option<String>,
+    top: usize,
     slot: Arc<PictureSlot>,
 ) -> Result<Capture, String> {
     ready()?;
+    let want = LEVELS[top];
+    let asked = device.clone();
     #[cfg(target_os = "linux")]
-    let capture = linux::open(device, slot).await;
+    let capture = linux::open(device, want, slot).await;
     #[cfg(target_os = "windows")]
-    let capture = windows::open(device, slot).await;
+    let capture = windows::open(device, want, slot).await;
     #[cfg(target_os = "android")]
-    let capture = android::open(device, slot).await;
+    let capture = android::open(device, want, slot).await;
     let capture = capture.inspect_err(|e| tracing::warn!("camera: did not open: {e}"))?;
-    first_picture(capture, FIRST_PICTURE).await
+    first_picture(capture.opened_as(asked, top), FIRST_PICTURE).await
 }
 
 /// `capture` once its first picture came within `within`; else it closes apart and the error
@@ -453,9 +473,10 @@ pub(crate) async fn first_picture(capture: Capture, within: Duration) -> Result<
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
 pub(crate) async fn open(
     device: Option<String>,
+    top: usize,
     slot: Arc<PictureSlot>,
 ) -> Result<Capture, String> {
-    let _ = (device, slot);
+    let _ = (device, LEVELS[top], slot);
     Err("This device cannot send a camera.".into())
 }
 
@@ -554,11 +575,11 @@ pub(crate) struct Mode {
 
 /// The mode to ask a device for, from the modes it lists (Media Foundation's, or a PipeWire
 /// node's `EnumFormat`): at least 25 frames a second where there is one, then the smallest that
-/// holds the top rung's 640x360 (a larger picture is scaled down, never one scaled up), else the
+/// holds the picture `want`ed (a larger one is scaled down, never one scaled up), else the
 /// largest smaller one. None for an empty list.
-pub(crate) fn pick_mode(modes: &[Mode]) -> Option<usize> {
+pub(crate) fn pick_mode(modes: &[Mode], want: Want) -> Option<usize> {
     let fluid = |m: &Mode| m.fps >= 25.0;
-    let holds = |m: &Mode| m.width >= WANT_WIDTH && m.height >= WANT_HEIGHT;
+    let holds = |m: &Mode| m.width >= want.width && m.height >= want.height;
     let area = |m: &Mode| u64::from(m.width) * u64::from(m.height);
     let pool: Vec<usize> = if modes.iter().any(fluid) {
         (0..modes.len()).filter(|&i| fluid(&modes[i])).collect()
@@ -594,9 +615,9 @@ pub(crate) fn stand_in_stalling(
         move || {
             while !stop.load(Ordering::Relaxed) {
                 slot.put(CameraFrame {
-                    data: vec![0x80; CameraPixels::Yuyv.len(WANT_WIDTH, WANT_HEIGHT)],
-                    width: WANT_WIDTH,
-                    height: WANT_HEIGHT,
+                    data: vec![0x80; CameraPixels::Yuyv.len(640, 360)],
+                    width: 640,
+                    height: 360,
                     pixels: CameraPixels::Yuyv,
                     full_range: false,
                     at: Instant::now(),

@@ -10,6 +10,8 @@ use super::*;
 
 const CHANNEL: u32 = 1;
 const SENDER: u32 = 7;
+/// The quality these cameras are picked at: 640x360.
+const TOP: usize = 2;
 
 thread_local! {
     /// Each stand-in encoder's open (width, height, kbps, fps), in order, and how many frames
@@ -121,6 +123,7 @@ fn sender_on<E: CameraEncoder>(
     let s = CameraSender::new(
         lane,
         VideoCodec::H264,
+        TOP,
         SENDER,
         Arc::new(Mutex::new(keys())),
         Arc::new(AtomicU32::new(CHANNEL)),
@@ -215,7 +218,7 @@ fn a_watched_camera_starts_on_a_camera_key_then_deltas_sealed_on_its_own_types()
     assert_eq!(
         OPENS.take(),
         [(480, 360, 600, 30)],
-        "the top rung, in the source's shape"
+        "the rung picked, in the source's shape"
     );
     assert_eq!(lane.types(), [KEY, DELTA, DELTA]);
     assert_eq!(counts.frames_sent.load(Ordering::Relaxed), 3);
@@ -313,11 +316,11 @@ fn with_no_room_nothing_is_encoded_and_five_yields_in_a_second_step_the_face_dow
     );
     assert_eq!(counts.yields.load(Ordering::Relaxed), 5);
     assert!(lane.frames.borrow().is_empty());
-    assert_eq!(s.level(), 0);
+    assert_eq!(s.level(), TOP);
     // The next frame finds the trouble fresh: one rung down, at its size
     lane.full.set(false);
     assert!(s.process(&yuyv(t0, 200, 640, 360), 3_200));
-    assert_eq!(s.level(), 1);
+    assert_eq!(s.level(), TOP + 1);
     assert_eq!(OPENS.take().last(), Some(&(480, 270, 350, 30)));
 }
 
@@ -338,12 +341,12 @@ fn trouble_from_outside_steps_down_and_a_quiet_eight_seconds_climbs_back() {
     let t0 = Instant::now();
     signals.trouble(2_500, String::new());
     assert!(s.process(&yuyv(t0, 0, 640, 360), 2_600));
-    assert_eq!(s.level(), 1);
-    assert_eq!(counts.level.load(Ordering::Relaxed), 1);
+    assert_eq!(s.level(), TOP + 1);
+    assert_eq!(counts.level.load(Ordering::Relaxed), TOP as u32 + 1);
     // Quiet since 2 500: at 10 600 it climbs
     assert!(!s.process(&yuyv(t0, 33, 640, 360), 9_000));
     assert!(s.process(&yuyv(t0, 66, 640, 360), 10_600));
-    assert_eq!(s.level(), 0);
+    assert_eq!(s.level(), TOP);
 }
 
 #[test]
@@ -354,6 +357,7 @@ fn a_new_devices_sender_reports_its_own_level_not_the_last_ones() {
     let s: CameraSender<Lane, Stand> = CameraSender::new(
         Lane::default(),
         VideoCodec::H264,
+        TOP,
         SENDER,
         Arc::new(Mutex::new(keys())),
         Arc::new(AtomicU32::new(CHANNEL)),
@@ -361,8 +365,35 @@ fn a_new_devices_sender_reports_its_own_level_not_the_last_ones() {
         counts.clone(),
         0,
     );
-    assert_eq!(s.level(), 0);
-    assert_eq!(counts.level.load(Ordering::Relaxed), 0);
+    assert_eq!(s.level(), TOP);
+    assert_eq!(counts.level.load(Ordering::Relaxed), TOP as u32);
+}
+
+#[test]
+fn a_camera_goes_out_at_the_quality_picked_and_smaller_while_many_are_on() {
+    OPENS.take();
+    let signals = Arc::new(CameraSignals::default());
+    let mut s: CameraSender<Lane, Stand> = CameraSender::new(
+        Lane::default(),
+        VideoCodec::H264,
+        camera::top(Some(720)),
+        SENDER,
+        Arc::new(Mutex::new(keys())),
+        Arc::new(AtomicU32::new(CHANNEL)),
+        signals.clone(),
+        Arc::new(CameraCounts::default()),
+        0,
+    );
+    let t0 = Instant::now();
+    s.process(&yuyv(t0, 0, 1280, 720), 1_000);
+    // A fifth camera comes on: down at once; back up a rung at a time once they left
+    signals.cameras_on.store(5, Ordering::Relaxed);
+    assert!(s.process(&yuyv(t0, 33, 1280, 720), 1_033));
+    signals.cameras_on.store(2, Ordering::Relaxed);
+    s.process(&yuyv(t0, 66, 1280, 720), 1_066);
+    assert!(s.process(&yuyv(t0, 9_000, 1280, 720), 10_000));
+    let sizes: Vec<_> = OPENS.take().iter().map(|o| (o.0, o.1, o.2)).collect();
+    assert_eq!(sizes, [(1280, 720, 1100), (640, 360, 600), (960, 540, 850)]);
 }
 
 #[test]
@@ -395,7 +426,7 @@ fn at_fifteen_frames_a_second_every_other_picture_of_thirty_goes() {
         signals.trouble(now - 1, String::new());
         s.process(&yuyv(t0, 0, 640, 360), now);
     }
-    assert_eq!(s.level(), 3);
+    assert_eq!(s.level(), TOP + 3);
     lane.frames.take();
     let before = ENCODES.get();
     for n in 1..=10u64 {
@@ -565,6 +596,8 @@ fn a_phones_encoder_gets_whole_blocks_never_more_than_the_camera_gave() {
         ((360, 480), (480, 640), (352, 480)),
         ((270, 480), (360, 640), (272, 480)),
         ((180, 320), (360, 640), (176, 320)),
+        ((540, 960), (576, 1024), (544, 960)),
+        ((720, 1280), (720, 1280), (720, 1280)),
         ((8, 8), (8, 8), (16, 16)),
     ] {
         assert_eq!(in_blocks(size, source), want, "{size:?} of {source:?}");
@@ -590,6 +623,7 @@ fn the_real_camera_encoder_is_the_software_one_and_makes_a_key_a_viewer_can_take
     let mut s: CameraSender<Lane> = CameraSender::new(
         lane.clone(),
         VideoCodec::H264,
+        TOP,
         SENDER,
         Arc::new(Mutex::new(keys())),
         Arc::new(AtomicU32::new(CHANNEL)),

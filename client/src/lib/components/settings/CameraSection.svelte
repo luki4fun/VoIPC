@@ -1,6 +1,6 @@
 <script lang="ts">
-  // Settings › Voice & Video › Cameras (1.18): which camera the camera button opens, a test of
-  // it in or out of a call (stores/camera-test.ts; its picture stays on this page and ends with
+  // Settings › Voice & Video › Cameras (1.18): which camera the camera button opens and at what
+  // quality, a test of it in or out of a call (stores/camera-test.ts; its picture stays on this page and ends with
   // this section), and the data saver for other people's cameras. While our camera is on in the
   // call, the picture is the call's own. The camera button's menu asks for this section by
   // `settingsAsk` (place "camera").
@@ -10,6 +10,7 @@
   import { settingsAsk } from "../../stores/channel-ui.js";
   import {
     cameraDevices,
+    cameraQuality,
     cameraSupport,
     incomingCameras,
     ownCamera,
@@ -17,6 +18,7 @@
     ownCameraStream,
     ownPictureOnScreen,
     pickCameraDevice,
+    pickCameraQuality,
     rememberedCameraDevice,
     type CameraDevice,
   } from "../../stores/camera.js";
@@ -32,6 +34,7 @@
     stopCameraTest,
   } from "../../stores/camera-test.js";
   import { openAppSettings } from "../../android-camera.js";
+  import { CAMERA_CHOICES } from "../../camera-rules.js";
   import { cameraMenuItems } from "../../camera-stage-rules.js";
   import { mediaStream } from "../../actions/media-stream.js";
   import { tallPicture } from "../../picture-shape.js";
@@ -64,7 +67,16 @@
   async function pick(id: string | null) {
     picked = id;
     await pickCameraDevice(id);
-    // A test that runs follows the pick
+    followPick();
+  }
+
+  async function pickQuality(resolution: number) {
+    await pickCameraQuality(resolution);
+    followPick();
+  }
+
+  /** A test that runs follows the pick. */
+  function followPick() {
     if (get(cameraTesting) || get(cameraTestOpening)) void startCameraTest();
   }
 
@@ -103,6 +115,23 @@
         {/each}
       </select>
     </label>
+    <label class="camera-device">
+      <span>Quality</span>
+      <select
+        value={$cameraQuality}
+        onchange={(e) => void pickQuality(Number((e.target as HTMLSelectElement).value))}
+        aria-label="Camera quality"
+        data-camera-quality
+      >
+        {#each CAMERA_CHOICES as { resolution, mbPerHour } (resolution)}
+          <option value={resolution}>{resolution}p, about {mbPerHour} MB an hour</option>
+        {/each}
+      </select>
+    </label>
+    <span class="toggle-hint">
+      The data is what you send, and what each person who watches you receives. It goes down by itself on a weak
+      connection, and with three or more cameras on in a call.
+    </span>
     <div class="picture" data-camera-test-picture>
       {#if stream}
         <!-- Mirrored, as a mirror shows you, unless it looks away from you; the call sees it the

@@ -92,7 +92,9 @@ No accounts required. No telemetry. No compromises.
   nobody watches, and its device closes when it is off
 - Up to 16 on at once in a room and nine on your screen by default; the operator sets both, and a
   channel can switch cameras off
-- Encrypted end to end like voice, 640x360 in H.264. On a weak link the cameras give way first, then
+- 720p, 540p (the default) or 360p, picked in Settings, at up to 30 fps. With three or more cameras on they go
+  out smaller, so a full room stays light
+- Encrypted end to end like voice, in H.264. On a weak link the cameras give way first, then
   the share, then the voice
 - Shares and cameras are tiles in one call view, in both layouts: a click shows one big, with the
   rest in a strip under it

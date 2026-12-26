@@ -240,7 +240,8 @@ fn mode(width: u32, height: u32, fps: f64) -> Mode {
 }
 
 #[test]
-fn a_device_is_asked_for_the_smallest_fluid_mode_that_holds_the_top_rung() {
+fn a_device_is_asked_for_the_smallest_fluid_mode_that_holds_the_quality() {
+    let [hd, high, small] = [0, 1, 2].map(|top| LEVELS[top]);
     let modes = [
         mode(1920, 1080, 30.0),
         mode(640, 480, 30.0),
@@ -248,18 +249,20 @@ fn a_device_is_asked_for_the_smallest_fluid_mode_that_holds_the_top_rung() {
         mode(320, 240, 30.0),
         mode(640, 360, 15.0),
     ];
-    assert_eq!(pick_mode(&modes), Some(2));
+    assert_eq!(pick_mode(&modes, small), Some(2));
+    assert_eq!(pick_mode(&modes, high), Some(0));
+    assert_eq!(pick_mode(&modes, hd), Some(0));
     // Only slow modes hold it: a fluid smaller one is better than a slow larger one
     let modes = [
         mode(1280, 720, 10.0),
         mode(424, 240, 30.0),
         mode(320, 180, 30.0),
     ];
-    assert_eq!(pick_mode(&modes), Some(1));
+    assert_eq!(pick_mode(&modes, small), Some(1));
     // Nothing fluid at all: the smallest that holds it
     let modes = [mode(1920, 1080, 5.0), mode(1280, 720, 10.0)];
-    assert_eq!(pick_mode(&modes), Some(1));
-    assert_eq!(pick_mode(&[]), None);
+    assert_eq!(pick_mode(&modes, small), Some(1));
+    assert_eq!(pick_mode(&[], small), None);
 }
 
 /// A device that opens and never sends a picture (the v4l2 link whose buffers were refused).

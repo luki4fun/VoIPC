@@ -94,11 +94,12 @@ impl FrameBudget {
         }
     }
 
-    /// A camera's (`UserSession::camera_budget`): 150 fragments a second ≈ 1.5 Mbit/s of
-    /// 1280-byte fragments, over twice a camera's top (640x360 at 30 fps, ~600 kbit/s); a burst
-    /// of 100 takes a camera's keyframe (some 20-40 fragments) twice over.
+    /// A camera's (`UserSession::camera_budget`): 220 fragments a second ≈ 2.2 Mbit/s of
+    /// 1280-byte fragments, over half as much again as a camera's best quality takes (1280x720 at
+    /// 30 fps, 1100 kbit/s: some 130, since a frame's last fragment is rarely full); a burst of 100
+    /// takes a camera's keyframe (some 20-40 fragments) twice over. Relays before 1.18.0 allow 150.
     pub fn camera() -> Self {
-        Self::new(100.0, 150.0)
+        Self::new(100.0, 220.0)
     }
 
     /// Spend for `packet`, a video fragment. Reads only `frame_id` (bytes 5..9),

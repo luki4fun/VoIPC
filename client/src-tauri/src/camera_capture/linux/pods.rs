@@ -6,12 +6,13 @@
 use pipewire::spa;
 use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
 use spa::param::video::{VideoFormat, VideoInfoRaw};
+use spa::pod::deserialize::PodDeserializer;
 use spa::pod::serialize::PodSerializer;
-use spa::pod::{Pod, Value};
-use spa::utils::{Fraction, Rectangle, SpaTypes};
+use spa::pod::{ChoiceValue, Pod, Value};
+use spa::utils::{Choice, ChoiceEnum, Fraction, Rectangle, SpaTypes};
 use voipc_share::camera_send::CameraPixels;
 
-use super::super::{WANT_FPS, WANT_HEIGHT, WANT_WIDTH};
+use super::super::Want;
 
 /// The raw layouts the camera's converter reads, in the order one is preferred when a camera
 /// offers a size and rate in several (the 4:2:0 ones convert cheapest).
@@ -35,16 +36,23 @@ pub(super) fn pixels_of(format: VideoFormat) -> Option<CameraPixels> {
     }
 }
 
-/// One way a camera node can send: a raw layout we read, at a size and rate.
+/// How a camera's pictures come: a raw layout we read, or Motion JPEG (`jpeg.rs`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct RawMode {
-    pub format: VideoFormat,
+pub(super) enum Layout {
+    Raw(VideoFormat),
+    Jpeg,
+}
+
+/// One way a camera node can send: a layout we read, at a size and rate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct NodeMode {
+    pub layout: Layout,
     pub width: u32,
     pub height: u32,
     pub rate: Fraction,
 }
 
-impl RawMode {
+impl NodeMode {
     pub(super) fn fps(&self) -> f64 {
         if self.rate.denom == 0 {
             0.0
@@ -55,14 +63,12 @@ impl RawMode {
 }
 
 /// What one entry of a node's `EnumFormat` list offers.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Listed {
-    /// A raw layout we read, at one size and rate.
-    Raw(RawMode),
-    /// Motion JPEG, which the Linux capture does not decode (yet).
-    Mjpeg,
-    /// Raw video whose layout, size or rate is a choice (a range or a step) rather than one
-    /// value: it may suit us, so a range is asked and PipeWire picks.
+    /// A layout we read, at one size and each of its rates.
+    Modes(Vec<NodeMode>),
+    /// Raw video whose layout or size is a choice rather than one value, or whose rate is a range:
+    /// it may suit us, so a range is asked and PipeWire picks.
     Unparsed,
     /// Anything else: another raw layout (an IR camera's GREY), or not video.
     Other,
@@ -76,30 +82,62 @@ pub(super) fn listed(param: &Pod) -> Listed {
     if media_type != MediaType::Video {
         return Listed::Other;
     }
-    if media_subtype == MediaSubtype::Mjpg {
-        return Listed::Mjpeg;
-    }
-    if media_subtype != MediaSubtype::Raw {
+    let jpeg = media_subtype == MediaSubtype::Mjpg;
+    if !jpeg && media_subtype != MediaSubtype::Raw {
         return Listed::Other;
     }
+    // Reads a JPEG entry's size and rate too: they are the same properties
     let mut info = VideoInfoRaw::new();
     if info.parse(param).is_err() {
-        return Listed::Unparsed;
+        return if jpeg {
+            Listed::Other
+        } else {
+            Listed::Unparsed
+        };
     }
     let (format, size, rate) = (info.format(), info.size(), info.framerate());
     // A choice is skipped by the parse and reads as nothing
-    if format == VideoFormat::Unknown || size.width == 0 || size.height == 0 || rate.denom == 0 {
-        return Listed::Unparsed;
-    }
-    if pixels_of(format).is_none() {
+    let rates = match rate.denom {
+        0 => rates(param),
+        _ => vec![rate],
+    };
+    let one = size.width > 0 && size.height > 0 && !rates.is_empty();
+    let layout = match (jpeg, one) {
+        // An odd size, which no camera is known to send, would decode to planes padded to even
+        (true, true) if size.width % 2 == 0 && size.height % 2 == 0 => Layout::Jpeg,
+        (true, true) => return Listed::Other,
+        (true, false) => return Listed::Other,
+        (false, true) if format != VideoFormat::Unknown => Layout::Raw(format),
+        (false, _) => return Listed::Unparsed,
+    };
+    if matches!(layout, Layout::Raw(f) if pixels_of(f).is_none()) {
         return Listed::Other;
     }
-    Listed::Raw(RawMode {
-        format,
+    let mode = |rate| NodeMode {
+        layout,
         width: size.width,
         height: size.height,
         rate,
-    })
+    };
+    Listed::Modes(rates.into_iter().map(mode).collect())
+}
+
+/// The rates of an entry that names several for its size, as the v4l2 source does for most
+/// webcams; none for a range of them.
+fn rates(param: &Pod) -> Vec<Fraction> {
+    let Ok((_, Value::Object(entry))) = PodDeserializer::deserialize_any_from(param.as_bytes())
+    else {
+        return Vec::new();
+    };
+    let key = FormatProperties::VideoFramerate.as_raw();
+    match entry.properties.into_iter().find(|p| p.key == key) {
+        Some(spa::pod::Property {
+            value:
+                Value::Choice(ChoiceValue::Fraction(Choice(_, ChoiceEnum::Enum { alternatives, .. }))),
+            ..
+        }) => alternatives.into_iter().filter(|r| r.denom > 0).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// What the stream negotiated.
@@ -107,14 +145,22 @@ pub(super) fn listed(param: &Pod) -> Listed {
 pub(super) struct Format {
     pub width: u32,
     pub height: u32,
-    pub pixels: Option<CameraPixels>,
+    pub pictures: Option<Pictures>,
     pub full_range: bool,
 }
 
-/// The negotiated format, when it is raw video in a layout we read.
+/// What the stream's buffers hold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Pictures {
+    Raw(CameraPixels),
+    Jpeg,
+}
+
+/// The negotiated format, when it is video in a layout we read.
 pub(super) fn negotiated(param: &Pod) -> Option<Format> {
     let (media_type, media_subtype) = spa::param::format_utils::parse_format(param).ok()?;
-    if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
+    let jpeg = media_subtype == MediaSubtype::Mjpg;
+    if media_type != MediaType::Video || !(jpeg || media_subtype == MediaSubtype::Raw) {
         return None;
     }
     let mut info = VideoInfoRaw::new();
@@ -123,20 +169,36 @@ pub(super) fn negotiated(param: &Pod) -> Option<Format> {
     Some(Format {
         width: size.width,
         height: size.height,
-        pixels: Some(pixels_of(info.format())?),
-        full_range: info.color_range() == spa::sys::SPA_VIDEO_COLOR_RANGE_0_255,
+        pictures: Some(if jpeg {
+            Pictures::Jpeg
+        } else {
+            Pictures::Raw(pixels_of(info.format())?)
+        }),
+        full_range: jpeg || info.color_range() == spa::sys::SPA_VIDEO_COLOR_RANGE_0_255,
     })
 }
 
 /// The format asked of a camera whose mode was chosen from its own list: exactly that layout,
 /// size and rate.
-pub(super) fn exact_format(mode: RawMode) -> Result<Vec<u8>, String> {
-    let obj = spa::pod::object!(
+pub(super) fn exact_format(mode: NodeMode) -> Result<Vec<u8>, String> {
+    let subtype = match mode.layout {
+        Layout::Raw(_) => MediaSubtype::Raw,
+        Layout::Jpeg => MediaSubtype::Mjpg,
+    };
+    let mut obj = spa::pod::object!(
         SpaTypes::ObjectParamFormat,
         spa::param::ParamType::EnumFormat,
         spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
-        spa::pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
-        spa::pod::property!(FormatProperties::VideoFormat, Id, mode.format),
+        spa::pod::property!(FormatProperties::MediaSubtype, Id, subtype),
+    );
+    if let Layout::Raw(format) = mode.layout {
+        obj.properties.push(spa::pod::property!(
+            FormatProperties::VideoFormat,
+            Id,
+            format
+        ));
+    }
+    obj.properties.extend([
         spa::pod::property!(
             FormatProperties::VideoSize,
             Rectangle,
@@ -146,13 +208,13 @@ pub(super) fn exact_format(mode: RawMode) -> Result<Vec<u8>, String> {
             }
         ),
         spa::pod::property!(FormatProperties::VideoFramerate, Fraction, mode.rate),
-    );
+    ]);
     serialize(Value::Object(obj), "format")
 }
 
 /// The formats asked of a camera whose list could not be read: the raw layouts we read, at the
-/// top rung's size and rate by preference, PipeWire choosing within the range.
-pub(super) fn range_format() -> Result<Vec<u8>, String> {
+/// size and rate `want`ed by preference, PipeWire choosing within the range.
+pub(super) fn range_format(want: Want) -> Result<Vec<u8>, String> {
     let obj = spa::pod::object!(
         SpaTypes::ObjectParamFormat,
         spa::param::ParamType::EnumFormat,
@@ -176,8 +238,8 @@ pub(super) fn range_format() -> Result<Vec<u8>, String> {
             Range,
             Rectangle,
             Rectangle {
-                width: WANT_WIDTH,
-                height: WANT_HEIGHT
+                width: want.width,
+                height: want.height
             },
             Rectangle {
                 width: 2,
@@ -194,7 +256,7 @@ pub(super) fn range_format() -> Result<Vec<u8>, String> {
             Range,
             Fraction,
             Fraction {
-                num: WANT_FPS,
+                num: want.fps,
                 denom: 1
             },
             Fraction { num: 0, denom: 1 },

@@ -916,6 +916,19 @@ check(
   check("the camera test shows the camera outside a call", await seen(alice,
     `${testLive} && !!document.querySelector("[data-camera-test-picture] video") && !!document.querySelector("[data-camera-test-stop]")`,
   ));
+  // The quality select: the device opens again at the size picked, and the pick is kept. Up from a small one
+  // too, which Chrome gives only where the small one closed first
+  const testHeight = `window.__voipc_web.cameraTestStream()?.getVideoTracks()[0]?.getSettings().height`;
+  const quality = `document.querySelector("[data-camera-settings] [data-camera-quality]")`;
+  check("a camera opens at 540p unless another quality was picked", await seen(alice,
+    `${quality}?.value === "540" && ${testHeight} === 540`,
+  ));
+  for (const height of [360, 720]) {
+    await alice.evaluate(`(() => { const q = ${quality}; q.value = "${height}"; q.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+    check(`the camera test follows the quality picked, ${height}p`, await seen(alice,
+      `${testLive} && ${testHeight} === ${height} && localStorage.getItem("voipc.cameraQuality") === "${height}"`,
+    ));
+  }
   // A phone's upright picture: whole in its frame, which it once outgrew, showing a strip
   await alice.evaluate(`(() => {
     const c = Object.assign(document.createElement("canvas"), { width: 36, height: 64 }), g = c.getContext("2d");

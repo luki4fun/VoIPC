@@ -103,5 +103,5 @@ fn the_share_is_opened_at_the_rate_a_1080p60_text_share_starts_its_top_level_at(
     // 5000 kbps at 1080p, +50 % at 60 fps; level 0 of "Text & slides" keeps all of it
     assert_eq!(share_rate(), 7500);
     let r = camera_rung();
-    assert_eq!((r.width, r.height, r.fps, r.kbps), (640, 360, 30, 600));
+    assert_eq!((r.width, r.height, r.fps, r.kbps), (960, 540, 30, 850));
 }

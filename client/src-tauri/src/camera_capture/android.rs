@@ -15,7 +15,7 @@ use voipc_share::camera_send::{CameraFrame, CameraPixels};
 use super::lenses::{self, Lens};
 use super::upright::{self, Plane};
 use super::{
-    choose, pick_mode, CameraDevice, Capture, Facing, Mode, PictureSlot, CLOSE_WITHIN, WANT_FPS,
+    choose, pick_mode, CameraDevice, Capture, Facing, Mode, PictureSlot, Want, CLOSE_WITHIN,
 };
 
 mod ffi;
@@ -71,6 +71,7 @@ pub(super) fn devices() -> Vec<CameraDevice> {
 
 pub(super) async fn open(
     device: Option<String>,
+    want: Want,
     slot: Arc<PictureSlot>,
 ) -> Result<Capture, String> {
     let list = devices();
@@ -84,7 +85,7 @@ pub(super) async fn open(
             let (slot, stop) = (slot.clone(), stop.clone());
             move || {
                 let mut ready = Some(ready_tx);
-                if let Err(e) = run(&id, &slot, &stop, &mut ready) {
+                if let Err(e) = run(&id, want, &slot, &stop, &mut ready) {
                     warn!("camera capture: {e}");
                     match ready.take() {
                         Some(tx) => {
@@ -114,6 +115,7 @@ pub(super) async fn open(
 /// `slot` until `stop`, or until the phone takes it away.
 fn run(
     id: &str,
+    want: Want,
     slot: &PictureSlot,
     stop: &AtomicBool,
     ready: &mut Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
@@ -123,7 +125,7 @@ fn run(
     let manager = manager().ok_or("This phone has no camera service.")?;
     let id = CString::new(id).map_err(|_| super::GONE)?;
     let about = About::read(&manager, &id).ok_or(super::GONE)?;
-    let mode = pick_mode(&about.modes)
+    let mode = pick_mode(&about.modes, want)
         .map(|i| about.modes[i])
         .ok_or("This camera offers no picture VoIPC can read.")?;
     let signal = Arc::new(Signal {
@@ -397,7 +399,8 @@ impl About {
                 .map(|c| Mode {
                     width: c[1].max(0) as u32,
                     height: c[2].max(0) as u32,
-                    fps: WANT_FPS.into(),
+                    // Every one of these as fast as the light lets it
+                    fps: 30.0,
                 })
                 .collect(),
         })

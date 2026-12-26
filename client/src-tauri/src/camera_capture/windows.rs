@@ -28,7 +28,7 @@ use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_
 
 use super::{
     choose, libraries_ready, pack_rows, pick_mode, remember_devices, CameraDevice, Capture, Mode,
-    PictureSlot, MEDIA_FOUNDATION, NO_MEDIA_FOUNDATION,
+    PictureSlot, Want, MEDIA_FOUNDATION, NO_MEDIA_FOUNDATION,
 };
 
 /// Whether Media Foundation is on this machine, asked once before any call into it: the exe
@@ -55,6 +55,7 @@ fn loads_from_system32(dll: &str) -> bool {
 
 pub(super) async fn open(
     device: Option<String>,
+    want: Want,
     slot: Arc<PictureSlot>,
 ) -> Result<Capture, String> {
     let stop = Arc::new(AtomicBool::new(false));
@@ -71,7 +72,7 @@ pub(super) async fn open(
                 let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
                 let started = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) };
                 let result = match &started {
-                    Ok(()) => run(device, &slot, &stop, &open, &mut ready),
+                    Ok(()) => run(device, want, &slot, &stop, &open, &mut ready),
                     Err(e) => Err(format!("Media Foundation did not start ({e}).")),
                 };
                 if let Err(e) = result {
@@ -214,6 +215,7 @@ fn mode_of(t: &IMFMediaType) -> Option<Mode> {
 
 fn run(
     wanted: Option<String>,
+    want: Want,
     slot: &Arc<PictureSlot>,
     stop: &AtomicBool,
     open: &OpenSource,
@@ -239,7 +241,7 @@ fn run(
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let reader = open_reader(&source, stream)?;
+        let reader = open_reader(&source, stream, want)?;
         let current = reader
             .GetCurrentMediaType(stream)
             .map_err(|e| e.to_string())?;
@@ -286,7 +288,11 @@ fn run(
 }
 
 /// A source reader on `source` that hands over NV12 at the mode `pick_mode` chose.
-unsafe fn open_reader(source: &IMFMediaSource, stream: u32) -> Result<IMFSourceReader, String> {
+unsafe fn open_reader(
+    source: &IMFMediaSource,
+    stream: u32,
+    want: Want,
+) -> Result<IMFSourceReader, String> {
     unsafe {
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 1).map_err(|e| e.to_string())?;
@@ -311,7 +317,7 @@ unsafe fn open_reader(source: &IMFMediaSource, stream: u32) -> Result<IMFSourceR
                 })
             })
             .collect();
-        if let Some(i) = pick_mode(&modes) {
+        if let Some(i) = pick_mode(&modes, want) {
             let _ = reader.SetCurrentMediaType(stream, None, &native[i]);
         }
         let out = MFCreateMediaType().map_err(|e| e.to_string())?;

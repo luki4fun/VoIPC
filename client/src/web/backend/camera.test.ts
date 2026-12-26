@@ -23,11 +23,12 @@ registerHooks({
   },
 });
 const { Camera } = await import("./camera.ts");
+const { cameraTop } = await import("../../lib/camera-rules.ts");
 
 (globalThis as any).VideoEncoder ??= class {};
 
 /** A camera device: one video track whose `stop()` ends it. */
-function device(deviceId = "front") {
+function device(deviceId = "front", size = { width: 640, height: 360 }) {
   const track = {
     readyState: "live",
     contentHint: "",
@@ -37,7 +38,7 @@ function device(deviceId = "front") {
       this.stops++;
     },
     addEventListener() {},
-    getSettings: () => ({ width: 640, height: 360, deviceId }),
+    getSettings: () => ({ ...size, deviceId }),
   };
   const stream = { getVideoTracks: () => [track], getTracks: () => [track] };
   return { track, stream };
@@ -49,7 +50,8 @@ function inRoom() {
   Object.defineProperty(navigator, "mediaDevices", {
     value: {
       getUserMedia: async (c: any) => {
-        const d = device(c.video.deviceId?.exact);
+        // As large as it is asked for
+        const d = device(c.video.deviceId?.exact, { width: c.video.width.ideal, height: c.video.height.ideal });
         opened.push(d);
         return d.stream;
       },
@@ -80,6 +82,44 @@ async function turnedOn() {
   assert.ok(room.camera.state.on && room.camera.state.preview);
   return room;
 }
+
+test("the camera opens and goes out at the quality picked, and changes it while on", async () => {
+  const { camera, sent } = inRoom();
+  await camera.openPreview(null, null, cameraTop(720));
+  await camera.turnOn();
+  const { codec, ...started } = (sent[0] as any).StartCamera;
+  assert.deepEqual(started, { width: 1280, height: 720, same_clock: false });
+  assert.equal(camera.state.level, 0);
+  await camera.openPreview(null, null, cameraTop(360));
+  assert.equal(camera.previewStream?.getVideoTracks()[0].getSettings().height, 360);
+  assert.equal(camera.state.level, 2, "it encodes at the new quality from here on");
+  assert.ok(camera.state.on);
+});
+
+test("the camera that is on closes before it opens again at another quality, and goes on at the old one if it does not", async () => {
+  const { camera, opened } = inRoom();
+  await camera.openPreview(null, null, cameraTop(360));
+  await camera.turnOn();
+  const real = navigator.mediaDevices.getUserMedia;
+  let refuse = 0;
+  (navigator.mediaDevices as any).getUserMedia = async (c: any) => {
+    // Chrome: a second stream of a camera that is open has the first one's size
+    const live = opened.find((d) => d.track.readyState === "live");
+    if (live) return device("front", live.track.getSettings()).stream;
+    if (c.video.height.ideal === refuse) throw Object.assign(new Error("Could not start video source"), { name: "NotReadableError" });
+    return real(c);
+  };
+  const height = () => camera.previewStream?.getVideoTracks()[0].getSettings().height;
+  for (const [id, quality] of [[null, 720], ["front", 540]] as const) {
+    await camera.openPreview(id, null, cameraTop(quality));
+    assert.equal(height(), quality);
+  }
+  refuse = 720;
+  await assert.rejects(camera.openPreview(null, null, cameraTop(720)), /Could not start/);
+  assert.equal(height(), 540);
+  assert.equal(camera.state.level, 1, "encoded as the picture it has");
+  assert.ok(camera.state.on);
+});
 
 test("a refusal closes the device and says why, and tells the relay nothing back", async () => {
   const room = await turnedOn();

@@ -83,6 +83,15 @@ pub(super) fn pack(
     Ok(out)
 }
 
+/// The bytes of the one compressed picture in `blocks`.
+pub(super) fn whole<'a>(blocks: &[Block<'a>]) -> Result<&'a [u8], Dropped> {
+    let block = blocks.first().ok_or(Dropped::Unmapped)?;
+    if block.corrupted {
+        return Err(Dropped::Corrupted);
+    }
+    usable(block)?.get(block.offset..).ok_or(Dropped::Short)
+}
+
 /// The part of a block that holds this frame: up to its chunk's end when the chunk gives a size.
 fn usable<'a>(block: &Block<'a>) -> Result<&'a [u8], Dropped> {
     let data = block.data.ok_or(Dropped::Unmapped)?;

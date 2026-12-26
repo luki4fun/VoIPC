@@ -11,12 +11,16 @@ import { wasm } from "./wasm";
 import { voiceSession } from "./call";
 import type { Session } from "./session";
 import {
+  CAMERA_DEFAULT_TOP,
+  CAMERA_LEVELS,
   CAMERA_PAUSED,
+  cameraAsked,
   cameraInFlightCap,
   cameraLinkTrouble,
   cameraNextLevel,
   cameraRung,
   cameraSize,
+  cameraTopAmong,
   cameraWantsKey,
   relayHasNoCameras,
 } from "../../lib/camera-rules";
@@ -83,7 +87,9 @@ export class Camera {
   private originUs: number | null = null;
   private dueUs = -Infinity;
 
-  private level = 0;
+  /** The rung of the quality picked: where it starts, and as high as it climbs. */
+  private top: number = CAMERA_DEFAULT_TOP;
+  private level: number = CAMERA_DEFAULT_TOP;
   private levelChangedAt = 0;
   private troubleAt = -Infinity;
   /** What the last trouble was, for the console line of the step it causes. */
@@ -138,44 +144,49 @@ export class Camera {
 
   /**
    * Opens the camera (`deviceId`, or the browser's choice, looking `facing` where the page asks
-   * for it) for the local preview: nothing goes out until `turnOn`. Another device while on replaces the picture the viewers get; the one
-   * before closes once the new one is open, or first where the browser opens only one at a time.
+   * for it) at the quality `top` (camera-rules.ts cameraTop) for the local preview: nothing goes out
+   * until `turnOn`. Another device or quality while on replaces the picture the viewers get. The one
+   * before closes once the new one is open; it closes first where the two are the same camera (Chrome
+   * gives a second stream of one the size of the first) and where the browser opens only one at a
+   * time, and opens again if the new one does not.
    */
-  async openPreview(deviceId: string | null, facing: Facing | null = null): Promise<void> {
+  async openPreview(deviceId: string | null, facing: Facing | null = null, top: number = CAMERA_DEFAULT_TOP): Promise<void> {
     const s = this.s;
     if (!navigator.mediaDevices?.getUserMedia) throw new Error("This browser cannot open a camera");
     if (!s.carriesVoice() || s.channelId === 0) throw new Error("Join a voice channel first");
     // A test in Settings gives the device to the call's camera
     closeCameraTest();
     const gen = ++this.gen;
-    const open = (id = deviceId) =>
+    const open = (id = deviceId, at = top) =>
       navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
           ...(id ? { deviceId: { exact: id } } : facing ? { facingMode: facing } : {}),
-          width: { ideal: 640 },
-          height: { ideal: 360 },
-          frameRate: { ideal: 30 },
+          ...cameraAsked(at),
         },
       });
     let refused: unknown = null;
-    const stream = await open()
+    const before = this.stream?.getVideoTracks()[0]?.getSettings().deviceId;
+    const closeFirst = () => {
+      if (this.stream) stopStream(this.stream);
+      this.stream = null;
+      return open().catch((again: unknown) => {
+        // Another app holds it, not we: back to the camera that was on, and the switch refused
+        if (gen !== this.gen || !before) throw again;
+        return open(before, this.top).then(
+          (old) => ((refused = again), old),
+          () => Promise.reject(again),
+        );
+      });
+    };
+    const same = this.stream !== null && (deviceId ? deviceId === before : !facing || facing === this.state.facing);
+    const stream = await (same ? closeFirst() : open())
       .catch((e: unknown) => {
         // Many phones open one camera at a time and call the second one busy: ours is what
         // keeps it so. Any other refusal (not allowed, not there) leaves ours as it is.
         const busy = e instanceof Error && (e.name === "NotReadableError" || e.name === "AbortError");
         if (!busy || !this.stream || gen !== this.gen) throw e;
-        const before = this.stream.getVideoTracks()[0]?.getSettings().deviceId;
-        stopStream(this.stream);
-        this.stream = null;
-        return open().catch((again: unknown) => {
-          // Another app holds it, not we: back to the camera that was on, and the switch refused
-          if (gen !== this.gen || !before) throw again;
-          return open(before).then(
-            (old) => ((refused = again), old),
-            () => Promise.reject(again),
-          );
-        });
+        return closeFirst();
       })
       .catch((e: unknown) => {
         // The last pick failed and none is open any more (ours was closed for it, or for a pick
@@ -205,6 +216,9 @@ export class Camera {
     });
     const old = this.stream;
     this.stream = stream;
+    // It starts at its quality's rung, whatever the link did to the one before
+    if (!refused) this.top = top;
+    this.setLevel(this.top);
     if (old) stopStream(old);
     // Watched: the new device's frames from here on
     if (this.on && this.viewers > 0) {
@@ -228,13 +242,13 @@ export class Camera {
     if (!this.codec) throw new Error("This browser could not encode video in any codec VoIPC supports");
     this.on = true;
     this.viewers = 0;
-    this.setLevel(0);
+    this.setLevel(this.top);
     this.troubleAt = -Infinity;
     this.framesSent = 0;
     this.bytesSent = 0;
     this.yields = 0;
     const [width, height] = this.sourceSize();
-    const [w, h] = cameraSize(width, height, 0);
+    const [w, h] = cameraSize(width, height, this.top);
     // same_clock false: its frames are stamped on the camera's own clock, not the voice's
     s.sendControl({ StartCamera: { codec: this.codec.codec, width: w, height: h, same_clock: false } });
     console.info(`camera on: ${w}x${h} ${this.codec.codec}`);
@@ -530,12 +544,15 @@ export class Camera {
       this.uplinkSeenAt = queuedAt;
       this.trouble(queuedAt, "our uplink queued");
     }
-    const next = cameraNextLevel(this.level, now - this.troubleAt, now - this.levelChangedAt);
+    // Many cameras go out smaller: every viewer decodes them all
+    const on = this.s.cameras.camerasOn().length;
+    const top = cameraTopAmong(this.top, on);
+    const next = cameraNextLevel(this.level, top, now - this.troubleAt, now - this.levelChangedAt);
     if (next === this.level) return;
     const was = this.level;
     this.setLevel(next);
     const rung = cameraRung(next);
-    const why = next > was ? this.troubleWhy : "quiet";
+    const why = was < top ? `${on} cameras are on` : next > was ? this.troubleWhy : "quiet";
     console.info(
       rung
         ? `camera level ${next}: ${rung.width}x${rung.height}@${rung.fps} ${rung.kbps} kbps (${why})`
@@ -553,7 +570,7 @@ export class Camera {
   /** The device's picture size (the preview's settings, before any frame came). */
   private sourceSize(): [number, number] {
     const settings = this.stream?.getVideoTracks()[0]?.getSettings();
-    return [settings?.width ?? 640, settings?.height ?? 360];
+    return [settings?.width ?? CAMERA_LEVELS[this.top].width, settings?.height ?? CAMERA_LEVELS[this.top].height];
   }
 
   private emitState(): void {
