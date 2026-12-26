@@ -454,7 +454,7 @@ The simplest way is a host directory that user 65532 owns:
     install -d -o 65532 -g 65532 -m 0700 /srv/voipc
     install -o 65532 -g 65532 -m 0600 server.toml cert.pem key.pem /srv/voipc/
     docker run -d --name voipc -v /srv/voipc:/data:Z \
-      --network host ghcr.io/luki4fun/voipc-server:1.18.0-rc.7
+      --network host ghcr.io/luki4fun/voipc-server:1.18.0-rc.8
     docker exec voipc /voipc-server --config /data/server.toml admin grant <name> admin
 
 `:Z` gives the directory the label a container needs where SELinux is on (Fedora, RHEL and relatives);
