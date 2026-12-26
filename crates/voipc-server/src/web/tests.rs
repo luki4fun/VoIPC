@@ -828,6 +828,36 @@ async fn sni_selects_the_certificate() {
     connection.close(VarInt::from_u32(0), b"");
 }
 
+/// A bare QUIC client's connection to the relay: HTTP/3 by name, but only what the test
+/// writes. The endpoint has to live as long as the connection.
+async fn bare_client(
+    addr: SocketAddr,
+    transport: wtransport::quinn::TransportConfig,
+) -> (wtransport::quinn::Endpoint, wtransport::quinn::Connection) {
+    use wtransport::quinn;
+
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(Capture(Arc::default())))
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+    ));
+    config.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(config);
+    let connection = tokio::time::timeout(HANG, endpoint.connect(addr, "localhost").unwrap())
+        .await
+        .expect("handshake")
+        .unwrap();
+    (endpoint, connection)
+}
+
 /// A session request whose answer cannot be sent gives its
 /// pre-authentication slot back at the setup deadline, and the connection
 /// goes with it (S-003). The client is a bare QUIC one that grants the
@@ -861,29 +891,11 @@ async fn a_session_whose_answer_never_gets_through_gives_its_slot_back() {
             .generate_frame()
             .write_size();
 
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(Capture(Arc::default())))
-    .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
     let mut transport = quinn::TransportConfig::default();
     transport
         .receive_window(quinn::VarInt::from_u32(relay_first as u32))
         .keep_alive_interval(Some(Duration::from_millis(300)));
-    let mut config = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
-    ));
-    config.transport_config(Arc::new(transport));
-    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    endpoint.set_default_client_config(config);
-    let connection = tokio::time::timeout(HANG, endpoint.connect(addr, "localhost").unwrap())
-        .await
-        .expect("handshake")
-        .unwrap();
+    let (_endpoint, connection) = bare_client(addr, transport).await;
 
     let mut control = Vec::new();
     StreamHeader::new_control().write(&mut control).unwrap();
@@ -924,6 +936,75 @@ async fn a_session_whose_answer_never_gets_through_gives_its_slot_back() {
         .expect("the relay closes the connection");
 }
 
+/// A client that never signs in and sends only the first half of a stream's type is gone at
+/// the setup deadline, its connection with its slot. wtransport 0.7.2 reads a stream's first
+/// bytes in a task nobody owned: that one outlived the driver, its stream kept the QUIC
+/// connection open for as long as the client answered pings, and no limit counted it
+/// (upstream issue #330). The fork ends those tasks with the driver.
+#[tokio::test]
+async fn half_a_stream_type_does_not_outlive_the_setup_deadline() {
+    use std::sync::atomic::Ordering;
+    use wtransport::proto::settings::Settings;
+    use wtransport::proto::stream_header::StreamHeader;
+    use wtransport::quinn;
+
+    let (mut web, state, _) = test_server();
+    web.setup_time = Duration::from_secs(2);
+    let addr = web.local_addr().unwrap();
+    let limits = Arc::new(ConnLimits::from_config(&ServerConfig::default()));
+    tokio::spawn(web.run(state, limits.clone()));
+
+    let mut control = Vec::new();
+    StreamHeader::new_control().write(&mut control).unwrap();
+    Settings::builder()
+        .enable_connect_protocol()
+        .enable_webtransport()
+        .enable_h3_datagrams()
+        .build()
+        .generate_frame()
+        .write(&mut control)
+        .unwrap();
+
+    let half_open = |two_way: bool| {
+        let control = control.clone();
+        async move {
+            let mut transport = quinn::TransportConfig::default();
+            transport.keep_alive_interval(Some(Duration::from_millis(300)));
+            let (endpoint, connection) = bare_client(addr, transport).await;
+            // 0x40 starts a number of two bytes; the second never comes
+            let mut half = if two_way {
+                connection.open_bi().await.unwrap().0
+            } else {
+                connection.open_uni().await.unwrap()
+            };
+            half.write_all(&[0x40]).await.unwrap();
+            let mut uni = connection.open_uni().await.unwrap();
+            uni.write_all(&control).await.unwrap();
+            (endpoint, connection, half, uni)
+        }
+    };
+    let (two_way, one_way) = tokio::join!(half_open(true), half_open(false));
+
+    // Both are in setup, each holding a slot
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(limits.pre_total.load(Ordering::Relaxed), 2);
+    assert!(two_way.1.close_reason().is_none() && one_way.1.close_reason().is_none());
+
+    let closed = |connection: quinn::Connection| async move {
+        tokio::time::timeout(HANG, connection.closed())
+            .await
+            .is_ok()
+    };
+    let (two_way, one_way) = tokio::join!(closed(two_way.1.clone()), closed(one_way.1.clone()));
+    assert_eq!(limits.pre_total.load(Ordering::Relaxed), 0);
+    assert!(
+        two_way && one_way,
+        "still open after the deadline: two-way {}, one-way {}",
+        !two_way,
+        !one_way
+    );
+}
+
 /// A client's SETTINGS that arrive in two parts, with its session request in between,
 /// still open the session. wtransport 0.7.2 reads the control stream inside a select!
 /// that drops the read at every other event, so the half it had read was lost and the
@@ -947,24 +1028,7 @@ async fn settings_split_by_the_session_request_still_open_the_session() {
     let limits = Arc::new(ConnLimits::from_config(&ServerConfig::default()));
     tokio::spawn(web.run(state, limits));
 
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(Capture(Arc::default())))
-    .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    let config = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
-    ));
-    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    endpoint.set_default_client_config(config);
-    let connection = tokio::time::timeout(HANG, endpoint.connect(addr, "localhost").unwrap())
-        .await
-        .expect("handshake")
-        .unwrap();
+    let (_endpoint, connection) = bare_client(addr, quinn::TransportConfig::default()).await;
 
     let mut control = Vec::new();
     StreamHeader::new_control().write(&mut control).unwrap();

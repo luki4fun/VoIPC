@@ -173,17 +173,33 @@ jobs:
             exit 1
           fi
 
-  # Cargo.toml patches wtransport with the luki4fun/wtransport fork: upstream 0.7.2 plus one
-  # commit, the cancel-safe control-stream reads of upstream issue #331. The fork needs no
-  # upkeep while upstream releases nothing, so this fails on the first upstream release
-  # after 0.7.2. Then run the relay test settings_split_by_the_session_request_still_open_the_session
-  # against that release without the [patch.crates-io] block: it passes, so drop the block,
-  # the fork's line in deny.toml and the fork; it fails, so move the fork's commit onto it.
+  # Cargo.toml patches wtransport with the luki4fun/wtransport fork: upstream 0.7.2 plus the
+  # cancel-safe control-stream reads of issue #331, upstream's #324, and two commits of the
+  # open pull request #334: the driver ends its stream tasks (#330), unknown frames are skipped
+  # (#327). This fails on the first upstream release after 0.7.2. Then run the relay tests
+  # settings_split_by_the_session_request_still_open_the_session and
+  # half_a_stream_type_does_not_outlive_the_setup_deadline against that release without the
+  # [patch.crates-io] block, and the fork's own unknown_frame tests (wtransport-proto/src/frame.rs)
+  # in it, since no relay test covers those: all pass, so drop the block, the fork's line in
+  # deny.toml and the fork; one fails, so move that fix onto the release.
+  # It also warns of upstream issues newer than SEEN: #330 stood there for weeks while our relay
+  # had it. Read the new ones, then raise SEEN.
   wtransport-fork:
     name: wtransport fork still needed
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: New wtransport issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEEN: 348
+        run: |
+          if ! new=$(gh api 'repos/BiagioFesta/wtransport/issues?state=all&sort=created&direction=desc&per_page=50' \
+              --jq ".[] | select(.number > $SEEN and (.pull_request | not)) | \"#\(.number) \(.title)\""); then
+            echo "::warning title=wtransport fork::GitHub did not list upstream's issues"
+          elif [ -n "$new" ]; then
+            printf '%s\n' "$new" | sed 's/^/::warning title=new wtransport issue::/'
+          fi
       - name: Newest wtransport release
         run: |
           newest=$(cargo search wtransport --limit 1 | sed -n 's/^wtransport = "\([^"]*\)".*/\1/p')
@@ -191,7 +207,27 @@ jobs:
           if [ -z "$newest" ]; then
             echo "::warning title=wtransport fork::crates.io did not answer"
           elif [ "$newest" != "0.7.2" ]; then
-            echo "::error title=wtransport fork::wtransport $newest is out: check it against settings_split_by_the_session_request_still_open_the_session without the [patch.crates-io] block (see nightly.yml)"
+            echo "::error title=wtransport fork::wtransport $newest is out: check it against the two relay tests named in nightly.yml without the [patch.crates-io] block (see nightly.yml)"
+            exit 1
+          fi
+
+  # l4f-media carries a copy of image-webp 0.2.5 with two fixes upstream has not merged (its
+  # vendor/README.md), and cargo-deny knows no advisories for a copy. This fails on the first
+  # release after 0.2.5. Then take that release in l4f-media: its tests pass, so drop the copy;
+  # one fails, so move that fix onto the release.
+  image-webp-copy:
+    name: image-webp copy still needed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Newest image-webp release
+        run: |
+          newest=$(cargo search image-webp --limit 1 | sed -n 's/^image-webp = "\([^"]*\)".*/\1/p')
+          echo "newest image-webp: ${newest:-unknown}"
+          if [ -z "$newest" ]; then
+            echo "::warning title=image-webp copy::crates.io did not answer"
+          elif [ "$newest" != "0.2.5" ]; then
+            echo "::error title=image-webp copy::image-webp $newest is out: try it in l4f-media instead of the copy (see nightly.yml)"
             exit 1
           fi
 

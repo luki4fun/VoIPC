@@ -34,6 +34,24 @@ const OPUS_MAX_PACKET = 1275;
 const OPUS_PACKET = 0;
 const OPUS_FEC = 1;
 const OPUS_CONCEAL = 2;
+/**
+ * The loudest a decoded sample gets, twice full scale. Our senders hold what they encode to full
+ * scale, and Opus overshoots that to about twice at most on real sound, so a real voice is left
+ * alone. A packet somebody made by hand can say a million times more, and the limiter then turns
+ * the whole call down for it (l4f-audio `decoder::MAX_SAMPLE`).
+ */
+const MAX_SAMPLE = 2;
+
+/** Keep a decoded frame within MAX_SAMPLE; what is no number is silence. */
+function bound(pcm) {
+  for (let i = 0; i < pcm.length; i++) {
+    const s = pcm[i];
+    if (!Number.isFinite(s)) pcm[i] = 0;
+    else if (s > MAX_SAMPLE) pcm[i] = MAX_SAMPLE;
+    else if (s < -MAX_SAMPLE) pcm[i] = -MAX_SAMPLE;
+  }
+  return pcm;
+}
 
 // ── The effect chain, mirrored from l4f-audio/src/mixer.rs ──────
 //
@@ -1162,7 +1180,8 @@ class MixerProcessor extends AudioWorkletProcessor {
         LOST
       );
     }
-    return r;
+    // The page decoded this one (WebCodecs), which bounds nothing either
+    return r instanceof Float32Array ? bound(r) : r;
   }
 
   /**
@@ -1230,7 +1249,7 @@ class MixerProcessor extends AudioWorkletProcessor {
       }
       if (w.opus_decode(src.opus, len, mode) !== FRAME) return null;
       src.opusMode = mode; // what made the last frame: the bars count an FEC rebuild as heard
-      return new Float32Array(w.memory.buffer, w.opus_output(src.opus), FRAME * src.channels).slice();
+      return bound(new Float32Array(w.memory.buffer, w.opus_output(src.opus), FRAME * src.channels).slice());
     } catch (e) {
       // A panic in the decoder is a trap, and its memory is not to be trusted
       // after one: every voice falls back to the silence path.

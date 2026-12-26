@@ -190,7 +190,10 @@ impl WebTransport {
                 // the answer to the session request: a peer that lets the
                 // answer stall (no flow-control credit) would otherwise keep
                 // its pre-authentication slot as long as it answers pings
-                // (S-003). Dropped on expiry, the request closes the connection.
+                // (S-003). Dropped on expiry, the request closes the connection,
+                // also under a stream whose first bytes never came: only our
+                // wtransport fork ends the tasks that wait for those (upstream
+                // issue #330).
                 let setup = async {
                     let request = match incoming.await {
                         Ok(request) => request,

@@ -6,6 +6,19 @@ All notable changes to VoIPC are documented here.
 
 No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
 
+### Security
+- **Update your server: somebody who never signs in could fill its memory.** A connection that stopped in the middle of
+  opening a stream was given up by the server but stayed open for as long as its sender answered, outside every limit.
+  200 of them took 230 MB here, and nothing ended them. Every server up to 1.17.0 has this, and so do the 1.18.0
+  release candidates before rc.9. Now such a connection is closed after 10 seconds (wtransport issue #330).
+- **A picture that says it is tiny can no longer take up hundreds of megabytes on your device.** A WebP could say it is
+  1 x 1 and hold one of 16383 x 16383, or bring a gigabyte of tables for a single pixel, and a PNG could carry a colour
+  profile that unpacks to any size. The WebPs are refused now, the PNG is read without its profile. A small JPEG could
+  also keep the app busy for minutes; it is refused as well.
+- **Nobody can make a whole call almost silent any more.** A changed app could send a voice so loud that everyone else
+  became hardly audible, and turning that person down did not help. What comes in is now limited to what a real voice can
+  reach, in the apps and in the browser, and turning somebody down works again.
+
 ### Added
 - **"Tell the developer".** Settings, About, the connect dialog and every error message that offers it open one dialog:
   your words, a contact if you want an answer, and below them the technical details, which go along only if you tick
@@ -65,6 +78,16 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   call view is on screen.
 
 ### Fixed
+- **Animated WebP emotes and pictures leave no trail behind them**, as many from 7TV did. An emote added to a server
+  before keeps its trail: remove it and add it again.
+- **An Android phone sends its camera at full speed at 720p.** It scaled a picture that already had the right size and got
+  to about 17 a second on a Pixel; now it sends every picture the camera gives.
+- **A phone held sideways shows what you write.** With the keyboard up, the message box, a message being edited and the
+  search field lay under the talk button or had no room at all, and on a new Android WebView the letters came out
+  backwards.
+- **A phone turned on its side gives a watched share the room.** With the chat open next to nothing of the picture was
+  left, and the share's own bar took three rows. The chat's button opens it there, and upright it is as you left it,
+  attached files and a begun answer included.
 - **Turning on two-factor codes no longer makes the server forget the device you do it on.** Somebody who came from Discord
   and has no password could not get in again without the recovery key.
 - **A password or option changed in the app on a channel from `channels.json` survives a restart of the server.** The room
