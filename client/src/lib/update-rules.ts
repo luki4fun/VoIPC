@@ -15,6 +15,21 @@ export interface UpdateInfo {
   our_protocol?: number;
 }
 
+/** How much of the update has arrived, in bytes; `total` null where the server does not say. */
+export interface UpdateProgress {
+  done: number;
+  total: number | null;
+}
+
+/** What the Update button says while it installs: how far the download is, or how much came. */
+export function updatingText(progress: UpdateProgress | null): string {
+  if (progress === null) return "Updating…";
+  const { done, total } = progress;
+  return total
+    ? `Updating… ${Math.min(100, Math.floor((done / total) * 100))}%`
+    : `Updating… ${Math.floor(done / 1_000_000)} MB`;
+}
+
 /** A server this app is connected to, and its protocol: null for our own. */
 export interface Connected {
   name: string;

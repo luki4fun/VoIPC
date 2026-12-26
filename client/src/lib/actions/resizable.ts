@@ -8,6 +8,8 @@
 // a bug was once papered over by *stubbing* setPointerCapture in a test; using
 // it properly is exactly what that file's realDrag is built to exercise.
 
+import { pagePoint } from "../ui-scale.js";
+
 export interface ResizeOptions {
   /** Element carrying the CSS variable — normally the shell root. */
   target: HTMLElement | null;
@@ -34,7 +36,7 @@ export function resizeHandle(node: HTMLElement, options: ResizeOptions) {
   let width = 0;
   let dragging = false;
 
-  const pos = (e: PointerEvent) => (opts.axis === "y" ? e.clientY : e.clientX);
+  const pos = (e: PointerEvent) => (opts.axis === "y" ? pagePoint(e).y : pagePoint(e).x);
 
   function clamp(px: number): number {
     return Math.min(opts.max, Math.max(opts.min, Math.round(px)));

@@ -42,7 +42,7 @@
   import { powerTokens } from "../mention-rules.js";
   import { community, livePath, moderation, moves } from "../relay-rules.js";
   import { groupStyles } from "../stores/channels.js";
-  import { awayHint, liveIdOf, reach } from "../dm-rules.js";
+  import { awayFileNote, awayHint, liveIdOf, reach } from "../dm-rules.js";
   import { prepare } from "../image-prep.js";
   import { sealedLen } from "../file-rules.js";
   import { attachDm, closeDm } from "../stores/chat.js";
@@ -102,6 +102,7 @@
   import { shortName } from "../username.js";
   import { type NotATaker } from "../report-rules.js";
   import { fileConvOf, sendAgain, sendTo, type Target } from "../stores/chat-send.js";
+  import { spokenLines } from "../stores/spoken-lines.js";
   import { draftKey } from "../stores/chat-drafts.js";
   import ForwardDialog from "./chat/ForwardDialog.svelte";
   import ReportDialog from "./chat/ReportDialog.svelte";
@@ -1167,6 +1168,12 @@
     {/if}
   </div>
 
+  <!-- What arrived just now, for a screen reader. The list itself is no live region: it is drawn
+       anew on scrolling, and would read its history out -->
+  <div class="sr-only" role="status" data-spoken>
+    {#if !gated}{#key $spokenLines}{#each $spokenLines as line}<p>{line}</p>{/each}{/key}{/if}
+  </div>
+
   {#if ring && displayMessages.length > 0}
     <div class="preview-footer ring-line" role="status">
       {ring.line}
@@ -1206,6 +1213,7 @@
       onsend={sendMessage}
       onsendfile={canSendFiles ? sendFileMessage : undefined}
       maxBytes={$fileLimits?.max_bytes}
+      fileNote={awayFileNote(dmReach)}
       onsticker={$emoteSets.stickers ? (e) => sendMessage(stickerText(e)) : undefined}
       replying={replyingTo?.username ?? null}
       oncancelreply={() => (replyingTo = null)}
@@ -1619,7 +1627,7 @@
   }
 
   .pins-menu {
-    max-width: min(360px, calc(100vw - 32px));
+    max-width: min(360px, calc(var(--window-w, 100vw) - 32px));
     max-height: 320px;
     overflow-y: auto;
   }

@@ -110,6 +110,34 @@ export function rejoinsVoice(was: RoomAtDrop, room: ChannelInfo, run: string, kn
   return !was.made && room.created_by === null && !room.anonymous;
 }
 
+/** What a drop took somebody out of, read while the stores are still the dropped connection's. */
+export interface AtDrop {
+  /** The room of the call, if the call was on that server. */
+  voice: RoomAtDrop | null;
+  /** What of theirs went off with it (`offAfterCut`). */
+  off?: string;
+  /** By name: the text channels they had open, */
+  text: string[];
+  /** the one on screen, */
+  open?: string;
+  /** or whose direct conversation was. */
+  dm?: string;
+  /** How many were online. */
+  online?: number;
+  /** When the outage began, where that is not the server's last answer. */
+  since?: number;
+}
+
+/**
+ * A drop on top of a reconnect: what that one (`before`) set out to put back and the relay had not
+ * answered for is still wanted. For the call the outage goes on: its five minutes count from the
+ * first drop.
+ */
+export function addUnfinished(now: AtDrop, before: AtDrop): AtDrop {
+  const call = now.voice ? now : before.voice ? before : now;
+  return { ...now, voice: call.voice, since: call.since, text: [...new Set([...now.text, ...before.text])] };
+}
+
 /** The toast at a drop: "Connection lost" once, however the transport's words repeat it. */
 export function connectionLostLine(reason: string): string {
   const rest = reason.replace(/^(connection lost:?\s*)+/i, "").trim();

@@ -27,7 +27,7 @@
 <!-- Always there, so a screen reader hears the pane go away and come back;
      without the attempt count, which would be read out at every retry -->
 <span class="sr-only" role="status" data-reconnect-status
-  >{#if $connectionState === "reconnecting"}Connection lost, reconnecting{:else if $connectionState === "connecting"}Connecting{/if}</span
+  >{#if $connectionState === "reconnecting"}{$reconnectInfo.elsewhere ? "Signed in on another device" : "Connection lost, reconnecting"}{:else if $connectionState === "connecting"}Connecting{/if}</span
 >
 
 {#if $connectionState === "reconnecting" || $connectionState === "connecting"}
@@ -36,6 +36,9 @@
       <div class="spinner"></div>
       {#if $connectionState === "connecting"}
         <h2>Connecting</h2>
+      {:else if $reconnectInfo.elsewhere}
+        <h2>Signed in on another device</h2>
+        <p class="message">VoIPC looks about once a minute, and comes back here when you leave there.</p>
       {:else}
         <h2>Connection lost</h2>
         <p class="message">
@@ -47,7 +50,7 @@
       {/if}
       <div class="buttons">
         {#if $connectionState === "reconnecting"}
-          <button class="btn btn-secondary" onclick={() => tryNow($serverAddress)}>Try now</button>
+          <button class="btn btn-secondary" onclick={() => tryNow($serverAddress)}>{$reconnectInfo.elsewhere ? "Come back here" : "Try now"}</button>
         {/if}
         <button class="cancel-btn" onclick={() => cancelReconnect($serverAddress)}>
           {$connectionState === "reconnecting" ? "Disconnect" : "Cancel"}
@@ -106,6 +109,7 @@
     font-size: var(--fs-md);
     color: var(--text-secondary);
     margin: 0;
+    text-align: center;
   }
 
   .error-detail {

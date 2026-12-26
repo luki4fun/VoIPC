@@ -3,7 +3,7 @@
   import { onDestroy, onMount } from "svelte";
   import Icon from "./Icons.svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { addNotification } from "../stores/notifications.js";
+  import { addNotification, refused } from "../stores/notifications.js";
   import { failureOf } from "../failure-rules.js";
   import { canShareDisplayAudio } from "../display-capture.js";
   import {
@@ -39,8 +39,9 @@
   let displays = $state<DisplayInfo[]>([]);
   let windows = $state<WindowInfo[]>([]);
   let selectedId = $state<string | null>(null);
-  let resolution = $state<number>(DEFAULT_SHARE_RESOLUTION);
-  let fps = $state<number>(30);
+  // A switch of source keeps the running share's size, frame rate, content and sound
+  let resolution = $state<number>($pickerSwitchMode ? $shareResolution : DEFAULT_SHARE_RESOLUTION);
+  let fps = $state<number>($pickerSwitchMode ? $shareFps : 30);
   // What the share shows: what its quality gives up on a small link (frames for text, size for video)
   let content = $state<"text" | "video">($shareContent);
   let starting = $state(false);
@@ -49,8 +50,7 @@
   /** Linux: the portal can restore the last screen or window without its dialog. */
   let againKnown = $state(false);
   /** Linux: the share's sound is everything this computer plays, the call too (nothing leaves
-   *  VoIPC's own playback out yet, row 5.1), so it is off until asked for. A switch of source
-   *  keeps what the running share has. */
+   *  VoIPC's own playback out yet, row 5.1), so it is off until asked for. */
   let withSound = $state($pickerSwitchMode && $screenAudioEnabled);
 
   // ── Windows: a picture on every tile (source_preview: a still, a window's icon) ──
@@ -194,7 +194,7 @@
 
     // On Windows, require a selection
     if (platform === "windows" && !selectedId) {
-      addNotification("Please select a source", "error");
+      refused("Please select a source");
       return;
     }
 
@@ -274,8 +274,8 @@
       <button class="close-btn" onclick={close} disabled={starting} aria-label="Close">&times;</button>
     </div>
 
-    <!-- Tabs: not on Linux, whose portal dialog offers screens and windows together -->
-    {#if platform !== "linux"}
+    <!-- Tabs: not where the system or the browser asks what to share in a dialog of its own -->
+    {#if !usesOwnPicker}
     <div class="tabs">
       <button
         class="tab"
@@ -487,8 +487,8 @@
     background: var(--bg-secondary);
     border: 1px solid var(--border);
     border-radius: 8px;
-    width: min(480px, calc(100vw - 32px));
-    max-height: min(600px, calc(100dvh - 32px));
+    width: min(480px, calc(100% - 32px));
+    max-height: min(600px, calc(100% - 32px));
     display: flex;
     flex-direction: column;
     overflow-y: auto;
@@ -698,7 +698,7 @@
   }
 
   .picker.wide {
-    width: min(720px, calc(100vw - 32px));
+    width: min(720px, calc(100% - 32px));
   }
 
   .source-list.tiles {

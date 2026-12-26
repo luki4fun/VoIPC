@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <!-- resizes-content: in mobile Chrome the on-screen keyboard shrinks the
-         layout viewport (100dvh) instead of covering the message box -->
+         layout viewport instead of covering the message box -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <!-- The browser's own chrome; theme.ts rewrites it with the palette -->
     <meta name="theme-color" content="#1c1f24" />
@@ -12,8 +12,12 @@
       /* What stands here until the app draws, and stays where it cannot (main.ts `sayBroken`).
          Seen only after 3 s: a normal start never flashes it */
       .starting {
+        position: fixed;
+        top: 30%;
+        left: 0;
+        right: 0;
         max-width: 44ch;
-        margin: 30vh auto 0;
+        margin: 0 auto;
         padding: 0 16px;
         text-align: center;
         font: 15px/1.5 system-ui, sans-serif;
@@ -36,7 +40,15 @@
         VoIPC is loading. If this stays, reload the page, or use a current Chrome, Edge or Firefox.
       </p>
     </div>
-    <noscript><p class="starting">VoIPC needs JavaScript: allow it for this page and reload.</p></noscript>
+    <noscript>
+      <!-- Without scripts nothing takes the waiting line away -->
+      <style>
+        .waits {
+          display: none;
+        }
+      </style>
+      <p class="starting">VoIPC needs JavaScript: allow it for this page and reload.</p>
+    </noscript>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

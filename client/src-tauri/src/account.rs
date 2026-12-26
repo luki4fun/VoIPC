@@ -18,8 +18,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 use voipc_crypto::account::{
-    normalize_name, password_ok, provider_ask, provider_page_ok, recovery_parse, stretch_salted,
-    DeviceKey, Method, SignIn, Step, Zeroizing,
+    normalize_name, password_ok, provider_ask, provider_page_ok, recovery_parse, sign_in_version,
+    stretch_salted, DeviceKey, Method, SignIn, Step, Zeroizing,
 };
 use voipc_crypto::account_session::{memory_key, AccountSession, Actions};
 use voipc_crypto::sync::Prefs;
@@ -52,8 +52,12 @@ pub enum AccountArgs {
         password: String,
         invite: Option<String>,
     },
-    /// With the key this device was given here before.
-    Device,
+    /// With the key this device was given here before. `auto`: the app's own reconnect, which
+    /// leaves another device in use alone.
+    Device {
+        #[serde(default)]
+        auto: bool,
+    },
     /// A forgotten password: the recovery key (as shown) and the new one.
     /// Ends with the error `RESET_DONE`, never signed in.
     Reset { recovery: String, password: String },
@@ -289,7 +293,7 @@ impl AccountArgs {
             AccountArgs::Reset { recovery, password } => {
                 drop((Zeroizing::new(recovery), Zeroizing::new(password)))
             }
-            AccountArgs::Device | AccountArgs::Provider { .. } => {}
+            AccountArgs::Device { .. } | AccountArgs::Provider { .. } => {}
         }
     }
 }
@@ -456,6 +460,10 @@ pub async fn sign_in<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
     } else {
         normalize_name(username)?
     };
+    let version = sign_in_version(
+        APP_VERSION,
+        matches!(args, AccountArgs::Device { auto: true }),
+    );
     let method = match args {
         AccountArgs::Provider { ticket, invite } => Method::Provider { ticket, invite },
         AccountArgs::Login { password } => Method::Password {
@@ -468,7 +476,7 @@ pub async fn sign_in<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
                 invite,
             }
         }
-        AccountArgs::Device => {
+        AccountArgs::Device { .. } => {
             let chat = state.chat.read().await;
             let rec = chat
                 .archive
@@ -497,7 +505,7 @@ pub async fn sign_in<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
         }
     };
     let password_based = !matches!(method, Method::Device { .. });
-    let (mut machine, first) = SignIn::start(&name, method, proto, APP_VERSION);
+    let (mut machine, first) = SignIn::start(&name, method, proto, &version);
     // Without one, a relay at 22 or later gets no proof (W1-24)
     if let Some(x) = binding {
         machine.bind(voipc_crypto::bind::Binding::Tls(x));
@@ -1576,5 +1584,15 @@ mod tests {
         assert!(matches!(same, ProviderAnswer::Same { yes: true }));
         let saved: ProviderAnswer = serde_json::from_str(r#"{"kind":"keysaved"}"#).unwrap();
         assert!(matches!(saved, ProviderAnswer::KeySaved));
+    }
+
+    #[test]
+    fn a_reconnect_says_that_nobody_asked_for_it() {
+        let read = |json: &str| match serde_json::from_str(json).unwrap() {
+            AccountArgs::Device { auto } => auto,
+            _ => panic!("not a device sign-in"),
+        };
+        assert!(read(r#"{"kind":"device","auto":true}"#));
+        assert!(!read(r#"{"kind":"device"}"#), "by hand");
     }
 }

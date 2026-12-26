@@ -710,7 +710,8 @@ fn install_voice(
         took.then(|| ring.current().map_or(0, |k| k.key_id))
     };
     if let Some(key_id) = key_id {
-        tracing::info!(
+        // Once a minute in a call: most of the kept log's lines (rc.8)
+        tracing::debug!(
             channel = own,
             epoch = key_id,
             "the room's voice keys were taken"

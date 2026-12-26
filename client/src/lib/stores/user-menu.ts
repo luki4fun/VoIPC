@@ -19,9 +19,11 @@ import { confirmAction } from "./confirm.js";
 import { displayChannelId } from "./roster.js";
 import { showOwnShareBig, watchingUserId } from "./screenshare.js";
 import type { UserInfo } from "../types.js";
+import { pageWindow } from "../ui-scale.js";
 
 export interface UserMenu {
   user: UserInfo;
+  /** Where it opens, in page px (ui-scale.ts). */
   x: number;
   y: number;
   /** From the "Online" group: somebody in no voice channel, not a member of
@@ -47,13 +49,14 @@ export function closeUserMenu(): void {
   userMenu.set(null);
 }
 
-/** Nudge the menu back on screen once its size is known. */
+/** Nudge the menu back on screen once its size is known (page px). */
 export function repositionUserMenu(width: number, height: number): void {
+  const room = pageWindow();
   userMenu.update((menu) => {
     if (!menu) return menu;
     let { x, y } = menu;
-    if (x + width > window.innerWidth) x = window.innerWidth - width - 8;
-    if (y + height > window.innerHeight) y = window.innerHeight - height - 8;
+    if (x + width > room.width) x = room.width - width - 8;
+    if (y + height > room.height) y = room.height - height - 8;
     // And never off the top or the left: a menu taller than a short window
     // (or a zoomed one) starts at the edge and scrolls (UserContextMenu)
     x = Math.max(8, x);

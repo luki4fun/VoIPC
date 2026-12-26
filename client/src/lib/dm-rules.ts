@@ -122,6 +122,14 @@ export function awayHint(who: string, r: Reach): string {
     : `${who} is away — you can read, and write when they're back`;
 }
 
+/** Said at a file before it is sent: the words wait for them, the file does not. No number,
+ *  because the server never tells how long it keeps one. */
+export function awayFileNote(r: Reach): string | null {
+  return r === "kept"
+    ? "They are away. The server keeps files only for a short time. Later they can load it while you are online."
+    : null;
+}
+
 export interface ListedRow<T> {
   convo: T;
   /** The newest message written there, for the order and the preview. */

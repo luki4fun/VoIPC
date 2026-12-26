@@ -344,7 +344,7 @@ export interface ScreenAudioInfo {
 export type AccountMethod =
   | { kind: "login"; password: string }
   | { kind: "register"; password: string; invite?: string | null }
-  | { kind: "device"; device_id: number[]; device_key: number[]; relay_id: number[]; dek: number[] }
+  | { kind: "device"; auto: boolean; device_id: number[]; device_key: number[]; relay_id: number[]; dek: number[] }
   | { kind: "reset"; recovery: string; password: string }
   | { kind: "provider"; ticket: number[] };
 

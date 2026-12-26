@@ -8,6 +8,7 @@
 
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
+import { get } from "svelte/store";
 
 /** Every decoder the page made, in order: what each was handed, and whether it closed. */
 const decoders: StandInDecoder[] = [];
@@ -64,8 +65,9 @@ Object.assign(globalThis, {
 // The report every 2 s goes when the test says
 mock.timers.enable({ apis: ["setInterval"] });
 const { invoked } = await import("./stores/node-stores.mjs");
-const { startCameraPull } = await import("./native-camera-view.ts");
-const { GAP, KEY } = await import("./frame-records.ts");
+const { setNativeCameraCanvas, startCameraPull } = await import("./native-camera-view.ts");
+const { camerasStalledOf } = await import("./stores/camera-stall.ts");
+const { GAP, HIDE, KEY } = await import("./frame-records.ts");
 
 /** A frame's record as view_queue.rs writes it. */
 function record(flags: number, seq: number, data: number[]): number[] {
@@ -205,4 +207,34 @@ test("a scheme that keeps failing gives every tile back, and an answer lost brea
     [9, 106],
   ]);
   assert.equal(sent.length, 14, "no pull after every tile went back");
+});
+
+test("a tile whose frames stop is marked until one comes, or its canvas goes (WEB-8)", async (t) => {
+  let clock = performance.now();
+  t.mock.method(performance, "now", () => clock);
+  const second = (n = 1) => {
+    for (let i = 0; i < n; i++) {
+      clock += 1000;
+      mock.timers.tick(1000);
+    }
+  };
+  const S = "relay.example:9987";
+  const marked = () => [...get(camerasStalledOf.of(S))];
+  setNativeCameraCanvas(S, 11, { width: 0, height: 0 } as HTMLCanvasElement, () => {});
+  startCameraPull(11, 107, "H264");
+  // A frame it holds back for the share drawn behind has come all the same
+  second(2);
+  (await pull(15)).answer(200, section(107, record(KEY | HIDE, 1, [0xd1])));
+  await pull(16);
+  second(2);
+  assert.deepEqual(marked(), []);
+  second(2);
+  assert.deepEqual(marked(), [11]);
+  sent[15].answer(200, section(107, record(0, 2, [0xd2])));
+  await pull(17);
+  assert.deepEqual(marked(), [], "at once with the next frame");
+  second(4);
+  assert.deepEqual(marked(), [11]);
+  setNativeCameraCanvas(S, 11, null, () => {});
+  assert.deepEqual(marked(), []);
 });

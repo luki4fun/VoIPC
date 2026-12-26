@@ -15,12 +15,15 @@
   import { listenServer, fromServer } from "../connect.js";
   import {
     account,
+    accountAt,
     accountHex,
     accountPrompt,
     armsSlowly,
     closePrompt,
     codesTurnedOn,
     dropPair,
+    forgetWords,
+    keyTaken,
     lookedAt,
     lookOver,
     pairCodeCame,
@@ -29,6 +32,7 @@
     providerPage,
     providerRefused,
     providerStarted,
+    refusedKeys,
     relayAccounts,
     shareRight,
     setupRefused,
@@ -38,6 +42,7 @@
     stepSent,
     type AccountPrompt,
   } from "../stores/account.js";
+  import { confirmAction } from "../stores/confirm.js";
   import { privilegeLabel } from "../scopes.js";
   import { applyChannelEvent, applyStoredDmEvent, fileStoredDm } from "../stores/chat.js";
   import { chatUnlocked, joinedTextChannelIds } from "../stores/chat-state.js";
@@ -45,7 +50,7 @@
   import { loadBrowserMarks, noteReadUpto, releaseBrowserMarks } from "../stores/chat-save.js";
   import { purgeWritten } from "../stores/chat-purge.js";
   import { setHistoryScope } from "../stores/history-scope.js";
-  import { noteAwayNews } from "../stores/away-news.js";
+  import { answered, noteAwayNews } from "../stores/away-news.js";
   import { onAccountBlocks } from "../stores/blocks.js";
   import { channels, currentChannelId } from "../stores/channels.js";
   import { shareChannelHistory } from "../stores/settings.js";
@@ -237,6 +242,7 @@
         "account-signed-in",
         (server, d) => {
           account.of(server).set({ name: d.name, relayId: d.relay_id, info: d.info, cloud: d.prefs.cloud, remembered: d.remembered });
+          if (d.remembered) keyTaken(server, d.name);
           // Its own history from here on, before anything of it is filed (1.12)
           setHistoryScope(server, accountHex(d.info.id));
           onAccountBlocks(server, d.blocks);
@@ -278,6 +284,7 @@
           const want = d.name.toLowerCase();
           void invoke<{ server: string; name: string }[]>("account_devices")
             .then(async (list) => {
+              if (get(refusedKeys).has(accountAt(server, want))) return;
               rememberedHere = list.some((x) => x.server === server && x.name === want);
               // It takes the focus from the recovery key's field, which has it by then: on a
               // phone that field's keyboard covered the dialog (rc.3 device recheck)
@@ -327,6 +334,14 @@
         addNotification(`${fromServer(server)}more requests for the key to your messages came, and are being refused for now. If that is not you, change your provider account's password.`, "warning", 0);
       }),
       listenServer<unknown>("account-reply", (server, reply) => onReply(server, reply)),
+      // In place of `DeviceAdded`, from a browser that could not store the key
+      listenServer<unknown>("device-not-kept", (server) => {
+        addNotification(
+          `${fromServer(server)}you are signed in until you close this page: this browser could not store the sign-in. Its storage may be full, or blocked for this page.`,
+          "warning",
+          0,
+        );
+      }),
       // The stored log of a direct conversation: what was written while one of us was away.
       listenServer<{
         peer_name: string;
@@ -353,7 +368,9 @@
           expiryFor(m.timestamp, m.ttl_secs ?? undefined, dmMessageTtl(server, m.peer_name)),
           liveIdOf(m.peer_name, get(users.peek(server)), get(channelRosters.peek(server))),
         );
-        if (news && m.peer_name) noteAwayNews({ server, kind: "dm", name: m.peer_name }, m.peer_name, m.message_id);
+        const place = { server, kind: "dm" as const, name: m.peer_name };
+        if (news === "news" && m.peer_name) noteAwayNews(place, m.peer_name, m.message_id);
+        else if (news === "own") answered(place);
       }),
       // A read's posts are filed (they came before this): its cursors may go to disk with them
       listenServer<{ gen: number }>("log-read-upto", (_server, d) => noteReadUpto(d.gen)),
@@ -439,7 +456,7 @@
           d.problem === "newer"
             ? "were saved by a newer VoIPC — update to use them"
             : d.problem === "older"
-              ? "came back older than this device saw them: the server may be rolling them back"
+              ? "came back older than this device saw them. The server's owner may have restored a backup: ask them. If not, someone is rolling them back"
               : d.problem === "missing"
                 ? "are missing, though this device saw them before: the server may be withholding them"
                 : d.problem === "hidden"
@@ -531,6 +548,7 @@
         addNotification(`${fromServer(server)}password changed. Your other devices need the new one.`, "info");
         break;
       case "DeviceAdded":
+        keyTaken(server, get(account.peek(server))?.name ?? "");
         // The app keeps it in the chat history file, and in memory only while that is not open
         if (isWeb || get(chatUnlocked)) addNotification(`${fromServer(server)}this device is remembered, no password next time`, "info");
         else addNotification(`${fromServer(server)}you are signed in until you close VoIPC. It can only remember this device with saved chat history: Settings, Privacy & data.`, "info", 10_000);
@@ -590,6 +608,20 @@
   $effect(() => {
     displayName = ownProfile?.name ?? "";
   });
+
+  async function forgetDevice(server: string) {
+    const name = get(account.peek(server))?.name ?? "";
+    // Null until the relay has said it, or from an older one: it has a password then
+    const words = forgetWords(name, providers?.hasPassword !== false);
+    if (words.ask && !(await confirmAction(words.ask))) return;
+    releaseBrowserMarks(server, false);
+    try {
+      await invoke("forget_device", { server, name });
+      addNotification(`${fromServer(server)}${words.done}`, "info");
+    } catch (e) {
+      addNotification(String(e), "warning");
+    }
+  }
 
   function saveDisplayName(server: string) {
     setDisplayName(server, displayName.trim() || null).catch((e) => addNotification(String(e), "warning"));
@@ -1023,7 +1055,7 @@
           {/if}
           <p class="hint">
             Your provider says who you are. Your messages and keys are encrypted with a key only your devices hold,
-            so a new device needs one of these.
+            so {$refusedKeys.has(accountAt(p.server, p.name)) ? "this device, which the server does not remember any more," : "a new device"} needs one of these.
           </p>
           <!-- W3-16: nothing said what is left to someone with none of them. A reset
                (`admin reclaim`) refuses an account with a password -->
@@ -1370,17 +1402,11 @@
             </div>
           {/if}
           <div class="row">
-            <span>If this device is remembered, it signs in without the password.</span>
+            <span>If this device is remembered, it signs in {providers?.hasPassword === false ? "by itself" : "without the password"}.</span>
             <button
               type="button"
               class="secondary"
-              onclick={() => {
-                releaseBrowserMarks(p.server, false);
-                invoke("forget_device", { server: p.server, name: $account?.name ?? "" }).then(
-                  () => addNotification(`${fromServer(p.server)}this device is forgotten: the password is needed next time`, "info"),
-                  (e) => addNotification(String(e), "warning"),
-                );
-              }}
+              onclick={() => forgetDevice(p.server)}
             >Forget</button>
           </div>
         </div>
@@ -1565,12 +1591,12 @@
     border-radius: 8px;
     padding: 28px;
     width: 380px;
-    max-width: calc(100vw - 32px);
+    max-width: calc(100% - 32px);
     display: flex;
     flex-direction: column;
     gap: 14px;
     /* The window can be 640×480: the dialog scrolls, its buttons stay reachable */
-    max-height: calc(100dvh - 32px);
+    max-height: calc(100% - 32px);
     overflow-y: auto;
   }
 

@@ -83,8 +83,7 @@
        same as for the shell: without these the bar sits under the clock and
        a docked chat's message box under the back button. Zero elsewhere. */
     box-sizing: border-box;
-    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
-      env(safe-area-inset-left);
+    padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
   }
 
   .activity-bar {

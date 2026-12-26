@@ -136,6 +136,8 @@ class MainActivity : TauriActivity() {
     // the page reads it through getVolumeKeyPtt
     @Volatile private var volumeKeyPttEnabled = false
     private var volumeKeyPttActive = false
+    // Whether a press is what talks, as the page's voice mode says (setPushToTalk)
+    @Volatile private var pushToTalk = true
 
     /** As the camera was asked for: whether it had been refused once, and when (the answer says "never" by them). */
     private var cameraRationale = false
@@ -342,6 +344,12 @@ class MainActivity : TauriActivity() {
         fun setVolumeKeyPtt(enabled: Boolean) {
             this@MainActivity.volumeKeyPttEnabled = enabled
             getSharedPreferences(AUDIO_PREFS, Context.MODE_PRIVATE).edit().putBoolean(PREF_VOLUME_KEY, enabled).apply()
+        }
+
+        /** The voice mode is push to talk: only then does the volume key talk. */
+        @JavascriptInterface
+        fun setPushToTalk(on: Boolean) {
+            this@MainActivity.pushToTalk = on
         }
 
         /** The kept switch, for the page's settings at start. */
@@ -772,6 +780,9 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
+        // Destroyed in a call (Android made the activity anew): the next one knows of no call, and
+        // the phone would stay in call mode, other apps' sound held back, until the app is gone
+        if (voiceChannel != null) releaseCallAudio()
         audioManager?.unregisterAudioPlaybackCallback(playbackCallback)
         audioManager?.unregisterAudioRecordingCallback(recordingCallback)
         audioManager?.unregisterAudioDeviceCallback(deviceCallback)
@@ -785,8 +796,12 @@ class MainActivity : TauriActivity() {
         super.onDestroy()
     }
 
+    /** Volume down is the talk key now; anywhere else it is the volume. */
+    private fun volumeKeyTalks(): Boolean = volumeKeyPttEnabled && pushToTalk && voiceChannel != null
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (volumeKeyPttEnabled && keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+        // A press that began as talking stays one until its release, whatever ended meanwhile
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && (volumeKeyPttActive || volumeKeyTalks())) {
             if (!volumeKeyPttActive) {
                 volumeKeyPttActive = true
                 evaluateJs("window.__voipc_ptt_press && window.__voipc_ptt_press()")
@@ -797,11 +812,9 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (volumeKeyPttEnabled && keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            if (volumeKeyPttActive) {
-                volumeKeyPttActive = false
-                evaluateJs("window.__voipc_ptt_release && window.__voipc_ptt_release()")
-            }
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && volumeKeyPttActive) {
+            volumeKeyPttActive = false
+            evaluateJs("window.__voipc_ptt_release && window.__voipc_ptt_release()")
             return true
         }
         return super.onKeyUp(keyCode, event)

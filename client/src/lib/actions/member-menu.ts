@@ -8,6 +8,7 @@
 
 import { openUserMenu } from "../stores/user-menu.js";
 import type { UserInfo } from "../types.js";
+import { pageBox, pagePoint } from "../ui-scale.js";
 
 export interface MemberMenuOptions {
   user: UserInfo;
@@ -23,10 +24,10 @@ export interface MemberMenuOptions {
 export function memberMenu(node: HTMLElement, options: MemberMenuOptions) {
   let opts = options;
 
-  function open(e: Event, x: number, y: number) {
+  function open(e: Event, at: { x: number; y: number }) {
     e.preventDefault();
     e.stopPropagation();
-    openUserMenu(opts.user, x, y, opts.idle);
+    openUserMenu(opts.user, at.x, at.y, opts.idle);
   }
 
   function onClick(e: MouseEvent) {
@@ -34,11 +35,11 @@ export function memberMenu(node: HTMLElement, options: MemberMenuOptions) {
     // `onclick` to the document root, so this listener runs first, and
     // stopping the event here would swallow that button's handler whole.
     if (opts.self || opts.click === false || (e.target as Element).closest("button") !== null) return;
-    open(e, e.clientX, e.clientY);
+    open(e, pagePoint(e));
   }
 
   function onContextMenu(e: MouseEvent) {
-    open(e, e.clientX, e.clientY);
+    open(e, pagePoint(e));
   }
 
   function onKeyDown(e: KeyboardEvent) {
@@ -46,8 +47,8 @@ export function memberMenu(node: HTMLElement, options: MemberMenuOptions) {
     // button's click, and would otherwise open the menu twice.
     if (opts.self || e.target !== node || (e.key !== "Enter" && e.key !== " ")) return;
     // A key has no position; the menu opens under the row instead.
-    const r = node.getBoundingClientRect();
-    open(e, r.left + 16, r.bottom);
+    const r = pageBox(node);
+    open(e, { x: r.left + 16, y: r.bottom });
   }
 
   function sync() {

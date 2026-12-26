@@ -19,6 +19,8 @@ export type FailureCode =
   | "use_password"
   | "reset_done"
   | "relay_id_clash"
+  | "wrong_password"
+  | "signed_in_elsewhere"
   | "banned"
   | "server_full"
   // The way to the server
@@ -94,6 +96,16 @@ export const FAILURE_RULES: readonly FailureRule[] = [
   { code: "sign_in_ended", has: "That sign-in has ended." },
   { code: "reset_done", has: "Your password was reset." },
   { code: "relay_id_clash", has: "forget its account id" },
+  // l4f-accounts' answer to a name or a password it does not know
+  { code: "wrong_password", has: "Wrong username or password" },
+  // Both to the device shown out and to one that came back by itself. A second browser tab is
+  // one as well, which read as if somebody had the password
+  {
+    code: "signed_in_elsewhere",
+    has: "signed in on another device",
+    says: "You signed in somewhere else (another device or another browser tab).",
+    whole: true,
+  },
   { code: "banned", has: "banned from this server" },
   { code: "server_full", has: "server is full", says: "This server is full right now. Try again later.", whole: true },
 
@@ -122,7 +134,8 @@ export const FAILURE_RULES: readonly FailureRule[] = [
     has: "This device knows the server by a public certificate",
     says:
       "This server has shown a public certificate before, and now it shows one of its own. " +
-      "Somebody may be between you and it. Ask whoever runs the server before you go on.",
+      "Somebody may be between you and it. Ask whoever runs the server before you go on. " +
+      'If they changed it, use "Forget pinned certificate" when you connect.',
     whole: true,
   },
   {
@@ -171,8 +184,10 @@ export const FAILURE_RULES: readonly FailureRule[] = [
 /** What a failure is and how to say it. Takes what a `catch` gets: a text or an `Error`. */
 export function failureOf(e: unknown): Failure {
   const raw = (e instanceof Error ? e.message : String(e)).replace(/(^|: )Error: /g, "$1");
+  // A server before 1.18.0-rc.8 names a voice room that is gone by its number
+  const said = raw.replace(/channel \d+ does not exist/, "channel does not exist");
   for (const rule of FAILURE_RULES) {
-    const at = raw.indexOf(rule.has);
+    const at = said.indexOf(rule.has);
     if (at < 0) continue;
     if (rule.says === undefined) return { code: rule.code, text: raw, raw };
     const words = typeof rule.says === "function" ? rule.says(raw) : rule.says;
@@ -180,4 +195,15 @@ export function failureOf(e: unknown): Failure {
     return { code: rule.code, text: before ? before + words[0].toLowerCase() + words.slice(1) : words, raw };
   }
   return { code: "other", text: raw, raw };
+}
+
+/** Whether a server shows another certificate than this device knows it by: the way on, once its
+ *  people say that they changed it, is to forget the old one. */
+export const pinRejected = (code: FailureCode): boolean => code === "pin_changed" || code === "was_public";
+
+/** The certificate this device knew and the one shown now, where the refusal names both
+ *  (transport.rs). */
+export function certificatesIn(raw: string): { known: string; offered: string } | null {
+  const m = raw.match(/remembered (?:SHA-256 )?([0-9A-F:]+|a public certificate); offered SHA-256 ([0-9A-F:]+)/);
+  return m && { known: m[1], offered: m[2] };
 }

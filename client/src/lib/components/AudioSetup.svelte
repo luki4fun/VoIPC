@@ -120,10 +120,17 @@
 
   async function pickInput(name: string) {
     await saveInput(name).catch((e) => (error = String(e)));
+    // What the one before brought says nothing about this one
+    heard = false;
+    clipped = false;
   }
 
   async function pickOutput(name: string) {
+    // The voice keeps the speakers it started on
+    const again = playing;
+    if (again) await stopOutputTest();
     await saveOutput(name).catch((e) => (error = String(e)));
+    if (again) await startOutputTest();
   }
 
   // ── The microphone meter ──────────────────────────────────────────────
@@ -433,6 +440,7 @@
         <button
           class="choice"
           class:chosen={$voiceMode === "ptt"}
+          aria-pressed={$voiceMode === "ptt"}
           onclick={() => pickMode("ptt")}
         >
           <strong>Push to talk</strong>
@@ -441,6 +449,7 @@
         <button
           class="choice"
           class:chosen={$voiceMode === "vad"}
+          aria-pressed={$voiceMode === "vad"}
           onclick={() => pickMode("vad")}
         >
           <strong>Voice activation</strong>
@@ -449,6 +458,7 @@
         <button
           class="choice"
           class:chosen={$voiceMode === "always_on"}
+          aria-pressed={$voiceMode === "always_on"}
           onclick={() => pickMode("always_on")}
         >
           <strong>Always on</strong>
@@ -473,7 +483,7 @@
             </span>
           {:else}
             <span class="current-key">{keyLabel($pttKey)}</span>
-            <button class="secondary-btn" onclick={beginCapture}>Change</button>
+            <button class="secondary-btn" onclick={beginCapture} aria-label="Change the talk key">Change</button>
           {/if}
         </div>
         {#if shadowed}
@@ -514,6 +524,8 @@
           step="1"
           value={$vadThreshold}
           oninput={changeThreshold}
+          aria-label="Voice activation threshold"
+          aria-valuetext="{$vadThreshold} dB"
         />
       {:else}
         <p class="hint warn">
@@ -572,7 +584,7 @@
     flex-direction: column;
     gap: 16px;
     /* The window can be 640×480: the dialog scrolls, its buttons stay reachable */
-    max-height: calc(100dvh - 32px);
+    max-height: calc(100% - 32px);
     overflow-y: auto;
   }
 

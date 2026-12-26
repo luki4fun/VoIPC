@@ -25,9 +25,10 @@
   import { pendingInvite, pendingJoin, serverAddress } from "../stores/connection.js";
   import { parseInviteLink, parseJoinLink, readAddress } from "../invite.js";
   import { DOWNLOAD_PAGE, USE_PASSWORD, connectTo, serverId, showConnectDialog, signInAgain, updateNeeded, type AccountSignIn } from "../connect.js";
-  import { failureOf } from "../failure-rules.js";
+  import { certificatesIn, failureOf, pinRejected } from "../failure-rules.js";
+  import { accountAt, keyRefused, refusedKeys } from "../stores/account.js";
   import { isAccountName, randomTag, splitName, withTag } from "../username.js";
-  import { availableUpdate, checkForUpdate, checkUpdates, installUpdate, updateBusy, updatesSupported } from "../stores/updates.js";
+  import { availableUpdate, checkForUpdate, checkUpdates, installUpdate, updateBusy, updatesSupported, updating } from "../stores/updates.js";
   import { updateFits } from "../update-rules.js";
   import { voice } from "../stores/channels.js";
   import { chatUnlocked } from "../stores/chat-state.js";
@@ -117,15 +118,10 @@
   /** This device is remembered for that account there: no password needed. */
   let remembered = $state(false);
 
-  /** The account whose key from this device its server refused: the list of remembered devices is
-   *  behind there, and only the password signs in. */
-  let refused = $state("");
-  const accountAt = (h: string, p: number, n: string) => `${serverId(h, p)} ${n.trim().toLowerCase()}`;
-
   /** What a failed sign-in with this device's key says about the key. */
   function noteRefusal(said: string) {
     const { code } = failureOf(said);
-    if (code === "not_remembered" || code === "other_connection") refused = accountAt(host, port, name);
+    if (code === "not_remembered" || code === "other_connection") keyRefused(serverId(host, port), name);
   }
 
   // A server that refused us in a way only the person can change: the form opens on it, with
@@ -180,10 +176,10 @@
   });
 
   $effect(() => {
-    const [h, p, n, m, no] = [host, port, name, mode, refused];
+    const [h, p, n, m, no] = [host, port, name, mode, $refusedKeys];
     // The list lives in the vault, so a form drawn behind its gate asks too early
     void $chatUnlocked;
-    if (m !== "account" || !h || !n || no === accountAt(h, p, n)) {
+    if (m !== "account" || !h || !n || no.has(accountAt(serverId(h, p), n))) {
       remembered = false;
       return;
     }
@@ -278,7 +274,7 @@
       // A device that remembers the account signs in with its own key: no password to ask
       const server = serverId(wait.server.host, wait.server.port);
       const list = await invoke<{ server: string; name: string }[]>("account_devices").catch(() => []);
-      if (list.some((d) => d.server === server && d.name === name.toLowerCase())) {
+      if (!$refusedKeys.has(accountAt(server, name)) && list.some((d) => d.server === server && d.name === name.toLowerCase())) {
         remembered = true;
         password = "";
         await handleConnect();
@@ -362,8 +358,8 @@
       result = await connectTo({ ...request, account: { mode: "login", password: account.password } });
     }
     connecting = false;
-    password = "";
-    password2 = "";
+    // Kept for the next try, "Trust it and connect" most of all, unless it was the password
+    if (result.ok || result.code === "wrong_password") password = password2 = "";
     if (!result.ok) {
       error = result.error;
       if (account?.mode === "device") noteRefusal(result.error);
@@ -386,9 +382,11 @@
   }
 
   async function connectToSaved(s: SavedServer) {
+    const parts = splitName(s.username);
+    // Typed for another account
+    if (accountAt(serverId(host, port), name) !== accountAt(serverId(s.host, s.port), parts.name)) password = password2 = "";
     host = s.host;
     port = s.port;
-    const parts = splitName(s.username);
     name = parts.name;
     tag = parts.tag || tag;
     selfSigned = s.accept_self_signed;
@@ -400,7 +398,7 @@
     if (s.account) {
       const server = serverId(s.host, s.port);
       const list = await invoke<{ server: string; name: string }[]>("account_devices").catch(() => []);
-      if (refused === accountAt(s.host, s.port, parts.name)) return;
+      if ($refusedKeys.has(accountAt(server, parts.name))) return;
       if (!list.some((d) => d.server === server && d.name === parts.name.toLowerCase())) return;
       remembered = true;
     }
@@ -436,8 +434,6 @@
     touched = true;
     await handleConnect();
   }
-  // Offered when the TOFU pin rejected the server's certificate
-  let pinRejected = $derived(failure.code === "pin_changed");
   // A refusal for another protocol, for the server in the form
   let update = $derived($updateNeeded?.server === serverId(host, port) ? $updateNeeded : null);
   // In the browser, the server this page came from: a reload brings its version
@@ -483,10 +479,7 @@
     }
   }
 
-  /** The two fingerprints transport.rs names in its refusal, when it does. */
-  let pinFingerprints = $derived(
-    error.match(/remembered SHA-256 ([0-9A-F:]+); offered SHA-256 ([0-9A-F:]+)/),
-  );
+  let certificates = $derived(certificatesIn(error));
 
   async function forgetPin() {
     const ok = await confirmAction({
@@ -495,9 +488,7 @@
         `VoIPC remembered a different certificate for ${host}:${port}. If the server's operator ` +
         "replaced it, trusting the new one is safe. If nobody did, someone may be sitting between " +
         "you and the server — ask the operator to compare the fingerprint before you go ahead.",
-      details: pinFingerprints
-        ? [`Remembered  ${pinFingerprints[1]}`, `Offered now ${pinFingerprints[2]}`]
-        : undefined,
+      details: certificates ? [`Remembered  ${certificates.known}`, `Offered now ${certificates.offered}`] : undefined,
       confirm: "Forget the old certificate",
       danger: true,
     });
@@ -829,7 +820,7 @@
             disabled={$updateBusy !== null || $voice !== null}
           >
             {$updateBusy === "installing"
-              ? "Updating…"
+              ? $updating
               : $voice !== null
                 ? "Update after the call"
                 : `Update VoIPC to ${fittingUpdate.version}`}
@@ -855,6 +846,9 @@
           Servers people run at home often have one. After connecting you see its fingerprint: compare it with the one
           whoever runs the server gives you.
         {/if}
+        {#if failure.code === "not_remembered" && mode === "account" && providers.length}
+          No password? Continue with {providers.join(" or ")} above.
+        {/if}
         {#if failure.raw !== failure.text}
           <details>
             <summary>Details</summary>
@@ -865,7 +859,7 @@
       {#if ownCertificate}
         <button type="button" class="save-server-btn" onclick={trustAndConnect} disabled={connecting}>Trust it and connect</button>
       {/if}
-      {#if pinRejected && !isWeb}
+      {#if pinRejected(failure.code) && !isWeb}
         <button
           type="button"
           class="save-server-btn"
@@ -1024,7 +1018,7 @@
     flex-direction: column;
     gap: 16px;
     /* The window can be 640×480: the dialog scrolls, its buttons stay reachable */
-    max-height: calc(100dvh - 32px);
+    max-height: calc(100% - 32px);
     overflow-y: auto;
   }
 

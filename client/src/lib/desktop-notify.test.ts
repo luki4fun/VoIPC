@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { notified } from "./stores/node-stores.mjs";
 
@@ -38,9 +38,39 @@ test("a message asks for attention and names its conversation, for the click", a
   assert.ok(Number.isInteger(options.id) && options.id > 0);
 });
 
-test("within two seconds only the window asks again", async () => {
-  await shownBy(() => notifyUnfocused("anna", "one", anna));
-  assert.deepEqual(await shownBy(() => notifyUnfocused("anna", "two", anna), 1000), { shown: [], flashed: true });
+const ben = { server: S, kind: "dm" as const, name: "ben#1234" };
+const texts = () => notified().filter((n: any) => n[0] === "show").map((n: any) => n[1].body);
+/** What two notifications a moment apart have shown `after` ms later, `between` having happened. */
+async function heldBack(between: () => unknown, after = 2000): Promise<string[]> {
+  notified().length = 0;
+  clock += 5000;
+  mock.timers.enable({ apis: ["setTimeout"] });
+  await notifyUnfocused("anna", "one", anna);
+  clock += 500;
+  await notifyUnfocused("anna", "two", anna);
+  await notifyUnfocused("ben", "three", ben);
+  await between();
+  mock.timers.tick(1499);
+  assert.deepEqual(texts(), ["one"], "the rest waits for the two seconds");
+  clock += after;
+  mock.timers.tick(after);
+  mock.timers.reset();
+  await new Promise((r) => setTimeout(r, 5));
+  return texts();
+}
+
+test("within two seconds the newest waits, and shows when they are over", async () => {
+  assert.deepEqual(await heldBack(() => {}), ["one", "three"]);
+  assert.equal(notified().filter((n: any) => n[0] === "flash").length, 3, "the window asks each time");
+});
+
+test("one that waits does not show over a window back in front, a place read or a shared screen", async () => {
+  assert.deepEqual(await heldBack(() => setWindowFocused(true)), ["one"]);
+  setWindowFocused(false);
+  assert.deepEqual(await heldBack(() => withdrawNotification(ben)), ["one"]);
+  assert.deepEqual(await heldBack(() => withdrawNotification({ ...ben, name: "cem#1" })), ["one", "three"]);
+  assert.deepEqual(await heldBack(() => isSharingScreen.set(true)), ["one", "New message"]);
+  isSharingScreen.set(false);
 });
 
 test("while our screen is shared, no name and no text", async () => {

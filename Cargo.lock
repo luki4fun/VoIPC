@@ -8161,6 +8161,7 @@ dependencies = [
  "voipc-relay-rate",
  "webpki-roots",
  "wtransport",
+ "x509-parser",
  "zeroize",
 ]
 

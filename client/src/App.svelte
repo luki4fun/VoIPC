@@ -32,7 +32,6 @@
     isDeafened,
     pendingInvite,
     pendingJoin,
-    rememberChannelPassword,
   } from "./lib/stores/connection.js";
   import {
     layoutArrived,
@@ -127,6 +126,7 @@
     askNsfwConsent,
     autoJoinTextChannels,
     forgetLeft,
+    keepLinkPassword,
     openJoinedTextChannel,
     openPlace,
     previewChannel,
@@ -174,6 +174,7 @@
   import { shareAppListeners, shareListeners } from "./lib/events/share.js";
   import { cameraListeners } from "./lib/events/camera.js";
   import "./lib/stores/camera-away.js";
+  import "./lib/stores/share-away.js";
   import { sdkAppListeners } from "./lib/events/sdk.js";
   import { voiceAppListeners } from "./lib/events/voice.js";
   import { lifecycleAppListeners } from "./lib/events/lifecycle.js";
@@ -362,11 +363,10 @@
       addNotification(`The invite's channel "${inv.channel}" does not exist on this server`, "warning");
       return;
     }
-    if (inv.password) {
-      rememberChannelPassword(server, ch.name, inv.password);
-    }
-    const join = () =>
-      invoke("join_channel", { server, channelId: ch.channel_id, password: inv.password }).then(
+    const join = () => {
+      const password = inv.password;
+      if (password) keepLinkPassword(server, ch, password);
+      return invoke("join_channel", { server, channelId: ch.channel_id, password }).then(
         // A text channel the link names is the one to show (V-01), and
         // following it undoes having left it, as Join does
         () => {
@@ -378,6 +378,7 @@
           addNotification(`Could not join #${ch.name}: ${e}`, "error");
         },
       );
+    };
     // A link is somebody else's idea: an 18+ channel still asks first
     const joinAsked = () => {
       if (askNsfwConsent(server, ch.channel_id, () => void join())) void join();

@@ -5,7 +5,7 @@ import { beforeEach, test } from "node:test";
 import { get } from "svelte/store";
 
 await import("./node-stores.mjs");
-const { addNotification, notifications } = await import("./notifications.ts");
+const { addNotification, notifications, refused } = await import("./notifications.ts");
 
 const shown = () => get(notifications).map((n) => ({ message: n.message, action: n.action?.label }));
 beforeEach(() => notifications.set([]));
@@ -29,4 +29,15 @@ test("the same error again keeps one toast, and its button does the newer thing"
   assert.equal(get(notifications).length, 1);
   get(notifications)[0].action?.run();
   assert.deepEqual(ran, ["second"]);
+});
+
+test("a refusal stays on screen as an error, and does not offer to tell the developer", () => {
+  refused("You were kicked: spam");
+  addNotification("The picture could not be drawn", "error");
+  const [kick, fault] = get(notifications);
+  assert.deepEqual([kick.type, kick.sticky, kick.report], ["error", true, false]);
+  assert.notEqual(fault.report, false);
+  // Refused twice: one toast, still without the button
+  refused("You were kicked: spam");
+  assert.equal(get(notifications).length, 2);
 });

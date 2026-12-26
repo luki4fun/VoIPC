@@ -489,7 +489,7 @@ pub(super) async fn video_stream_receiver_task(
             .min()
             .map(|at| started + std::time::Duration::from_millis(at));
         let reask = (watching_user_id.load(Ordering::Relaxed) != 0 && waiting(&video_assembler))
-            .then(|| tokio::time::Instant::from_std(watch.next_request_at()));
+            .then(|| tokio::time::Instant::from_std(watch.wake_at(std::time::Instant::now())));
         let records = match reorder.into_iter().chain(reask).min() {
             None => next.await,
             Some(at) => match tokio::time::timeout_at(at, next).await {
@@ -672,6 +672,18 @@ impl Watched<'_> {
     /// When a keyframe may be asked for again (`request_keyframe`).
     fn next_request_at(&self) -> std::time::Instant {
         self.last_keyframe_request + KEYFRAME_REASK
+    }
+
+    /// When the loop wakes to ask again. Nothing is asked of a share that does not open here
+    /// (`request_keyframe`), so the time to ask stays in the past: it is looked at once a second
+    /// instead, or the loop went round without a pause for as long as the key was missing.
+    fn wake_at(&self, now: std::time::Instant) -> std::time::Instant {
+        let sharer_id = self.watching_user_id.load(Ordering::Relaxed);
+        if self.key_health.is_told(sharer_id) {
+            self.next_request_at().max(now + KEYFRAME_REASK)
+        } else {
+            self.next_request_at()
+        }
     }
 
     /// Something was lost before the next frame handed on, which carries the gap.

@@ -38,6 +38,7 @@
   import { userId } from "../../stores/connection.js";
   import { account, accountHex } from "../../stores/account.js";
   import { addNotification } from "../../stores/notifications.js";
+  import { isMobile } from "../../stores/platform.js";
   import { menu } from "../../actions/menu.js";
   import { portal } from "../../actions/portal.js";
   import { fit } from "../../actions/fit.js";
@@ -59,11 +60,12 @@
   import { REPORT_CHECK, reportCheck, reportLine, reportPlace } from "../../report-rules.js";
   import { confirmAction } from "../../stores/confirm.js";
   import { QUICK_REACTIONS } from "../../emoji.js";
-  import { composing } from "../../ime.js";
+  import { enterSends } from "../../ime.js";
   import { shortName } from "../../username.js";
   import Icon from "../Icons.svelte";
   import MemberName from "../MemberName.svelte";
   import { headerAccount } from "../../profile-rules.js";
+  import { pageBox, pagePoint, pageWindow } from "../../ui-scale.js";
   import Markdown from "./Markdown.svelte";
   import FileCard from "./FileCard.svelte";
   import Lightbox from "./Lightbox.svelte";
@@ -363,13 +365,13 @@
     if (nativeMenuWanted(e.target, globalThis.getSelection?.()?.toString() ?? "", fromTouch)) return;
     e.preventDefault();
     if (fromTouch) globalThis.getSelection?.()?.removeAllRanges();
-    let [x, y] = [e.clientX, e.clientY];
+    let { x, y } = pagePoint(e);
     if (x === 0 && y === 0) {
-      const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      const r = pageBox(e.currentTarget as HTMLElement);
       [x, y] = [r.left + 24, r.top + 8];
     }
     // Kept on screen: narrow, and above the pointer where there is no room below (`fit`)
-    opened = { m, x: Math.min(x, innerWidth - 220), y, up: y };
+    opened = { m, x: Math.min(x, pageWindow().width - 220), y, up: y };
   }
 
   function act(fn: (m: ChatMessage) => void) {
@@ -402,10 +404,10 @@
 
   /** Open the picker under `from` (a tool), or at the menu's place. */
   function openPicker(m: ChatMessage, from: { x: number; y: number; up: number } | Element) {
-    const r = from instanceof Element ? from.getBoundingClientRect() : null;
+    const r = from instanceof Element ? pageBox(from) : null;
     const at = r ? { x: r.right - 300, y: r.bottom + 4, up: r.top - 4 } : (from as { x: number; y: number; up: number });
     // Kept on screen across; the picker is 300 wide (`fit` keeps it in down)
-    picking = { m, x: Math.max(8, Math.min(at.x, innerWidth - 308)), y: at.y, up: at.up };
+    picking = { m, x: Math.max(8, Math.min(at.x, pageWindow().width - 308)), y: at.y, up: at.up };
   }
 
   function pick(emoji: string) {
@@ -458,7 +460,7 @@
       e.preventDefault();
       e.stopPropagation();
       finishEdit(false);
-    } else if (e.key === "Enter" && !e.shiftKey && !composing(e)) {
+    } else if (enterSends(e, $isMobile)) {
       e.preventDefault();
       if (!draftTooLong) finishEdit(true);
     }
@@ -479,8 +481,8 @@
   /** The menu, opened from the row's own "More" tool. */
   function openMore(e: MouseEvent, m: ChatMessage) {
     e.stopPropagation();
-    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    opened = { m, x: Math.max(8, Math.min(r.right - 220, innerWidth - 228)), y: r.bottom + 4, up: r.top - 4 };
+    const r = pageBox(e.currentTarget as HTMLElement);
+    opened = { m, x: Math.max(8, Math.min(r.right - 220, pageWindow().width - 228)), y: r.bottom + 4, up: r.top - 4 };
   }
 
   function threadLine(answers: ChatMessage[]): string {
@@ -627,7 +629,7 @@
               ></textarea>
               {#if draftTooLong}<div class="too-long" role="alert">{draftTooLong}</div>{/if}
               <div class="edit-actions">
-                <span class="edit-hint">Enter to save · Escape to cancel</span>
+                {#if !$isMobile}<span class="edit-hint">Enter to save · Escape to cancel</span>{/if}
                 <!-- A tap here never takes the focus from the box: on a phone the
                      keyboard would drop, the shell reflow and Save move away before
                      the finger lifts (D3-01, as the Composer's keepField) -->
@@ -1344,8 +1346,8 @@
     display: flex;
     flex-direction: column;
     width: 300px;
-    max-width: calc(100vw - 16px);
-    height: min(380px, 60vh);
+    max-width: calc(var(--window-w, 100vw) - 16px);
+    height: min(380px, calc(var(--window-h, 100vh) * 0.6));
     padding: 6px;
     background: var(--bg-secondary);
     border: 1px solid var(--border);

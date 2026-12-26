@@ -29,6 +29,13 @@ export function cameLive(username: string, id: string): void {
   news.delete(keyOf(username, id));
 }
 
+/** We answered there from another device: what came before is no news. */
+export function answered(place: NotePlace): void {
+  for (const [key, n] of news) {
+    if (n.place.server === place.server && n.place.kind === place.kind && n.place.name === place.name) news.delete(key);
+  }
+}
+
 function tell(): void {
   const all = [...news.values()];
   news.clear();

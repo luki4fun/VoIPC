@@ -331,8 +331,8 @@
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 24px 24px 0;
-    width: min(640px, 92vw);
-    max-height: min(80vh, calc(100dvh - 32px));
+    width: min(640px, 92%);
+    max-height: min(80%, calc(100% - 32px));
     overflow: hidden;
   }
 

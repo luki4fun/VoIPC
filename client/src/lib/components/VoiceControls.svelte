@@ -170,7 +170,7 @@
           use:letGoOnRemove
           title={heldBack ||
             ($transmitHeldByGame
-              ? "The game is holding your push-to-talk (Settings → Game Integration)"
+              ? "The game is holding your push-to-talk (Settings → Games)"
               : undefined)}
         >
           {heldBack
@@ -507,13 +507,13 @@
 
   /* A phone on its side: one row. Three rows took the height a watched share
      needs; the sliders are in the mixer, and in the bar in portrait. */
-  @media (max-height: 520px) and (pointer: coarse) {
-    .voice-controls.mobile .control-group {
+  @media (pointer: coarse) {
+    :global(html[data-low]) .voice-controls.mobile .control-group {
       order: 0;
       flex-basis: auto;
     }
 
-    .voice-controls.mobile .volume {
+    :global(html[data-low]) .voice-controls.mobile .volume {
       display: none;
     }
   }

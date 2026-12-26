@@ -89,6 +89,11 @@ export function viewingChannel(server: string, channelId: number): boolean {
   return channelOnScreen(server, channelId) && get(pageInFront);
 }
 
+/** The same for the direct conversation with them. */
+export function viewingDm(server: string, uid: number): boolean {
+  return server === get(serverAddress) && get(chatOnScreen) && get(pageInFront) && get(activeDmUserId.peek(server)) === uid;
+}
+
 /** That channel's chat is on screen: this server, the chat shown at all, no DM over the pane,
  *  and this channel in it. */
 export function channelOnScreen(server: string, channelId: number): boolean {

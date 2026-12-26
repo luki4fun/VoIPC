@@ -377,14 +377,13 @@
   .stage-shell {
     position: relative;
     display: flex;
-    height: 100vh;
-    height: 100dvh;
+    height: 100%;
+    width: var(--window-w, 100%);
     overflow: hidden;
     background: var(--bg-primary);
     container: stage / inline-size;
     box-sizing: border-box;
-    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
-      env(safe-area-inset-left);
+    padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
   }
 
   .channels {
@@ -586,7 +585,7 @@
      window's least width (800 px) the chat took all but 80 px of it, the call a sliver */
   .chat {
     display: flex;
-    width: min(var(--memberlist-width, 360px), max(280px, 100cqw - var(--sidebar-width, 240px) - 320px));
+    width: min(var(--memberlist-width, 360px), max(280px, 100% - var(--sidebar-width, 240px) - 320px));
     min-width: 0;
     flex-shrink: 0;
     border-left: 1px solid var(--border);
@@ -615,9 +614,9 @@
     position: absolute;
     inset: 0 auto 0 0;
     z-index: 2;
-    width: calc(min(88cqw, 420px) + env(safe-area-inset-left));
+    width: calc(min((100% - var(--safe-left) - var(--safe-right)) * 0.88, 420px) + var(--safe-left));
     box-sizing: border-box;
-    padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom) env(safe-area-inset-left);
+    padding: var(--safe-top) 0 var(--safe-bottom) var(--safe-left);
     background: var(--bg-tertiary);
     box-shadow: var(--shadow-dialog);
   }
@@ -634,7 +633,7 @@
     width: auto;
     height: 75%;
     box-sizing: border-box;
-    padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    padding: 0 var(--safe-right) var(--safe-bottom) var(--safe-left);
     border-left: none;
     border-top: 1px solid var(--border);
     border-radius: var(--r-lg) var(--r-lg) 0 0;
@@ -646,7 +645,7 @@
      already keeps out of the navigation bar */
   .stage-shell.narrow .chat.sheet.above-dock {
     top: 25%;
-    bottom: calc(var(--dock-space) + env(safe-area-inset-bottom));
+    bottom: calc(var(--dock-space) + var(--safe-bottom));
     height: auto;
     padding-bottom: 0;
   }
@@ -654,25 +653,29 @@
   /* A phone on its side: under 400 px of height the big tile needs all of it
      (the call view drops its strip, CallView.svelte), and the dock lays the
      talk button beside the controls. */
-  @media (max-height: 520px) and (pointer: coarse) {
-    .stage-top {
+  @media (pointer: coarse) {
+    :global(html[data-low]) .stage-top {
       min-height: 0;
       padding-block: 0;
     }
 
-    .dock.ptt > :global(.mobile-ptt) {
+    :global(html[data-low]) .dock.ptt > :global(.mobile-ptt) {
       min-height: var(--hit);
       padding-block: 0;
     }
 
-    .dock.ptt {
-      flex-direction: row;
-      justify-content: center;
-      padding: var(--sp-1) var(--sp-3);
-    }
+    /* Beside each other only where the width is there: a scaled upright phone is as low, and
+       there the row pushed Mute and Leave out of the bar */
+    @container stage (min-width: 360px) {
+      :global(html[data-low]) .dock.ptt {
+        flex-direction: row;
+        justify-content: center;
+        padding: var(--sp-1) var(--sp-3);
+      }
 
-    .dock.ptt > :global(.mobile-ptt) {
-      flex: 0 1 220px;
+      :global(html[data-low]) .dock.ptt > :global(.mobile-ptt) {
+        flex: 0 1 220px;
+      }
     }
   }
 </style>

@@ -1,4 +1,4 @@
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import { addNotification } from './notifications';
 import { micNotOpened, tryMicAgain } from './mic-failed';
 import {
@@ -11,6 +11,7 @@ import {
   stopTransmit,
   toggleDeafen,
   toggleMute,
+  voiceMode,
 } from './voice';
 import { back } from './back-stack';
 
@@ -111,11 +112,14 @@ if (typeof window !== 'undefined') {
     // the commands directly opened the microphone without anything in the UI
     // knowing, so the voice bar showed nothing and the voice-activation
     // auto-start could not tell the mic was already open.
+    //
+    // Only where a press talks: a release in the other modes would close the
+    // microphone they hold open.
     (window as any).__voipc_ptt_press = () => {
-      void startTransmit();
+      if (get(voiceMode) === 'ptt') void startTransmit();
     };
     (window as any).__voipc_ptt_release = () => {
-      void stopTransmit();
+      if (get(voiceMode) === 'ptt') void stopTransmit();
     };
 
     // Notification action: the call notification's button. It is the call's,

@@ -1,7 +1,8 @@
-// The Android app's own camera while the app is on no screen: off, its device closed and the room
-// told, for Android gives no camera to an app in the background, and nobody films from a pocket.
-// Back in the app, in the same call, it comes on again; after a cut it stays off, and the reconnect
-// says so. The screen stays on while it films, and a camera test in Settings ends.
+// A phone's own camera while the app, or the page in its browser, is on no screen: off, its device
+// closed and the room told, for Android gives no camera to an app in the background (its browser
+// tells the page nothing, and the others kept looking at a frozen face), and nobody films from a
+// pocket. Back on the screen, in the same call, it comes on again; after a cut it stays off, and
+// the reconnect says so. The screen stays on while it films, and a camera test in Settings ends.
 
 import { derived, get, type Unsubscriber } from "svelte/store";
 import type { Facing } from "../camera-stage-rules.js";
@@ -11,7 +12,7 @@ import { voice } from "./channels.js";
 import { keepAwake } from "./keep-awake.js";
 import { addNotification } from "./notifications.js";
 import { pageShown } from "./page-shown.js";
-import { isAndroidApp } from "./platform.js";
+import { isMobile } from "./platform.js";
 
 const seat = () => {
   const v = get(voice);
@@ -60,4 +61,4 @@ export function followAway(): Unsubscriber {
   });
 }
 
-if (isAndroidApp) followAway();
+if (get(isMobile)) followAway();

@@ -44,7 +44,7 @@ only what `mode` accepts, which is what a mod would put in a dropdown.
 
 ## Turning it on
 
-Settings → Game Integration → *Let a game place people for me*.
+Settings → Games → *Let a game place people for me*.
 
 The listener binds `127.0.0.1` only and is off until the user enables it. The
 default port is **39987**.
@@ -91,7 +91,7 @@ VoIPC answers with a `state` message:
   that position to the channel, encrypted like voice, so the other members
   place themselves — for games whose client can see where *it* is and nothing
   more. Beacon mode is the one thing here that puts anything on the wire, so
-  the player has to allow it in Settings → Game Integration first; until they
+  the player has to allow it in Settings → Games first; until they
   do, `hello` is answered with the error `beacon_not_allowed`, naming the
   setting.
 
@@ -483,7 +483,7 @@ change anything, at the price named above.
   port. An origin never carries a path. Everything else is refused,
   because any web page a player has open can otherwise reach a local port — and
   a name like `localhost.example.com` is an ordinary internet host, not
-  loopback. Settings → Game Integration takes extra origins, one per line, each
+  loopback. Settings → Games takes extra origins, one per line, each
   matched exactly. `null` is refused: it is not one page but every sandboxed
   frame, `data:` URL and `file://` page, so to test from a page, serve it from
   `localhost` (allowed without configuration).
@@ -515,7 +515,7 @@ change anything, at the price named above.
   and they stop the moment the player leaves the channel the game joined.
 - **Broadcasting the player's position** (`hello.mode: "beacon"`) and
   **pressing their push-to-talk** (`transmit`) each need their own switch in
-  Settings → Game Integration, both off by default. Nothing else a mod sends
+  Settings → Games, both off by default. Nothing else a mod sends
   leaves the machine or opens a microphone.
 - **Taking either switch back stops what is happening**, not what happens next:
   unticking *press my push-to-talk* lets the microphone go that instant, and
@@ -652,14 +652,14 @@ which is stable from 1.0 on; `reason` is English for a log and may change.
 | `mix_taken` | `hello` while another origin owns the mix | Nothing; the other game has it |
 | `sdk_version` | `hello` with an `sdk` this VoIPC does not speak | Speak `sdk: 1` |
 | `bad_mode` | `hello` with an unknown `mode` | Use `players` or `beacon` |
-| `beacon_not_allowed` | `hello` with `mode: "beacon"` | Ask the player to allow it in Settings → Game Integration |
+| `beacon_not_allowed` | `hello` with `mode: "beacon"` | Ask the player to allow it in Settings → Games |
 | `join_failed` | `hello`, when the server refused the join or it timed out | Log it; wrong password, full channel |
 | `no_hello` | `update` or `transmit` before an `ingame` `hello` | Send `hello` |
 | `rehello` | `update` after a reconnect, a voice move or an admin move | Send `hello` again |
 | `player_left` | `update`, `transmit` or `hello` after the player moved themselves | Wait for `state: returned` |
 | `not_in_voice` | `update` while the player is in no voice channel | Wait |
 | `bad_update` | `update` with a non-finite position or a player listed twice | Fix the update; it was not applied |
-| `transmit_not_allowed` | `transmit` | Ask the player to allow it in Settings → Game Integration |
+| `transmit_not_allowed` | `transmit` | Ask the player to allow it in Settings → Games |
 | `transmit_expired` | pushed: a `transmit` held for 60 s was let go | Send `on: true` again only if a fresh check finds the key still down |
 
 ## Protocol version

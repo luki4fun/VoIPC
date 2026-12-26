@@ -183,15 +183,26 @@
 
   /* A phone on its side: under 520 px of height the big tile needs all of it,
      and the strip goes (its cameras are then on no screen, so not asked for) */
-  @media (max-height: 520px) and (pointer: coarse) {
-    .focus .tiles {
+  @media (pointer: coarse) {
+    :global(html[data-low]) .focus .tiles {
       height: 0;
       padding: 0;
     }
 
-    .focus .slot.big {
+    :global(html[data-low]) .focus .slot.big {
       bottom: var(--pad);
     }
+  }
+
+  /* On a computer only over a chat docked below it (StreamStage.svelte): in the app's own 800 x 600
+     at 150 % the bar and the strip left the picture nothing */
+  :global(html[data-low] .stream-stage.below) .focus .tiles {
+    height: 0;
+    padding: 0;
+  }
+
+  :global(html[data-low] .stream-stage.below) .focus .slot.big {
+    bottom: var(--pad);
   }
 
   /* The strip's tiles are small: the name and marks only, on the picture or the avatar */

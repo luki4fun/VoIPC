@@ -6,7 +6,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { get, writable } from "svelte/store";
 import { base64Chunks, loadKey, referencedHashes, refersTo } from "./file-rules";
-import type { FileBlob, FileConv } from "./types";
+import type { FileBlob, FileConv, FileRef } from "./types";
 import type { ChatPlace } from "./chat-rules";
 import {
   channelMessages,
@@ -21,9 +21,10 @@ import { chatHistoryDisabled } from "./stores/settings";
 import { users } from "./stores/users";
 import { scoped } from "./stores/scoped";
 import { isAndroidApp, isWeb } from "./stores/platform";
-import { addNotification } from "./stores/notifications";
+import { addNotification, refused } from "./stores/notifications";
 import { runsCode, saveName } from "./file-rules";
 import { confirmAction } from "./stores/confirm";
+import { sniff } from "./file-sniff";
 
 /** What each relay takes (`Authenticated.files`), from `file-limits`; null
  *  for one that keeps no files, where the composer offers none. */
@@ -150,6 +151,8 @@ export function fetchFile(server: string, conv: FileConv, file: FileBlob, op?: s
 }
 
 export function cancelFile(op: string): Promise<void> {
+  // A download that shares another card's load has nothing of its own to stop: it ends here
+  downloads.update((m) => ([...m.values()].includes(op) ? new Map([...m].filter(([, o]) => o !== op)) : m));
   if (isAndroidApp) {
     stopped.add(op);
     // A load's op never stages: not kept past any staging there could be
@@ -196,6 +199,67 @@ export async function saveFile(bytes: Uint8Array, name: string, mime = "applicat
   // Android: the system's picker asks where, and answers in __voipc_saved
   if (bridge?.saveFile) bridge.saveFile(path, as, mime);
   else addNotification("Saved");
+}
+
+/** The Downloads under way, by server and file (`loadKey`), each with its op: a card made anew for
+ *  one shows how far it is, and can stop it. */
+export const downloads = writable<Map<string, string>>(new Map());
+
+/** The card a Download was pressed on, for as long as it is there. */
+export interface DownloadCard {
+  here: () => boolean;
+  /** Draw what came, before the save asks where. Still under `op`. */
+  loaded: (bytes: Uint8Array, op: string) => Promise<void>;
+  failed: (why: string) => void;
+}
+
+/**
+ * Fetch a file somebody pressed Download on, and save it. It goes on without its card: looking at
+ * another conversation meanwhile takes the card away, not the download. A failure is then a toast.
+ */
+export async function downloadFile(server: string, conv: FileConv, file: FileRef, card: DownloadCard): Promise<void> {
+  const key = loadKey(server, file);
+  if (get(downloads).has(key)) return;
+  const op = newOp();
+  downloads.update((m) => new Map(m).set(key, op));
+  const over = () => {
+    forgetProgress(op);
+    downloads.update((m) => {
+      if (m.get(key) !== op) return m;
+      const next = new Map(m);
+      next.delete(key);
+      return next;
+    });
+  };
+  const mine = () => get(downloads).get(key) === op;
+  try {
+    let bytes: Uint8Array | undefined;
+    while (!bytes) {
+      // Another card's Load of the same file ends when that card goes; this does not
+      const shared = loading.has(key);
+      try {
+        bytes = await fetchFile(server, conv, file, op);
+      } catch (e) {
+        if (!shared || String(e) !== "cancelled" || !mine()) throw e;
+      }
+    }
+    if (!mine()) return;
+    if (card.here()) await card.loaded(bytes, op);
+    // Loaded: its bar does not wait for the save dialog's answer
+    over();
+    await saveFile(bytes, file.name, sniff(bytes)?.mime);
+  } catch (e) {
+    const why = String(e);
+    if (why === "cancelled" || !mine()) return;
+    if (card.here()) card.failed(why);
+    else {
+      const text = `${file.name} was not downloaded: ${why}`;
+      if (why === FILE_UNAVAILABLE) refused(text);
+      else addNotification(text, "error");
+    }
+  } finally {
+    over();
+  }
 }
 
 // Android's picker answers here (MainActivity.kt `finishSave`): true saved,

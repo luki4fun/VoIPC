@@ -3,12 +3,15 @@
 import { get } from "svelte/store";
 import { connectionState, latency, viaTcp } from "../stores/connection.js";
 import { channels, voice, channelNameById } from "../stores/channels.js";
-import { addNotification } from "../stores/notifications.js";
-import { activeDmUserId, activeTextChannelId, joinedTextChannelIds } from "../stores/chat-state.js";
+import { addNotification, refused } from "../stores/notifications.js";
+import { activeDmUserId, activeDmUsername, activeTextChannelId, joinedTextChannelIds } from "../stores/chat-state.js";
 import { cameraOnAtDrop } from "../stores/camera.js";
 import { isSharingScreen } from "../stores/screenshare.js";
-import { offAfterCut, roomAtDrop } from "../rejoin-rules.js";
+import { offAfterCut, roomAtDrop, type AtDrop } from "../rejoin-rules.js";
+import { failureOf } from "../failure-rules.js";
+import { notifyUnfocused } from "../desktop-notify.js";
 import {
+  comeBack,
   disconnectServer,
   fromServer,
   noteAnswer,
@@ -30,6 +33,30 @@ import { playDisconnectedSound } from "../sounds.js";
 import { dropMediaKeyWait } from "../stores/media-key-wait.js";
 import { dropUnreadable } from "../stores/key-health.js";
 import { connectionDropped, linkAnswered } from "../stores/chat-outgoing.js";
+
+/**
+ * What a connection's end takes its person out of. Read while the channel list is still ours: the
+ * reconnect may land on a restarted server, where the ids are new but the channels people were in
+ * are the same ones they would recognise. The text channels by name; the voice room with what
+ * tells it from another room of that name, and only if the call was on this server (dive 6 F6).
+ */
+function atDrop(server: string): AtDrop {
+  const list = get(channels.peek(server));
+  const seat = get(voice);
+  const here = seat?.server === server;
+  const seatRoom = here ? list.find((c) => c.channel_id === seat.channelId) : undefined;
+  const inDm = get(activeDmUserId.peek(server)) !== null;
+  const shownText = inDm ? null : get(activeTextChannelId.peek(server));
+  return {
+    voice: seatRoom ? roomAtDrop(seatRoom, relayRun(server)) : null,
+    off: here ? offAfterCut(cameraOnAtDrop(server), get(isSharingScreen)) : "",
+    text: [...get(joinedTextChannelIds.peek(server))].map((id) => channelNameById(server, id)).filter((n) => n !== ""),
+    open: shownText === null ? "" : channelNameById(server, shownText),
+    dm: inDm ? get(activeDmUsername.peek(server)) : "",
+    // On a big relay the first try waits its turn (dive 6 F5)
+    online: list.find((c) => c.channel_id === 0)?.user_count ?? 0,
+  };
+}
 
 /** What each of this area's server events does, by name (`listenTable`). */
 export const connectionListeners = {
@@ -90,33 +117,22 @@ export const connectionListeners = {
 
     // Play disconnected sound on initial loss (not during reconnect retries)
     playDisconnectedSound();
-    // Read here because this runs while the channel list is still ours: the
-    // reconnect may land on a restarted server, where the ids are new but the
-    // channels people were in are the same ones they would recognise. The text
-    // channels by name; the voice room with what tells it from another room of
-    // that name, and only if the call was on this server (dive 6 F6).
-    const seat = get(voice);
-    const seatRoom = seat?.server === server ? get(channels.peek(server)).find((c) => c.channel_id === seat.channelId) : undefined;
-    const prevVoice = seatRoom ? roomAtDrop(seatRoom, relayRun(server)) : null;
-    const off = seat?.server === server ? offAfterCut(cameraOnAtDrop(server), get(isSharingScreen)) : "";
-    const prevText = [...get(joinedTextChannelIds.peek(server))]
-      .map((id) => channelNameById(server, id))
-      .filter((n) => n !== "");
-    const shownText = get(activeDmUserId.peek(server)) === null ? get(activeTextChannelId.peek(server)) : null;
-    const prevOpen = shownText === null ? "" : channelNameById(server, shownText);
+    const previous = atDrop(server);
     // What was written into the dead link says so, while the chats still have their people
     connectionDropped(server);
     // What the connection held goes now, the call with it if it was this
     // server's: a channel id is a slot in one server's run, and the
     // reconnect may land on a restarted server that hands them out again.
-    // How many were online, read before the stores go: on a big relay the first try
-    // waits its turn (dive 6 F5)
-    const online = get(channels.peek(server)).find((c) => c.channel_id === 0)?.user_count ?? 0;
     resetServer(server);
-    void startReconnect(server, { voice: prevVoice, off, text: prevText, open: prevOpen, online }, reason);
+    void startReconnect(server, previous, reason);
   },
   "server-disconnected": (server: string, data: { reason: string }) => {
-    addNotification(`${fromServer(server)}${data.reason}`, "error", 0);
+    const { code, text } = failureOf(data.reason);
+    refused(`${fromServer(server)}${text}`, code === "signed_in_elsewhere" ? comeBack(server, atDrop(server)) : undefined);
+    // The call ends with it, for somebody in a game or with the phone in a pocket too
+    playDisconnectedSound();
+    void notifyUnfocused(serverName(server, get(savedServers)), text);
+    connectionDropped(server);
     // This server only, and closed before the socket is: the
     // connection-lost that follows is then for a server that is not open,
     // and is dropped before it can start the reconnect loop. Not

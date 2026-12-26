@@ -130,10 +130,10 @@ pub struct AppState {
     pub deafen_binding: Arc<std::sync::RwLock<Option<PttBinding>>>,
     /// Persistent user configuration (std Mutex — config saves are fast sync ops).
     pub config: std::sync::Mutex<crate::config::AppConfig>,
-    /// Set while the settings-panel mic test runs; cleared to stop it.
-    pub mic_test_active: Arc<AtomicBool>,
-    /// The output test is playing (first-run setup, or Settings).
-    pub output_test_active: Arc<AtomicBool>,
+    /// The settings-panel mic test.
+    pub mic_test: crate::device_tests::TestRun,
+    /// The output test (first-run setup).
+    pub output_test: crate::device_tests::TestRun,
     /// Capture-side mic gain as f32 bits (1.0 = unity), applied in the
     /// audio callback of both the voice capture and the mic test.
     pub input_gain: Arc<AtomicU32>,
@@ -269,8 +269,8 @@ impl AppState {
             mute_binding: Arc::new(std::sync::RwLock::new(None)),
             deafen_binding: Arc::new(std::sync::RwLock::new(None)),
             config: std::sync::Mutex::new(crate::config::AppConfig::default()),
-            mic_test_active: Arc::new(AtomicBool::new(false)),
-            output_test_active: Arc::new(AtomicBool::new(false)),
+            mic_test: Default::default(),
+            output_test: Default::default(),
             input_gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             sender_lane: Arc::new(AtomicU32::new(0)),
             ptt_user: Arc::new(AtomicBool::new(false)),

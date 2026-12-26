@@ -241,7 +241,7 @@
     {#if mic.missing}
       <span class="toggle-hint device-missing" role="note">“{mic.missing}” is not connected. Plug it in, or pick another one.</span>
     {/if}
-    <select value={mic.value} onchange={changeInputDevice}>
+    <select value={mic.value} aria-label="Microphone" onchange={changeInputDevice}>
       {#if mic.missing}
         <option value={mic.missing} disabled>{mic.missing} (not connected)</option>
       {/if}
@@ -286,7 +286,7 @@
     {#if speakers.missing}
       <span class="toggle-hint device-missing" role="note">“{speakers.missing}” is not connected. Plug it in, or pick another one.</span>
     {/if}
-    <select value={speakers.value} onchange={changeOutputDevice}>
+    <select value={speakers.value} aria-label="Speakers" onchange={changeOutputDevice}>
       {#if speakers.missing}
         <option value={speakers.missing} disabled>{speakers.missing} (not connected)</option>
       {/if}
@@ -321,7 +321,7 @@
         </span>
       {:else}
         <span class="current-key">{keyLabel($pttKey)}</span>
-        <button class="change-key-btn" onclick={() => startKeyCapture("ptt")}>Change</button>
+        <button class="change-key-btn" onclick={() => startKeyCapture("ptt")} aria-label="Change the talk key">Change</button>
       {/if}
     </div>
     {#if shadows($pttKey)}
@@ -364,9 +364,9 @@
         >{captureHint}</span>
       {:else}
         <span class="current-key">{$muteKey ? keyLabel($muteKey) : "Not set"}</span>
-        <button class="change-key-btn" onclick={() => startKeyCapture("mute")}>Change</button>
+        <button class="change-key-btn" onclick={() => startKeyCapture("mute")} aria-label="Change the mute key">Change</button>
         {#if $muteKey}
-          <button class="change-key-btn" onclick={() => clearToggleKey("mute")}>Clear</button>
+          <button class="change-key-btn" onclick={() => clearToggleKey("mute")} aria-label="Clear the mute key">Clear</button>
         {/if}
       {/if}
     </div>
@@ -384,15 +384,15 @@
         >{captureHint}</span>
       {:else}
         <span class="current-key">{$deafenKey ? keyLabel($deafenKey) : "Not set"}</span>
-        <button class="change-key-btn" onclick={() => startKeyCapture("deafen")}>Change</button>
+        <button class="change-key-btn" onclick={() => startKeyCapture("deafen")} aria-label="Change the deafen key">Change</button>
         {#if $deafenKey}
-          <button class="change-key-btn" onclick={() => clearToggleKey("deafen")}>Clear</button>
+          <button class="change-key-btn" onclick={() => clearToggleKey("deafen")} aria-label="Clear the deafen key">Clear</button>
         {/if}
       {/if}
     </div>
     <span class="toggle-hint">
       {$globalKeysProblem
-        ? "Do not work right now, for the same reason as the talk key above. Ctrl+M and Ctrl+D work in this window."
+        ? "Work only while this window is in front, for the same reason as the talk key above."
         : "Work system-wide, even while the window is unfocused or in the tray"}
     </span>
   </div>
@@ -403,7 +403,7 @@
     <label class="toggle-row">
       <input type="checkbox" checked={$volumeKeyPtt} onchange={handleVolumeKeyPtt} />
       <span class="toggle-label">Use the volume button to talk</span>
-      <span class="toggle-hint">Hold Volume Down to talk (overrides normal volume control)</span>
+      <span class="toggle-hint">Hold Volume Down to talk, in a call with push to talk. Everywhere else it changes the volume.</span>
     </label>
   </div>
 {/if}
@@ -411,7 +411,7 @@
 {#if !isWeb}
 <div class="section">
   <h4>Screen share</h4>
-  <select value={$screenShareCodec} onchange={changeScreenShareCodec}>
+  <select value={$screenShareCodec} aria-label="Screen share video format" onchange={changeScreenShareCodec}>
     <option value="h264">H.264 — every viewer can watch</option>
     <option value="h265">H.265 — less bandwidth, desktop viewers only</option>
   </select>

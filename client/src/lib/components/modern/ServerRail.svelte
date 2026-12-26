@@ -23,6 +23,7 @@
   import { cleanServerName } from "../../profile-rules.js";
   import Icon from "../Icons.svelte";
   import { menu as menuAction } from "../../actions/menu.js";
+  import { pagePoint } from "../../ui-scale.js";
 
   interface Props {
     onadd: () => void;
@@ -96,17 +97,17 @@
   let menu = $state<{ entry: ServerEntry; x: number; y: number } | null>(null);
   let pressTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function openMenu(entry: ServerEntry, x: number, y: number) {
-    menu = { entry, x, y };
+  function openMenu(entry: ServerEntry, at: { x: number; y: number }) {
+    menu = { entry, ...at };
   }
 
   // A phone has no right click: hold the icon instead.
   function pressStart(entry: ServerEntry, e: PointerEvent) {
     if (e.pointerType !== "touch") return;
-    const { clientX, clientY } = e;
+    const at = pagePoint(e);
     pressTimer = setTimeout(() => {
       pressTimer = null;
-      openMenu(entry, clientX, clientY);
+      openMenu(entry, at);
     }, 500);
   }
 
@@ -150,14 +151,14 @@
       }}
       oncontextmenu={(e) => {
         e.preventDefault();
-        openMenu(entry, e.clientX, e.clientY);
+        openMenu(entry, pagePoint(e));
       }}
       onpointerdown={(e) => pressStart(entry, e)}
       onpointerup={pressEnd}
       onpointerleave={pressEnd}
       onpointercancel={pressEnd}
       title={stateLabel(entry)}
-      aria-label={stateLabel(entry)}
+      aria-label="{stateLabel(entry)}{entry.unread > 0 ? `, ${entry.unread} unread` : ""}"
       aria-current={entry.active ? "true" : undefined}
     >
       <span class="pill" class:show={entry.active || entry.unread > 0}></span>
@@ -195,7 +196,7 @@
     <!-- Kept on screen: a long press near the bottom used to open it below the edge -->
     <div
       class="rail-menu"
-      style="left: min({menu.x}px, calc(100vw - 216px)); top: min({menu.y}px, calc(100dvh - 140px));"
+      style="left: min({menu.x}px, calc(var(--window-w, 100vw) - 216px)); top: min({menu.y}px, calc(var(--window-h, 100dvh) - 140px));"
       use:menuAction={{ onclose: () => (menu = null), label: menu.entry.name }}
     >
       <div class="rail-menu-title">{menu.entry.name}</div>

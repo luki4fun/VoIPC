@@ -137,7 +137,15 @@ fn a_share_whose_frames_do_not_open_is_asked_for_no_keyframe() {
         control.try_recv().is_err(),
         "nothing asked of a share that does not open"
     );
+    // The time to ask is long past and stays there: the loop must not wake for it at once,
+    // again and again (rc.8, NAT-5: a whole processor core)
+    assert!(watch.wake_at(now) >= now + KEYFRAME_REASK);
     health.opened(7);
+    assert_eq!(
+        watch.wake_at(now),
+        watch.next_request_at(),
+        "its frames open again: asked at once"
+    );
     watch.request_keyframe();
     assert!(control.try_recv().is_ok(), "asked once its frames open");
 }

@@ -134,7 +134,7 @@
     if (!d) return;
     const ok = await confirmAction({
       title: `Reset ${d.user.name}'s two-factor codes?`,
-      body: "Their codes, recovery codes and remembered devices go, and they are signed out. They sign in with their password next, and set up codes again.",
+      body: "Their codes, recovery codes and remembered devices go, and they are signed out. Next they need their password, or their recovery key if they sign in with Discord: ask first whether they still have it. Then they set up codes again.",
       confirm: "Reset codes",
       danger: true,
     });

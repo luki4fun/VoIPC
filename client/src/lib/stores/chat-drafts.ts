@@ -28,6 +28,11 @@ export function draftOf(server: string, key: string): string {
   return get(drafts.peek(server)).get(key) ?? "";
 }
 
+/** Everything not sent yet on `server`, for a way back after the server is gone from the list. */
+export function draftsOf(server: string): Map<string, string> {
+  return new Map(get(drafts.peek(server)));
+}
+
 /** What stands in the box now; nothing left in it is no draft. */
 export function keepDraft(server: string, key: string, text: string): void {
   if (draftOf(server, key) === text) return;

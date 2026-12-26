@@ -100,7 +100,7 @@
     right: 16px;
     /* Clear of the message box and the send button */
     bottom: 88px;
-    width: min(280px, 60vw);
+    width: min(280px, 60%);
     display: flex;
     flex-direction: column;
     background: #000;

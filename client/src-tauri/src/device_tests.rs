@@ -7,8 +7,74 @@ use crate::network;
 use crate::network::capture::settle_ptt_mic;
 #[cfg(not(target_os = "android"))]
 use crate::network::capture::{mic_error_text, mic_plan, stop_capture, MicPlan};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use tauri::State;
+
+#[cfg(test)]
+mod tests;
+
+/// Whether one of the device tests runs, and which start of it: an odd number is a running one,
+/// and each start and each end counts on. So a test that was stopped knows it, however soon the
+/// next one starts.
+#[derive(Clone, Default)]
+pub struct TestRun(Arc<AtomicU32>);
+
+impl TestRun {
+    pub fn on(&self) -> bool {
+        self.0.load(Ordering::Relaxed) % 2 == 1
+    }
+
+    /// The new run, or None while one is going.
+    #[cfg(not(target_os = "android"))]
+    fn start(&self) -> Option<Run> {
+        let last = self.0.load(Ordering::Relaxed);
+        let number = last.wrapping_add(1);
+        let started = last.is_multiple_of(2) && self.step(last);
+        started.then(|| Run {
+            of: self.clone(),
+            number,
+        })
+    }
+
+    fn stop(&self) {
+        let now = self.0.load(Ordering::Relaxed);
+        if now % 2 == 1 {
+            self.step(now);
+        }
+    }
+
+    /// Counts on from `from`, unless somebody else did. Whether it was us.
+    fn step(&self, from: u32) -> bool {
+        self.0
+            .compare_exchange(
+                from,
+                from.wrapping_add(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+}
+
+/// One start of a device test, as its thread holds it.
+#[cfg(not(target_os = "android"))]
+struct Run {
+    of: TestRun,
+    number: u32,
+}
+
+#[cfg(not(target_os = "android"))]
+impl Run {
+    fn on(&self) -> bool {
+        self.of.0.load(Ordering::Relaxed) == self.number
+    }
+
+    /// It ends by itself. A test started since is not touched.
+    fn end(&self) {
+        self.of.step(self.number);
+    }
+}
 
 /// What the microphone test's chain reads: the call's own settings.
 #[cfg(not(target_os = "android"))]
@@ -75,10 +141,9 @@ pub async fn start_mic_test(
                 );
             }
         }
-        if state.mic_test_active.swap(true, Ordering::Relaxed) {
+        let Some(run) = state.mic_test.start() else {
             return Ok(()); // already running
-        }
-        let active = state.mic_test_active.clone();
+        };
         let gain = state.input_gain.clone();
         let sender_lane = state.sender_lane.clone();
         let noise_suppression = state.noise_suppression.clone();
@@ -102,7 +167,7 @@ pub async fn start_mic_test(
                 Ok(r) => r,
                 Err(e) => {
                     tracing::warn!("microphone test: {e}");
-                    active.store(false, Ordering::Relaxed);
+                    run.end();
                     let _ = app.emit(
                         "mic-test-error",
                         serde_json::json!({"error": mic_error_text(&e.to_string())}),
@@ -165,10 +230,10 @@ pub async fn start_mic_test(
             // since the last one: a fixed 50 ms read per 50-ms-and-a-bit pass
             // lets the backlog creep up while the monitor's playback starves.
             let mut buf = vec![0.0f32; ringbuf::traits::Observer::capacity(&consumer).get()];
-            while active.load(Ordering::Relaxed) {
+            while run.on() {
                 // Unplugged: the meter would just stand still
                 if error_flag.load(Ordering::Relaxed) {
-                    active.store(false, Ordering::Relaxed);
+                    run.end();
                     let _ = app.emit(
                         "mic-test-error",
                         serde_json::json!({
@@ -227,7 +292,7 @@ pub async fn start_mic_test(
 /// Stop the mic test (no-op if not running).
 #[tauri::command]
 pub async fn stop_mic_test(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), ()> {
-    state.mic_test_active.store(false, Ordering::Relaxed);
+    state.mic_test.stop();
     // Push-to-talk in a call: the microphone the test borrowed opens again
     settle_ptt_mic(&state, app).await;
     Ok(())
@@ -257,10 +322,9 @@ pub async fn start_output_test(
     }
     #[cfg(not(target_os = "android"))]
     {
-        if state.output_test_active.swap(true, Ordering::Relaxed) {
+        let Some(run) = state.output_test.start() else {
             return Ok(()); // already running
-        }
-        let active = state.output_test_active.clone();
+        };
         let device = state.config().output_device.clone();
         tokio::task::spawn_blocking(move || {
             use ringbuf::traits::{Observer as _, Producer as _};
@@ -273,7 +337,7 @@ pub async fn start_output_test(
                 match l4f_audio::playback::start_playback(device.as_deref(), flag, None) {
                     Ok((s, p)) if s.sample_rate() == 48_000 => (s, p),
                     Ok(_) => {
-                        active.store(false, Ordering::Relaxed);
+                        run.end();
                         let _ = app.emit(
                             "output-test-error",
                             serde_json::json!({"error": "The output test needs a 48 kHz device"}),
@@ -281,7 +345,7 @@ pub async fn start_output_test(
                         return;
                     }
                     Err(e) => {
-                        active.store(false, Ordering::Relaxed);
+                        run.end();
                         let _ = app.emit(
                             "output-test-error",
                             serde_json::json!({"error": e.to_string()}),
@@ -298,7 +362,7 @@ pub async fn start_output_test(
             let mut left = true;
             let mut side_started = std::time::Instant::now();
             let _ = app.emit("output-test-side", serde_json::json!({"side": "left"}));
-            while active.load(Ordering::Relaxed) {
+            while run.on() {
                 // Topped up by the ring's level, not fed a frame per timer
                 // tick: a sleep overshoots, so one frame per 20 ms sleep runs
                 // short of the device and crackles. Five frames in hand is
@@ -330,5 +394,5 @@ pub async fn start_output_test(
 /// Stop the output test (no-op if not running).
 #[tauri::command]
 pub fn stop_output_test(state: State<'_, AppState>) {
-    state.output_test_active.store(false, Ordering::Relaxed);
+    state.output_test.stop();
 }

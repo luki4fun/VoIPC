@@ -2,13 +2,13 @@ import { get, writable } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 
 import { voice, voiceServer } from "./channels.js";
-import { isMuted, isTransmitting, setSelfDeafened, setSelfMuted } from "./connection.js";
+import { isDeafened, isMuted, isTransmitting, setSelfDeafened, setSelfMuted } from "./connection.js";
 import type { DeviceTrouble } from "../device-notice-rules.js";
 import { failureOf } from "../failure-rules.js";
 import { deviceFailed } from "./device-notice.js";
 import { micFailed, micLost, micNotOpened, micOpened, micSeatChanged, tryMicAgain } from "./mic-failed.js";
 import { clearMixer } from "./mixer.js";
-import { addNotification } from "./notifications.js";
+import { addNotification, removeNotification } from "./notifications.js";
 import { resetRoom } from "./room.js";
 import { resetScreenShareState } from "./screenshare.js";
 import { voiceRestriction } from "./restrictions.js";
@@ -21,6 +21,9 @@ export type VoiceMode = "ptt" | "vad" | "always_on";
 
 /** Current voice activation mode. */
 export const voiceMode = writable<VoiceMode>("ptt");
+
+// The Android app's volume key is the talk key only where a press talks (MainActivity)
+voiceMode.subscribe((mode) => (globalThis as any).__VoIPC?.setPushToTalk?.(mode === "ptt"));
 
 /** VAD threshold in dB (typically -60 to 0). */
 export const vadThreshold = writable<number>(-40);
@@ -95,6 +98,7 @@ export async function leaveVoice(): Promise<void> {
   const now = get(voice);
   if (now?.server !== seat.server || now.channelId !== seat.channelId) return;
   voice.set(null);
+  dropPhoneCallNote();
   // The cue the lobby's confirmation used to play: that one now finds no call to end
   playChannelSwitchSound();
 }
@@ -184,6 +188,24 @@ export async function toggleMute(): Promise<void> {
   }
 }
 
+/** The phone's talk button while a mute or a deafen keeps the microphone shut: both go off. */
+export async function unsilence(): Promise<void> {
+  if (get(isDeafened)) await toggleDeafen();
+  if (get(isMuted)) await toggleMute();
+}
+
+/** The word that a phone call muted us. It waits for the person, who is on the phone as it comes,
+ *  until they unmute or leave the call; not for the connection, which the phone call may cut. */
+let phoneCallNote: number | null = null;
+
+function dropPhoneCallNote(): void {
+  if (phoneCallNote !== null) removeNotification(phoneCallNote);
+  phoneCallNote = null;
+}
+isMuted.subscribe((muted) => {
+  if (!muted) dropPhoneCallNote();
+});
+
 /**
  * Android: a phone call took the microphone. Mutes, and only ever mutes: no
  * path from here unmutes, the user does that when they are back. Through the
@@ -195,7 +217,7 @@ export async function muteForPhoneCall(): Promise<void> {
     const now = await invoke<boolean>("set_mute", { muted: true });
     const was = get(isMuted);
     setSelfMuted(now);
-    if (now && !was) addNotification("Muted for the phone call. Unmute when you are back.", "info");
+    if (now && !was) phoneCallNote = addNotification("Muted for the phone call. Unmute when you are back.", "info", 0);
   } catch (e) {
     console.error("Failed to mute for the phone call:", e);
   }

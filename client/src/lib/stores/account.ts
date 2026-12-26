@@ -7,6 +7,7 @@
 import { get, writable } from "svelte/store";
 import { scoped } from "./scoped.ts";
 import type { AccountInfo, RelayAccounts } from "../types.js";
+import type { ConfirmRequest } from "./confirm.js";
 import { toHex } from "../hex.ts";
 
 /** The relay has accounts (from `Authenticated.accounts`), or null. */
@@ -23,6 +24,39 @@ export const account = scoped<{ name: string; relayId: string; info: AccountInfo
 
 /** An account id as the backends print it. */
 export const accountHex = (id: number[]) => toHex(id);
+
+/** An account on a server, as `refusedKeys` names it. */
+export const accountAt = (server: string, name: string): string => `${server} ${name.trim().toLowerCase()}`;
+
+/** The accounts (`accountAt`) whose key from this device their server refused: the list of
+ *  remembered devices, which keeps it, is behind there. Only another way signs in, which was not
+ *  offered: a member with no password went round in a circle. */
+export const refusedKeys = writable<ReadonlySet<string>>(new Set());
+
+export function keyRefused(server: string, name: string): void {
+  refusedKeys.update((all) => new Set(all).add(accountAt(server, name)));
+}
+/** This device has a key the server takes. */
+export function keyTaken(server: string, name: string): void {
+  refusedKeys.update((all) => new Set([...all].filter((a) => a !== accountAt(server, name))));
+}
+
+/** What pressing "Forget" on this device asks first, and says after: without a password it takes
+ *  more than one to get back in. Null asks nothing. */
+export function forgetWords(name: string, hasPassword: boolean): { ask: ConfirmRequest | null; done: string } {
+  if (hasPassword) return { ask: null, done: "this device is forgotten: the password is needed next time" };
+  return {
+    ask: {
+      title: "Forget this device?",
+      body:
+        `${name} has no password here. Without this device you need your recovery key to get back in, or another device ` +
+        "that is signed in. With none of them, your messages here are lost.",
+      confirm: "Forget this device",
+      danger: true,
+    },
+    done: "this device is forgotten: you need your recovery key or another device next time",
+  };
+}
 
 /** What the account dialogs show, one at a time. */
 export type AccountPrompt =

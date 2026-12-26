@@ -19,6 +19,7 @@
     turnCameraOn,
   } from "../stores/camera.js";
   import { addNotification } from "../stores/notifications.js";
+  import { pageBox } from "../ui-scale.js";
   import CameraDeviceMenu from "./CameraDeviceMenu.svelte";
   import Icon from "./Icons.svelte";
 
@@ -58,7 +59,7 @@
       menuAt = null;
       return;
     }
-    const r = (ev.currentTarget as HTMLElement).getBoundingClientRect();
+    const r = pageBox(ev.currentTarget as HTMLElement);
     menuAt = { x: r.left, y: r.bottom + 6, up: r.top - 6 };
   }
 </script>

@@ -144,13 +144,13 @@
       const fresh = await invoke<AppConfig>("load_config");
       vadThreshold.set(fresh.vad_threshold_db);
       pttKey.set(fresh.ptt_key);
+      rememberConnection.set(fresh.remember_connection);
       noiseSuppression.set(true);
       // The backend closed the microphone (the default mode is push-to-talk)
       // and told every server about the mute and deafen: our own rows follow.
       isTransmitting.set(false);
       setSelfMuted(false);
       setSelfDeafened(false);
-      rememberConnection.set(false);
       lastHost.set("localhost");
       lastPort.set(9987);
       lastUsername.set("");
@@ -237,7 +237,7 @@
     {#if remembered.length > 1}
       <button class="danger-btn btn btn-danger-outline" onclick={() => forgetRemembered(remembered)}>Forget all</button>
     {/if}
-    <span class="toggle-hint">Forgotten, an account needs its password again on this {isWeb ? "browser" : "device"}.</span>
+    <span class="toggle-hint">Forgotten, an account needs its password again on this {isWeb ? "browser" : "device"}, or its recovery key if it has no password.</span>
   {/if}
   {#if !isWeb && !$chatUnlocked}
     <span class="toggle-hint">

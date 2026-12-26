@@ -31,6 +31,7 @@
      toast arrives: polite for news, an alert for an error (H5-04) -->
 <div class="toast-container" aria-live="polite" bind:clientHeight={stackHeight}>
   {#each $notifications as notification (notification.id)}
+    {@const report = notification.type === "error" && notification.report !== false}
     <div
       class="toast toast-{notification.type}"
       role={notification.type === "error" ? "alert" : "status"}
@@ -49,13 +50,13 @@
         aria-label="Dismiss"
         onclick={() => removeNotification(notification.id)}
       ><Icon name="close" size={14} /></button>
-      {#if notification.action || notification.type === "error"}
+      {#if notification.action || report}
         <div class="toast-actions">
           {#if notification.action}
             {@const action = notification.action}
             <button class="toast-action" onclick={() => press(notification, action.run)}>{action.label}</button>
           {/if}
-          {#if notification.type === "error"}
+          {#if report}
             <button class="toast-action quiet" onclick={() => press(notification, () => tellDeveloper.set(notification.message))}
               >Tell the developer</button
             >
@@ -73,6 +74,7 @@
     position: fixed;
     bottom: max(48px, calc(var(--dock-room, 0px) + 8px));
     right: 16px;
+    max-width: calc(100% - 32px);
     display: flex;
     flex-direction: column-reverse;
     gap: 8px;
@@ -92,7 +94,7 @@
     color: var(--text-primary);
     font-size: var(--fs-body);
     min-width: 240px;
-    max-width: min(380px, calc(100vw - 32px));
+    max-width: 380px;
     box-shadow: var(--shadow-menu);
     pointer-events: auto;
     animation: slide-in var(--dur-base) var(--ease-out);
@@ -152,7 +154,7 @@
     /* Across the screen between the gutters: centred from half way, a long
        one (a fingerprint) had half the width and stood three times as tall */
     :global(body:has([aria-modal="true"])) .toast-container {
-      top: calc(12px + env(safe-area-inset-top, 0px));
+      top: calc(12px + var(--safe-top));
       bottom: auto;
       right: 16px;
       left: 16px;
@@ -169,11 +171,11 @@
        stays covered the form's first fields instead (rc.3 device run). Its
        backdrop makes the room, and the dialog fits the rest */
     :global(html[data-toasts] body:has([aria-modal="true"]) :not(body):has(> [aria-modal="true"])) {
-      padding-top: calc(var(--toast-room) + 20px + env(safe-area-inset-top, 0px));
+      padding-top: calc(var(--toast-room) + 20px + var(--safe-top));
     }
 
     :global(html[data-toasts] body:has([aria-modal="true"]) [aria-modal="true"]) {
-      max-height: calc(100dvh - 52px - var(--toast-room) - env(safe-area-inset-top, 0px));
+      max-height: calc(var(--window-h, 100dvh) - 52px - var(--toast-room) - var(--safe-top));
     }
   }
 

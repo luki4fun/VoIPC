@@ -63,7 +63,6 @@ dirs = "7"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 # A second start raises the first one's window (one VoIPC per data folder)
 tauri-plugin-single-instance = "2.5.5"
-rdev = "0.5"
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-wav", "symphonia-vorbis"] }
 rfd = "0.18"
 # The NSIS and AppImage builds update themselves (updater.rs). Without `zip`:
@@ -74,6 +73,10 @@ tauri-plugin-updater = { version = "2.14", default-features = false, features = 
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 # Reading a Discord server for the move (import.rs): no HTTP client and no disk of its own
 voipc-import = { path = "../../crates/voipc-import" }
+
+# The talk key outside the window where evdev reads no keyboard (X11). Windows has a hook of its own
+[target.'cfg(not(any(target_os = "android", target_os = "windows")))'.dependencies]
+rdev = "0.5"
 
 # TCP_NOTSENT_LOWAT for the TCP fallback, which only Linux and Android have
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
@@ -127,6 +130,8 @@ windows = { version = "0.62", features = [
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    # The keyboard hook: from a key's meaning to its place, for one sent without it
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

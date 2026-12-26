@@ -69,16 +69,35 @@ fn protocol_of(raw: &serde_json::Value, key: &str) -> Option<u32> {
     raw.get(key)?.as_u64().and_then(|p| u32::try_from(p).ok())
 }
 
+/// How long a download may bring nothing before it counts as failed. From its last bytes, so a
+/// slow line has all the time it needs.
+#[cfg(not(target_os = "android"))]
+const STALLED: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The updater's client, given up when GitHub does not answer or a download stands still for
+/// `stalled`: it had no limit, and "Updating" could stand there until the app was restarted.
+#[cfg(not(target_os = "android"))]
+fn with_limits(
+    client: reqwest::ClientBuilder,
+    stalled: std::time::Duration,
+) -> reqwest::ClientBuilder {
+    client
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(stalled)
+}
+
 #[cfg(not(target_os = "android"))]
 mod desktop {
     use super::*;
     use crate::app_state::AppState;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter, Manager};
     use tauri_plugin_updater::{Update, UpdaterExt};
 
     /// How often a running app looks again.
     const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+    /// How often the page hears how far a download is.
+    const SAY_EVERY: Duration = Duration::from_millis(250);
     /// The first look waits for the app to settle.
     const FIRST_CHECK_AFTER: Duration = Duration::from_secs(20);
 
@@ -156,6 +175,8 @@ mod desktop {
                 .endpoints(vec![url])
                 .map_err(|e| e.to_string())?
                 .timeout(Duration::from_secs(30))
+                // The update it finds downloads with it, without the 30 s above
+                .configure_client(|client| with_limits(client, STALLED))
                 .build()
                 .map_err(|e| e.to_string())?
                 .check()
@@ -203,9 +224,20 @@ mod desktop {
         let _one = updates.busy.lock().await;
         let update = updates.pending().ok_or("There is no update to install.")?;
         tracing::info!("downloading VoIPC {}", update.version);
+        let (mut done, mut said) = (0, Instant::now());
+        let progress = |chunk: usize, total: Option<u64>| {
+            done += chunk as u64;
+            if said.elapsed() >= SAY_EVERY {
+                said = Instant::now();
+                let _ = app.emit(
+                    "update-progress",
+                    serde_json::json!({ "done": done, "total": total }),
+                );
+            }
+        };
         // `download` verifies the signature before it returns the bytes
         let bytes = update
-            .download(|_, _| {}, || {})
+            .download(progress, || {})
             .await
             .map_err(|e| format!("The update could not be downloaded: {e}"))?;
         // A call may have started while it downloaded
@@ -371,6 +403,49 @@ mod tests {
             install < undone && undone < failed && failed < restart,
             "the servers come back only after a failed install"
         );
+    }
+
+    /// CONN-10 (rc.8): a server or a proxy that keeps the connection and sends nothing more held
+    /// "Updating" until the app was restarted. A slow download is not a stalled one.
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn a_download_that_stands_still_fails_and_a_slow_one_does_not() {
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt as _;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // Each answer: ten bytes, one every 50 ms; the first stops after five of them
+        tokio::spawn(async move {
+            for sent in [5, 10] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let head = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n";
+                socket.write_all(head).await.unwrap();
+                for _ in 0..sent {
+                    socket.write_all(b"x").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    drop(socket);
+                });
+            }
+        });
+        let client = with_limits(
+            reqwest::Client::builder().no_proxy(),
+            Duration::from_millis(300),
+        )
+        .build()
+        .unwrap();
+        let get = || async {
+            let answer = client.get(format!("http://{address}")).send().await?;
+            answer.bytes().await
+        };
+        let stalled = tokio::time::timeout(Duration::from_secs(5), get())
+            .await
+            .expect("a download that stands still goes on for ever");
+        assert!(stalled.unwrap_err().is_timeout());
+        assert_eq!(get().await.unwrap().len(), 10);
     }
 
     #[cfg(not(target_os = "android"))]

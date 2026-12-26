@@ -260,7 +260,7 @@
 
   .check {
     width: min(820px, 100%);
-    max-height: calc(100dvh - 32px);
+    max-height: 100%;
     overflow-y: auto;
     padding: var(--sp-6);
     background: var(--bg-secondary);

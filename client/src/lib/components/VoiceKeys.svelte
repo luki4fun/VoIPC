@@ -1,6 +1,6 @@
 <script lang="ts">
   // Everything that opens the microphone without anybody clicking: the
-  // push-to-talk key, Ctrl+M and Ctrl+D, the tray menu, the OS-wide hotkeys,
+  // push-to-talk key, the mute and deafen keys, the tray menu, the OS-wide hotkeys,
   // and voice activation and always on, which open it with the call. Our own
   // speaking light runs for as long as this does (stores/self-heard.ts).
   //
@@ -20,8 +20,8 @@
   import { micFailed, micRetryIn, micSeatChanged } from "../stores/mic-failed.js";
   import { followOwnVoice } from "../stores/self-heard.js";
   import { askGlobalKeys } from "../stores/global-keys.js";
-  import { audioSetupOpen, pttKey, pttHoldMode } from "../stores/settings.js";
-  import { keyOwner } from "../keybind.js";
+  import { audioSetupOpen, deafenKey, muteKey, pttKey, pttHoldMode } from "../stores/settings.js";
+  import { keyOwner, matchesBinding, onePress, parseBinding, pressesControl, shortcutOf } from "../keybind.js";
   import {
     startTransmit,
     stopTransmit,
@@ -79,45 +79,33 @@
     micSeatChanged();
   });
 
-  // Parse the PTT binding string (e.g. "Ctrl+Space", "ControlLeft") into parts
-  function parsePttBinding(): { needCtrl: boolean; needAlt: boolean; needShift: boolean; keyCode: string } {
-    const parts = $pttKey.split("+");
-    let needCtrl = false, needAlt = false, needShift = false;
-    let keyCode = "";
-    for (const part of parts) {
-      if (part === "Ctrl") needCtrl = true;
-      else if (part === "Alt") needAlt = true;
-      else if (part === "Shift") needShift = true;
-      else keyCode = part;
-    }
-    return { needCtrl, needAlt, needShift, keyCode };
-  }
-
-  // Check if the full PTT binding matches (all modifiers + trigger key)
-  function matchesPttBinding(e: KeyboardEvent): boolean {
-    const { needCtrl, needAlt, needShift, keyCode } = parsePttBinding();
-    if (needCtrl && !e.ctrlKey) return false;
-    if (needAlt && !e.altKey) return false;
-    if (needShift && !e.shiftKey) return false;
-    return e.code === keyCode;
-  }
-
   // Check if a keyup event should stop PTT.
   // In trigger mode: stop when the trigger key is released.
   // In hold mode with modifiers: stop when a required modifier is released.
   // In hold mode without modifiers: stop when the trigger key is released.
   function shouldStopPtt(e: KeyboardEvent): boolean {
-    const { needCtrl, needAlt, needShift, keyCode } = parsePttBinding();
-    if ($pttHoldMode && (needCtrl || needAlt || needShift)) {
+    const { ctrl, alt, shift, code } = parseBinding($pttKey);
+    if ($pttHoldMode && (ctrl || alt || shift)) {
       // Hold mode with modifiers — stop when any required modifier is released
-      if (needCtrl && e.key === "Control") return true;
-      if (needAlt && e.key === "Alt") return true;
-      if (needShift && e.key === "Shift") return true;
+      if (ctrl && e.key === "Control") return true;
+      if (alt && e.key === "Alt") return true;
+      if (shift && e.key === "Shift") return true;
       return false;
     }
     // Trigger mode, or no modifiers — stop when the trigger key is released
-    return e.code === keyCode;
+    return e.code === code;
   }
+
+  // Mute and deafen by key, from this window or the system-wide keys: one press, one toggle
+  const isNewPress = onePress();
+  function toggleByKey(which: "mute" | "deafen") {
+    if (!isNewPress(which, performance.now())) return;
+    if (which === "mute") toggleMute();
+    else toggleDeafen();
+  }
+
+  /** The browser's Ctrl+D in a text field edits the text on a Mac (`shortcutOf`). */
+  const mac = __WEB__ && /mac/i.test(navigator.platform);
 
   // Window-level keyboard PTT and shortcuts (fallback when app is focused)
   let keydownHandler: ((e: KeyboardEvent) => void) | null = null;
@@ -130,33 +118,27 @@
     toggleUnlisten.push(stopFollowing);
 
     keydownHandler = (e: KeyboardEvent) => {
-      // Typing is the field's; Space and Enter on a control the keyboard
-      // moved to are that control's (lib/keybind.ts keyOwner)
       const owner = keyOwner(e.target instanceof HTMLElement ? e.target : null);
-      if (owner === "text") return;
-      const pressesControl = owner === "control" && (e.code === "Space" || e.key === "Enter");
 
-      // PTT key — only in PTT mode, and only in a call: outside one there is
-      // nothing to open, and the key goes back to being Space
-      if ($voiceMode === "ptt" && $voice !== null && !pressesControl && matchesPttBinding(e) && !e.repeat) {
+      // Mute and deafen, which types nothing: before the text field's own keys. The talk key
+      // wins over them: Ctrl+M would otherwise mute the microphone the same press opened
+      const talk = $voiceMode === "ptt" ? $pttKey : null;
+      const shortcut = shortcutOf(e, owner, { talk, mute: $muteKey, deafen: $deafenKey }, mac);
+      if (shortcut) {
         e.preventDefault();
-        startTransmit();
-        // Whatever else this key is bound to, it is the push-to-talk key
-        // first: Ctrl+M below would otherwise mute the microphone that the
-        // same press just opened.
+        if (shortcut !== "held") toggleByKey(shortcut);
         return;
       }
 
-      // Ctrl+M / Meta+M = toggle mute
-      if ((e.ctrlKey || e.metaKey) && e.code === "KeyM") {
-        e.preventDefault();
-        toggleMute();
-      }
+      // Typing is the field's; Space and Enter on a control the keyboard
+      // moved to are that control's (lib/keybind.ts keyOwner)
+      if (owner === "text") return;
 
-      // Ctrl+D / Meta+D = toggle deafen
-      if ((e.ctrlKey || e.metaKey) && e.code === "KeyD") {
+      // PTT key — only in PTT mode, and only in a call: outside one there is
+      // nothing to open, and the key goes back to being Space
+      if ($voiceMode === "ptt" && $voice !== null && !pressesControl(e, owner) && matchesBinding(e, $pttKey) && !e.repeat) {
         e.preventDefault();
-        toggleDeafen();
+        startTransmit();
       }
     };
 
@@ -188,10 +170,10 @@
 
     // Tray menu and global hotkeys request toggles via these events —
     // routed through the same functions so UI + server stay in sync
-    listen("toggle-mute-request", () => toggleMute()).then((fn) =>
+    listen("toggle-mute-request", () => toggleByKey("mute")).then((fn) =>
       toggleUnlisten.push(fn),
     );
-    listen("toggle-deafen-request", () => toggleDeafen()).then((fn) =>
+    listen("toggle-deafen-request", () => toggleByKey("deafen")).then((fn) =>
       toggleUnlisten.push(fn),
     );
   });

@@ -274,6 +274,8 @@ export interface AudioApi {
   getOutputDevices(): Promise<{ name: string; is_default: boolean }[]>;
   setInputDevice(name: string): Promise<void>;
   setOutputDevice(name: string): Promise<void>;
+  /** Have `ac` play on the output chosen in Settings, or the default where that is not to be had. */
+  toChosenOutput(ac: AudioContext): Promise<void>;
   /** Whether this browser can send audio to a device the user picks. */
   canPickOutput(): boolean;
   /** Ask for the microphone, and throw the refusal rather than swallow it. */

@@ -99,7 +99,8 @@ No accounts required. No telemetry. No compromises.
 - Shares and cameras are tiles in one call view, in both layouts: a click shows one big, with the
   rest in a strip under it
 - Windows, Linux, Android and browsers send and watch. A phone has its front and back camera, one tap to turn
-  round, and its camera goes off while the app is not on screen
+  round, and its camera goes off while the app or page is not on screen. It stops
+  loading a watched share about 20 seconds after it leaves the screen, unless the share has sound
 
 **Interface**
 - **Two layouts, switchable at any time.** **Modern**: server rail, channel sidebar showing who is
@@ -197,7 +198,8 @@ No accounts required. No telemetry. No compromises.
 | Desktop Audio | PipeWire | WASAPI | — | Where the browser offers a track² | — |
 | Screen Share Viewing | Yes | Yes | Yes (AMediaCodec) | Yes³ | — |
 
-¹ There is no macOS-specific code yet; nothing is built or tested for it.
+¹ There is no macOS-specific code yet; nothing is built or tested for it. On a Mac, use the browser client in Chrome or Edge.
+iPhone and iPad are not supported yet, neither as an app nor in a browser.
 ² Chromium offers tab and system audio in its share picker; Firefox on Linux offers none, and
 the audio indicator shows "no signal".
 ³ Every client decodes H.264, VP8 and VP9, so any browser can watch any share encoded in them —

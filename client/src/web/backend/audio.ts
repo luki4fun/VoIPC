@@ -370,11 +370,14 @@ export class AudioEngine implements AudioApi {
   }
 
   private async applyOutputDevice(): Promise<void> {
-    const ac = this.audioContext as (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | null;
+    if (this.audioContext) await this.toChosenOutput(this.audioContext);
+  }
+
+  async toChosenOutput(ac: AudioContext & { setSinkId?: (id: string) => Promise<void> }): Promise<void> {
     // AudioContext.setSinkId is Chromium-only; elsewhere the default output is used
-    if (!ac || typeof ac.setSinkId !== "function") return;
-    const id = await this.findDeviceId("audiooutput", this.outputDevice);
+    if (typeof ac.setSinkId !== "function") return;
     try {
+      const id = await this.findDeviceId("audiooutput", this.outputDevice);
       await ac.setSinkId(id === undefined || id === "default" ? "" : id);
     } catch (e) {
       console.warn("setSinkId failed:", e);

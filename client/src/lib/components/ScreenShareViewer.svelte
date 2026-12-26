@@ -349,8 +349,7 @@
     position: fixed;
     inset: 0;
     z-index: var(--z-dialog);
-    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
-      env(safe-area-inset-left);
+    padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
   }
 
   .viewer:fullscreen {

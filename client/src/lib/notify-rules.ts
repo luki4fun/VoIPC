@@ -34,7 +34,7 @@ export function nextLevel(level: NotifyLevel): NotifyLevel {
 
 export function levelTitle(level: NotifyLevel): string {
   return level === "all"
-    ? "Notifying you of every message here. Click for only what is for you."
+    ? "A sound and a count for every message here, a notification for replies and mentions. Click for only what is for you."
     : level === "mentions"
       ? "Notifying you only of replies and mentions here. Click for nothing."
       : "No notifications from here. Click for every message.";

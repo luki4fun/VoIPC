@@ -3,6 +3,7 @@
 // short synthesised tones: one pitch pattern per event, ~120 ms each note.
 
 import type { Note } from "../../lib/cues";
+import { audio } from "./audio";
 
 let ctx: AudioContext | null = null;
 let gestureArmed = false;
@@ -22,8 +23,8 @@ function armResumeOnGesture(ac: AudioContext): void {
   window.addEventListener("keydown", handler, true);
 }
 
-/** Play a cue, its notes from `lib/cues.ts`. */
-export function playCue(cue: Note[]): void {
+/** Play a cue, its notes from `lib/cues.ts`, on the output the call plays on. */
+export async function playCue(cue: Note[]): Promise<void> {
   if (typeof AudioContext === "undefined") return;
   try {
     ctx ??= new AudioContext();
@@ -31,6 +32,8 @@ export function playCue(cue: Note[]): void {
       ctx.resume().catch(() => {});
       armResumeOnGesture(ctx);
     }
+    // Each time: the choice changes, and so do the devices that are there
+    await audio.toChosenOutput(ctx);
     const t0 = ctx.currentTime;
     for (const [freq, at] of cue) {
       const osc = ctx.createOscillator();

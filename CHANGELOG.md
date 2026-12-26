@@ -15,7 +15,7 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   start. A build without an inbox set (a fork's, say) offers the file and the GitHub issue only.
 - `tools/inbox`: the small service that takes these reports in, for whoever builds their own VoIPC.
 - **The Android app sends your camera**, front or back. The button sits beside "Hold to talk"; while the camera is on, a
-  second one turns it round. The picture stands upright however you hold the phone, and only your own view of the
+  second one turns it round. The picture turns with the phone's screen, so with the rotation lock on hold it upright. Only your own view of the
   front camera is mirrored. Android asks for the permission at the first press, and if it blocks the camera the
   message leads to the right page of its settings. The camera goes off while the app is not on screen or the phone
   is locked, and comes on again when you return to the same call; after a lost connection it stays off, and the app
@@ -34,10 +34,22 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
 - A click on a notification brings VoIPC to the front and opens that conversation.
 - "While you were away": one notification for what came while the connection was down.
 - An invite into a room rings and shows a notification.
+- "Copy server link" in the lobby's menu, to invite people before there is a channel.
+- Screen readers hear new messages in the open conversation and how many are unread on each server, and every list, slider
+  and button of the voice settings and the audio setup has a name.
 
 ### Changed
 - **New installs talk with the right Ctrl key** instead of Space, which also typed a space into the chat. Your own key stays
   as it is, and the browser keeps Space.
+- **One account on two devices: the one you are using stays.** A computer that woke up or got its network back took the
+  account and the call away from your phone, and could sit in the room with an open microphone. Now it waits, says "You are
+  signed in on another device" and has a button "Come back here". Signing in by hand takes over as before. (Needs a server
+  with 1.18.0 as well.)
+- **On a phone, Enter starts a new line** and the button sends, also when you edit a message. Computers stay as they were.
+- **A phone stops loading a screen share about 20 seconds after you leave the app or the page**, and goes on when you come
+  back. A share with sound plays on.
+- The apps remember your last server from the start. To turn it off, untick "Remember connection details" when you
+  connect; a setting you have stays.
 - **One click turns the camera on**, as in Discord. The preview dialog that covered the app is gone: your own tile
   shows your picture. The arrow beside the camera button picks the camera, which is remembered, and leads to the
   camera settings; a camera unplugged since gives way to the system's choice. A camera still opens only on that
@@ -53,6 +65,76 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   call view is on screen.
 
 ### Fixed
+- **Turning on two-factor codes no longer makes the server forget the device you do it on.** Somebody who came from Discord
+  and has no password could not get in again without the recovery key.
+- **A password or option changed in the app on a channel from `channels.json` survives a restart of the server.** The room
+  stood open again after it, and nobody was told. The server writes the change into the file; where it cannot, the app says that the
+  change lasts only until the restart.
+- **After a backup of the server is restored, messages written since reach devices that were away**, and every device gets
+  its voice back. Run `db new-incarnation` after the restore, as the guide says.
+- **Windows: talk, mute and deafen keys outside the window go by the key's place on the keyboard.** On German and other
+  non-US keyboards keys like ^, ö, Y or Z worked in VoIPC only, and another key opened the microphone elsewhere. If you
+  picked a wrong key because it happened to work, choose your key again. Accents typed in other programs come out right, and
+  push to talk works at the first press again after you let the key go over VoIPC's window.
+- Watching a share that cannot be opened no longer keeps a whole processor core busy.
+- **After a reconnect VoIPC says when you are not back in your voice room, and why.** A connection that drops twice in a row no
+  longer loses your call, and the direct message you had open comes back.
+- Signing in or making an account works while you are connected to that server as a guest. The form closed as if it had
+  worked.
+- "Trust it and connect" keeps the password you typed, and "Forget pinned certificate" is offered also when a server
+  changed to a certificate of its own.
+- Kicked, banned or signed in somewhere else: you hear it and get a notification.
+- "Forget" asks first when your account has no password, and says what you need to get back in.
+- **A download goes on when you scroll on or change the channel**, and its card shows how far it is.
+- What you read and answered on one device no longer shows as unread on your other one.
+- A wrong channel password is said in the password window, where you can type it again.
+- Two admins who edit the same group no longer overwrite each other: the form takes in what the other one saved, and says so.
+- **Unban lets the person back in.** A ban covers the account and the address, and Unban on the account left the address
+  banned. An old list's Unban button can no longer lift somebody else's ban.
+- **Interface scale: at any size the window is filled exactly.** Above 100% the chat box and the call's buttons were below the
+  edge and Settings could not be closed; below 100% a strip stayed empty. Menus open where you click, and what you drag
+  (the sidebar's edge, people in the room, a zoomed share) follows the pointer.
+- Phones: a swipe that starts on the messages or the channel list opens the side panes too, and a slow one no longer needs
+  two thirds of the screen.
+- Ctrl+M (mute) and Ctrl+D (deafen) also work while you write a message, and holding them no longer switches back and
+  forth. On Windows your own mute and deafen keys also work while VoIPC is in front.
+- In the audio setup, picking another speaker while the voice plays moves the voice to it.
+- Your own speaking light goes off when the microphone stops bringing sound, and the warning that it did not open goes away when the
+  talk key works from another program.
+- Linux: a keyboard that comes back (KVM switch, Bluetooth, dock) has its talk and mute keys after about two seconds.
+- Linux: very large pictures can be shared (an 8K screen, or three 4K monitors as one desktop), and a share your system
+  refuses ends with the reason.
+- Switching the shared window keeps the resolution and frame rate you chose.
+- The update button shows how far the download is, and one that stands still fails after a minute.
+- A camera that stops sending says "No picture right now" instead of standing still.
+- Sounds play on the speaker chosen in Settings.
+- Several messages at once: the newest one is still notified, two seconds later.
+- A refusal by the server, such as "Permission denied", no longer offers to tell the developer.
+- Android: switching the navigation buttons or bold text no longer throws you out of a call. The volume button talks only in
+  a call with push to talk, a mention in the background sounds once, and the word that a phone call muted you stays until
+  you unmute.
+- **Muted on a phone: tap "Unmute to talk" and you are back.** The Modern layout's phone bar has a mute button.
+- Phone browsers: your camera goes off when you leave the page and comes back with you, and pulling down no longer reloads it.
+- **The move from Discord: who left there between two runs loses the groups they had from it**, as long as nobody opened their
+  account yet. Only when Discord's member list came whole. The end screen counts opened accounts of people no longer there.
+- **Server Booster and the roles of Twitch, YouTube or Patreon subscribers come over from Discord.** On a server moved before, a
+  later run makes the group; add it to the channel by hand.
+- Names in Cyrillic, Greek, Japanese and other scripts may be 32 characters long, as the field says. They were refused as too
+  long from 17 letters on, or 11.
+- An invite that no longer works says so, and goes away when its channel is deleted. Who loses the last free place in a room to
+  somebody else reads why they are in General.
+- An admin's click and a guest's sign-in get an answer when the server's database fails, and an emote the server could not
+  save is refused with the reason. It looked fine until the next restart.
+- Stored direct messages to somebody whose account the operator gave back to them can be read by them again.
+- Browser: cancelling a sign-in says so, and a browser that could not store its key (a full disk, a private window) says that it
+  will not be remembered.
+- After a restored backup you can change your blocked list and your choice about cloud copies again.
+- Relay: the log and the Load tab say from 14 days before when the server's certificate ends. The Load tab counts dropped
+  UDP datagrams under the systemd unit from the guide; it always showed 0 there.
+- Relay: browsers whose clock is behind the server's connect right after a server restart, and a server that slept for a week
+  lets browsers in again.
+- The server setup page: on Fedora, RHEL and relatives a relay that updates itself starts, Docker can read its folder, and
+  certbot's renewal is switched on. The script no longer says "Done" when the server does not answer.
 - A phone held upright sends its camera in full size: 360 pixels wide, not 202. In a wide tile all of it shows, where only a
   strip across the middle did.
 - **The app never gives a server up by itself.** After five minutes without a connection it closed the server for good and

@@ -12,6 +12,7 @@
 // zoom before any of this sees it.
 
 import { FIT, clampView, containRect, panBy, toggleAt, zoomAt, type Rect, type View } from "../zoom-rules.js";
+import { pageBox, pagePoint, type PageBox } from "../ui-scale.js";
 
 export interface ZoomOptions {
   /** Changes when a different picture is shown: the view goes back to fit. */
@@ -47,9 +48,10 @@ export function zoomable(node: HTMLElement, opts: ZoomOptions) {
   let moved = false;
   let lastTap = { t: 0, x: 0, y: 0 };
 
-  const rect = () => node.getBoundingClientRect();
+  // In page px, as the transform it ends in is
+  const rect = () => pageBox(node);
   /** Where the picture is in a box of `r`'s size; undefined: the whole box. */
-  const inside = (r: DOMRect): Rect | undefined => {
+  const inside = (r: PageBox): Rect | undefined => {
     const n = options.content?.();
     return n && n.w > 0 && n.h > 0 ? containRect(n.w, n.h, r.width, r.height) : undefined;
   };
@@ -66,7 +68,7 @@ export function zoomable(node: HTMLElement, opts: ZoomOptions) {
     } catch {
       // A pointer the browser has already taken back; nothing to capture
     }
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    pointers.set(e.pointerId, pagePoint(e));
     if (pointers.size === 1) moved = false;
   }
 
@@ -77,7 +79,7 @@ export function zoomable(node: HTMLElement, opts: ZoomOptions) {
     if (pointers.size >= 2) {
       const [a, b] = [...pointers.values()];
       const before = { d: Math.hypot(a.x - b.x, a.y - b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      pointers.set(e.pointerId, pagePoint(e));
       const [c, d] = [...pointers.values()];
       const after = { d: Math.hypot(c.x - d.x, c.y - d.y), mx: (c.x + d.x) / 2, my: (c.y + d.y) / 2 };
       if (before.d > 0) {
@@ -87,9 +89,10 @@ export function zoomable(node: HTMLElement, opts: ZoomOptions) {
       moved = true;
       return;
     }
-    const dx = e.clientX - prev.x;
-    const dy = e.clientY - prev.y;
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const at = pagePoint(e);
+    const dx = at.x - prev.x;
+    const dy = at.y - prev.y;
+    pointers.set(e.pointerId, at);
     if (Math.abs(dx) + Math.abs(dy) > MOVE_SLOP) moved = true;
     if (view.scale > 1 && (e.pointerType !== "mouse" || (e.buttons & 1) === 1)) {
       set(panBy(view, dx, dy, r.width, r.height, inside(r)));
@@ -102,12 +105,13 @@ export function zoomable(node: HTMLElement, opts: ZoomOptions) {
     pointers.delete(e.pointerId);
     if (e.type !== "pointerup" || e.pointerType !== "touch" || moved || pointers.size > 0) return;
     const now = e.timeStamp;
-    if (now - lastTap.t < DOUBLE_TAP_MS && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < DOUBLE_TAP_SLOP) {
+    const at = pagePoint(e);
+    if (now - lastTap.t < DOUBLE_TAP_MS && Math.hypot(at.x - lastTap.x, at.y - lastTap.y) < DOUBLE_TAP_SLOP) {
       const r = rect();
-      set(toggleAt(view, e.clientX - r.left, e.clientY - r.top, r.width, r.height, inside(r)));
+      set(toggleAt(view, at.x - r.left, at.y - r.top, r.width, r.height, inside(r)));
       lastTap = { t: 0, x: 0, y: 0 };
     } else {
-      lastTap = { t: now, x: e.clientX, y: e.clientY };
+      lastTap = { t: now, ...at };
     }
   }
 
@@ -115,7 +119,8 @@ export function zoomable(node: HTMLElement, opts: ZoomOptions) {
     if (options.off) return;
     e.preventDefault();
     const r = rect();
-    set(zoomAt(view, Math.exp(-e.deltaY * 0.0015), e.clientX - r.left, e.clientY - r.top, r.width, r.height, inside(r)));
+    const at = pagePoint(e);
+    set(zoomAt(view, Math.exp(-e.deltaY * 0.0015), at.x - r.left, at.y - r.top, r.width, r.height, inside(r)));
   }
 
   const zoomMiddle = (factor: number) => {

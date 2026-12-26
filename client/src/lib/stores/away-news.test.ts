@@ -2,7 +2,7 @@ import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { invoked, notified } from "./node-stores.mjs";
 
-const { cameLive, noteAwayNews } = await import("./away-news.ts");
+const { answered, cameLive, noteAwayNews } = await import("./away-news.ts");
 const { setWindowFocused } = await import("./page-shown.ts");
 
 (globalThis as any).__mayNotify = true;
@@ -66,4 +66,19 @@ test("a message that comes live as well is told by that alone", async () => {
   const shown = notified().filter((n: any) => n[0] === "show").map((n: any) => n[1].body);
   assert.deepEqual(shown, ["1 message from ben"], "nobody else's under that id, and nothing at all for none");
   assert.equal(invoked().filter((i: any) => i[0] === "play_notification_sound").length, 1);
+});
+
+test("what we answered on another device is no news here (DEV-5)", async () => {
+  notified().length = 0;
+  clock += 60_000;
+  mock.timers.enable({ apis: ["setTimeout"] });
+  noteAwayNews(dm("anna#1234"), "anna#1234", "a");
+  noteAwayNews(dm("anna#1234"), "anna#1234", "b");
+  noteAwayNews({ server: S, kind: "channel", name: "anna#1234" }, "ben#1234", "c");
+  answered(dm("anna#1234"));
+  mock.timers.tick(5000);
+  mock.timers.reset();
+  await new Promise((r) => setTimeout(r, 5));
+  const shown = notified().filter((n: any) => n[0] === "show").map((n: any) => n[1].body);
+  assert.deepEqual(shown, ["1 message from ben"], "that conversation's alone");
 });

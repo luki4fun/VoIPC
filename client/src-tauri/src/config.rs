@@ -99,7 +99,8 @@ pub struct AppConfig {
     pub muted: bool,
     pub deafened: bool,
 
-    // Optional connection info
+    /// Fill in the last server at the next start. On until turned off; the browser's is off until
+    /// turned on, since its page knows the server and its device may be shared.
     pub remember_connection: bool,
     pub last_host: Option<String>,
     pub last_port: Option<u16>,
@@ -304,7 +305,7 @@ impl Default for AppConfig {
             deafen_key: None,
             muted: false,
             deafened: false,
-            remember_connection: false,
+            remember_connection: true,
             last_host: None,
             last_port: None,
             last_username: None,
@@ -555,6 +556,14 @@ mod tests {
         // switching to the setting it already has moves nothing
         assert_eq!(vad_threshold_after_ns_switch(true, -50.0), -50.0);
         assert_eq!(vad_threshold_after_ns_switch(false, -40.0), -40.0);
+    }
+
+    /// A new install fills in its last server; whoever has the box off keeps it off.
+    #[test]
+    fn the_connection_is_remembered_until_told_not_to() {
+        assert!(AppConfig::default().remember_connection);
+        let kept: AppConfig = serde_json::from_str(r#"{"remember_connection":false}"#).unwrap();
+        assert!(!kept.remember_connection);
     }
 
     #[test]

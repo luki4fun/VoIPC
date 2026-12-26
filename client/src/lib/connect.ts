@@ -28,15 +28,18 @@ import {
   username,
 } from "./stores/connection.js";
 import { channels, voice, voiceServer } from "./stores/channels.js";
-import { dmConversations, unreadPerChannel } from "./stores/chat-state.js";
+import { openDm } from "./stores/chat.js";
+import { activeDmUserId, activeTextChannelId, dmConversations, unreadPerChannel } from "./stores/chat-state.js";
 import { claimLegacyKeys } from "./stores/chat-legacy.js";
 import { releaseBrowserMarks } from "./stores/chat-save.js";
 import { clearServerUnread } from "./stores/chat-unread.js";
 import { loadGuestBlocks } from "./stores/blocks.js";
+import { draftsOf, giveBackDraft } from "./stores/chat-drafts.js";
 import { pendingInvites } from "./stores/invites.js";
+import { confirmAction } from "./stores/confirm.js";
 import { failureOf, type FailureCode } from "./failure-rules.js";
 import { parseHostPort } from "./invite.js";
-import { addNotification, removeNotification } from "./stores/notifications.js";
+import { addNotification, removeNotification, type ToastAction } from "./stores/notifications.js";
 import { pendingPokes } from "./stores/pokes.js";
 import { splitName, withTag } from "./username.js";
 import { clearRosters } from "./stores/rosters.js";
@@ -68,9 +71,11 @@ import {
   savedServers,
   type SavedServer,
 } from "./stores/settings.js";
+import { REJOIN_MS } from "./call-service-rules.js";
 import {
   SESSIONS_KEPT_MS,
   SHORT_OUTAGE_MS,
+  addUnfinished,
   connectionLostLine,
   isFinalRefusal,
   nextTry,
@@ -78,6 +83,7 @@ import {
   rejoinsVoice,
   resolveRejoin,
   slept,
+  type AtDrop,
   type RoomAtDrop,
 } from "./rejoin-rules.js";
 import { notifyUnfocused } from "./desktop-notify.js";
@@ -330,6 +336,14 @@ export interface ConnectOptions {
   view?: boolean;
 }
 
+/** Whether a sign-in asks to be somebody else than the open connection is, or for what a new one
+ *  alone can do. A guest under another name does not: a bookmark may hold an older one. */
+function asksForAnother(open: OpenDetails, name: string, account?: AccountSignIn): boolean {
+  if (!account) return open.account === true;
+  if (account.mode === "provider" || account.mode === "reset") return true;
+  return !open.account || name.toLowerCase() !== open.username.toLowerCase();
+}
+
 /** `error` is what was said, whole; `code` is what to decide by, and `failureOf(error).text` what
  *  to show (failure-rules.ts). */
 export type ConnectResult =
@@ -364,6 +378,21 @@ export async function connectTo(
   triedServers.add(server);
   // Being got back with the details it had: what was typed now counts, so those tries end
   if (manual && reconnectRuns.has(server)) await disconnectServer(server, { save: false });
+  const open = details.get(server);
+  if (manual && open && get(openServers).includes(server) && asksForAnother(open, name.trim(), account)) {
+    const inCall = get(voice)?.server === server;
+    if (inCall || !account) {
+      const go = await confirmAction({
+        title: `Come in as ${name.trim() || "another account"}?`,
+        body:
+          `You are on ${serverName(server, get(savedServers))} as ${open.username}${inCall ? ", in a call" : ""}. ` +
+          `Going on closes that connection${inCall ? " and ends the call" : ""}.`,
+        confirm: account ? "Sign in" : "Join as a guest",
+      });
+      if (!go) return { ok: false, code: "cancelled", error: "" };
+    }
+    await disconnectServer(server, { save: false });
+  }
   if (get(openServers).includes(server)) {
     // One connection per server: this one is open, or on its way. Show it.
     if (view) serverAddress.set(server);
@@ -433,6 +462,7 @@ export async function connectTo(
   username.of(server).set(actual);
   acceptSelfSigned.of(server).set(selfSigned);
   connectionState.of(server).set("connected");
+  takeDownLost(server);
   claimLegacyKeys(server);
   if (actual !== asked) {
     addNotification(`${fromServer(server)}${asked} is taken there — you are ${actual}`, "info");
@@ -583,6 +613,7 @@ function removeServer(server: string, told = false): void {
   dropKept(server);
   forgetRings(server);
   openAtDrop.delete(server);
+  puttingBack.delete(server);
   relayRuns.delete(server);
   lastHeard.delete(server);
   takeDownLost(server);
@@ -632,12 +663,14 @@ export async function disconnectServer(
 // ── Losing one, and getting it back ────────────────────────────────────────
 
 /** Where a reconnect loop is: shown by the overlay in that server's pane. `slow`: about one try
- *  a minute by now. `late`: the call it dropped is not rejoined any more. */
-export const reconnectInfo = scoped<{ attempt: number; error: string; slow: boolean; late: boolean }>(() => ({
+ *  a minute by now. `late`: the call it dropped is not rejoined any more. `elsewhere`: the server
+ *  is there, and the account is in use on another device. */
+export const reconnectInfo = scoped<{ attempt: number; error: string; slow: boolean; late: boolean; elsewhere: boolean }>(() => ({
   attempt: 0,
   error: "",
   slow: false,
   late: false,
+  elsewhere: false,
 }));
 
 /** One reconnect loop. */
@@ -651,6 +684,9 @@ interface ReconnectRun {
   woken: boolean;
   /** When the last try began. */
   tried: number;
+  /** A person asked for the next try. The others say that nobody did (`auto`), and the relay
+   *  refuses those while the account is in use on another device. */
+  byHand: boolean;
 }
 
 /** The loop running for each server. */
@@ -676,6 +712,15 @@ const channelListWaiters = new Map<string, Array<(list: ChannelInfo[]) => void>>
 
 /** The text channel on screen when a connection dropped, by name, for the next list. */
 const openAtDrop = new Map<string, string>();
+
+/** What each server's last reconnect set out to put back, and when it connected: a link that dies
+ *  again before the relay answered leaves nothing else to know it by. */
+const puttingBack = new Map<string, { previous: AtDrop; at: number }>();
+// The call is back, or they took voice somewhere: a leave after that is their own
+voice.subscribe((seat) => {
+  if (seat) for (const on of puttingBack.values()) on.previous = { ...on.previous, voice: null };
+});
+
 /**
  * Each connection's relay run (`relay-run`, from `GroupKeys`), kept past `resetServer`: a
  * reconnect compares the run it finds with the one the call dropped on (dive 6 F6).
@@ -703,8 +748,26 @@ function takeDownLost(server: string): void {
 
 /** A connection dropped: said once, and taken down at the reconnect. */
 export function sayConnectionLost(server: string, reason: string): void {
+  // The relay's goodbye, then the end of its socket: the first says why
+  if (lostToasts.has(server)) return;
   // A warning that stays: a server that stops is no error of the app's to report
   lostToasts.set(server, addNotification(`${fromServer(server)}${connectionLostLine(failureOf(reason).text)}`, "warning", 0));
+}
+
+/** The direct conversation on screen at the drop, back on screen, unless something else is. One
+ *  that nothing was kept of has no row to open. */
+function reopenDm(server: string, name: string): void {
+  if (get(activeDmUserId.peek(server)) !== null || get(activeTextChannelId.peek(server)) !== null) return;
+  const row = get(dmConversations.peek(server)).find((c) => c.username === name);
+  if (row) openDm(server, row.user_id, name);
+}
+
+/** The account is in use on another device: said in place of the loss, with the way to take it back. */
+function sayElsewhere(server: string): void {
+  const line = "You are signed in on another device, so this one waits. It comes back when you leave there.";
+  takeDownLost(server);
+  lostToasts.set(server, addNotification(`${fromServer(server)}${line}`, "info", 0, { label: COME_BACK, run: () => tryNow(server) }));
+  void notifyUnfocused(serverName(server, get(savedServers)), line);
 }
 
 /** The `channel-list` handler (events/roster.ts) reports every list here. */
@@ -746,21 +809,17 @@ function nextChannelList(server: string, timeoutMs = 15_000): Promise<ChannelInf
  * at once when the network or the window comes back or somebody presses "Try now". It ends with
  * Cancel, or with an answer no further try changes. The server stays in the list the whole time,
  * and its pane says so.
- *
- * `previous` is where the user was: the voice room (only if the call was on this
- * server, `rejoin-rules.ts` `roomAtDrop`), what of theirs went off with it (`offAfterCut`), and
- * by name the text channels they had open and the one on screen.
  */
-export async function startReconnect(
-  server: string,
-  previous: { voice: RoomAtDrop | null; off?: string; text: string[]; open?: string; online?: number },
-  initialError = "",
-): Promise<void> {
+export async function startReconnect(server: string, previous: AtDrop, initialError = ""): Promise<void> {
   const d = details.get(server);
   if (!d || reconnectRuns.has(server)) return;
+  // A link that went on answering for longer than that had answered the joins too
+  const before = puttingBack.get(server);
+  if (before && (lastHeard.get(server) ?? 0) - before.at <= REJOIN_MS) previous = addUnfinished(previous, before.previous);
+  puttingBack.delete(server);
   if (previous.open) openAtDrop.set(server, previous.open);
-  reconnectInfo.of(server).set({ attempt: 0, error: failureOf(initialError).text, slow: false, late: false });
-  const run: ReconnectRun = { cancelled: false, voiceTaken: false, wake: null, woken: false, tried: 0 };
+  reconnectInfo.of(server).set({ attempt: 0, error: failureOf(initialError).text, slow: false, late: false, elsewhere: false });
+  const run: ReconnectRun = { cancelled: false, voiceTaken: false, wake: null, woken: false, tried: 0, byHand: false };
   reconnectRuns.set(server, run);
   // Voice taken anywhere while this runs — even if left again since — means
   // the user has moved on from the call this server dropped: no rejoin then.
@@ -785,10 +844,40 @@ export async function startReconnect(
   }
 }
 
-/** The overlay's "Try now". */
+/** The overlay's "Try now" and "Come back here": the next try goes now, and a person asked for it. */
 export function tryNow(server: string): void {
   const run = reconnectRuns.get(server);
-  if (run) wakeRun(run);
+  if (!run) return;
+  run.byHand = true;
+  wakeRun(run);
+}
+
+const COME_BACK = "Come back here";
+
+/**
+ * The button for a server that showed us out because the account signed in on another device, read
+ * while it is still open: a reconnect like any other, begun by hand. None for a guest.
+ */
+export function comeBack(server: string, previous: AtDrop): ToastAction | undefined {
+  const d = details.get(server);
+  if (!d?.account) return undefined;
+  const since = Date.now();
+  const drafts = draftsOf(server);
+  return {
+    label: COME_BACK,
+    run: () => {
+      if (!get(openServers).includes(server)) {
+        details.set(server, d);
+        openServers.update((all) => [...all, server]);
+        saveReloadList();
+        void saveOpenServers();
+        for (const [key, words] of drafts) giveBackDraft(server, key, words);
+        void startReconnect(server, { ...previous, since });
+      }
+      serverAddress.set(server);
+      tryNow(server);
+    },
+  };
 }
 
 function wakeRun(run: ReconnectRun): void {
@@ -830,24 +919,56 @@ function stopsFor(server: string, e: unknown): boolean {
   return true;
 }
 
-async function reconnectLoop(
-  server: string,
-  previous: { voice: RoomAtDrop | null; off?: string; text: string[]; online?: number },
-  d: OpenDetails,
-  run: ReconnectRun,
-): Promise<void> {
+/**
+ * Back into the room they were in, in the list the new connection pushed, or the reason it is not
+ * by itself. "" when the join went out: the relay says so itself if it refuses that.
+ */
+async function rejoinRoom(server: string, was: RoomAtDrop, list: ChannelInfo[]): Promise<string> {
+  const [room] = resolveRejoin([was.name], list, "voice");
+  if (list.length === 0) return "the server did not send its channels in time.";
+  if (!room) {
+    const ended = was.made && relayRun(server) !== was.run;
+    return ended ? "it is gone. A server restart ends the rooms people make." : "it is not there any more.";
+  }
+  // A room that turned 18+ meanwhile waits for the user's own yes.
+  if (room.nsfw && !hasNsfwConsent(server)) return "it is marked 18+ now. Join it yourself if you like.";
+  // With the password, where this session knows one: a password room
+  // is exactly the room a reconnect must not silently drop you out
+  // of, and the text rejoin below has always carried it.
+  const password = room.has_password ? channelPassword(server, room.name) : null;
+  if (room.has_password && password === null) return "it asks for a password this app does not know. Join it yourself.";
+  // Only the same room, not any room of that name: a relay restart frees the names of
+  // the rooms people made, for anybody to take (dive 6 F6, rejoin-rules.ts)
+  if (!rejoinsVoice(was, room, relayRun(server), password !== null)) {
+    return "it may not be the room you were in (a server restart ends the rooms people make, and frees their names). Join it yourself if it is.";
+  }
+  try {
+    await invoke("join_channel", { server, channelId: room.channel_id, password });
+    return "";
+  } catch (e) {
+    return failureOf(e).text;
+  }
+}
+
+async function reconnectLoop(server: string, previous: AtDrop, d: OpenDetails, run: ReconnectRun): Promise<void> {
   const info = reconnectInfo.of(server);
   connectionState.of(server).set("reconnecting");
 
   // From the last answer, not from the news of the drop: a computer opened in the morning hears
   // only then of a connection that ended in the evening
-  const lostAt = lastHeard.get(server) ?? Date.now();
+  const lostAt = previous.since ?? lastHeard.get(server) ?? Date.now();
   const outage = () => Date.now() - lostAt;
   // When the quick tries began
   let quickFrom = Date.now();
   // Over five minutes: what only a short cut keeps is gone, and it was said
   let forgotten = false;
   let said = false;
+  // An answer was that the account is in use on another device: its person took the call along, so
+  // none opens a microphone here unless they ask, and the tries stay slow. When it last was, and
+  // whether that line stands
+  let movedOn = false;
+  let refusedAt = 0;
+  let saidElsewhere = false;
   const nameAtDrop = d.username;
   // How many were online as it dropped: on a big relay the first try waits its turn. The
   // caller reads it before it drops the server's stores (dive 6 F5)
@@ -856,8 +977,9 @@ async function reconnectLoop(
 
   for (let attempt = 1; !run.cancelled; attempt++) {
     const waitFrom = Date.now();
-    const delay = nextTry(attempt, waitFrom - quickFrom, Math.random, online);
-    info.update((i) => ({ ...i, attempt, slow: waitFrom - quickFrom >= SHORT_OUTAGE_MS, late: !rejoinsCall(outage()) }));
+    const trying = movedOn ? SHORT_OUTAGE_MS : waitFrom - quickFrom;
+    const delay = nextTry(attempt, trying, Math.random, online);
+    info.update((i) => ({ ...i, attempt, slow: trying >= SHORT_OUTAGE_MS, late: movedOn || !rejoinsCall(outage()) }));
 
     // Wait before retrying
     const woken = await pause(run, delay);
@@ -867,6 +989,8 @@ async function reconnectLoop(
       attempt = 1;
     }
     run.tried = Date.now();
+    const byHand = run.byHand;
+    run.byHand = false;
 
     if (!forgotten && !rejoinsCall(outage())) {
       forgotten = true;
@@ -898,7 +1022,8 @@ async function reconnectLoop(
         username: d.username,
         acceptInvalidCerts: d.acceptSelfSigned,
         // An account comes back with this device's key; there is no password to ask for here.
-        account: d.account ? { kind: "device" } : null,
+        // `auto`: nobody asked for this one. A relay before 1.18.0-rc.8 does not look at it
+        account: d.account ? { kind: "device", ...(byHand ? {} : { auto: true }) } : null,
       });
       if (run.cancelled) {
         // Cancelled while this attempt was in flight — don't adopt its result,
@@ -912,12 +1037,15 @@ async function reconnectLoop(
       acceptSelfSigned.of(server).set(d.acceptSelfSigned);
       connectionState.of(server).set("connected");
       // Read here: the first try after a long sleep may be the one that works
-      const late = !rejoinsCall(outage());
-      info.set({ attempt: 0, error: "", slow: false, late: false });
+      const late = !rejoinsCall(outage()) || (movedOn && !byHand);
+      info.set({ attempt: 0, error: "", slow: false, late: false, elsewhere: false });
       noteAnswer(server);
-      claimLegacyKeys(server);
-      takeDownLost(server);
       const was = previous.voice;
+      const back = { previous: { ...previous, voice: late || run.voiceTaken ? null : was, since: lostAt }, at: Date.now() };
+      puttingBack.set(server, back);
+      claimLegacyKeys(server);
+      if (previous.dm) reopenDm(server, previous.dm);
+      takeDownLost(server);
       // After a long cut the call is gone, and the camera and the share with it
       const left = !was || run.voiceTaken ? "" : late ? `. You were in ${was.name}: join it again if you like` : (previous.off ?? "");
       // What is not got back stays on screen: the phone may be in a pocket, a presenter in another window
@@ -932,33 +1060,20 @@ async function reconnectLoop(
       // remembered name against the ids we held before the drop is how a
       // reconnect ends up walking somebody into a voice channel.
       const list = await listArrived;
-      if (!get(openServers).includes(server)) return;
+      // Closed since, or cut again: the next connection puts it all back
+      if (puttingBack.get(server) !== back) return;
 
       // The room they were standing in — unless voice has gone somewhere
       // else in the meantime. They took it there themselves, and pulling it
       // back here would end that call. And not after a long outage: nobody
       // expects a microphone to open then.
-      const [room] = resolveRejoin(was && !late ? [was.name] : [], list, "voice");
-      // A room that turned 18+ meanwhile waits for the user's own yes.
-      if (was && room && !run.voiceTaken && (!room.nsfw || hasNsfwConsent(server))) {
-        // With the password, where this session knows one: a password room
-        // is exactly the room a reconnect must not silently drop you out
-        // of, and the text rejoin below has always carried it.
-        const password = room.has_password ? channelPassword(server, room.name) : null;
-        // Only the same room, not any room of that name: a relay restart frees the names of
-        // the rooms people made, for anybody to take (dive 6 F6, rejoin-rules.ts)
-        if (rejoinsVoice(was, room, relayRun(server), password !== null)) {
-          try {
-            await invoke("join_channel", { server, channelId: room.channel_id, password });
-          } catch {
-            // Password changed, full, gone — stay out of voice
-          }
-        } else if (!room.has_password || password !== null) {
-          // A password this session does not know was never a way back in, and said nothing
-          addNotification(
-            `${fromServer(server)}Not back in ${room.name}: it may not be the room you were in (a server restart ends the rooms people make, and frees their names). Join it yourself if it is.`,
-            "info",
-          );
+      if (was && !late && !run.voiceTaken) {
+        const why = await rejoinRoom(server, was, list);
+        if (why) {
+          back.previous = { ...back.previous, voice: null };
+          const line = `You are not back in ${was.name}: ${why}`;
+          addNotification(`${fromServer(server)}${line}`, "warning", 0);
+          void notifyUnfocused(serverName(server, get(savedServers)), line);
         }
       }
       // ...and the text channels that were open. An auto-join one comes back
@@ -985,15 +1100,26 @@ async function reconnectLoop(
       if (run.cancelled) return;
       if (stopsFor(server, e)) return;
       const { code, text } = failureOf(e);
-      if (code === "name_taken") {
+      const elsewhere = code === "signed_in_elsewhere";
+      info.update((i) => ({ ...i, elsewhere }));
+      if (elsewhere) {
+        movedOn = true;
+        refusedAt = Date.now();
+        // The words are the overlay's own
+        info.update((i) => ({ ...i, error: "", late: true }));
+        if (!saidElsewhere) sayElsewhere(server);
+        saidElsewhere = true;
+      } else if (code === "name_taken") {
         info.update((i) => ({ ...i, error: "The server still holds your name. Waiting for it…" }));
         // Our own dropped session is gone by now, so it is somebody else's
         if (!d.account && !rejoinsCall(outage())) d.username = withTag(splitName(d.username).name, "");
       } else {
         info.update((i) => ({ ...i, error: text }));
       }
-      if (!said && !rejoinsCall(outage())) {
+      // A refusal is an answer: the five minutes count from the last one
+      if (!said && !rejoinsCall(Date.now() - Math.max(lostAt, refusedAt))) {
         said = true;
+        saidElsewhere = false;
         const line = "No connection for 5 minutes. VoIPC keeps trying.";
         takeDownLost(server);
         lostToasts.set(server, addNotification(`${fromServer(server)}${line}`, "warning", 0));

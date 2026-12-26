@@ -20,13 +20,13 @@ import {
   fileStoredChannelMessage,
   mergeChannelHistory,
 } from "../stores/chat.js";
-import { cameLive, noteAwayNews } from "../stores/away-news.js";
+import { answered, cameLive, noteAwayNews } from "../stores/away-news.js";
 import { noteOutgoing } from "../stores/chat-outgoing.js";
 import { gkChannels } from "../stores/gk.js";
 import { postWaits } from "../gk-rules.js";
 import { peerName, activeDmUsername, chatKey, channelMessages } from "../stores/chat-state.js";
 import { receivedNow } from "../stores/chat-hides.js";
-import { incrementChannelUnread, noteChannelUnseen } from "../stores/chat-unread.js";
+import { incrementChannelUnread, noteChannelUnseen, readElsewhere } from "../stores/chat-unread.js";
 import { fromServer } from "../connect.js";
 import { currentRosterOf, forgetUser, rosterAccount, textSeats, ownDisplayName } from "../stores/rosters.js";
 import { UNOPENED_LINE, clampedLine } from "../history-rules.js";
@@ -51,6 +51,7 @@ import { shortName } from "../username.js";
 import { findTarget, isOwn } from "../thread-rules.js";
 import { type HandOffAskEvent, answerHandOff } from "../stores/handoff-answer.js";
 import { notifyUnfocused } from "../desktop-notify.js";
+import { sayNew } from "../stores/spoken-lines.js";
 import {
   arrivedWithPower,
   blockedSender,
@@ -58,6 +59,7 @@ import {
   mentionsUs,
   noteArrival,
   viewingChannel,
+  viewingDm,
 } from "../stores/chat-arrival.js";
 
 /** What each of this area's server events does, by name (`listenTable`). */
@@ -236,11 +238,12 @@ export const messagingListeners = {
         const called = power && callsOn(content, tokensForMe(get(myBadges.peek(server))), powerTokens(get(groupStyles.peek(server))));
         const named = !mine && !answered && (called || mentionsUs(server, channel_id, content));
         const onScreen = viewingChannel(server, channel_id);
+        if (!mine) sayNew(() => viewingChannel(server, channel_id), uname, { ...messageRefs(data), content });
         const here = get(channels.peek(server)).find((c) => c.channel_id === channel_id);
         const does = arrival(here ? channelNotify(server, here) : "mentions", { mine, onScreen, forMe: answered || named });
         if (does.count) incrementChannelUnread(server, chName, timestamp);
         else if (!onScreen) noteChannelUnseen(server, chName, timestamp);
-        if (does.sound) playChannelMessageSound();
+        if (does.sound) playChannelMessageSound(does.os);
         if (does.os) {
           notifyUnfocused(
             `${fromServer(server)}${shortName(uname)} ${answered ? "replied to you" : "mentioned you"}`,
@@ -291,6 +294,10 @@ export const messagingListeners = {
     if (added && !m.replay) {
       moveRead(server, ch, m.timestamp);
       clearRing(server, ch.channel_id);
+      if (m.from_me) {
+        readElsewhere(server, "channel", ch.name, m.server_at ?? m.timestamp, m.sender_account);
+        answered({ server, kind: "channel", name: ch.name });
+      }
     }
     if (added && !quiet && !m.from_me && !m.replay && !viewingChannel(server, ch.channel_id)) {
       const forMe = mentionsUs(server, ch.channel_id, m.content);
@@ -366,6 +373,7 @@ export const messagingListeners = {
     });
     if (from_user_id !== myId && !isBlocked(get(blocked.peek(server)), { account: sender, username: from_username }, false)) {
       if (data.message_id) cameLive(from_username, data.message_id);
+      sayNew(() => viewingDm(server, from_user_id), from_username, { ...messageRefs(data), content });
       playDirectMessageSound();
       // Never the text of a message with a timer (R2-14), nor of a report
       const body = notificationBody({ ...messageRefs(data), content, expires_at });

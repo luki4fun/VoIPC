@@ -33,7 +33,7 @@ const {
   dmMessages,
 } = await import("./chat-state.ts");
 const { populateFromArchive } = await import("./chat-load.ts");
-const { clearServerUnread } = await import("./chat-unread.ts");
+const { clearServerUnread, newMessagesAt } = await import("./chat-unread.ts");
 const { blocked } = await import("./blocks.ts");
 const { serverAddress, userId } = await import("./connection.ts");
 const { chatOnScreen } = await import("./platform.ts");
@@ -104,6 +104,43 @@ test("the stored path too", () => {
   assert.deepEqual(listed(), []);
   blocked.of(S).set(new Map());
   assert.deepEqual(listed(), ["bobby"]);
+});
+
+const mineStored = (timestamp: number, replay = false) => ({ ...stored("my answer", timestamp), from_me: true, replay });
+const file = (...rows: ReturnType<typeof stored>[]) => rows.map((r) => fileStoredDm(S, r, own, undefined, undefined));
+
+test("our own stored answer from another device: what stands before it was read there (DEV-5)", () => {
+  reset(false);
+  const before = [stored("a", 10), stored("b", 11), stored("c", 12)];
+  assert.deepEqual(file(...before, mineStored(13), stored("d", 14), stored("e", 15)), ["news", "news", "news", "own", "news", "news"]);
+  assert.equal(row()?.unread, 2);
+
+  reset(false);
+  file(...before, mineStored(13));
+  assert.equal(row()?.unread, 0);
+  newMessagesAt.set(new Map());
+  openDm(S, row()!.user_id, "bobby");
+  assert.equal(get(newMessagesAt).size, 0, "no New line above what was answered");
+  activeDmUserId.of(S).set(null);
+});
+
+test("an own row that says nothing about what was missed clears nothing (DEV-5)", () => {
+  // One this browser read before its reload
+  reset(false);
+  assert.deepEqual(file(stored("a", 10), mineStored(13, true)), ["news", null]);
+  assert.equal(row()?.unread, 1);
+  // One written here, read back
+  reset(false);
+  file(stored("a", 10));
+  addDmMessage(S, ME, ME, "me", row()!.user_id, { user_id: ME, username: "me", content: "my answer", timestamp: 13, id: "s13", account: own.account });
+  assert.deepEqual(file(mineStored(13)), [null]);
+  assert.equal(row()?.unread, 1);
+  // One that came live and is newer stays counted
+  reset(false);
+  file(stored("a", 10));
+  addDmMessage(S, ME, 5, "bobby", ME, message("live", 20));
+  file(mineStored(13));
+  assert.equal(row()?.unread, 1);
 });
 
 test("what someone newly blocked had waiting stops counting", () => {

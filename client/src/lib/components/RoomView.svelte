@@ -29,6 +29,7 @@
     type Point,
   } from "../stores/room.js";
   import { REF_DIST, DEFAULT_RANGE } from "../spatial.js";
+  import { pageBox, pagePoint } from "../ui-scale.js";
   import Icon from "./Icons.svelte";
 
   let svgEl: SVGSVGElement | undefined = $state();
@@ -88,13 +89,19 @@
     apply(id, clamped);
   }
 
-  /** Screen coordinates to room metres. */
+  /** Where in the room a pointer is, in metres. From the drawing's box (the room is centred in it,
+   *  fitted by its shorter side), not from `getScreenCTM`: Firefox and the WebKitGTK the Linux app
+   *  brings leave the interface scale out of that, or count it twice. */
   function toRoom(e: PointerEvent): Point | null {
     if (!svgEl) return null;
-    const ctm = svgEl.getScreenCTM();
-    if (!ctm) return null;
-    const pt = new DOMPoint(e.clientX, e.clientY).matrixTransform(ctm.inverse());
-    return { x: pt.x, y: -pt.y, z: 0 };
+    const at = pagePoint(e);
+    const box = pageBox(svgEl);
+    const metres = (ROOM_EXTENT * 2) / Math.min(box.width, box.height);
+    return {
+      x: (at.x - (box.left + box.width / 2)) * metres,
+      y: -(at.y - (box.top + box.height / 2)) * metres,
+      z: 0,
+    };
   }
 
   function onPointerDown(e: PointerEvent, id: number): void {

@@ -8,10 +8,6 @@ import { soundSettings, type SoundSettings } from "./stores/settings.js";
 /** When each cue last played (performance.now()). */
 const lastPlayed = new Map<string, number>();
 
-/** These come with a system notification while the app is not in front, which on Android has a
- *  sound of its own. */
-const NOTIFIED: ReadonlySet<keyof SoundSettings> = new Set(["direct_message", "poke"]);
-
 /**
  * Play a notification sound by event name: the backend plays the chosen file, else this tone,
  * and nothing for an event switched off. On Android MainActivity makes the tone.
@@ -20,13 +16,17 @@ const NOTIFIED: ReadonlySet<keyof SoundSettings> = new Set(["direct_message", "p
  * one, and the desktop backend opens a fresh output stream on the call's own
  * device for each — a peer posting at the relay's 50 messages a second would
  * otherwise have fifty of them open at once.
+ *
+ * `notified`: a system notification comes with it while the app is not in front, which on Android
+ * has a sound of its own.
  */
-function playSound(name: keyof SoundSettings) {
+function playSound(name: keyof SoundSettings, notified = false) {
+  if (isAndroidApp && notified && !get(pageInFront)) return;
   const now = performance.now();
   if (now - (lastPlayed.get(name) ?? -Infinity) < 1000) return;
   lastPlayed.set(name, now);
   if (isAndroidApp) {
-    if (get(soundSettings)[name].enabled && (get(pageInFront) || !NOTIFIED.has(name))) androidTone(CUES[name]);
+    if (get(soundSettings)[name].enabled) androidTone(CUES[name]);
     return;
   }
   invoke("play_notification_sound", { name, tone: CUES[name] }).catch(() => {});
@@ -46,6 +46,7 @@ export function playChannelSwitchSound() { playSound("channel_switch"); }
 export function playUserJoinedSound() { playSound("user_joined"); }
 export function playUserLeftSound() { playSound("user_left"); }
 export function playDisconnectedSound() { playSound("disconnected"); }
-export function playDirectMessageSound() { playSound("direct_message"); }
-export function playChannelMessageSound() { playSound("channel_message"); }
-export function playPokeSound() { playSound("poke"); }
+export function playDirectMessageSound() { playSound("direct_message", true); }
+/** `notified`: it is for us, and notifies too (notify-rules.ts `arrival`). */
+export function playChannelMessageSound(notified: boolean) { playSound("channel_message", notified); }
+export function playPokeSound() { playSound("poke", true); }

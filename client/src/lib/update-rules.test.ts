@@ -88,3 +88,14 @@ test("one past an older server's protocol warns, naming only that server", () =>
   );
   assert.match(protocolWarning(u, [at("x", 11), at("y", 12)]), /x and y run older protocols: /);
 });
+
+test("the button says how far the download is", async () => {
+  const { updatingText } = await import("./update-rules.ts");
+  assert.equal(updatingText(null), "Updating…", "nothing has arrived yet");
+  assert.equal(updatingText({ done: 45_900_000, total: 100_000_000 }), "Updating… 45%");
+  assert.equal(updatingText({ done: 100, total: 100 }), "Updating… 100%");
+  // A compressed answer can bring more than its length said
+  assert.equal(updatingText({ done: 120, total: 100 }), "Updating… 100%");
+  assert.equal(updatingText({ done: 12_400_000, total: null }), "Updating… 12 MB");
+  assert.equal(updatingText({ done: 12_400_000, total: 0 }), "Updating… 12 MB");
+});

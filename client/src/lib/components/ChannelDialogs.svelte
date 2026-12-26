@@ -21,9 +21,11 @@
     passwordEditInput,
     passwordEditRemove,
     passwordPromptChannelId,
+    passwordPromptError,
     passwordPromptInput,
     settingsAnnounce,
     settingsAnonymous,
+    settingsChannelName,
     settingsHidden,
     settingsHideMembers,
     settingsMessageTtl,
@@ -69,7 +71,11 @@
         type="password"
         placeholder="Channel password"
         bind:value={$passwordPromptInput}
+        aria-invalid={$passwordPromptError ? "true" : undefined}
       />
+      {#if $passwordPromptError}
+        <p class="dialog-error" role="alert">{$passwordPromptError}</p>
+      {/if}
       <div class="dialog-actions">
         <button class="create-btn btn btn-primary" type="submit">Join</button>
         <button class="cancel-btn" type="button" onclick={cancelPasswordPrompt}>Cancel</button>
@@ -104,7 +110,7 @@
       class="password-dialog"
       use:dialog={{ onclose: () => inviteLinkPopup.set(null) }}
     >
-      <div class="dialog-title">Invite link</div>
+      <div class="dialog-title">Copy this link</div>
       <input class="dialog-input" readonly value={$inviteLinkPopup} onfocus={(e) => e.currentTarget.select()} />
       <div class="dialog-actions">
         <button class="cancel-btn" type="button" onclick={() => inviteLinkPopup.set(null)}>Close</button>
@@ -120,7 +126,7 @@
       use:dialog={{ onclose: cancelChannelSettings }}
       onsubmit={(e) => { e.preventDefault(); submitChannelSettings(); }}
     >
-      <div class="dialog-title">Channel settings</div>
+      <div class="dialog-title">Channel settings: {$settingsChannelName}</div>
       <input
         class="dialog-input"
         type="password"
@@ -287,12 +293,12 @@
     padding: 20px;
     min-width: 280px;
     /* Its notes are long: without a cap they stretched it across the window */
-    max-width: min(520px, calc(100vw - 32px));
+    max-width: min(520px, calc(100% - 32px));
     display: flex;
     flex-direction: column;
     gap: 12px;
     /* The window can be 640×480: the dialog scrolls, its buttons stay reachable */
-    max-height: calc(100dvh - 32px);
+    max-height: calc(100% - 32px);
     overflow-y: auto;
   }
 
@@ -300,6 +306,7 @@
     font-size: var(--fs-md);
     font-weight: 600;
     color: var(--text-primary);
+    overflow-wrap: anywhere;
   }
 
   .dialog-input {
@@ -341,6 +348,17 @@
 
   /* What an option actually shares, spelled out where it is switched on.
      A setting that changes what the server learns has to say so. */
+  .dialog-error {
+    margin: 0;
+    font-size: var(--fs-sm);
+    color: var(--danger);
+  }
+
+  /* The relay's reasons start in lower case, as the end of a sentence */
+  .dialog-error::first-letter {
+    text-transform: uppercase;
+  }
+
   .dialog-note {
     margin: -2px 0 0 22px;
     font-size: var(--fs-micro);

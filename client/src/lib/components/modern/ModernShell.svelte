@@ -33,6 +33,8 @@
   import { micLane } from "../../stores/mixer.js";
   import { viewingVoice, voice } from "../../stores/channels.js";
   import { showOwnCameraRequested } from "../../stores/camera.js";
+  import { isMuted } from "../../stores/connection.js";
+  import { toggleMute } from "../../stores/voice.js";
   import { serverEntries, showConnectDialog } from "../../connect.js";
   import { pushLayer } from "../../stores/back-stack.js";
   import { shellContextMenu } from "../../context-menu.js";
@@ -80,7 +82,7 @@
    *  82% of the width and the chat is all of it, so the member drawer has to
    *  travel past both of the panes before it (82 + 100) less the sliver of chat
    *  it leaves showing, the same sliver the channel drawer leaves on its side. */
-  const PANE_OFFSET = ["0cqw", "-82cqw", "-164cqw"];
+  const PANE_OFFSET = [0, -82, -164].map((n) => `calc(100% * ${n} / 264)`); // % of the track: all three
 
   // Set as custom properties rather than as a transform, so the container query
   // below decides whether the track moves at all — at desktop width the three
@@ -204,7 +206,7 @@
   $effect(() => {
     if (!showPtt || pttHeight <= 0) return;
     const root = document.documentElement;
-    root.style.setProperty("--dock-room", `calc(${pttHeight}px + max(8px, env(safe-area-inset-bottom)))`);
+    root.style.setProperty("--dock-room", `calc(${pttHeight}px + max(8px, var(--safe-bottom)))`);
     return () => root.style.removeProperty("--dock-room");
   });
   $effect(() => {
@@ -303,7 +305,19 @@
   </div>
 
   {#if showPtt}
-    <div class="mobile-ptt-bar" bind:clientHeight={pttHeight}><MobilePTT /><CameraButton /></div>
+    <div class="mobile-ptt-bar" bind:clientHeight={pttHeight}>
+      <MobilePTT />
+      <!-- As the user panel's, which is behind the drawer: muting must take one tap -->
+      <button
+        class="bar-mute"
+        class:danger={$isMuted}
+        aria-label="Mute"
+        aria-pressed={$isMuted}
+        title={$isMuted ? "Unmute" : "Mute"}
+        onclick={toggleMute}
+      ><Icon name={$isMuted ? "mic-off" : "mic-on"} size={24} /></button>
+      <CameraButton />
+    </div>
   {/if}
 </div>
 
@@ -402,8 +416,8 @@
 <style>
   .modern-shell {
     display: flex;
-    height: 100vh;
-    height: 100dvh;
+    height: 100%;
+    width: var(--window-w, 100%);
     overflow: hidden;
     background: var(--bg-primary);
     container: shell / inline-size;
@@ -412,10 +426,10 @@
        settings gear with it — sits under the back button. Zero everywhere the
        insets do not exist, which is every desktop and most browsers. */
     box-sizing: border-box;
-    padding-top: env(safe-area-inset-top);
-    padding-bottom: env(safe-area-inset-bottom);
-    padding-left: env(safe-area-inset-left);
-    padding-right: env(safe-area-inset-right);
+    padding-top: var(--safe-top);
+    padding-bottom: var(--safe-bottom);
+    padding-left: var(--safe-left);
+    padding-right: var(--safe-right);
   }
 
   .track {
@@ -522,9 +536,9 @@
   .mobile-ptt-bar {
     position: fixed;
     /* A phone on its side has its navigation bar left or right */
-    left: calc(8px + env(safe-area-inset-left));
-    right: calc(8px + env(safe-area-inset-right));
-    bottom: max(8px, env(safe-area-inset-bottom));
+    left: calc(8px + var(--safe-left));
+    right: calc(8px + var(--safe-right));
+    bottom: max(8px, var(--safe-bottom));
     /* Over the panes and over a full-window activity — you have to be able to
        talk while watching a share — but under every dialog: a talk button
        drawn over a dialog is a dialog you cannot finish (app.css, layers). */
@@ -546,12 +560,28 @@
     min-width: 0;
   }
 
-  /* As its neighbour looks: it lies over the panes as well */
+  /* As their neighbour looks: they lie over the panes as well */
+  .bar-mute,
   .mobile-ptt-bar > :global(.camera-split) {
     border: 2px solid var(--border);
     border-radius: 12px;
     background: var(--bg-secondary);
     overflow: hidden;
+  }
+
+  .bar-mute {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    min-width: calc(var(--hit) + 4px);
+    min-height: calc(var(--hit) + 4px);
+    padding: 0;
+    color: var(--text-secondary);
+  }
+
+  .bar-mute.danger {
+    color: var(--danger);
   }
 
   .mobile-ptt-bar :global(.camera-btn svg),
@@ -581,12 +611,13 @@
     justify-content: flex-start;
     padding: 16px;
     /* Over the navigation bar and the notch, not under them */
-    padding-bottom: max(16px, env(safe-area-inset-bottom));
-    padding-left: max(16px, env(safe-area-inset-left));
+    padding-bottom: max(16px, var(--safe-bottom));
+    padding-left: max(16px, var(--safe-left));
   }
 
   .voice-popover {
-    width: min(520px, 92vw);
+    /* 92% of the window: the 100% is the overlay's, less its padding */
+    width: min(520px, calc((100% + 32px) * 0.92));
     padding: 12px;
     background: var(--bg-secondary);
     border: 1px solid var(--border);
@@ -679,12 +710,12 @@
      phone shape and a full desktop the two side panels give way to the chat. */
   @container shell (min-width: 721px) and (max-width: 1100px) {
     .sidebar {
-      width: min(var(--sidebar-width, 240px), 26cqw);
+      width: min(var(--sidebar-width, 240px), 26%);
     }
 
     /* .modern too: it has to outweigh MemberList's own width rule */
     .pane-members > :global(.user-list.modern) {
-      width: min(var(--memberlist-width, 240px), 22cqw);
+      width: min(var(--memberlist-width, 240px), 22%);
       min-width: 0;
     }
   }
@@ -696,13 +727,34 @@
      narrow desktop window and can be developed without a phone. */
   @container shell (max-width: 720px) {
     .track {
+      /* The three panes together, each a share of it. Not cqw, which WebKitGTK 2.54 multiplies
+         by the interface scale once more */
       flex: none;
-      width: auto;
-      transform: translate3d(calc(var(--pane-offset, 0cqw) + var(--drag, 0px)), 0, 0);
+      width: 264%;
+      transform: translate3d(calc(var(--pane-offset, 0%) + var(--drag, 0px)), 0, 0);
       transition: transform var(--drag-duration, var(--dur-base)) cubic-bezier(0.2, 0.8, 0.2, 1);
       /* Horizontal pans are ours, vertical ones stay with the scroller and
          stay at full speed. The same lever ChannelList pulls, and the reason
          this is not a pile of preventDefault(). */
+      touch-action: pan-y;
+    }
+
+    /* A scroller in it starts over, so each list says so itself: without this a swipe over the
+       messages or the channels was the browser's, and nothing moved */
+    .track
+      :global(
+        :is(
+            .messages,
+            .thread-messages,
+            .archive-rows,
+            .archive-results,
+            .search-results,
+            .channel-list,
+            .server-rail,
+            .users,
+            .idle-users
+          )
+      ) {
       touch-action: pan-y;
     }
 
@@ -713,15 +765,15 @@
     }
 
     .pane-left {
-      width: 82cqw;
+      width: calc(100% * 82 / 264);
     }
 
     .pane-main {
-      width: 100cqw;
+      width: calc(100% * 100 / 264);
     }
 
     .pane-members {
-      width: 82cqw;
+      width: calc(100% * 82 / 264);
     }
 
     .pane-left .sidebar {
@@ -752,16 +804,13 @@
     /* A share over the whole window (ScreenShareViewer's `immersive`) is fixed, and the track's
        transform makes the track what that is placed in: all three panes wide, its bar's buttons
        off the window. This pane's place on it is the window: 82 % of the shell inside its insets,
-       as PANE_OFFSET moves the track, and back over those. In vw: a cqw would be of the nearest
-       container, and there are some in between. */
+       as PANE_OFFSET moves the track, and back over those. */
     .pane-main :global(.viewer.immersive) {
-      left: calc(
-        (100vw - env(safe-area-inset-left) - env(safe-area-inset-right)) * 0.82 - env(safe-area-inset-left)
-      );
+      left: calc((var(--window-w, 100vw) - var(--safe-left) - var(--safe-right)) * 0.82 - var(--safe-left));
       right: auto;
-      width: 100vw;
-      top: calc(-1 * env(safe-area-inset-top));
-      bottom: calc(-1 * env(safe-area-inset-bottom));
+      width: var(--window-w, 100vw);
+      top: calc(-1 * var(--safe-top));
+      bottom: calc(-1 * var(--safe-bottom));
       height: auto;
     }
 

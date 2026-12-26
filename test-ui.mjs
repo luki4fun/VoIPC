@@ -1560,6 +1560,19 @@ check(
   check("mute still works after switching layouts", await seen(alice, `(${rowMuted(null)}) === true`));
   await alice.evaluate(click('button[title^="Unmute"]'));
   check("and unmute too", await seen(alice, `(${rowMuted(null)}) === false`));
+  // Ctrl+M from the chat box too, once for a key that is held (1.18)
+  const ctrlM = async (more = {}) => alice.send("Input.dispatchKeyEvent",
+    { type: "rawKeyDown", key: "m", code: "KeyM", windowsVirtualKeyCode: 77, modifiers: 2, ...more });
+  const ctrlMUp = () => alice.send("Input.dispatchKeyEvent", { type: "keyUp", key: "m", code: "KeyM", windowsVirtualKeyCode: 77, modifiers: 2 });
+  await alice.evaluate(`document.querySelector(".input-bar .chat-input").focus()`);
+  await ctrlM();
+  for (let i = 0; i < 3; i++) await ctrlM({ autoRepeat: true });
+  await ctrlMUp();
+  check("Ctrl+M mutes from the chat box, once while it is held", await seen(alice, `(${rowMuted(null)}) === true`));
+  await sleep(300); // Two presses, not one heard twice (keybind.ts onePress)
+  await ctrlM();
+  await ctrlMUp();
+  check("and unmutes again", await seen(alice, `(${rowMuted(null)}) === false`));
 
   // Out of the voice channel without leaving the server. A real click: the
   // voice bar this used to sit in grew pointer behaviour once.
@@ -1586,7 +1599,7 @@ check(
   // The panes stack on the container's width, not the device's — which is why
   // this also appears in a narrow desktop window.
   check("the panes stack at phone width", await seen(alice,
-    `getComputedStyle(document.querySelector(".pane-main")).width === "390px"`,
+    `Math.abs(document.querySelector(".pane-main").getBoundingClientRect().width - 390) < 0.5`,
   ));
   check("a drawer button appears", await seen(alice,
     `getComputedStyle(document.querySelector(".drawer-btn")).display !== "none"`,
@@ -1628,19 +1641,7 @@ check(
   await realClick(alice, ".drawer-btn");
   await waitFor(alice, `!(${paneLeftVisible}) && ${trackStill}`);
 
-  // NOT TESTED HERE: closing it with a finger.
-  //
-  // `Input.dispatchTouchEvent` never answers in this headless browser — it
-  // waits on the renderer to acknowledge the event and the acknowledgement does
-  // not come, with or without --touch-events=enabled, so the call times out
-  // rather than failing. It used to hang the whole suite until the outer
-  // `timeout` killed it, which is why every CDP call now carries a deadline.
-  //
-  // What that leaves: the gesture's arithmetic — where a drag settles, and how
-  // its velocity is measured — is unit-tested in actions/swipe.test.ts, and the
-  // drawer itself is driven above through the buttons, which is the path that
-  // has to work anyway for anyone who would rather not swipe. The swipe wiring
-  // between the two is what needs a real device, and has not had one.
+  // Closing it with a finger: the phone part below, where the page is a phone from the start.
 
   await alice.send("Emulation.clearDeviceMetricsOverride");
   await alice.send("Emulation.setTouchEmulationEnabled", { enabled: false });
@@ -1863,6 +1864,38 @@ check(
   await clickEl(host, ownRow);
   check("a click on our own row opens nothing", !(await host.evaluate(`!!document.querySelector(".ctx-menu")`)));
 
+  // ── The interface scale ──
+  // It is CSS zoom on the root: a height in dvh was then the window times the scale, and a menu
+  // placed in window px stood off the pointer by it
+  const scaleTo = async (pct, tab = host) => {
+    await tab.evaluate(click(".settings-btn"));
+    await waitFor(tab, `document.querySelector(".panel .tab")`);
+    await tab.evaluate(`[...document.querySelectorAll(".panel .tab")].find((b) => /appearance/i.test(b.textContent)).click()`);
+    await waitFor(tab, `document.querySelector('.panel input[type=range][min="80"]')`);
+    await tab.evaluate(setInput('.panel input[type=range][min="80"]', String(pct)));
+    // Saved too: every tab here shares one localStorage
+    await waitFor(tab, `(Number(document.documentElement.style.zoom) || 1) === ${pct / 100}
+      && JSON.parse(localStorage.getItem("voipc.settings")).ui_prefs?.zoom === ${pct / 100}`);
+    await tab.evaluate(click(".panel .close-btn"));
+    await waitFor(tab, `!document.querySelector(".panel .tab")`);
+  };
+  for (const pct of [150, 90, 80]) {
+    await scaleTo(pct);
+    const ends = `[".modern-shell", ".modern-shell .input-bar"].map((s) => Math.round(document.querySelector(s).getBoundingClientRect().bottom))`;
+    check(`at ${pct} % the page and its message box end with the window`,
+      await seen(host, `${ends}.every((y) => Math.abs(y - innerHeight) <= 1)`), `${await host.evaluate(ends)}`);
+    await host.evaluate(`${rowOf(`ui-guest-${n}`)}.dispatchEvent(new MouseEvent("contextmenu",
+      { bubbles: true, cancelable: true, clientX: innerWidth - 12, clientY: innerHeight - 12 }))`);
+    const corner = `(() => { const r = document.querySelector(".ctx-menu")?.getBoundingClientRect(); return r ? [r.right - innerWidth, r.bottom - innerHeight].map(Math.round) : []; })()`;
+    check(`at ${pct} % a menu opened in the corner is in the window, at the pointer`,
+      await seen(host, `${corner}.length && ${corner}.every((d) => d <= 0 && d >= -24)`), `${await host.evaluate(corner)}`);
+    await escape(host);
+    // Its height comes from a rounded number: at 80 % the empty box had a scroll bar
+    const bar = `(() => { const e = document.querySelector(".modern-shell .input-bar .chat-input"); return e.offsetWidth - e.clientWidth; })()`;
+    check(`at ${pct} % the empty message box has no scroll bar`, (await host.evaluate(bar)) <= 4, `${await host.evaluate(bar)} px, its two borders are 2 to 3`);
+  }
+  await scaleTo(100);
+
   // ── The sharer's preview, before anybody watches ──
   // Headless Chromium has no screen and no picker: an animated canvas stands
   // in for the display, as in the self-test (web/selftest.ts).
@@ -2035,6 +2068,12 @@ check(
   const pictureHeight = `(document.querySelector(".stream-stage.below .viewer:not(.compact) .viewer-content")?.getBoundingClientRect().height ?? 0)`;
   check("at 800x600 the docked chat leaves the share a picture", await seen(guest, `${pictureHeight} >= 80`), `${await guest.evaluate(pictureHeight)} px`);
   await guest.send("Emulation.clearDeviceMetricsOverride");
+  // The same window at 150 %: the strip gives way, or nothing was left
+  await scaleTo(150, guest);
+  await guest.send("Emulation.setDeviceMetricsOverride", { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
+  check("and at 150 % too", await seen(guest, `${pictureHeight} >= 80`), `${await guest.evaluate(pictureHeight)} px`);
+  await guest.send("Emulation.clearDeviceMetricsOverride");
+  await scaleTo(100, guest);
   // In fullscreen the share covers that chat too: what arrives in it then was not seen
   await realClick(guest, ".call-pane .fullscreen-btn");
   await waitFor(guest, `document.fullscreenElement?.classList.contains("viewer")`);
@@ -2176,6 +2215,41 @@ check(
   check("on a phone, a message under the open drawer counts as unread", await seen(phone, `${unreadHere} === "1"`));
   await phone.evaluate(`window.__voipc_back()`);
   check("and is read once the drawer is shut", await seen(phone, `${drawerIn} && !${unreadHere}`));
+  // A finger, slowly, over a list that scrolls: the browser took that swipe, and one over the
+  // header had to go two thirds of the screen (1.18)
+  const swipe = async (selector, dx) => {
+    const at = await phone.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      return { x: Math.round((Math.max(r.left, 0) + Math.min(r.right, innerWidth)) / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+    const touch = (type, points) => phone.send("Input.dispatchTouchEvent", { type, touchPoints: points });
+    await touch("touchStart", [at]);
+    for (let i = 1; i <= 10; i++) {
+      await touch("touchMove", [{ x: at.x + Math.round((dx * i) / 10), y: at.y }]);
+      await sleep(60);
+    }
+    await touch("touchEnd", []);
+  };
+  await phone.toFront();
+  await swipe(".centre-chat .messages", 130);
+  check("a slow swipe over the messages opens the channels", await seen(phone, drawerOut));
+  await swipe(".channel-list.modern", -130);
+  check("and one over the channels shuts them", await seen(phone, drawerIn));
+  // Enter on a phone is a new line, the button sends (1.18)
+  await phone.evaluate(`document.querySelector(".input-bar .chat-input").focus()`);
+  await phone.send("Input.insertText", { text: "first line" });
+  for (const type of ["keyDown", "keyUp"])
+    await phone.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, ...(type === "keyDown" ? { text: "\r" } : {}) });
+  await phone.send("Input.insertText", { text: "second line" });
+  check("on a phone Enter starts a new line and sends nothing", await seen(phone,
+    `document.querySelector(".input-bar .chat-input").value === "first line\\nsecond line"`));
+  await phone.evaluate(click(".input-bar .send-btn"));
+  check("and the button sends both lines as one message", await seen(host,
+    // The markup: a row of a tab that is not in front is not drawn (`content-visibility`), and has no innerText
+    `[...document.querySelectorAll(".msg .msg-content")].some((m) => /first line(\\s|<br[^>]*>|<!---->)+second line/.test(m.innerHTML))`),
+    `the box: ${JSON.stringify(await phone.evaluate(`document.querySelector(".input-bar .chat-input").value`))}; the host's last: ${JSON.stringify(
+      await host.evaluate(`[...document.querySelectorAll(".msg .msg-content")].slice(-2).map((m) => m.innerHTML)`))}`);
+  // Muting takes one tap, and the talk button takes it off again without talking
+  await phone.evaluate(click(".mobile-ptt-bar .bar-mute"));
+  check("a phone's bar mutes", await seen(phone, `document.querySelector(".mobile-ptt-bar .bar-mute").getAttribute("aria-pressed") === "true"`));
   {
     const fatal = phone.errors.filter((e) => !/Failed to load resource/.test(e));
     check("the phone threw nothing", fatal.length === 0, fatal.slice(0, 2).join(" | "));
@@ -3802,7 +3876,7 @@ async function accountsLane() {
   check("two accounts see one safety number for the pair", /^(\d{5} ){11}\d{5}$/.test(fromA) && fromA === fromB, `${fromA} / ${fromB}`);
   check(
     "and meeting raised no identity warning",
-    !(await back.evaluate(`(window.__toasts ?? []).some((t) => /identity changed/.test(t))`)),
+    !(await back.evaluate(`(window.__toasts ?? []).some((t) => /new encryption key/.test(t))`)),
   );
   // Offline catch-up: the second account leaves; the first writes to it
   // directly and in the kept channel, then leaves too. Nobody is left to hand
@@ -4229,6 +4303,7 @@ async function accountsLane() {
   await realClick(clash, ".connect-btn");
   const clashed = await waitFor(clash, `/another server you use/.test(document.querySelector(".error")?.textContent ?? "")`, 30_000).then(() => true, () => false);
   check("a server claiming another's relay id is refused", clashed, await clash.evaluate(`document.querySelector(".error")?.textContent ?? ""`));
+  check("and the password stays for the next try", (await clash.evaluate(`document.querySelector("#account-password").value`)) === pw2);
   // The way out the dialog offers: forget that id; then the new password signs in.
   await clash.evaluate(`[...document.querySelectorAll(".save-server-btn")].find((b) => b.textContent.includes("Forget the account id"))?.click()`);
   await clash.evaluate(setInput("#account-password", pw2));
@@ -4341,6 +4416,7 @@ async function accountsLane() {
   await realClick(guest, ".connect-btn");
   await waitFor(guest, `/Wrong username or password/.test(document.querySelector(".error")?.textContent ?? "")`, 30_000);
   check("a wrong password is refused", true);
+  check("and the field is empty again", (await guest.evaluate(`document.querySelector("#account-password").value`)) === "");
   const fatal = [...up.errors, ...back.errors, ...two.errors, ...bobAgain.errors, ...aliceAgain.errors, ...three.errors, ...four.errors, ...five.errors, ...clash.errors, ...keyNew.errors, ...stale.errors, ...six.errors, ...guest.errors].filter(
     (e) => !/Failed to load resource/.test(e),
   );

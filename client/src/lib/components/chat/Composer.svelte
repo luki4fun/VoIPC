@@ -15,9 +15,12 @@
   import EmotePicker from "./EmotePicker.svelte";
   import { drawsAsOne } from "../../emoji-support.js";
   import { tooLongToSend } from "../../chat-rules.js";
-  import { composing } from "../../ime.js";
+  import { composing, enterSends } from "../../ime.js";
   import { draftOf, giveBackDraft, givenBack, keepDraft } from "../../stores/chat-drafts.js";
   import { addNotification } from "../../stores/notifications.js";
+  import { isMobile } from "../../stores/platform.js";
+  import { uiPrefs } from "../../stores/ui-prefs.js";
+  import { fitHeight } from "../../ui-scale.js";
 
   interface Props {
     placeholder: string;
@@ -54,6 +57,8 @@
     onsendfile?: (file: File, original: boolean, caption: string, op: string) => Promise<void>;
     /** The largest file this server takes, said on a chip before Send is pressed. */
     maxBytes?: number | null;
+    /** What to know about a file sent here now, said under the chips. */
+    fileNote?: string | null;
     /** A sticker was picked: it goes as a message of its own. Absent where
      *  stickers cannot be sent here (the server's switch). */
     onsticker?: (e: EmoteItem) => void;
@@ -71,6 +76,7 @@
     onmentionquery,
     onsendfile,
     maxBytes = null,
+    fileNote = null,
     onsticker,
   }: Props = $props();
 
@@ -124,11 +130,12 @@
   // Grows with what is typed, up to the cap in the stylesheet, then scrolls
   $effect(() => {
     void text;
+    void $uiPrefs.zoom;
     const el = inputEl;
     if (!el) return;
     el.style.height = "auto";
     // border-box: the height includes the border, which scrollHeight leaves out
-    el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
+    el.style.height = `${fitHeight(el.scrollHeight) + el.offsetHeight - el.clientHeight}px`;
   });
 
   function send() {
@@ -410,8 +417,8 @@
       oncancelreply();
       return;
     }
-    // Shift+Enter is a new line; Enter while an IME is composing picks a candidate
-    if (e.key === "Enter" && !e.shiftKey && !composing(e)) {
+    // Shift+Enter is a new line, and on a phone Enter too
+    if (enterSends(e, $isMobile)) {
       e.preventDefault();
       send();
     }
@@ -532,6 +539,7 @@
         {#if f.error}<span class="chip-error" class:stopped={f.error === STOPPED} role="alert">{f.error}</span>{/if}
       </li>
     {/each}
+    {#if fileNote}<li class="chip-note">{fileNote}</li>{/if}
   </ul>
 {/if}
 <form class="input-bar" class:replying={!!replying} onsubmit={(e) => { e.preventDefault(); send(); }}>
@@ -591,7 +599,7 @@
   <textarea
     class="chat-input"
     rows="1"
-    enterkeyhint="send"
+    enterkeyhint={$isMobile ? "enter" : "send"}
     {placeholder}
     bind:value={text}
     bind:this={inputEl}
@@ -896,7 +904,7 @@
     width: 320px;
     max-width: calc(100% - 24px);
     /* One size whatever the tab, so it never jumps under the pointer */
-    height: min(380px, 60vh);
+    height: min(380px, calc(var(--window-h, 100vh) * 0.6));
     background: var(--bg-secondary);
     border: 1px solid var(--border);
     border-radius: var(--r-md);

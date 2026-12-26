@@ -75,7 +75,7 @@
     flex-direction: column;
     gap: 2px;
     min-width: 220px;
-    max-width: min(320px, calc(100vw - 16px));
+    max-width: min(320px, calc(var(--window-w, 100vw) - 16px));
     padding: 6px;
     font-size: var(--fs-sm);
     color: var(--text-primary);

@@ -7,6 +7,28 @@
 // across server restarts, names of persistent channels do not.
 
 import type { PendingInvite } from "./stores/connection.js";
+import type { RelayAccounts } from "./types.js";
+
+/** The server's own page: whoever may join needs no more. */
+export function buildServerLink(host: string, port: number): string {
+  const h = host.includes(":") ? `[${host}]` : host;
+  return `https://${h}:${port}/`;
+}
+
+/**
+ * How to bring people in from here: a link to the open channel, in the lobby (channel 0) the
+ * server's own, or an invite from the admin panel where nobody signs up without one. Null where
+ * that is for somebody else to do: a bare link would end at a sign-in they have no account for.
+ */
+export function inviteWay(
+  channelId: number,
+  accounts: Pick<RelayAccounts, "required" | "registration"> | null,
+  mayInvite: boolean,
+): "channel" | "server" | "panel" | null {
+  if (channelId !== 0) return "channel";
+  if (!accounts?.required || accounts.registration === "Open") return "server";
+  return mayInvite ? "panel" : null;
+}
 
 export function buildInviteLink(
   host: string,
@@ -14,8 +36,7 @@ export function buildInviteLink(
   channel: string,
   password: string | null,
 ): string {
-  const h = host.includes(":") ? `[${host}]` : host;
-  let link = `https://${h}:${port}/#channel=${encodeURIComponent(channel)}`;
+  let link = `${buildServerLink(host, port)}#channel=${encodeURIComponent(channel)}`;
   if (password) link += `&password=${encodeURIComponent(password)}`;
   return link;
 }
@@ -30,9 +51,8 @@ export function parseInviteFragment(fragment: string): PendingInvite | null {
 
 /** A link anyone may sign up with: its code, and the channel it opens if any. */
 export function buildJoinLink(host: string, port: number, code: string, channel: string | null = null): string {
-  const h = host.includes(":") ? `[${host}]` : host;
   const open = channel ? `&channel=${encodeURIComponent(channel)}` : "";
-  return `https://${h}:${port}/#join=${code}${open}`;
+  return `${buildServerLink(host, port)}#join=${code}${open}`;
 }
 
 /** The fragment of such a link, or null. */

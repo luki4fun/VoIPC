@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
-import { FAILURE_RULES, failureOf } from "./failure-rules.ts";
+import { FAILURE_RULES, certificatesIn, failureOf, pinRejected } from "./failure-rules.ts";
 
 const REPO = join(import.meta.dirname, "../../..");
 
@@ -114,9 +114,33 @@ test("sign-in answers keep their own words and get a code", () => {
   assert.equal(failureOf("The vault's identity key is damaged.").code, "other");
 });
 
+test("signed in on another device: one code for the refusal and for being shown out, and a browser tab counts", () => {
+  for (const raw of ["You are signed in on another device.", "signed in on another device"]) {
+    assert.equal(failureOf(raw).code, "signed_in_elsewhere");
+    assert.match(failureOf(raw).text, /browser tab/);
+  }
+  assert.equal(failureOf("Wrong username or password.").code, "wrong_password");
+});
+
+test("a server that went from a public certificate to its own has the same way on as a changed one", () => {
+  const untold = failureOf("Could not connect to nas:9987: invalid peer certificate: UnknownIssuer. This device knows the server by a public certificate");
+  assert.ok(pinRejected(untold.code));
+  assert.match(untold.text, /Forget pinned certificate/);
+  assert.equal(certificatesIn(untold.raw), null);
+  const raw =
+    'Server certificate fingerprint changed for nas:9987. Only if you know the server\'s certificate was replaced, use "Forget pinned certificate" and connect again. ';
+  const ticked = failureOf(`${raw}(remembered a public certificate; offered SHA-256 AB:CD)`);
+  assert.ok(pinRejected(ticked.code));
+  assert.deepEqual(certificatesIn(ticked.raw), { known: "a public certificate", offered: "AB:CD" });
+  assert.deepEqual(certificatesIn(`${raw}(remembered SHA-256 12:34; offered SHA-256 AB:CD)`), { known: "12:34", offered: "AB:CD" });
+  assert.ok(!pinRejected(failureOf("invalid peer certificate: UnknownIssuer").code));
+});
+
 test("what was tried stays in front of the reason", () => {
   assert.equal(failureOf("Could not join #lobby: Signal not initialized").text, "Could not join #lobby: you are not connected right now.");
   assert.equal(failureOf("Could not join #lobby: channel does not exist").text, "Could not join #lobby: that channel is gone.");
+  // As a server before 1.18.0-rc.8 says it for a voice room
+  assert.equal(failureOf("channel 12 does not exist").text, "That channel is gone.");
   assert.equal(failureOf("TCP send channel closed").text, "You are not connected right now.");
 });
 

@@ -6,11 +6,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { get } from "svelte/store";
 import {
+  accountAt,
   accountPrompt,
   armsSlowly,
   closePrompt,
   dropPair,
   dropPrompts,
+  forgetWords,
+  keyRefused,
+  keyTaken,
   lookedAt,
   lookOver,
   codesTurnedOn,
@@ -20,6 +24,7 @@ import {
   providerPage,
   providerRefused,
   providerStarted,
+  refusedKeys,
   setupRefused,
   setupSent,
   showPrompt,
@@ -389,4 +394,20 @@ test("a connection that ends in a pairing says nothing was handed over, and no o
   assert.equal(warned(), 1);
   resetServer("a:1");
   assert.equal(warned(), 1, "once");
+});
+
+test("a device whose key was refused is not offered again until the server has a new one", () => {
+  keyRefused("a:1", "Dan ");
+  assert.ok(get(refusedKeys).has(accountAt("a:1", "dan")));
+  assert.ok(!get(refusedKeys).has(accountAt("b:2", "dan")), "another server knows it still");
+  keyTaken("a:1", "dan");
+  assert.equal(get(refusedKeys).size, 0);
+});
+
+test("forgetting a device asks only somebody who has no password to come back with", () => {
+  assert.equal(forgetWords("ann", true).ask, null);
+  assert.match(forgetWords("ann", true).done, /password/);
+  const mia = forgetWords("mia", false);
+  assert.match(mia.ask!.body, /recovery key/);
+  assert.doesNotMatch(mia.done, /password/);
 });

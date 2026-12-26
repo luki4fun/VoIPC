@@ -15,6 +15,8 @@ export interface Notification {
   /** Stays until closed (`duration` 0). */
   sticky?: boolean;
   action?: ToastAction;
+  /** false: nothing went wrong in the app, so an error does not offer "Tell the developer". */
+  report?: boolean;
 }
 
 /** The words "Tell the developer" was pressed on, "" for the plain report; null while no report
@@ -81,6 +83,14 @@ export function addNotification(
     return next;
   });
   if (duration > 0) arm(id, duration);
+  return id;
+}
+
+/** Said to somebody the server or the app turned away (kicked, a wrong password, nothing picked):
+ *  an error they have to read, but no fault to tell the developer of. */
+export function refused(message: string, action?: ToastAction): number {
+  const id = addNotification(message, "error", 0, action);
+  notifications.update((n) => n.map((x) => (x.id === id ? { ...x, report: false } : x)));
   return id;
 }
 

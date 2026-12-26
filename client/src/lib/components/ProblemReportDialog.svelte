@@ -244,7 +244,7 @@
 
   .report {
     width: min(620px, 100%);
-    max-height: calc(100dvh - 32px);
+    max-height: 100%;
     overflow-y: auto;
     padding: var(--sp-6);
     background: var(--bg-secondary);
@@ -330,6 +330,7 @@
     font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
     font-size: var(--fs-sm);
     white-space: pre;
+    overflow-x: auto; /* its lines do not wrap (app.css hides this bar on the others) */
     background: var(--well);
     color: var(--text-secondary);
   }

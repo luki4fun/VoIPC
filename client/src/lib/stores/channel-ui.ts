@@ -38,6 +38,7 @@ import { quietOf } from "./quiet.js";
 import { users } from "./users.js";
 import { shortName } from "../username.js";
 import type { Actor, ChatPlace } from "../chat-rules.js";
+import { afterJoin } from "./join-wait.js";
 import { addNotification } from "./notifications.js";
 import { relayAccounts } from "./account.js";
 import { can, canOn, chatMods } from "./powers.js";
@@ -46,7 +47,7 @@ import { olderRelay } from "./relay.js";
 import { showChatPane } from "./platform.js";
 import { updateActiveStreamChat, updateUiPrefs, uiPrefs } from "./ui-prefs.js";
 import { streamStage } from "./screenshare.js";
-import { buildInviteLink, splitAddress } from "../invite.js";
+import { buildInviteLink, buildServerLink, splitAddress } from "../invite.js";
 import { canManage, canManageAs, hideRight, needsNsfwConsent, type Me } from "../channel-post-rules.js";
 import { moderation } from "../relay-rules.js";
 import type { ProximityMode } from "../spatial.js";
@@ -78,11 +79,16 @@ export const cancelCreate = resetCreateForm;
 // on. Reading it again after an `await` could land the rest of the work on a
 // server the user switched to in the meantime.
 
+/** The channel asked for and not made yet: the relay's answer comes later (`ownChannelMade`), and
+ *  a refusal leaves the form as it was typed. */
+let making: { server: string; name: string; password: string } | null = null;
+
 export async function createChannel(): Promise<void> {
   const server = get(serverAddress);
   const name = get(newChannelName).trim();
   if (!name) return;
   const password = get(newChannelPassword);
+  making = { server, name, password };
   try {
     await invoke("create_channel", {
       server,
@@ -92,12 +98,18 @@ export async function createChannel(): Promise<void> {
       anonymous: get(newChannelAnonymous),
       text: get(newChannelText),
     });
-    if (password) rememberChannelPassword(server, name, password);
-    resetCreateForm();
   } catch (e) {
     console.error("Failed to create channel:", e);
     addNotification(`Failed to create channel: ${e}`, "error");
   }
+}
+
+/** A channel of ours is there: the form that asked for it has done its work. */
+export function ownChannelMade(server: string, name: string): void {
+  if (making?.server !== server || making.name !== name) return;
+  if (making.password) rememberChannelPassword(server, name, making.password);
+  making = null;
+  if (get(newChannelName).trim() === name) resetCreateForm();
 }
 
 // ── Preview and join ───────────────────────────────────────────────────────
@@ -155,6 +167,7 @@ export async function joinChannel(channelId: number, hasPassword: boolean): Prom
     promptServer = server;
     passwordPromptChannelId.set(channelId);
     passwordPromptInput.set("");
+    passwordPromptError.set("");
     // Asked, not joined: the caller must not act as though we were in it
     return false;
   }
@@ -665,6 +678,8 @@ export function lastPostAt(server: string, channelId: number): number | undefine
 
 export const passwordPromptChannelId = writable<number | null>(null);
 export const passwordPromptInput = writable("");
+/** Why the relay did not let them in with what was typed; "" while it said nothing. */
+export const passwordPromptError = writable("");
 /** The server the prompt was opened on: the answer goes there, whatever is on
  *  screen by the time it is typed. */
 let promptServer = "";
@@ -672,6 +687,33 @@ let promptServer = "";
 export function cancelPasswordPrompt(): void {
   passwordPromptChannelId.set(null);
   passwordPromptInput.set("");
+  passwordPromptError.set("");
+}
+
+/** A join asked for with a password. Refused, the password is no more kept, whatever lets them in
+ *  after that: an invite, a moderator. */
+type PasswordAsk = { server: string; channelId: number; refused: boolean };
+/** The last one from the prompt, an object of its own per press. */
+let promptAsk: PasswordAsk | null = null;
+/** The last one from an invite link. */
+let linkAsk: PasswordAsk | null = null;
+
+/** An invite link's password for `channel`, kept once it let us in: a link can carry a wrong one. */
+export function keepLinkPassword(server: string, channel: { channel_id: number; name: string }, password: string): void {
+  const ask = (linkAsk = { server, channelId: channel.channel_id, refused: false });
+  afterJoin(server, channel.channel_id, () => {
+    if (!ask.refused) rememberChannelPassword(server, channel.name, password);
+  });
+}
+
+/** A refusal from `server`, shown in the prompt that asked. False: none did, say it elsewhere. */
+export function passwordRefused(server: string, reason: string): boolean {
+  if (linkAsk?.server === server) linkAsk.refused = true;
+  if (promptAsk?.server !== server) return false;
+  promptAsk.refused = true;
+  if (get(passwordPromptChannelId) !== promptAsk.channelId) return false;
+  passwordPromptError.set(reason);
+  return true;
 }
 
 export async function submitPasswordJoin(): Promise<void> {
@@ -679,19 +721,29 @@ export async function submitPasswordJoin(): Promise<void> {
   if (channelId === null) return;
   const server = promptServer;
   const password = get(passwordPromptInput);
-  try {
-    await invoke("join_channel", { server, channelId, password: password || null });
+  const ask = (promptAsk = { server, channelId, refused: false });
+  passwordPromptError.set("");
+  // The command ends once the ask is sent; whether we are in comes later, or a refusal does
+  afterJoin(server, channelId, () => {
+    if (promptAsk !== ask) return;
+    promptAsk = null;
+    const open = get(passwordPromptChannelId) === channelId;
+    // Refused and cancelled: they came in some other way, which has its own say
+    if (ask.refused && !open) return;
     const channel = get(channels.peek(server)).find((c) => c.channel_id === channelId);
-    if (channel && password) rememberChannelPassword(server, channel.name, password);
+    if (channel && password && !ask.refused) rememberChannelPassword(server, channel.name, password);
     if (channel?.text) {
       forgetLeft(server, channelId);
       if (livePath(get(olderRelay.peek(server))?.protocol ?? null)) refreshList(server, channelId);
     }
     // Into a voice room: its chat, as joinChannel does without a password
     else if (channel) activeTextChannelId.of(server).set(null);
-    cancelPasswordPrompt();
+    if (open) cancelPasswordPrompt();
     // A text channel was picked to be read: show it, now that we are in it
     if (channel?.text) openJoinedTextChannel(server, channelId, channel.name);
+  });
+  try {
+    await invoke("join_channel", { server, channelId, password: password || null });
   } catch (e) {
     console.error("Failed to join channel:", e);
     addNotification(`Failed to join channel: ${e}`, "error");
@@ -724,9 +776,19 @@ export async function copyInviteLink(): Promise<void> {
       "warning",
     );
   }
+  await copyLink(link, "Invite link copied");
+}
+
+/** In the lobby: the server's own link. */
+export async function copyServerLink(): Promise<void> {
+  const { host, port } = splitAddress(get(serverAddress));
+  await copyLink(buildServerLink(host, port), "Server link copied");
+}
+
+async function copyLink(link: string, done: string): Promise<void> {
   try {
     await navigator.clipboard.writeText(link);
-    addNotification("Invite link copied", "info", 2500);
+    addNotification(done, "info", 2500);
   } catch {
     inviteLinkPopup.set(link);
   }
@@ -753,6 +815,8 @@ export const settingsHideMembers = writable(false);
 export const settingsRouted = writable(false);
 /** Seconds a message written here lives; 0 is no timer. */
 export const settingsMessageTtl = writable(0);
+/** The edited channel's name: every channel's gear opens the same dialog. */
+export const settingsChannelName = writable("");
 /** The edited channel is a text channel: the voice options do not apply. */
 export const settingsIsText = writable(false);
 /** Only the channel's managers may post (text channels only). */
@@ -828,6 +892,7 @@ export function openChannelSettings(channelId: number, e?: Event): void {
   passwordEditRemove.set(false);
   passwordEditHasPassword.set(channel?.has_password ?? false);
   settingsProximity.set(channel?.proximity ?? "off");
+  settingsChannelName.set(channel?.name ?? "");
   settingsIsText.set(channel?.text ?? false);
   const now = (channel ?? {}) as Record<string, unknown>;
   for (const [store, key, unset] of OPTIONS) store.set(now[key] ?? unset);

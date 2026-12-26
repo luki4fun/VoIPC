@@ -18,6 +18,7 @@ import {
   setOwnCamera,
   type OwnCamera,
 } from "../stores/camera.js";
+import { setCameraStalled } from "../stores/camera-stall.js";
 import { facingOf } from "../camera-stage-rules.js";
 
 /** What each of this area's server events does, by name (`listenTable`). */
@@ -52,6 +53,9 @@ export const cameraListeners = {
   "camera-frame": (server: string, data: { user_id: number }) => {
     if (inVoice(server)) cameraDrew(server, data.user_id);
   },
+  // A camera we watch sends nothing any more, or does again
+  "camera-stalled": (server: string, data: { user_id: number; stalled: boolean }) =>
+    setCameraStalled(server, data.user_id, data.stalled === true),
   // Never on, or no longer (the backend closed the device): said in a toast
   "camera-refused": (server: string, data: { reason: string; no_cameras: boolean }) => {
     if (data.no_cameras) noCamerasOf.of(server).set(true);

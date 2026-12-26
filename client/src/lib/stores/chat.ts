@@ -9,6 +9,7 @@ import {
   mergeHistory,
   newestTimestamp,
   placedByTime,
+  readingAt,
   receivedText,
   sanitizeHistory,
   messageRefs,
@@ -57,6 +58,7 @@ import {
   noteUnread,
   markRead,
   mergedChat,
+  readElsewhere,
 } from "./chat-unread.js";
 import { purged } from "./chat-purged.js";
 import { chatOnScreen } from "./platform.js";
@@ -483,7 +485,8 @@ export function addDmMessage(
  * relay while one of us was away), filed under the peer's name and merged the
  * way a member's history is: a copy of one already here — live, or fetched
  * on another occasion — is the same message, by its sender's account and id.
- * Whether it is news to this person, who did not have it and does not see it now.
+ * `"news"`: to this person, who did not have it and does not see it now. `"own"`: they wrote it on
+ * another device, so they have read what stands before it.
  */
 export function fileStoredDm(
   server: string,
@@ -506,7 +509,7 @@ export function fileStoredDm(
   own: { name: string; account: string },
   expires_at: number | undefined,
   peerUserId: number | undefined,
-): boolean {
+): "news" | "own" | null {
   // A name the relay did not give: filed under the account instead of lost,
   // since the read cursor has already moved past it.
   const peerName = m.peer_name || `account ${m.peer_account.slice(0, 8)}`;
@@ -522,8 +525,8 @@ export function fileStoredDm(
     ...(typeof m.server_at === "number" ? { relay_at: m.server_at } : {}),
     ...messageRefs(m),
   };
-  if (expires_at !== undefined && expires_at <= Date.now()) return false;
-  if (purged(key, msg)) return false;
+  if (expires_at !== undefined && expires_at <= Date.now()) return null;
+  if (purged(key, msg)) return null;
   // What the user cleared stays cleared, as in a channel (1.0 audit H2-06)
   const watermark = get(clearedBefore).get(key) ?? 0;
   let added = false;
@@ -567,7 +570,11 @@ export function fileStoredDm(
     if (news) noteUnread(key, m.timestamp);
     return [...convos, { user_id: id, username: peerName, unread: news ? 1 : 0, account: m.peer_account }];
   });
-  return news;
+  if (added && m.from_me && !m.replay) {
+    readElsewhere(server, "dm", peerName, readingAt(msg), own.account);
+    return "own";
+  }
+  return news ? "news" : null;
 }
 
 /** The accounts whose names rows on this device for this server show (`headerAccount`). */

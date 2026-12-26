@@ -6,7 +6,7 @@ import { isTransmitting } from "../stores/connection.js";
 import type { DeviceTrouble } from "../device-notice-rules.js";
 import { deviceBack } from "../stores/device-notice.js";
 import { keysDoNotWork } from "../stores/global-keys.js";
-import { micFailed } from "../stores/mic-failed.js";
+import { micFailed, micOpened } from "../stores/mic-failed.js";
 import { voiceRestriction } from "../stores/restrictions.js";
 import { deviceTrouble, stopTransmit } from "../stores/voice.js";
 
@@ -24,6 +24,8 @@ export const voiceAppListeners = {
   // Global PTT shortcut events from Rust backend
   "ptt-global-pressed": () => {
     isTransmitting.set(true);
+    // As a press in the window does (stores/voice.ts)
+    micOpened();
     // The hotkey opens the capture in Rust and only then says so
     if (get(voiceRestriction)?.voice) void stopTransmit();
   },

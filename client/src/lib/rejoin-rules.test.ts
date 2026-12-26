@@ -5,7 +5,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SHORT_OUTAGE_MS, connectionLostLine, isFinalRefusal, nextTry, reconnectDelay, rejoinsVoice, resolveRejoin, roomAtDrop, slept } from "./rejoin-rules.ts";
+import { SHORT_OUTAGE_MS, addUnfinished, connectionLostLine, isFinalRefusal, nextTry, reconnectDelay, rejoinsVoice, resolveRejoin, roomAtDrop, slept } from "./rejoin-rules.ts";
 import type { ChannelInfo } from "./types.ts";
 
 function channel(over: Partial<ChannelInfo> & { channel_id: number; name: string }): ChannelInfo {
@@ -181,4 +181,18 @@ test("only what the person can change ends the tries", () => {
   for (const code of ["no_answer", "no_address", "udp_blocked", "server_full", "name_taken", "own_certificate", "other"] as const) {
     assert.equal(isFinalRefusal(code, true), false, code);
   }
+});
+
+test("a drop on top of a reconnect still wants what that one had not got back", () => {
+  const was = { name: "Lounge", id: 7, password: false, made: false, run: "a" };
+  const before = { voice: was, text: ["news"], off: ". Your camera is off now", since: 100 };
+  assert.deepEqual(addUnfinished({ voice: null, text: ["rules", "news"], since: undefined }, before), {
+    voice: was,
+    text: ["rules", "news"],
+    since: 100,
+  });
+  // In a call again by then: its own room, and its own five minutes
+  const there = { ...was, name: "Game", id: 8 };
+  assert.deepEqual(addUnfinished({ voice: there, text: [], since: undefined }, before), { voice: there, text: ["news"], since: undefined });
+  assert.equal(addUnfinished({ voice: null, text: [] }, { voice: null, text: [], since: 100 }).since, undefined);
 });

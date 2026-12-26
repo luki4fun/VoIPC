@@ -1,9 +1,11 @@
 use std::cell::RefCell;
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use pipewire::stream::StreamState;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
@@ -552,8 +554,20 @@ fn run_pipewire_capture(
         negotiated_format: PixFmt::Unknown,
     });
 
+    // Why the stream failed (no common format, PipeWire gone), and when: no picture comes then
+    let failed: Rc<RefCell<Option<(String, Instant)>>> = Rc::default();
+
     let _listener = stream
         .add_local_listener_with_user_data(capture_state)
+        .state_changed({
+            let failed = failed.clone();
+            move |_stream, _user_data, old, new| {
+                info!(?old, ?new, "screen share stream");
+                if let StreamState::Error(why) = new {
+                    failed.borrow_mut().get_or_insert((why, Instant::now()));
+                }
+            }
+        })
         .param_changed(|_stream, user_data, id, param| {
             let Some(param) = param else { return };
             if id != pipewire::spa::param::ParamType::Format.as_raw() {
@@ -693,7 +707,10 @@ fn run_pipewire_capture(
     );
 
     let loop_ = mainloop.loop_();
-    while active.load(Ordering::Relaxed) && source.get() != Source::Gone {
+    // A failed stream is given a moment: a share ended in the desktop's own panel can fail it
+    // before its source goes
+    let gave_up = || matches!(&*failed.borrow(), Some((_, at)) if at.elapsed() > FAILED_WAIT);
+    while active.load(Ordering::Relaxed) && source.get() != Source::Gone && !gave_up() {
         loop_.iterate(pipewire::loop_::Timeout::Finite(
             std::time::Duration::from_millis(5),
         ));
@@ -706,6 +723,13 @@ fn run_pipewire_capture(
         // Not said when it was stopped first: leaving voice drops the portal session after
         // clearing `active`, and that removal is ours
         super::capture_ended(&events, &active, None);
+    } else if let Some((why, _)) = failed.take() {
+        // Nothing else said so: the share stood "live" and the viewers waited for a picture
+        error!("the screen share's stream failed: {why}");
+        let words = format!(
+            "your system does not hand over this picture ({why}). Share another screen or window."
+        );
+        super::capture_ended(&events, &active, Some(&words));
     }
 
     // Wait for encode thread to finish (it will exit when active becomes false)
@@ -715,6 +739,9 @@ fn run_pipewire_capture(
 }
 
 // ── Internal PipeWire state ──────────────────────────────────────────────
+
+/// How long after the stream failed its source may still be seen going.
+const FAILED_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// The portal's node, as the capture's registry shows it.
 #[derive(Clone, Copy, PartialEq)]
@@ -776,8 +803,8 @@ fn build_video_format_pod(width: u32, height: u32, fps: u32) -> Result<Vec<u8>, 
                 height: 1
             },
             spa::utils::Rectangle {
-                width: 4096,
-                height: 4096
+                width: 16384,
+                height: 16384
             }
         ),
         spa::pod::property!(
@@ -853,6 +880,36 @@ mod tests {
         );
         assert_eq!(first_ask(None, true), Ask::Fresh, "nothing remembered");
         assert_eq!(first_ask(Some(""), true), Ask::Fresh);
+    }
+
+    /// VOX-06c (rc.8): a picture of more pixels than our largest offer (an 8K screen, three 4K
+    /// monitors as one desktop: PipeWire compares sizes by their area) found no common format,
+    /// and the share stood "live" without a picture.
+    #[test]
+    fn the_offer_takes_a_very_large_desktop() {
+        use pipewire::spa::pod::{deserialize::PodDeserializer, ChoiceValue, Value};
+        use pipewire::spa::utils::{Choice, ChoiceEnum};
+        let bytes = build_video_format_pod(1920, 1080, 30).unwrap();
+        let Ok((_, Value::Object(offer))) = PodDeserializer::deserialize_any_from(&bytes) else {
+            panic!("not an object");
+        };
+        let size = offer
+            .properties
+            .iter()
+            .find(|p| p.key == pipewire::spa::param::format::FormatProperties::VideoSize.as_raw())
+            .expect("a size");
+        let Value::Choice(ChoiceValue::Rectangle(Choice(_, ChoiceEnum::Range { min, max, .. }))) =
+            &size.value
+        else {
+            panic!("a range of sizes: {:?}", size.value);
+        };
+        for (width, height) in [(5120, 1440), (7680, 4320), (11520, 2160), (640, 480)] {
+            assert!(
+                (min.width..=max.width).contains(&width)
+                    && (min.height..=max.height).contains(&height),
+                "{width}x{height} is not offered"
+            );
+        }
     }
 
     #[test]

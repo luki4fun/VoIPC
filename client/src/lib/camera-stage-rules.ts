@@ -164,6 +164,15 @@ export function cameraDeviceGone(e: unknown): boolean {
   return (e instanceof Error ? e.message : String(e)).includes(CAMERA_GONE);
 }
 
+/** A camera that is on and watched always sends, a still face too: with no frame for this long, the
+ *  picture on its tile is an old one. */
+export const CAMERA_STALLED_MS = 3_000;
+
+/** Whether a camera whose latest frame came at `last` (or its tile, before the first) has stalled. */
+export function cameraStalled(last: number, now: number): boolean {
+  return now - last >= CAMERA_STALLED_MS;
+}
+
 /** Which way a phone's camera looks, in the browser's words: at the person, or away from them. */
 export type Facing = "user" | "environment";
 

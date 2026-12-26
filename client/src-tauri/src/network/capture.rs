@@ -9,6 +9,9 @@ use std::sync::atomic::Ordering;
 use tauri::State;
 use voipc_protocol::messages::ClientMessage;
 
+#[cfg(test)]
+mod tests;
+
 /// What a failed microphone start says (D1-05): the system's words, except
 /// where the system refuses access, which says where to allow it. Windows
 /// words E_ACCESSDENIED in the user's language, so its code is what counts.
@@ -94,6 +97,21 @@ impl l4f_audio::voice_send::MicControls for MicSettings<'_> {
     fn level(&mut self, db: f32) {
         self.current_audio_level
             .store((db * 100.0) as i32, Ordering::Relaxed);
+    }
+}
+
+/// The meter with nothing to hear (dB x 100)
+const SILENCE: i32 = -9600;
+
+/// An open microphone that brought no whole frame for this long brings nothing
+const STARVED: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// No whole frame since `last_frame`: after a moment the meter reads silence. A microphone can go
+/// away without an error (Linux, the only one unplugged while "System default" is chosen), and its
+/// last loud value kept our own speaking light on.
+fn quiet_when_starved(level: &AtomicI32, last_frame: std::time::Instant, now: std::time::Instant) {
+    if now.duration_since(last_frame) >= STARVED {
+        level.store(SILENCE, Ordering::Relaxed);
     }
 }
 
@@ -321,6 +339,8 @@ pub fn spawn_capture_encode_task(
         let mut last_rebuild: Option<std::time::Instant> = None;
         // The next frame's first sample, counted from the stream's start
         let mut frame_index: u64 = 0;
+        // When the microphone last brought a whole frame
+        let mut last_frame = std::time::Instant::now();
         // Whether the UI was told the microphone is gone
         let mut capture_error_said = false;
         // "Waiting for media key" UI warning, emitted once per gap
@@ -374,7 +394,7 @@ pub fn spawn_capture_encode_task(
                 stream_dead = true;
                 capture_stream = None;
                 // Nobody hears us: the last loud value kept our own speaking light on
-                current_audio_level.store(-9600, Ordering::Relaxed);
+                current_audio_level.store(SILENCE, Ordering::Relaxed);
                 warn!("capture device error — attempting recovery");
                 // The reopen keeps to the chosen device, so this can last until
                 // it is plugged back in (dive 6 F8): the phrase ends now, for
@@ -438,10 +458,12 @@ pub fn spawn_capture_encode_task(
 
             // Read into the remaining portion of the frame
             if !frame.fill(&mut consumer) {
+                quiet_when_starved(&current_audio_level, last_frame, std::time::Instant::now());
                 // Not enough samples yet — wait ~5ms for more audio data
                 std::thread::sleep(l4f_audio::voice_send::CAPTURE_POLL);
                 continue;
             }
+            last_frame = std::time::Instant::now();
             let pcm_buf = frame.frame_mut();
             let frame_start = frame_index;
             frame_index += pcm_buf.len() as u64;
@@ -714,7 +736,7 @@ pub(crate) fn mic_plan(state: &AppState) -> MicPlan {
         crate::app_state::VoiceMode::from_u8(state.voice_mode.load(Ordering::Relaxed)),
         state.is_muted.load(Ordering::Relaxed),
         state.is_deafened.load(Ordering::Relaxed),
-        state.mic_test_active.load(Ordering::Relaxed),
+        state.mic_test.on(),
         network::PTT_KEYS.held(),
     )
 }

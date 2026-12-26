@@ -1,5 +1,5 @@
-// System notifications while the app's window is out of sight, at most one every two seconds,
-// and what a click on one does.
+// System notifications while the app's window is out of sight, at most one every two seconds
+// (the newest of the rest follows when they are over), and what a click on one does.
 
 import { invoke } from "@tauri-apps/api/core";
 import { get } from "svelte/store";
@@ -13,6 +13,15 @@ import { isSharingScreen } from "./stores/screenshare.js";
 // pokes at the relay's full rate would otherwise stack dozens a second on
 // the desktop. The unread counts still say what arrived.
 let lastNotifyAt = -Infinity;
+const GAP_MS = 2000;
+
+/** The newest one the two seconds held back, until they are over. */
+let waiting: { place?: NotePlace; timer: ReturnType<typeof setTimeout> } | null = null;
+
+function dropWaiting() {
+  if (waiting) clearTimeout(waiting.timer);
+  waiting = null;
+}
 
 /** The notifications shown and not yet taken away, by their conversation's id. */
 const shown = new Set<number>();
@@ -21,9 +30,22 @@ const shown = new Set<number>();
 export async function notifyUnfocused(title: string, body: string, place?: NotePlace) {
   if (get(pageInFront)) return;
   if (!isWeb && !isAndroidApp) void flashWindow();
-  const now = performance.now();
-  if (now - lastNotifyAt < 2000) return;
-  lastNotifyAt = now;
+  const left = lastNotifyAt + GAP_MS - performance.now();
+  dropWaiting();
+  if (left > 0) {
+    const timer = setTimeout(() => {
+      waiting = null;
+      // Read since, or being read
+      if (!get(pageInFront)) void show(title, body, place);
+    }, left);
+    waiting = { place, timer };
+    return;
+  }
+  await show(title, body, place);
+}
+
+async function show(title: string, body: string, place?: NotePlace) {
+  lastNotifyAt = performance.now();
   // It would show over what is being shared: not who wrote, nor what
   if (place && get(isSharingScreen)) [title, body] = ["VoIPC", "New message"];
   try {
@@ -77,6 +99,7 @@ export async function onNotificationClick(open: (place: NotePlace) => void): Pro
 /** That conversation was read: its notification goes (Windows keeps it, it takes none back). */
 export async function withdrawNotification(place: NotePlace): Promise<void> {
   const id = noteId(place);
+  if (waiting?.place && noteId(waiting.place) === id) dropWaiting();
   if (!shown.delete(id)) return;
   try {
     const { removeActive } = await import("@tauri-apps/plugin-notification");

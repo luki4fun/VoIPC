@@ -334,10 +334,10 @@ export function receivedText(text: string): string {
  * by its name. Nothing of a report: what it quotes is what it says should not
  * be shown, so a lock screen is the last place for it.
  */
-export function notificationBody(m: Pick<ChatMessage, "content" | "file" | "expires_at" | "fwd">): string {
+export function notificationBody(m: Pick<ChatMessage, "content" | "file" | "expires_at" | "fwd">, max = 140): string {
   if (m.fwd?.report) return "Reported a message";
   if (m.expires_at !== undefined) return "";
-  return plainText(m.content).slice(0, 140) || (m.file ? `Sent a file: ${m.file.name}` : "");
+  return plainText(m.content).slice(0, max) || (m.file ? `Sent a file: ${m.file.name}` : "");
 }
 
 /**

@@ -39,10 +39,10 @@ pub async fn connect(
     if address.is_empty() || address.len() > 253 {
         return Err("address must be 1-253 characters".into());
     }
-    // 32 for the name and 5 for its "#0000" tag; the server checks each part. A
+    // 32 characters for the name and 5 for its "#0000" tag; the server checks each part. A
     // provider's sign-in has no name yet: its answer decides the account.
     let named = !matches!(account, Some(crate::account::AccountArgs::Provider { .. }));
-    if (named && username.is_empty()) || username.len() > 37 {
+    if (named && username.is_empty()) || username.chars().count() > 37 {
         return Err("username must be 1-32 characters".into());
     }
 
@@ -736,14 +736,34 @@ enum Sound {
     Tone(Vec<f32>),
 }
 
-/// Play a sound in a background thread via rodio. Nothing on Android, where the page asks
-/// MainActivity for its tones.
+/// The output chosen in Settings, which the call plays on. The default where none is chosen, or
+/// the chosen one does not open: a raw ALSA device takes one stream, and that is the call's.
+#[cfg(not(target_os = "android"))]
+fn open_output(chosen: Option<&str>) -> Result<rodio::MixerDeviceSink, rodio::DeviceSinkError> {
+    if let Some(name) = chosen {
+        let opened = l4f_audio::device::get_output_device(Some(name))
+            .map_err(|e| e.to_string())
+            .and_then(|device| {
+                rodio::DeviceSinkBuilder::from_device(device)
+                    .and_then(|builder| builder.open_sink_or_fallback())
+                    .map_err(|e| e.to_string())
+            });
+        match opened {
+            Ok(sink) => return Ok(sink),
+            Err(e) => tracing::debug!("a sound goes to the default output: {e}"),
+        }
+    }
+    rodio::DeviceSinkBuilder::open_default_sink()
+}
+
+/// Play a sound in a background thread via rodio, on the output `chosen` in Settings. Nothing on
+/// Android, where the page asks MainActivity for its tones.
 ///
 /// At most [`MAX_SOUNDS`] at once: each one is a thread and an output stream,
 /// and a server can make the events behind them (joins, leaves, messages,
 /// pokes) arrive as fast as it likes. A sound over the limit is skipped —
 /// four already playing say the same thing.
-fn play_sound(sound: Sound) {
+fn play_sound(sound: Sound, chosen: Option<String>) {
     #[cfg(not(target_os = "android"))]
     {
         use std::sync::atomic::AtomicUsize;
@@ -763,7 +783,7 @@ fn play_sound(sound: Sound) {
         let slot = Slot;
         std::thread::spawn(move || {
             let _slot = slot;
-            let Ok(mut device_sink) = rodio::DeviceSinkBuilder::open_default_sink() else {
+            let Ok(mut device_sink) = open_output(chosen.as_deref()) else {
                 tracing::warn!("Failed to open audio output for notification sound");
                 return;
             };
@@ -796,7 +816,7 @@ fn play_sound(sound: Sound) {
         });
     }
     #[cfg(target_os = "android")]
-    let _ = sound;
+    let _ = (sound, chosen);
 }
 
 /// Play a notification sound for the given event name: the file chosen for it, or else `tone`.
@@ -830,8 +850,9 @@ pub fn play_notification_sound(
         None => Sound::Tone(crate::tones::render(&tone)?),
     };
 
+    let output = config.output_device.clone();
     drop(config); // Release the lock before spawning
-    play_sound(sound);
+    play_sound(sound, output);
     Ok(())
 }
 
@@ -867,15 +888,20 @@ pub fn set_sound_settings(
 
 /// Play a sound file for preview purposes (path provided directly, ignoring config).
 #[tauri::command]
-pub fn preview_sound(path: String) -> Result<(), String> {
-    play_sound(Sound::File(validate_sound_path(&path)?));
+pub fn preview_sound(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let sound = Sound::File(validate_sound_path(&path)?);
+    play_sound(sound, state.config().output_device.clone());
     Ok(())
 }
 
 /// Play a built-in tone for preview purposes, whether its event is on or not.
 #[tauri::command]
-pub fn preview_tone(tone: Vec<crate::tones::Note>) -> Result<(), String> {
-    play_sound(Sound::Tone(crate::tones::render(&tone)?));
+pub fn preview_tone(
+    state: State<'_, AppState>,
+    tone: Vec<crate::tones::Note>,
+) -> Result<(), String> {
+    let sound = Sound::Tone(crate::tones::render(&tone)?);
+    play_sound(sound, state.config().output_device.clone());
     Ok(())
 }
 

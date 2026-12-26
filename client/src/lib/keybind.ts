@@ -36,6 +36,23 @@ export function formatBinding(e: KeyboardEvent): string {
   return parts.join("+");
 }
 
+/** A binding string as its parts: the modifiers it names and its key's `e.code`. */
+export function parseBinding(binding: string): { ctrl: boolean; alt: boolean; shift: boolean; code: string } {
+  const parts = binding.split("+");
+  return {
+    ctrl: parts.includes("Ctrl"),
+    alt: parts.includes("Alt"),
+    shift: parts.includes("Shift"),
+    code: parts[parts.length - 1],
+  };
+}
+
+/** Is this press the whole binding: its key, while every modifier it names is held? */
+export function matchesBinding(e: KeyboardEvent, binding: string): boolean {
+  const { ctrl, alt, shift, code } = parseBinding(binding);
+  return e.code === code && (!ctrl || e.ctrlKey) && (!alt || e.altKey) && (!shift || e.shiftKey);
+}
+
 /**
  * One key-capture session.
  *
@@ -170,4 +187,67 @@ export function keyOwner(target: KeyTarget | null): "text" | "control" | "none" 
     // An engine without :focus-visible: treat focus as the mouse's
   }
   return keyboard ? "control" : "none";
+}
+
+/** The keys `shortcutOf` knows besides Ctrl+M and Ctrl+D: the talk key while there is one, and the
+ *  mute and deafen keys chosen in Settings ("" for none). */
+export interface ShortcutKeys {
+  talk: string | null;
+  mute: string;
+  deafen: string;
+}
+
+/**
+ * The mute or deafen key this press is, wherever the cursor is, or null. `"held"` is the repeat
+ * of one: it toggles nothing, but it is not the browser's either.
+ *
+ * The chosen keys are here too, because on Windows the system-wide hook hears nothing while this
+ * window is in front. Where both hear a press, `onePress` makes it one.
+ *
+ * In a text field only what types nothing counts: Ctrl with a key, or an F key. With Alt it may
+ * type, since Windows reports AltGr as Ctrl+Alt (AltGr+M is µ on a German keyboard). On a Mac
+ * Ctrl+D edits the text, so there it takes Cmd.
+ */
+export function shortcutOf(
+  e: KeyboardEvent,
+  owner: "text" | "control" | "none",
+  keys: ShortcutKeys,
+  mac = false,
+): "mute" | "deafen" | "held" | null {
+  if (keys.talk && matchesBinding(e, keys.talk)) return null;
+  if (pressesControl(e, owner)) return null;
+  const text = owner === "text";
+  const alt = e.altKey || !!e.getModifierState?.("AltGraph");
+  const ctrl = !alt && (e.metaKey || (e.ctrlKey && !(text && mac)));
+  const chosen = (binding: string) => {
+    if (!binding || !matchesBinding(e, binding)) return false;
+    const { ctrl: withCtrl, code } = parseBinding(binding);
+    return !text || (!alt && (withCtrl || /^F\d+$/.test(code)));
+  };
+  const which =
+    (ctrl && e.code === "KeyM") || chosen(keys.mute)
+      ? "mute"
+      : (ctrl && e.code === "KeyD") || chosen(keys.deafen)
+        ? "deafen"
+        : null;
+  return which && e.repeat ? "held" : which;
+}
+
+/** Space and Enter press the control the keyboard moved to (`keyOwner`). */
+export function pressesControl(e: KeyboardEvent, owner: "text" | "control" | "none"): boolean {
+  return owner === "control" && (e.code === "Space" || e.key === "Enter");
+}
+
+/** How far apart the window and the system-wide keys can hear the same press. */
+const ONE_PRESS_MS = 250;
+
+/** Whether a toggle by key is a new press or the one just heard from the other side: Linux hears
+ *  a key in the window and system-wide, and the second toggle undid the first. */
+export function onePress(): (which: "mute" | "deafen", now: number) => boolean {
+  const last = { mute: -Infinity, deafen: -Infinity };
+  return (which, now) => {
+    if (now - last[which] < ONE_PRESS_MS) return false;
+    last[which] = now;
+    return true;
+  };
 }

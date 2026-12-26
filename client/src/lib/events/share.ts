@@ -22,6 +22,7 @@ import {
   previewFrame,
   poppedOut,
 } from "../stores/screenshare.js";
+import { givePausedUp, shareIsBack, sharePaused } from "../stores/share-away.js";
 import { watchAnswered } from "../stores/user-menu.js";
 import { frameArrived } from "../view-timing.js";
 import { viewStats, type ViewFigures } from "../share-view-stats.js";
@@ -91,6 +92,7 @@ export const shareListeners = {
   ) => {
     if (!inVoice(server)) return;
     watchAnswered(data.sharer_user_id);
+    shareIsBack();
     watchingUserId.set(data.sharer_user_id);
     currentFrame.set(null);
     // What this watch's stats show starts here (share-view-stats.ts)
@@ -108,8 +110,10 @@ export const shareListeners = {
   },
   "stopped-watching-screenshare": (server: string, data: { reason: string }) => {
     if (!inVoice(server)) return;
-    watchAnswered();
     stopPull();
+    // The stop of a pause: the watch is not over (stores/share-away.ts)
+    if (data.reason === "requested" && sharePaused()) return;
+    watchAnswered();
     watchingUserId.set(null);
     currentFrame.set(null);
     // In words, not the relay's code (W-3); none for a watch we ended ourselves
@@ -124,6 +128,8 @@ export const shareListeners = {
   // A watch the relay would not start (protocol 25): about that share, never ours
   "watch-refused": (server: string, data: { sharer_user_id: number; reason: string }) => {
     watchAnswered(data.sharer_user_id);
+    // One we paused, asked for on the way back: nothing plays in its place
+    if (sharePaused() && get(watchingUserId) === data.sharer_user_id) givePausedUp();
     addNotification(`${fromServer(server)}${data.reason}`, "error");
   },
   "screenshare-error": (server: string, data: { reason: string }) => {

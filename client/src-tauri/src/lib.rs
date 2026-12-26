@@ -235,8 +235,8 @@ pub fn run() {
             });
 
             // Spawn global key listener for PTT that works even when unfocused.
-            // Linux: evdev (reads /dev/input directly — works on X11 + Wayland)
-            // Other: rdev (OS-level keyboard hook)
+            // Linux: evdev (reads /dev/input directly — works on X11 + Wayland), else X11
+            // Windows: our own keyboard hook
             // Keys are NOT consumed — they still propagate to all other applications.
             global_keys::spawn_listener(
                 app.handle().clone(),
@@ -376,6 +376,15 @@ pub fn run() {
             if let tauri::WindowEvent::Focused(false) = event {
                 if window.label() == "main" {
                     global_keys::window_lost_focus(window.app_handle());
+                }
+            }
+            // The keyboard hook hears no key while one of our windows is in front
+            #[cfg(target_os = "windows")]
+            if let tauri::WindowEvent::Focused(true) = event {
+                if window.label() == "main" {
+                    global_keys::window_got_focus();
+                } else {
+                    global_keys::popout_got_focus(window.app_handle());
                 }
             }
             #[cfg(target_os = "android")]

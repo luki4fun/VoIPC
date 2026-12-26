@@ -45,6 +45,7 @@
   } from "../../stores/camera.js";
   import { cameraTile } from "../../stores/camera-watch.js";
   import { keepAwake } from "../../stores/keep-awake.js";
+  import { camerasStalled } from "../../stores/camera-stall.js";
   import { unreadable } from "../../stores/key-health.js";
   import { UNREADABLE_MARK } from "../../key-health-rules.js";
   import { mediaStream } from "../../actions/media-stream.js";
@@ -103,6 +104,9 @@
         : canvasEl !== null && ($cameraFrames.get(user.user_id) ?? 0) > framesBefore),
   );
 
+  // Their picture is an old one: nothing came for a while (a lock says more, where it is that)
+  const stalled = $derived(picture && !self && !sealed && $camerasStalled.has(user.user_id));
+
   // Watching somebody's camera needs no hand on the mouse; our own picture is no reason
   $effect(() => {
     if (picture && !self) return keepAwake();
@@ -119,6 +123,7 @@
       $restrictions.has(user.user_id) ? "held back on this server" : null,
       user.is_screen_sharing ? "sharing their screen" : null,
       $camerasMarkedNow.has(user.user_id) ? "camera on" : null,
+      stalled ? "no picture right now" : null,
       culled ? "out of earshot in the game" : null,
       sealed ? "cannot be heard or seen on this device yet" : null,
     ]
@@ -133,6 +138,7 @@
   class:culled
   class:camera
   class:picture
+  class:stalled
   class:focused
   data-stage-tile={user.user_id}
   use:cameraTile={user.user_id}
@@ -160,6 +166,7 @@
       >{user.username.charAt(0).toUpperCase()}<AvatarPicture account={user.account} /></span
     >
     {#if self && picture && $ownCamera.paused}<span class="paused-note" data-camera-paused>Paused: weak connection</span>{/if}
+    {#if stalled}<span class="paused-note" data-camera-stalled>No picture right now</span>{/if}
     <span class="name" title={user.username}>
       <MemberName username={user.username} account={user.account} />{#if self}<span class="you">(you)</span>{/if}
     </span>
@@ -339,6 +346,10 @@
     display: block;
   }
 
+  .tile.stalled .picture-layer canvas {
+    opacity: 0.4;
+  }
+
   .picture-layer .mirrored {
     transform: scaleX(-1);
   }
@@ -371,7 +382,7 @@
     font-size: var(--fs-sm);
   }
 
-  /* Ours goes on moving here while nobody gets it */
+  /* Ours goes on moving here while nobody gets it; theirs stands still and looks alive */
   .paused-note {
     padding: 2px 8px;
     border-radius: var(--r-pill);

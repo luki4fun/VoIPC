@@ -10,6 +10,7 @@
     setCheckUpdates,
     updateBusy,
     updatesSupported,
+    updating,
   } from "../../stores/updates.js";
   import { protocolWarning, updateOffer } from "../../update-rules.js";
   import { saveOpenServers } from "../../connect.js";
@@ -124,7 +125,7 @@
         disabled={$updateBusy !== null || $voice !== null}
       >
         {$updateBusy === "installing"
-          ? "Updating…"
+          ? $updating
           : $voice !== null
             ? "Update after the call"
             : updateArmed === version

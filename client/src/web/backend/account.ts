@@ -18,7 +18,8 @@ import { wasm, type AccountActions, type AccountMethod, type AccountSession, typ
 export type AccountArgs =
   | { kind: "login"; password: string }
   | { kind: "register"; password: string; invite?: string | null }
-  | { kind: "device" }
+  /** `auto`: the app's own reconnect, which leaves another device in use alone. */
+  | { kind: "device"; auto?: boolean }
   | { kind: "reset"; recovery: string; password: string }
   | { kind: "provider"; ticket: number[]; invite?: string | null };
 
@@ -156,10 +157,14 @@ export class AccountDriver {
   /** What the person is asked at a provider's sign-in, kept for asking again. */
   private choice: ProviderChoice | null = null;
   private asked = 0;
+  /** The person gave up on the sign-in, or it is over: a question ends without an answer. */
+  private cancelled = false;
   /** What follows the sign-in (voipc_crypto::account_session, as on the desktop). */
   private session: AccountSession | null = null;
   private memory: PageMemory | null = null;
   private ticker: ReturnType<typeof setInterval> | null = null;
+  /** The last step that waits for a device key to be kept, or for a step that does (`run`). */
+  private keeping: Promise<void> | null = null;
 
   private readonly passwordBased: boolean;
   /** For the `stretch` step; none for a device-key sign-in. */
@@ -190,7 +195,7 @@ export class AccountDriver {
       if (!d) throw new Error("This browser is not remembered on this server. Sign in with your password.");
       // Plain arrays: serde-wasm-bindgen reads a Uint8Array as bytes, which a
       // Vec<u8> field refuses ("expected a sequence").
-      method = { kind: "device", device_id: d.device_id, device_key: d.device_key, relay_id: d.relay_id, dek: d.dek };
+      method = { kind: "device", auto: args.auto ?? false, device_id: d.device_id, device_key: d.device_key, relay_id: d.relay_id, dek: d.dek };
     } else {
       method = args;
     }
@@ -283,11 +288,16 @@ export class AccountDriver {
     });
   }
 
+  /** A question that got no answer, in the desktop's words (account.rs `ask_provider`). */
+  private unanswered(host: AccountHost, late: string): void {
+    host.failAuth(new Error(this.cancelled ? "Sign-in cancelled." : late));
+  }
+
   private async askName(host: AccountHost, signIn: AccountSignIn, ask: { suggestion: string; problem: string }): Promise<void> {
     const answer = await this.askProvider(host, "account-provider-signup", ask);
     if (this.signIn !== signIn) return;
     if (answer?.kind !== "name") {
-      host.failAuth(new Error("Nothing was chosen in time."));
+      this.unanswered(host, "Nothing was chosen in time.");
       return;
     }
     try {
@@ -302,7 +312,7 @@ export class AccountDriver {
     const answer = await this.askProvider(host, "account-pair-same", ask);
     if (this.signIn !== signIn) return;
     if (answer?.kind !== "same") {
-      host.failAuth(new Error("Nothing was chosen in time."));
+      this.unanswered(host, "Nothing was chosen in time.");
       return;
     }
     try {
@@ -323,7 +333,7 @@ export class AccountDriver {
             const saved = await this.askProvider(host, "account-provider-key", { key: signIn.providerClaimKey() });
             if (this.signIn !== signIn) return;
             if (saved?.kind !== "keysaved") {
-              host.failAuth(new Error("Nothing was chosen in time."));
+              this.unanswered(host, "Nothing was chosen in time.");
               return;
             }
             this.steps(host, signIn, signIn.providerClaim());
@@ -339,7 +349,7 @@ export class AccountDriver {
           case "recovery":
             break;
           default:
-            host.failAuth(new Error("Nothing was chosen in time."));
+            this.unanswered(host, "Nothing was chosen in time.");
             return;
         }
       } catch (e) {
@@ -422,7 +432,7 @@ export class AccountDriver {
       this.asked++;
     });
     if (!answer) {
-      host.failAuth(new Error("No code was entered in time."));
+      this.unanswered(host, "No code was entered in time.");
       return;
     }
     host.sendRaw(answer.recovery ? signIn.recovery(answer.code) : signIn.totp(answer.code));
@@ -435,6 +445,7 @@ export class AccountDriver {
   }
 
   cancel(): void {
+    this.cancelled = true;
     this.totpWaiter?.(null);
     this.providerWaiter?.(null);
     this.pairWait?.();
@@ -476,6 +487,7 @@ export class AccountDriver {
   dispose(): void {
     if (this.ticker !== null) clearInterval(this.ticker);
     this.ticker = null;
+    this.cancelled = true;
     this.totpWaiter?.(null);
     this.providerWaiter?.(null);
     this.pairWait = null;
@@ -485,14 +497,45 @@ export class AccountDriver {
     this.session = null;
   }
 
-  /** What the session asked for: messages out, events to the front end, and
-   *  what this browser keeps (the device key, the log's read cursors). */
+  /** What the session asked for, in the order it did. A step with a new device key waits
+   *  until this browser has kept it, and what comes meanwhile waits behind it: the page calls
+   *  the device remembered, and the relay forgets the older key, only then. */
   private run(host: AccountHost, a: AccountActions): void {
+    if (!a.remember && !this.keeping) {
+      this.carryOut(host, a);
+      return;
+    }
+    const { session, keeping } = this;
+    const step = (async () => {
+      await keeping;
+      const kept = !a.remember || (await this.keep(host, a.remember));
+      // The connection ended meanwhile: nobody is there to hear it
+      if (this.session !== session) return;
+      const told = (e: AccountActions["emit"][number]) => (e.payload === "DeviceAdded" ? { name: "device-not-kept", payload: null } : e);
+      this.carryOut(host, kept ? a : { ...a, emit: a.emit.map(told) });
+    })()
+      .catch((e) => console.error("could not carry out what the account session asked for:", e))
+      .finally(() => {
+        if (this.keeping === step) this.keeping = null;
+      });
+    this.keeping = step;
+  }
+
+  /** Whether this browser has kept the key of the device it is now. */
+  private async keep(host: AccountHost, key: NonNullable<AccountActions["remember"]>): Promise<boolean> {
+    try {
+      await saveDevice({ server: host.server, ...key });
+      return true;
+    } catch (e) {
+      console.warn("could not remember this browser:", e);
+      return false;
+    }
+  }
+
+  /** Messages out, events to the front end, and the log's read cursors kept. */
+  private carryOut(host: AccountHost, a: AccountActions): void {
     for (const p of a.send) host.sendRaw(p);
     for (const e of a.emit) host.emit(e.name, markReplay(e.name, e.payload, this.memory?.seen ?? {}));
-    if (a.remember) {
-      void saveDevice({ server: host.server, ...a.remember }).catch((err) => console.warn("could not remember this browser:", err));
-    }
     if (a.memory && this.memory) {
       this.memory.json = a.memory.json;
       const key = `voipc.cursors.${a.memory.key}`;

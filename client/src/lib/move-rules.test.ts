@@ -431,7 +431,8 @@ test("the post says only what this run did", () => {
   assert.match(off, /your name and groups are waiting/);
   const none = movePostText("x", { messages: true, members: false });
   assert.doesNotMatch(none, /waiting/, "no accounts wait");
-  assert.match(none, /Choose \*Continue with Discord\*\./);
+  // The button is under Account: the page a link opens starts as a guest
+  assert.match(none, /Open \*Account\*, then choose \*Continue with Discord\*\./);
   assert.match(none, /can read it/);
 });
 
@@ -524,11 +525,14 @@ test("the link for newcomers comes and goes, and nothing else of the post moves"
   const edited = start.replace("We are moving to VoIPC.", "We have moved.");
   const withLink = withJoinLine(edited, link);
   assert.match(withLink, /We have moved\./, "the edit stays");
-  assert.deepEqual(withLink.split("\n").slice(3, 5), ["Choose *Continue with Discord*: your name and groups are waiting.", `New here? ${link}`]);
+  assert.deepEqual(withLink.split("\n").slice(3, 5), ["Open *Account*, then choose *Continue with Discord*: your name and groups are waiting.", `New here? ${link}`]);
   assert.equal(withJoinLine(withLink, null), edited);
   // A newer link takes the place of the last, and one line stays one line
   assert.equal(withJoinLine(withLink, `${link}2`).match(/New here/g)?.length, 1);
   assert.match(withJoinLine(withLink, `${link}2`), /#join=abc2/);
+  // A post written before 1.18 has the line as it was
+  const old = "Join here: x\nChoose *Continue with Discord*.\n\nMore";
+  assert.equal(withJoinLine(old, link), `Join here: x\nChoose *Continue with Discord*.\nNew here? ${link}\n\nMore`);
   // Someone took the line it goes under
   assert.equal(withJoinLine("Just this", link), `Just this\nNew here? ${link}`);
 });
