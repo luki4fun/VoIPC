@@ -7,9 +7,10 @@
   //
   // Shared by the layouts — Modern shows it in its centre pane (CallPane),
   // Stage on the stage — and remembered per layout in `ui_prefs.stream_chat`:
-  // whether the chat is open, where, and how big. Under 600 px of its own
-  // width the chat always goes below, since a phone has no room beside
-  // anything; the side width is kept for later.
+  // whether the chat is open, where, and how big (a phone on its side starts
+  // with it shut, stores/ui-prefs.ts). Under 600 px of its own width the chat
+  // always goes below, since a phone has no room beside anything; the side
+  // width is kept for later.
 
   import { resizeHandle } from "../actions/resizable.js";
   import {
@@ -80,7 +81,16 @@
   });
   const unread = $derived(!docked && newest > seen);
 
+  // Turning a phone hides the chat (stores/ui-prefs.ts) but keeps it: attached files, an answer
+  // or an edit begun in it wait for the turn back. Its button closes it for good.
+  let kept = $state(false);
+  $effect.pre(() => {
+    if (docked) kept = true;
+    else if (!staged) kept = false;
+  });
+
   function toggleChat() {
+    if (prefs.open) kept = false;
     updateActiveStreamChat((c) => (c.open = !c.open));
   }
 
@@ -126,7 +136,9 @@
           }),
       }}
     ></div>
-    <div class="stream-chat"><ChatPanel /></div>
+  {/if}
+  {#if docked || kept}
+    <div class="stream-chat" class:away={!docked}><ChatPanel /></div>
   {/if}
 </div>
 
@@ -212,6 +224,10 @@
     min-height: 0;
   }
 
+  .stream-chat.away {
+    display: none;
+  }
+
   .side .stream-chat {
     width: var(--stream-chat-size);
     max-width: 60%;
@@ -230,6 +246,23 @@
   @media not all and (pointer: coarse) {
     .below .stream-chat {
       max-height: max(140px, min(70%, 100% - 350px));
+    }
+  }
+
+  /* The keyboard is up on a phone held sideways: the picture gives way to what is written in. Cut
+     off below the picture, that was written in unseen, and Chromium 159 leaves the cursor of a
+     box nobody can see at its start: every word came out backwards. */
+  @media (max-height: 240px) and (pointer: coarse) {
+    .below:has(> .stream-chat :global(:is(input, textarea):focus)) > .stream,
+    .below:has(> .stream-chat :global(:is(input, textarea):focus)) > .split-handle {
+      display: none;
+    }
+
+    .below:has(> .stream-chat :global(:is(input, textarea):focus)) > .stream-chat {
+      flex: 1;
+      height: auto;
+      max-height: none;
+      border-top: 0;
     }
   }
 

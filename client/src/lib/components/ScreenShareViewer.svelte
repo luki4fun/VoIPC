@@ -544,4 +544,20 @@
       min-height: var(--hit);
     }
   }
+
+  /* A phone on its side: three rows of bar left the picture 36 px. One row, its buttons; over the
+     whole window, or upright, the rest has room */
+  @media (pointer: coarse) and (min-device-aspect-ratio: 1/1) and (max-device-height: 520px) {
+    @container viewer-head (max-width: 640px) {
+      .viewer-header .audio-status,
+      .viewer-header .share-volume,
+      .viewer-header .stats-slot {
+        display: none;
+      }
+
+      .viewer-header .sharer-name {
+        flex: 1 1 0;
+      }
+    }
+  }
 </style>

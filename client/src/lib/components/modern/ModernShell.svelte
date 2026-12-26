@@ -554,6 +554,18 @@
     pointer-events: auto;
   }
 
+  /* The keyboard is up on a phone held sideways: some 130 px are left, and what is being written
+     needs them. The bar lay over the message box. */
+  @media (max-height: 240px) and (pointer: coarse) {
+    .modern-shell.ptt:has(.pane-main :global(:is(input, textarea):focus)) .mobile-ptt-bar {
+      display: none;
+    }
+
+    .modern-shell.ptt:has(.pane-main :global(:is(input, textarea):focus)) .pane-main .content {
+      padding-bottom: 0;
+    }
+  }
+
   .mobile-ptt-bar > :global(.mobile-ptt) {
     flex: 1;
     width: auto;
@@ -812,6 +824,17 @@
       top: calc(-1 * var(--safe-top));
       bottom: calc(-1 * var(--safe-bottom));
       height: auto;
+    }
+
+    /* The panes beside this one reach under the insets: next to the camera of a phone on its side
+       stood a strip of the member list. Not over a share that covers the window, insets and all. */
+    .modern-shell:not(:has(:global(.viewer.immersive)))::after {
+      content: "";
+      position: fixed;
+      inset: 0;
+      border: 0 solid var(--bg-primary);
+      border-width: 0 var(--safe-right) 0 var(--safe-left);
+      pointer-events: none;
     }
 
     /* The dimmed backdrop: the sliver of chat still showing is the way

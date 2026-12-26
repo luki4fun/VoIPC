@@ -2182,7 +2182,9 @@ check(
       && [...viewer.querySelectorAll(".viewer-header button")].every((b) => { const at = b.getBoundingClientRect(); return at.left >= 0 && at.right <= innerWidth; }); })()`));
   // On its side, with a cutout and the system's bar beside the picture: still at the window's edges
   const phoneIs = async (width, height, insets) => {
-    await phone.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: true });
+    // The screen's size too, which says how it is held: the keyboard makes only the window low
+    const screenHeight = width > height ? 411 : height;
+    await phone.send("Emulation.setDeviceMetricsOverride", { width, height, screenWidth: width, screenHeight, deviceScaleFactor: 1, mobile: true });
     await phone.send("Emulation.setSafeAreaInsetsOverride", { insets });
   };
   await phoneIs(780, 360, { left: 28, right: 48, top: 10, bottom: 12 });
@@ -2247,6 +2249,52 @@ check(
     `[...document.querySelectorAll(".msg .msg-content")].some((m) => /first line(\\s|<br[^>]*>|<!---->)+second line/.test(m.innerHTML))`),
     `the box: ${JSON.stringify(await phone.evaluate(`document.querySelector(".input-bar .chat-input").value`))}; the host's last: ${JSON.stringify(
       await host.evaluate(`[...document.querySelectorAll(".msg .msg-content")].slice(-2).map((m) => m.innerHTML)`))}`);
+  // The keyboard up on a phone held sideways leaves some 130 px, and they are the message box's: the
+  // bar lay over it, and under a watched share it was cut off altogether (1.18, found on a Pixel)
+  const boxMet = (sel) => `(() => { const box = document.querySelector("${sel}"); if (!box || innerHeight !== 134) return false;
+    box.focus(); const r = box.getBoundingClientRect();
+    return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === box; })()`;
+  await phoneIs(918, 134, {});
+  check("a phone on its side with the keyboard up shows the message box", await seen(phone, boxMet(".centre-chat .chat-input")));
+  await phone.evaluate(`document.activeElement.blur()`);
+  await phoneIs(918, 411, {});
+  await phone.evaluate(click(".centre-chat .search-btn"));
+  await waitFor(phone, `document.querySelector(".centre-chat .search-input")`);
+  await phoneIs(918, 134, {});
+  check("and the search field", await seen(phone, boxMet(".centre-chat .search-input")));
+  await phone.evaluate(click(".centre-chat .search-close"));
+  await phoneIs(918, 411, {});
+  await phone.evaluate(`[...document.querySelectorAll(".centre-chat .msg")].at(-1).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 400, clientY: 200 }))`);
+  const edit = `[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Edit" && b.offsetWidth)`;
+  await waitFor(phone, edit);
+  await phone.evaluate(`${edit}.click()`);
+  await waitFor(phone, `document.querySelector(".centre-chat .edit-input")`);
+  await phoneIs(918, 134, {});
+  // A phone scrolls the field it writes in into view as the keyboard comes; here only the window gets low
+  await waitFor(phone, `innerHeight === 134`);
+  await phone.evaluate(`document.querySelector(".centre-chat .edit-input").scrollIntoView({ block: "nearest" })`);
+  check("and a message being edited", await seen(phone, boxMet(".centre-chat .edit-input")));
+  await phone.evaluate(`document.querySelector(".centre-chat .edit-input").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+  await phoneIs(918, 411, {});
+  await phone.evaluate(click(".channel-list.modern button.live-tag.watch"));
+  await waitFor(phone, `document.querySelector(".stream-stage .viewer")`);
+  if (!(await phone.evaluate(`!!document.querySelector(".stream-stage .chat-input")`))) await phone.evaluate(click(".stream-stage .chat-toggle"));
+  await waitFor(phone, `document.querySelector(".stream-stage.below .chat-input")`);
+  await phoneIs(918, 134, {});
+  check("and shows it under a watched share too", await seen(phone, boxMet(".stream-stage .chat-input")));
+  // Turned on its side with the chat open, the share had 32 px of height: the chat waits for its button there
+  const docked = (on) => `!!document.querySelector(".stream-stage .viewer") && (document.querySelector(".stream-stage .chat-input")?.offsetWidth > 0) === ${on}`;
+  await phoneIs(390, 844, {});
+  await waitFor(phone, `innerHeight === 844 && document.querySelector(".stream-stage .viewer")`);
+  if (!(await phone.evaluate(docked(true)))) await phone.evaluate(click(".stream-stage .chat-toggle"));
+  const upright = await seen(phone, docked(true));
+  await phone.evaluate(`document.querySelector(".stream-stage .chat-input").dataset.same = "1"`);
+  await phoneIs(918, 411, {});
+  const turned = await seen(phone, `${docked(false)} && document.querySelector(".stream-stage .viewer-content").clientHeight > 100`);
+  await phoneIs(390, 844, {});
+  const back = await seen(phone, `${docked(true)} && document.querySelector(".stream-stage .chat-input").dataset.same === "1"`);
+  check("a phone turned on its side gives the share the docked chat's room, and upright the chat is back", upright && turned && back,
+    JSON.stringify({ upright, turned, back }));
   // Muting takes one tap, and the talk button takes it off again without talking
   await phone.evaluate(click(".mobile-ptt-bar .bar-mute"));
   check("a phone's bar mutes", await seen(phone, `document.querySelector(".mobile-ptt-bar .bar-mute").getAttribute("aria-pressed") === "true"`));

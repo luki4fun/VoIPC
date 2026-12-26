@@ -674,7 +674,8 @@ jobs:
 
       - name: Install cargo-xwin
         if: steps.xwin.outputs.cache-hit != 'true'
-        run: cargo install --locked "cargo-xwin@$CARGO_XWIN_VERSION"
+        # --force: rust-cache brings back a binary cargo does not know of once this cache is evicted
+        run: cargo install --locked --force "cargo-xwin@$CARGO_XWIN_VERSION"
 
       - name: Restore the pinned Windows FFmpeg
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

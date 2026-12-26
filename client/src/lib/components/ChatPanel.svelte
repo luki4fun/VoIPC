@@ -1399,6 +1399,14 @@
     color: var(--text-secondary);
     border-bottom: 1px solid var(--border);
   }
+  /* The keyboard is up on a phone held sideways: some 130 px are left, for what is written in, be
+     it a message, an answer in a thread, an edit or the search */
+  @media (max-height: 240px) and (pointer: coarse) {
+    .chat-panel:has(> .chat-body :global(:is(input, textarea):focus)) > .chat-header,
+    .chat-body:has(:global(.edit-input:focus)) :global(.input-bar) {
+      display: none;
+    }
+  }
   /* Only the name gives way: at a large font scale the tools at the end were
      pushed off a phone's screen */
   .chat-header > * {

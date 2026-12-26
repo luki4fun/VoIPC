@@ -40,12 +40,15 @@ impl Picture {
 /// does not shimmer).
 struct Side {
     taps: Vec<(usize, Vec<u16>)>,
+    /// The same with three shares each, where no pixel out covers more (down to half the size):
+    /// twice as fast, and most of what a phone's camera thread does.
+    three: Option<Vec<(usize, [u16; 3])>>,
 }
 
 impl Side {
     fn new(from: usize, to: usize) -> Self {
         let step = from as f64 / to as f64;
-        let taps = (0..to)
+        let taps: Vec<(usize, Vec<u16>)> = (0..to)
             .map(|i| {
                 let (start, end) = (i as f64 * step, (i + 1) as f64 * step);
                 let first = (start as usize).min(from - 1);
@@ -67,25 +70,48 @@ impl Side {
                 (first, shares)
             })
             .collect();
-        Side { taps }
+        let three = taps
+            .iter()
+            .map(|(first, shares)| {
+                // At the edge from further in, so all three are pixels of the picture
+                let at = (*first).min(from.checked_sub(3)?);
+                let mut all = [0; 3];
+                all.get_mut(first - at..first - at + shares.len())?
+                    .copy_from_slice(shares);
+                Some((at, all))
+            })
+            .collect();
+        Side { taps, three }
+    }
+
+    /// One line scaled, a pixel for each in `out`, each times 256.
+    fn line(&self, line: &[u8], out: &mut [u16]) {
+        if let Some(three) = &self.three {
+            for (out, (at, shares)) in out.iter_mut().zip(three) {
+                let v = &line[*at..*at + 3];
+                *out = shares[0] * u16::from(v[0])
+                    + shares[1] * u16::from(v[1])
+                    + shares[2] * u16::from(v[2]);
+            }
+            return;
+        }
+        for (out, (first, shares)) in out.iter_mut().zip(&self.taps) {
+            *out = shares
+                .iter()
+                .zip(&line[*first..])
+                .map(|(&share, &v)| share * u16::from(v))
+                .sum();
+        }
     }
 }
 
 /// One plane from `src` (`width` wide) to `out`, through `across` and `down`.
 fn scale_plane(src: &[u8], width: usize, across: &Side, down: &Side, out: &mut Vec<u8>) {
-    let rows: Vec<u16> = src
-        .chunks_exact(width)
-        .flat_map(|line| {
-            across.taps.iter().map(move |(first, shares)| {
-                shares
-                    .iter()
-                    .zip(&line[*first..])
-                    .map(|(&share, &v)| share * u16::from(v))
-                    .sum::<u16>()
-            })
-        })
-        .collect();
     let wide = across.taps.len();
+    let mut rows = vec![0u16; src.len() / width * wide];
+    for (line, row) in src.chunks_exact(width).zip(rows.chunks_exact_mut(wide)) {
+        across.line(line, row);
+    }
     let mut sums = vec![0u32; wide];
     for (first, shares) in &down.taps {
         sums.fill(1 << 15);
@@ -170,12 +196,16 @@ impl CameraConverter {
         let (luma, chroma) = frame.data[..need].split_at(w * h);
         let out = &mut self.output.data;
         out.clear();
-        let [y, c] = &self.sides;
-        scale_plane(luma, w, &y.0, &y.1, out);
-        for plane in chroma.chunks_exact(cw * ch) {
-            scale_plane(plane, cw, &c.0, &c.1, out);
-        }
         let (dw, dh) = (self.output.width as usize, self.output.height as usize);
+        if (w, h) == (dw, dh) {
+            out.extend_from_slice(&frame.data[..need]);
+        } else {
+            let [y, c] = &self.sides;
+            scale_plane(luma, w, &y.0, &y.1, out);
+            for plane in chroma.chunks_exact(cw * ch) {
+                scale_plane(plane, cw, &c.0, &c.1, out);
+            }
+        }
         match (self.full_range, self.out_format) {
             (true, Pixel::YUV420P) => {
                 let (luma, chroma) = &self.tables;
@@ -254,6 +284,32 @@ mod tests {
             CameraConverter::new(f.pixels, true, (w, h), (w / 2, h / 2), Pixel::YUVJ420P).unwrap();
         let out = c.convert(&f).unwrap();
         assert!(out.data()[..(w * h / 4) as usize].iter().all(|&v| v == 100));
+    }
+
+    #[test]
+    fn the_three_share_line_is_the_general_one() {
+        let line: Vec<u8> = (0..1280).map(|i| (i * 31 % 251) as u8).collect();
+        let scaled = |side: &Side, from: usize| {
+            let mut out = vec![0; side.taps.len()];
+            side.line(&line[..from], &mut out);
+            out
+        };
+        for (from, to) in [
+            (1280, 1280),
+            (1280, 960),
+            (1024, 960),
+            (360, 352),
+            (640, 320),
+            (3, 2),
+        ] {
+            let mut side = Side::new(from, to);
+            let fast = scaled(&side, from);
+            assert!(side.three.take().is_some(), "{from} to {to}");
+            assert_eq!(fast, scaled(&side, from), "{from} to {to}");
+        }
+        // Smaller than half, or a picture under three pixels wide: the general one
+        assert!(Side::new(1280, 320).three.is_none());
+        assert!(Side::new(2, 1).three.is_none());
     }
 
     #[test]
