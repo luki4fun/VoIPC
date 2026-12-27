@@ -539,7 +539,8 @@ pub struct AccountSync {
     /// Items the relay's copy of which we cannot use: never saved over.
     read_only: HashSet<&'static str>,
     /// Those of them that are only older than this device saw, and are the person's own
-    /// choice: told of that, they may change it, and the change goes over the older copy.
+    /// choice: told of that, they may change it, and the change goes over the older copy. The seat
+    /// keys too, once told of (`on_vault`), though ours go over them at once.
     older: HashSet<&'static str>,
     /// `LogMemory::vault_gens`, and the generation each write in flight carries.
     gens: HashMap<String, u64>,

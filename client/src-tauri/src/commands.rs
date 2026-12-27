@@ -133,20 +133,15 @@ pub async fn join_channel(
     let conns = state.connections.read().await;
     let connection = conn(&conns, &server)?;
     // Subscribing to a text channel is not a move
-    let is_text = connection
-        .channels
-        .lock()
-        .map(|list| list.iter().any(|c| c.channel_id == channel_id && c.text))
-        .unwrap_or(false);
+    let is_text = network::is_text_channel(&connection.channels, channel_id);
     // The room we stand in, the call on this connection: no move, so nothing is sent
     if !is_text && network::stands_in(connection, channel_id) {
         return Ok(());
     }
     if !is_text && channel_id != 0 {
-        network::ask_voice(&connection.voice_asked_at);
-    }
-    if !is_text {
-        // The user's own move: a game's next `hello` may not undo it
+        network::person_moves(&state.user_moved, &connection.voice_asked_at);
+    } else if !is_text {
+        // Leaving is the person's own move too: a game's next `hello` may not undo it
         state.user_moved.fetch_add(1, Ordering::Relaxed);
     }
     network::send_tcp_message(
@@ -212,7 +207,9 @@ pub async fn accept_invite(
 ) -> Result<(), String> {
     let conns = state.connections.read().await;
     let connection = conn(&conns, &server)?;
-    network::ask_voice(&connection.voice_asked_at);
+    if !network::is_text_channel(&connection.channels, channel_id) {
+        network::person_moves(&state.user_moved, &connection.voice_asked_at);
+    }
     network::send_tcp_message(
         &connection.tcp_tx,
         &ClientMessage::AcceptInvite { channel_id },

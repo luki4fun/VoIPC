@@ -288,7 +288,7 @@ impl CameraView {
     /// keyframe while it waits and reports its loss window; a tile no decoder opens for goes.
     /// When the next tick is due, or None while nothing is open or waiting.
     pub(crate) fn tick(&self, now: Instant) -> Option<Instant> {
-        let mut failed = Vec::new();
+        let mut failed = Vec::new(); // who, and whether for its size
         let mut pulls = Vec::new();
         let mut inner = self.inner();
         if inner.settle_at.is_some_and(|at| at <= now) {
@@ -298,7 +298,7 @@ impl CameraView {
         let Inner { tiles, sealed, .. } = &mut *inner;
         for tile in tiles.values_mut() {
             if tile.counts.failed.load(Ordering::Relaxed) {
-                failed.push(tile.user);
+                failed.push((tile.user, tile.counts.too_large.load(Ordering::Relaxed)));
             } else {
                 tile.tick(now, &self.tcp_tx, !sealed.contains(&tile.user));
             }
@@ -312,8 +312,8 @@ impl CameraView {
                 serde_json::json!({"user_id": user, "gen": gen, "codec": format!("{codec:?}")}),
             );
         }
-        for user in failed {
-            self.tile_failed(user);
+        for (user, too_large) in failed {
+            self.tile_failed(user, too_large);
         }
         let inner = self.inner();
         let ticking = (!inner.tiles.is_empty()).then(|| now + TICK);
@@ -376,7 +376,7 @@ impl CameraView {
     }
 
     /// No decoder here opens for `user`'s camera: said once, and not asked for again in this room.
-    fn tile_failed(&self, user: UserId) {
+    fn tile_failed(&self, user: UserId, too_large: bool) {
         let codec = {
             let mut inner = self.inner();
             inner.undecodable.insert(user);
@@ -386,7 +386,11 @@ impl CameraView {
             "camera-error",
             serde_json::json!({
                 "user_id": user,
-                "reason": format!("This device cannot decode the {codec:?} video this camera sends"),
+                "reason": if too_large {
+                    "This camera's picture is larger than VoIPC shows".to_string()
+                } else {
+                    format!("This device cannot decode the {codec:?} video this camera sends")
+                },
             }),
         );
         self.rewatch();

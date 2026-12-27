@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 
 await import("../../lib/stores/node-stores.mjs");
 /** The codecs the stand-in decoder was opened for, in order, and how many tiles closed. */
-(globalThis as any).__sinks = { opened: [] as string[], closed: 0, waiting: true, fed: [] as Uint8Array[], refuse: false };
+(globalThis as any).__sinks = { opened: [] as string[], closed: 0, waiting: true, fed: [] as Uint8Array[], refuse: false, most: [] as number[], pushed: 0, lost: 0 };
 registerHooks({
   load(url, context, next) {
     if (url.endsWith("/web/backend/wasm.ts")) {
@@ -33,9 +33,11 @@ registerHooks({
         source: `
           export const probeCodec = async (codec) => "dec-" + codec;
           export class VideoSink {
-            constructor(_host, codec) { globalThis.__sinks.opened.push(codec); }
+            constructor(_host, codec, most) { globalThis.__sinks.opened.push(codec); globalThis.__sinks.most.push(most); }
             get waitingForKey() { return globalThis.__sinks.waiting; }
-            setCanvas() {} push() {} lost() {}
+            setCanvas() {}
+            push() { globalThis.__sinks.pushed++; }
+            lost() { globalThis.__sinks.lost++; }
             close() { globalThis.__sinks.closed++; }
           }`,
         shortCircuit: true,
@@ -50,6 +52,7 @@ registerHooks({
   },
 });
 const { CameraView } = await import("./camera-view.ts");
+const { CAMERA_VIEW_PIXELS_MAX } = await import("../../lib/camera-rules.ts");
 const sinks = (globalThis as any).__sinks as { opened: string[]; closed: number; waiting: boolean; fed: Uint8Array[]; refuse: boolean };
 
 const ALICE = 7;
@@ -292,5 +295,30 @@ test("a camera whose frames stop is said to have, once, until one comes or its t
   assert.deepEqual(stalls.slice(2), [[ALICE, true], [ALICE, false]]);
   await settle(5_000);
   assert.equal(stalls.length, 4);
+  v.close();
+});
+
+test("a camera is held to a camera's rate and size, not a share's", async (t) => {
+  clocks(t);
+  const counts = (globalThis as any).__sinks as { most: number[]; pushed: number; lost: number };
+  const { v, sent } = view();
+  const frame = () => (globalThis as any).__sinks.whole({ gap_before: false, is_keyframe: false, frame: new Uint8Array(1), timestamp: 1 });
+  v.watch([ALICE]);
+  v.handleCameraStarted({ user_id: ALICE, codec: "H264", width: 640, height: 360 });
+  await settle();
+  assert.equal(counts.most.at(-1), CAMERA_VIEW_PIXELS_MAX);
+  counts.pushed = counts.lost = 0;
+  // 30 a second for ten seconds all go to its decoder
+  for (let i = 0; i < 100; i++) {
+    for (let k = 0; k < 3; k++) frame();
+    await settle(100);
+  }
+  assert.deepEqual([counts.pushed, counts.lost], [300, 0]);
+  // 500 at once: one burst's worth, the rest lost, and told to the camera as lost
+  for (let i = 0; i < 500; i++) frame();
+  assert.deepEqual([counts.pushed - 300, counts.lost], [45, 455]);
+  await settle(2_100);
+  const told = sent.filter((m) => m.CameraLossReport).map((m) => m.CameraLossReport.frames_dropped);
+  assert.deepEqual(told, [455]);
   v.close();
 });

@@ -44,6 +44,7 @@
     userMenu,
     watchUser,
   } from "../stores/user-menu.js";
+  import { MAX_POKE_TEXT } from "../stores/pokes.js";
   import Icon from "./Icons.svelte";
   import MemberName from "./MemberName.svelte";
   import { adminError, stepUp, stepUpCancelled, stepUpSays } from "../stores/admin-ops.js";
@@ -300,7 +301,7 @@
         aria-label="Poke message (optional)"
         bind:value={$pokeMessage}
         onkeydown={handlePokeKeydown}
-        maxlength="200"
+        maxlength={MAX_POKE_TEXT}
         autofocus
       />
       <div class="poke-dialog-actions">

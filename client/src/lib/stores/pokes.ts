@@ -11,13 +11,18 @@ export interface Poke {
 
 let nextPokeId = 0;
 
+/** The longest text a poke shows, as much as the poke dialog lets one type: the relay passes on up
+ *  to 64 KiB, and a popup that long left no way to its OK button. */
+export const MAX_POKE_TEXT = 200;
+
 export function createPoke(
   server: string,
   from_user_id: number,
   from_username: string,
   message: string,
 ): Poke {
-  return { server, from_user_id, from_username, message, id: nextPokeId++ };
+  const text = message.length > MAX_POKE_TEXT ? `${message.slice(0, MAX_POKE_TEXT)}…` : message;
+  return { server, from_user_id, from_username, message: text, id: nextPokeId++ };
 }
 
 export const pendingPokes = writable<Poke[]>([]);

@@ -39,6 +39,11 @@ fn the_rules_numbers_are_the_pages() {
         page_number("CAMERAS_WATCHED_MAX"),
         CAMERAS_WATCHED_MAX as f64
     );
+    assert_eq!(page_number("CAMERA_VIEW_FPS_MAX"), VIEW_FPS_MAX as f64);
+    assert_eq!(
+        page_number("CAMERA_VIEW_PIXELS_MAX"),
+        VIEW_PIXELS_MAX as f64
+    );
     assert_eq!(page_number("CAMERA_KEY_NET_MS"), KEY_NET_MS as f64);
     assert_eq!(page_number("CAMERA_KEY_SPACING_MS"), KEY_SPACING_MS as f64);
     assert_eq!(page_number("CAMERA_STEP_HOLD_MS"), STEP_HOLD_MS as f64);
@@ -355,4 +360,30 @@ fn leaving_the_room_forgets_every_floor_and_too_many_start_over() {
     shown.handed(9, u32::MAX, 1);
     assert!(!shown.floor_of(9).replayed(1, 10), "started over");
     assert!(shown.floor_of(9).replayed(u32::MAX, 1));
+}
+
+/// The start of a VP8 keyframe of this size.
+fn vp8_key(width: u16, height: u16) -> Vec<u8> {
+    let mut d = vec![0x10, 0, 0, 0x9d, 0x01, 0x2a];
+    d.extend(width.to_le_bytes());
+    d.extend(height.to_le_bytes());
+    d
+}
+
+#[test]
+fn every_rung_and_twice_the_best_fits_a_viewer_and_a_shares_picture_does_not() {
+    use voipc_protocol::types::VideoCodec::Vp8;
+    for r in LEVELS {
+        assert!(r.fps as u64 <= VIEW_FPS_MAX);
+        // Either way up, as a phone turns
+        for (w, h) in [(r.width, r.height), (r.height, r.width)] {
+            assert!(!picture_too_large(w, h), "{w}x{h}");
+            assert!(!frame_too_large(Vp8, &vp8_key(w as u16, h as u16)));
+        }
+    }
+    assert!(!picture_too_large(1920, 1088));
+    assert!(frame_too_large(Vp8, &vp8_key(2048, 2048)));
+    assert!(frame_too_large(Vp8, &vp8_key(16_000, 200)));
+    // A delta says no size
+    assert!(!frame_too_large(Vp8, &[0x11; 40]));
 }

@@ -2,7 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { addPoke, createPoke } from "./pokes.ts";
+import { addPoke, createPoke, MAX_POKE_TEXT } from "./pokes.ts";
 
 test("a sender who pokes again replaces their own popup", () => {
   const first = addPoke([], createPoke("a:1", 7, "mallory", "hi"));
@@ -29,4 +29,12 @@ test("only the newest popups stay", () => {
     list.map((p) => p.from_user_id),
     [4, 5, 6, 7, 8],
   );
+});
+
+test("a poke shows no more than the dialog lets one type", () => {
+  const long = createPoke("a:1", 7, "mallory", "x\n".repeat(30_000));
+  assert.equal(long.message.length, MAX_POKE_TEXT + 1);
+  assert.ok(long.message.endsWith("…"));
+  const whole = "y".repeat(MAX_POKE_TEXT);
+  assert.equal(createPoke("a:1", 7, "alice", whole).message, whole);
 });

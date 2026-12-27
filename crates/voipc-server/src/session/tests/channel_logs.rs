@@ -200,6 +200,8 @@ async fn an_account_goes_only_where_the_name_goes() {
     let (mut out, _) = register(&state, "outsider").await;
     let (mut inside, i) = register(&state, "insider").await;
     let (_joiner, j) = register(&state, "joiner").await;
+    // Past the auto-join, which would take the insider back out of the channel
+    settled(&mut inside).await;
     let sid = |a: &[u8; 16]| *state.account_sessions.get(a).unwrap();
     let uid = |s: u32| state.sessions.get(&s).unwrap().user_id;
     let (si, sj) = (sid(&i.id), sid(&j.id));

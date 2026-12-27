@@ -15,6 +15,7 @@ import { listen } from "@tauri-apps/api/event";
 import { get } from "svelte/store";
 import { probeCodec, VideoSink, type ShareCodec, type SinkHost } from "./video-sink.js";
 import { GAP, HIDE, KEY, records, tileSections } from "./frame-records.js";
+import { CAMERA_VIEW_PIXELS_MAX } from "./camera-rules.js";
 import { cameraStalled } from "./camera-stage-rules.js";
 import { gapHoldsForKey } from "./share-rules.js";
 import { setCameraStalled } from "./stores/camera-stall.js";
@@ -256,7 +257,7 @@ class Pull implements SinkHost {
     const name = await probeCodec(this.codec);
     if (this.stopped) return;
     if (!name) return this.fallBack("no WebCodecs decoder for it here");
-    this.sink = new VideoSink(this, name);
+    this.sink = new VideoSink(this, name, CAMERA_VIEW_PIXELS_MAX);
     this.sink.setCanvas(tiles.get(this.user)?.canvas ?? null);
     pulled.set(this.gen, this);
     if (!pulling) void pullCameras();

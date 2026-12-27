@@ -17,7 +17,7 @@
 
 import { markTall } from "./picture-shape.ts";
 import { PLAYOUT_READY_FRAMES, PlayoutClock, heldToSound } from "./playout-rules.ts";
-import { DecodeBacklog, frameTooLarge } from "./share-rules.ts";
+import { DecodeBacklog, frameTooLarge, MAX_DECODE_PIXELS } from "./share-rules.ts";
 
 export type ShareCodec = "H264" | "H265" | "Vp8" | "Vp9";
 
@@ -105,10 +105,13 @@ export class VideoSink {
 
   private readonly host: SinkHost;
   private readonly codec: string;
+  /** The largest picture shown, in pixels. */
+  private readonly mostPixels: number;
 
-  constructor(host: SinkHost, codec: string) {
+  constructor(host: SinkHost, codec: string, mostPixels = MAX_DECODE_PIXELS) {
     this.host = host;
     this.codec = codec;
+    this.mostPixels = mostPixels;
     this.openDecoder();
   }
 
@@ -240,8 +243,8 @@ export class VideoSink {
       return;
     }
     // Over the desktop viewer's cap: nothing VoIPC sends is this big
-    if (frameTooLarge(frame)) {
-      console.warn(`share frame ${frame.codedWidth}x${frame.codedHeight} (shown ${frame.displayWidth}x${frame.displayHeight}) is over the decode cap`);
+    if (frameTooLarge(frame, this.mostPixels)) {
+      console.warn(`frame ${frame.codedWidth}x${frame.codedHeight} (shown ${frame.displayWidth}x${frame.displayHeight}) is over the decode cap`);
       frame.close();
       this.close();
       this.host.failed("too-large");

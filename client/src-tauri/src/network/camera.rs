@@ -412,7 +412,8 @@ impl OwnCamera {
 
     /// The window that shows our camera went to the tray: off, its device closed, the room
     /// told; the call keeps running. Privacy rule 3: the device is closed when the window
-    /// closes, and there the button and our own tile are on no screen (cam-b review F2).
+    /// closes, and there the button and our own tile are on no screen (cam-b review F2). One still
+    /// opening (a slow device, the portal's question) is not taken once it is there.
     pub(crate) fn window_gone(&self) {
         let open = {
             let inner = self.inner();
@@ -420,8 +421,8 @@ impl OwnCamera {
         };
         if open {
             info!("the window went to the tray: camera off");
-            self.stop(true);
         }
+        self.stop(true);
     }
 
     // ── what the relay says of our camera ──

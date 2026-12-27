@@ -361,15 +361,15 @@ export const MAX_DECODE_PIXELS = 2048 * 2048;
 /**
  * Whether a decoded frame is larger than any VoIPC viewer shows, in the
  * pixels it holds or in the size it asks to be drawn at (the canvas is sized
- * to that). Only a modified sharer sends one (S-044).
+ * to that). Only a modified sharer sends one (S-044). `most`: a camera's cap is lower.
  */
 export function frameTooLarge(f: {
   codedWidth: number;
   codedHeight: number;
   displayWidth: number;
   displayHeight: number;
-}): boolean {
-  return f.codedWidth * f.codedHeight > MAX_DECODE_PIXELS || f.displayWidth * f.displayHeight > MAX_DECODE_PIXELS;
+}, most = MAX_DECODE_PIXELS): boolean {
+  return f.codedWidth * f.codedHeight > most || f.displayWidth * f.displayHeight > most;
 }
 
 /**

@@ -236,6 +236,14 @@ pub type VoiceAsks = std::sync::Mutex<std::collections::VecDeque<u64>>;
 /// A handful is all a person clicks within the ask's life.
 pub(super) const VOICE_ASKS_MOST: usize = 8;
 
+/// The person's own way into a voice channel (a join, a room they make, an invite they take): the
+/// seat is asked for, and a game's next `hello` may not undo it (S-030). A game's own way in
+/// asks alone (`ask_voice`, sdk.rs).
+pub(crate) fn person_moves(user_moved: &std::sync::atomic::AtomicU64, asked_at: &VoiceAsks) {
+    ask_voice(asked_at);
+    user_moved.fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn ask_voice(asked_at: &VoiceAsks) {
     let mut asks = asked_at.lock().unwrap_or_else(PoisonError::into_inner);
     asks.push_back(screenshare::epoch_ms().max(1));
@@ -284,6 +292,9 @@ pub(super) fn on_channel_changed(
     is_voice: &AtomicBool,
 ) {
     let was_driven = disarm_spatial(spatial);
+    if was_driven {
+        super::capture::end_sdk_hold(app_handle);
+    }
     // Told rather than inferred: a mod that has gone quiet would otherwise keep
     // receiving who-speaks-when for the channel the user just moved into, right
     // up until its socket dies.

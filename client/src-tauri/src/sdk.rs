@@ -20,7 +20,7 @@
 //! VoIPC → game
 //!   {"type":"state","state":"ingame","user_id":42,"username":"Luki#0420",
 //!    "channel":"Ingame","proximity":"3d","muted":false,"deafened":false,
-//!    "version":"1.18.1","sdk":1,
+//!    "version":"1.18.2","sdk":1,
 //!    "capabilities":["spatial","direct","volume","muffle","radio","phone","talk",
 //!                    "reverb","underwater"]}
 //!   {"type":"talk","user_id":42,"speaking":true}
@@ -61,6 +61,9 @@ const MAX_HANDSHAKE: usize = 8 * 1024;
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// No frame at all for this long (a live mod pings) closes the socket.
 const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// A mod that takes nothing for this long while we have a frame for it closes the socket: it is
+/// on this machine, and reads at once or has hung.
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Sockets served at once, across every origin. One game needs one; the rest is
 /// slack for a reconnect racing a dying socket, and for the shims and test
 /// pages a server may have open beside it. The cap that actually protects the
@@ -1483,7 +1486,11 @@ async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
     let mut frame = Vec::with_capacity(payload.len() + 10);
     // Server frames are never masked
     ws::encode_frame(&mut frame, opcode, &[payload], None);
-    stream.write_all(&frame).await?;
+    // One that stops reading would else stand `serve` still for ever, and with it the end of a
+    // held push-to-talk, the idle limit and the word that the player moved on
+    tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(&frame))
+        .await
+        .map_err(|_| anyhow::anyhow!("the game read nothing for {WRITE_TIMEOUT:?}"))??;
     Ok(())
 }
 

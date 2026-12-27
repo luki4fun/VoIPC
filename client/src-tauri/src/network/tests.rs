@@ -2173,3 +2173,22 @@ fn a_message_sent_again_keeps_its_id() {
     assert_eq!(id_to_send(Some(fresh.clone())), Ok(fresh));
     assert!(id_to_send(Some("no id".into())).is_err());
 }
+
+/// Every way a person takes into a voice channel counts as their own move, or a game's next
+/// `hello` puts them back (S-030): joining, making a room, taking an invite. Only the game asks
+/// for a seat without one.
+#[test]
+fn every_way_into_a_voice_channel_is_the_persons_own_move() {
+    let moved = AtomicU64::new(0);
+    let asks = VoiceAsks::default();
+    person_moves(&moved, &asks);
+    assert_eq!(moved.load(Ordering::Relaxed), 1);
+    assert!(take_voice_ask(&asks), "and the seat is asked for");
+    for (file, code, ways) in [
+        ("commands.rs", include_str!("../commands.rs"), 2),
+        ("roster.rs", include_str!("roster.rs"), 1),
+    ] {
+        assert_eq!(code.matches("person_moves(").count(), ways, "{file}");
+        assert_eq!(code.matches("ask_voice(").count(), 0, "{file}");
+    }
+}

@@ -5,8 +5,9 @@ import { get } from "svelte/store";
 import { channels, channelNameById } from "../stores/channels.js";
 import { users } from "../stores/users.js";
 import { account } from "../stores/account.js";
-import { addNotification } from "../stores/notifications.js";
-import { addChannelMessage } from "../stores/chat.js";
+import { addAsWritten, securityWarning } from "../stores/notifications.js";
+import { addChannelMessage, noteInDm } from "../stores/chat.js";
+import { identityLine, identityWarning, type IdentityNews } from "../identity-rules.js";
 import { fromServer } from "../connect.js";
 import { exchangedKey, textSeats } from "../stores/rosters.js";
 import { goesByList } from "../follow-rules.js";
@@ -35,18 +36,9 @@ export const e2eListeners = {
       (uid != null ? get(users.peek(server)).find((u) => u.user_id === uid)?.username : undefined) ??
       data.name ??
       `User ${uid}`;
-    addNotification(
-      data.as_guest
-        ? `${fromServer(server)}Security warning: ${name} is not signed in as the account you know by that name. ` +
-            `Ask them by phone or in person before you trust it.`
-        : data.replaced
-        ? `${fromServer(server)}${name} is another account now: the one you knew by that name was deleted, or this ` +
-            `server gave the name to someone else. Ask them by phone or in person before you trust its messages.`
-        : `${fromServer(server)}Security warning: ${name} has a new encryption key. A new device or a new install does that, and so ` +
-            `does somebody else who uses the name. Ask them by phone or in person if it was them.`,
-      "error",
-      0,
-    );
+    const news: IdentityNews = data.as_guest ? "guest" : data.replaced ? "account" : "key";
+    securityWarning(`${news} ${server}`, name, (names) => `${fromServer(server)}${identityWarning(news, names)}`);
+    noteInDm(server, name, identityLine(news));
   },
   // This device just handed these its key: said where who reads is what matters
   "key-readers": (server: string, data: { channel_id: number; readers: NamedReader[] }) => {
@@ -95,7 +87,7 @@ export const e2eListeners = {
       "guest-in-gate": `The server named a guest as a reader of ${channel}, which has a gate. They got no key.`,
       unlisted: `The server named someone as a reader of ${channel} whom it has never listed. They got no key.`,
     }[data.kind];
-    if (said) addNotification(`${fromServer(server)}${said}`, "warning");
+    if (said) addAsWritten(`${fromServer(server)}${said}`, "warning");
   },
   // Who can read what we write in a channel's stored log, said where it
   // happens: nobody gets our keys without the user seeing their name.

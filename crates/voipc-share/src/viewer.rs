@@ -128,16 +128,28 @@ pub const MAX_DECODE_BATCH: usize = 8;
 /// keyframe, never decode without end (S-045).
 pub const MAX_VIEW_FPS: f64 = 90.0;
 
-/// A token bucket of `MAX_VIEW_FPS` over the frames handed to the decoder.
+/// A token bucket over the frames handed to the decoder.
 pub struct FrameBudget {
+    fps: f64,
     tokens: f64,
     at: std::time::Instant,
 }
 
 impl FrameBudget {
+    /// A share's: `MAX_VIEW_FPS`.
     pub fn new(now: std::time::Instant) -> Self {
+        Self::of(MAX_VIEW_FPS, now)
+    }
+
+    /// A camera's: `camera::VIEW_FPS_MAX`.
+    pub fn camera(now: std::time::Instant) -> Self {
+        Self::of(crate::camera::VIEW_FPS_MAX as f64, now)
+    }
+
+    fn of(fps: f64, now: std::time::Instant) -> Self {
         FrameBudget {
-            tokens: MAX_VIEW_FPS,
+            fps,
+            tokens: fps,
             at: now,
         }
     }
@@ -145,7 +157,7 @@ impl FrameBudget {
     /// Whether one more frame may be decoded at `now`.
     pub fn take(&mut self, now: std::time::Instant) -> bool {
         let since = now.saturating_duration_since(self.at).as_secs_f64();
-        self.tokens = (self.tokens + since * MAX_VIEW_FPS).min(MAX_VIEW_FPS);
+        self.tokens = (self.tokens + since * self.fps).min(self.fps);
         self.at = now;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;

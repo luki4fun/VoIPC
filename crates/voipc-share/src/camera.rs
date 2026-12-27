@@ -67,6 +67,27 @@ pub const QUALITIES: usize = 3;
 /// The quality of a camera nobody picked one for: 960x540 (`CAMERA_DEFAULT_TOP` on the page).
 pub const DEFAULT_TOP: usize = 1;
 
+/// The most frames of one camera a viewer decodes in a second, and in one burst: past the ladder's
+/// 30, and far below a share's (`viewer::MAX_VIEW_FPS`). A tile is shown without a click, up to
+/// [`CAMERAS_WATCHED_MAX`] at once, and "nothing changed" frames cost their sender next to nothing.
+pub const VIEW_FPS_MAX: u64 = 45;
+/// The largest camera picture a viewer decodes: twice what the ladder's first rung sends, so a
+/// later version's better camera still shows.
+pub const VIEW_PIXELS_MAX: u64 = 2_088_960;
+
+/// Whether a frame says it holds a larger picture than a camera may have. One that says nothing
+/// (any delta) passes: what comes out of the decoder is measured too ([`picture_too_large`]).
+pub fn frame_too_large(codec: voipc_protocol::types::VideoCodec, data: &[u8]) -> bool {
+    crate::codec::codec_of(codec)
+        .and_then(|c| l4f_video::frame_size::keyframe_size(c, data))
+        .is_some_and(|(w, h)| picture_too_large(w, h))
+}
+
+/// Whether a decoded picture is larger than a camera's may be.
+pub fn picture_too_large(width: u32, height: u32) -> bool {
+    width as u64 * height as u64 > VIEW_PIXELS_MAX
+}
+
 /// The safety net: a keyframe at least this often while encoding (the share has its own, 30 s).
 pub const KEY_NET_MS: u64 = 20_000;
 /// Forced keyframes (viewers' asks) at most this often: 9 tiles joining are not 9 keys.

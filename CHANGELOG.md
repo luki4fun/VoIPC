@@ -2,6 +2,27 @@
 
 All notable changes to VoIPC are documented here.
 
+## [1.18.2] - 2026-12-27
+
+No protocol change: talks to 1.17.0, 1.18.0 and 1.18.1 apps and relays as 1.18.1 does. **Update your app.** On the server
+only the browser page changed, which it hands out: update it for the people who use VoIPC in a browser.
+
+### Security
+The second half of the same review, this time of the apps. We know of nobody who used any of them.
+- **A warning about somebody's key or account can no longer be hidden.** It says the same whatever the name is, stays on
+  the screen until you close it, and a line of it stays in your conversation with that person. Several at once share one
+  message.
+- **If you chose to keep no copies on the server, it stays that way.** A server could bring back an older copy of that
+  choice, or of your blocked list. Now yours stays, and the app tells you.
+- **A camera still starting when you close the window stays off.** It could come on afterwards, with no window showing it.
+- **A game that hangs no longer holds your push-to-talk**, and one that drove your channel lets go the moment you leave it.
+- **A camera can cost the people who see it only what a camera needs**, not as much as a screen share.
+
+### Fixed
+- One message with an impossible date no longer stops its whole conversation from showing.
+- A very long poke no longer covers the window and its OK button.
+- A game no longer takes you back out of a room you just made, or one you were invited to.
+
 ## [1.18.1] - 2026-12-27
 
 No protocol change: talks to 1.17.0 and 1.18.0 apps and relays as 1.18.0 does. **Update your server**; the apps can

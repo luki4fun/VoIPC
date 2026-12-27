@@ -1818,6 +1818,100 @@ fn an_older_list_or_choice_takes_the_persons_next_change() {
     assert_eq!((k, gen), (ITEM_PREFS, 10));
 }
 
+/// The relay answers a write with an older copy than this device saw, or names one nobody asked
+/// about: neither undoes a choice ("cloud copies off"), it is told, and the person may go on.
+#[test]
+fn a_conflict_older_than_seen_undoes_no_choice() {
+    let me = account(1);
+    let (off, on) = (
+        Prefs {
+            cloud: false,
+            asked: true,
+        },
+        Prefs {
+            cloud: true,
+            asked: true,
+        },
+    );
+    let bytes = |p: &Prefs| postcard::to_allocvec(p).unwrap();
+    let mut few = Blocks::default();
+    few.set("g:eve#0001", "eve#0001", true).unwrap();
+    let items = [
+        (ITEM_PREFS, 3, bytes(&off)),
+        (ITEM_BLOCKS, 3, few.to_padded()),
+    ];
+    let (mut s, vault) = start_with_items(&me, &items, LogMemory::default());
+    assert!(problems(&mut s).is_empty());
+    let conflict = |k: &str, gen, payload: &[u8]| AccountReply::VaultConflict {
+        k: k.into(),
+        blob: Some(VaultBlob {
+            version: 7,
+            ..vault.seal_item(k, gen, payload)
+        }),
+    };
+    // Nobody wrote: no answer to anything, however new it says it is
+    let (out, told) = s.on_reply(&conflict(ITEM_PREFS, 9, &bytes(&on))).unwrap();
+    assert!(out.is_empty() && told.is_empty(), "{out:?}");
+    assert!(!s.prefs().cloud, "copies stay off");
+    // A write of ours is out, and an old copy comes back for it
+    let out = s.set_prefs(off);
+    assert_eq!(opened(&vault, &out).1, 4);
+    let (out, told) = s.on_reply(&conflict(ITEM_PREFS, 2, &bytes(&on))).unwrap();
+    assert!(!s.prefs().cloud, "copies stay off");
+    assert!(sent(&out, "VaultPut").is_empty());
+    assert!(matches!(
+        told[..],
+        [Event::VaultProblem {
+            item: ITEM_PREFS,
+            problem: "older"
+        }]
+    ));
+    // What the person chooses next goes over it
+    let (k, gen, kept) = opened(&vault, &s.set_prefs(off));
+    assert_eq!((k, gen, kept), (ITEM_PREFS, 4, bytes(&off)));
+    // The same for who is blocked: nobody comes back who was taken off the list
+    s.set_block("g:eve#0001", "eve#0001", false).unwrap();
+    s.on_reply(&conflict(ITEM_BLOCKS, 1, &few.to_padded()));
+    assert!(s.blocks().is_empty());
+    // One another device wrote since still counts
+    s.on_reply(&conflict(ITEM_PREFS, 5, &bytes(&on)));
+    assert!(s.prefs().cloud);
+}
+
+/// Seat keys put back so are written over at once, told once: left alone, this device would
+/// have no seat for good.
+#[test]
+fn older_seat_keys_in_a_conflict_are_written_over() {
+    let me = account(1);
+    let now = crate::time::now_millis() / 1000;
+    let (theirs, ours) = (SeatKeys::generate(2, now), SeatKeys::generate(3, now));
+    let items = [(ITEM_SEAT_KEM, 5, ours.to_bytes().to_vec())];
+    let (mut s, vault) = start_with_items(&me, &items, LogMemory::default());
+    s.gk_on(true);
+    assert_eq!(s.take_seat_keys().map(|k| k.n), Some(3));
+    let old = AccountReply::VaultConflict {
+        k: ITEM_SEAT_KEM.into(),
+        blob: Some(VaultBlob {
+            version: 7,
+            ..vault.seal_item(ITEM_SEAT_KEM, 4, &theirs.to_bytes())
+        }),
+    };
+    assert_eq!(
+        put_of(&s.gk_reseated(4, 2)).0,
+        ITEM_SEAT_KEM,
+        "asks the vault"
+    );
+    for told in [1, 0] {
+        let (out, events) = on(&mut s, old.clone());
+        let (k, gen, kept) = opened(&vault, &out);
+        assert_eq!((k, gen), (ITEM_SEAT_KEM, 6));
+        assert_eq!(SeatKeys::from_bytes(&Zeroizing::new(kept)).unwrap().n, 3);
+        assert_eq!(events.len(), told, "{events:?}");
+    }
+    stored(&mut s, ITEM_SEAT_KEM, 8);
+    assert_eq!(s.take_seat_keys().map(|k| k.n), Some(3), "ours stay");
+}
+
 /// A sign-in that made the vault: what this device remembers is of another one under the same
 /// name (the account was deleted and made again), and holds back nothing of this one.
 #[test]

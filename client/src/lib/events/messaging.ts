@@ -123,7 +123,7 @@ export const messagingListeners = {
     if (!fresh) return;
     playPokeSound();
     const from = { server, kind: "dm", name: data.from_username } as const;
-    notifyUnfocused(`${fromServer(server)}Poke from ${shortName(data.from_username)}`, data.message || "", from);
+    notifyUnfocused(`${fromServer(server)}Poke from ${shortName(data.from_username)}`, poke.message, from);
   },
   // Chat events
   "channel-chat-message": (server: string, data: {

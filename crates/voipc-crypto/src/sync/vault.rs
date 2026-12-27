@@ -99,6 +99,10 @@ impl AccountSync {
     ) -> Vec<ClientMessage> {
         let mut settled = stored.is_some();
         let written = self.writing_gen.remove(k);
+        // Only a write of ours can meet another's: one that comes unasked is the relay's own
+        if stored.is_none() && written.is_none() {
+            return Vec::new();
+        }
         match (stored, theirs) {
             (Some(v), _) => {
                 *self.version_of(k) = v;
@@ -111,7 +115,26 @@ impl AccountSync {
                 // Another device wrote first: pins and blocks join, a log key or
                 // prefs of theirs win (the log key: two would leave wraps to the wrong one).
                 // One we cannot use is left alone, as at start.
+                let last = self.gens.get(k).copied().unwrap_or(0);
                 match self.vault.open_item(std::slice::from_ref(b), k) {
+                    // Put back by the relay, as at start: told, and nothing of it is taken
+                    Ok(item) if item.gen < last => {
+                        if k == ITEM_SEAT_KEM {
+                            // Ours go over them, or this device had no seat for good
+                            self.dirty.insert(k);
+                        } else {
+                            self.read_only.insert(k);
+                            self.dirty.remove(k);
+                        }
+                        let again = matches!(k, ITEM_BLOCKS | ITEM_PREFS | ITEM_SEAT_KEM)
+                            && !self.older.insert(k);
+                        if !again {
+                            self.later.push(Event::VaultProblem {
+                                item: k,
+                                problem: "older",
+                            });
+                        }
+                    }
                     Ok(item) => {
                         let seen = self.gens.entry(k.to_string()).or_insert(0);
                         *seen = (*seen).max(item.gen);

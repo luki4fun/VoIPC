@@ -749,7 +749,7 @@ pub(super) fn upsert_channel(
 /// Whether a channel id names a text channel, according to the list the
 /// server sent. Unknown ids read as "not text", which is the safe way round:
 /// the voice path is what every existing channel takes.
-pub(super) fn is_text_channel(
+pub(crate) fn is_text_channel(
     cache: &Arc<std::sync::Mutex<Vec<ChannelInfo>>>,
     channel_id: u32,
 ) -> bool {
@@ -785,7 +785,7 @@ pub async fn create_channel(
     let text = text.unwrap_or(false);
     // The server seats the creator in a new voice channel
     if !text {
-        network::ask_voice(&connection.voice_asked_at);
+        network::person_moves(&state.user_moved, &connection.voice_asked_at);
     }
     network::send_tcp_message(
         &connection.tcp_tx,

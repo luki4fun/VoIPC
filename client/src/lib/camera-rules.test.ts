@@ -23,6 +23,9 @@ import {
   cameraWantsKey,
   camerasToWatch,
   CAMERA_SHOWN_FLOORS_MAX,
+  CAMERA_VIEW_FPS_MAX,
+  CAMERA_VIEW_PIXELS_MAX,
+  CameraFrameBudget,
   ShownFloors,
   relayHasNoCameras,
 } from "./camera-rules.ts";
@@ -265,4 +268,14 @@ test("leaving the room forgets every floor, and too many start over", () => {
   shown.handed(9, 0xffffffff, 1);
   assert.ok(!shown.floorOf(9).replayed(1, 10), "started over");
   assert.ok(shown.floorOf(9).replayed(0xffffffff, 1));
+});
+
+test("a viewer decodes a camera's 30 a second, and of a flood no more than 45", () => {
+  const steady = new CameraFrameBudget(0);
+  for (let i = 0; i < 900; i++) assert.ok(steady.take((i * 1000) / 30), `frame ${i}`);
+  const flood = new CameraFrameBudget(0);
+  let passed = 0;
+  for (let i = 0; i < 10_000; i++) if (flood.take(i / 10)) passed++;
+  assert.ok(passed <= 91, `${passed} in a second: one burst and the rate`);
+  for (const l of CAMERA_LEVELS) assert.ok(l.width * l.height * 2 <= CAMERA_VIEW_PIXELS_MAX && l.fps <= CAMERA_VIEW_FPS_MAX);
 });

@@ -13,6 +13,7 @@ import {
   receivedText,
   sanitizeHistory,
   messageRefs,
+  timeHeld,
   type EventIn,
 } from "../chat-rules.js";
 import { isBlocked } from "../block-rules.js";
@@ -481,6 +482,24 @@ export function addDmMessage(
 }
 
 /**
+ * A quiet line at the end of the conversation with `peerName`, where one is kept here: what has to
+ * be seen before the next message to them, after its toast is long closed. Never a conversation of
+ * its own, and each line once between two messages: a server that says it a thousand times would
+ * push the messages themselves out. The name in any case, as an account's pins know it.
+ */
+export function noteInDm(server: string, peerName: string, content: string): void {
+  const exact = dmKey(server, peerName);
+  const all = get(dmMessages);
+  const key = all.has(exact) ? exact : [...all.keys()].find((k) => k.toLowerCase() === exact.toLowerCase());
+  const had = key === undefined ? undefined : all.get(key);
+  if (key === undefined || !had?.length) return;
+  for (let i = had.length - 1; i >= 0 && had[i].kind === "notice"; i--) if (had[i].content === content) return;
+  const line: ChatMessage = { user_id: 0, username: "", content, timestamp: Date.now(), kind: "notice" };
+  dmMessages.update((map) => new Map(map).set(key, [...had, line].slice(-MAX_MESSAGES)));
+  scheduleSave();
+}
+
+/**
  * A message from a direct conversation's stored log (an account's, kept on the
  * relay while one of us was away), filed under the peer's name and merged the
  * way a member's history is: a copy of one already here — live, or fetched
@@ -518,7 +537,7 @@ export function fileStoredDm(
     user_id: m.from_me ? get(userId.peek(server)) : (peerUserId ?? 0),
     username: m.from_me ? own.name : peerName,
     content: receivedText(m.content),
-    timestamp: m.timestamp,
+    timestamp: timeHeld(m.timestamp),
     id: m.message_id ?? undefined,
     account: m.from_me ? own.account : m.peer_account,
     expires_at,

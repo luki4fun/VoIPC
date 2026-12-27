@@ -8,6 +8,7 @@ import {
   isHidden,
   receivedText,
   rowKey,
+  timeHeld,
   type EventIn,
   type MarkIndex,
   type PostsMark,
@@ -42,10 +43,11 @@ export function receivedNow(server: string, m: ChatMessage): boolean {
   return !!thisConnection.get(server)?.has(rowKey(m));
 }
 
-/** A message as it is kept: its text cut where it arrives (D-7). */
+/** A message as it is kept: its text cut where it arrives (D-7), its time one that can be shown. */
 export function bounded(m: ChatMessage): ChatMessage {
   const content = receivedText(m.content);
-  return content === m.content ? m : { ...m, content };
+  const timestamp = timeHeld(m.timestamp);
+  return content === m.content && timestamp === m.timestamp ? m : { ...m, content, timestamp };
 }
 
 /** Already here: the same message by its sender's account and id, read from

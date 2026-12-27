@@ -21,7 +21,9 @@ class StandInDecoder {
   decodeQueueSize = 0;
   /** The bytes of each chunk handed to it. */
   chunks: number[][] = [];
-  constructor() {
+  output: (frame: unknown) => void;
+  constructor(init: { output: (frame: unknown) => void }) {
+    this.output = init.output;
     decoders.push(this);
   }
   configure(): void {}
@@ -237,4 +239,12 @@ test("a tile whose frames stop is marked until one comes, or its canvas goes (WE
   assert.deepEqual(marked(), [11]);
   setNativeCameraCanvas(S, 11, null, () => {});
   assert.deepEqual(marked(), []);
+});
+
+test("a picture larger than a camera's goes back to the app, which says so", async () => {
+  startCameraPull(12, 108, "H264");
+  await settle();
+  const size = { codedWidth: 2048, codedHeight: 2048, displayWidth: 2048, displayHeight: 2048 };
+  decoders[decoders.length - 1].output({ timestamp: 1, ...size, close() {} });
+  assert.deepEqual(fallbacks().at(-1), [12, 108]);
 });

@@ -26,6 +26,34 @@ export const CAMERA_QUALITIES = 3;
 /** The quality of a camera nobody picked one for: 960x540. */
 export const CAMERA_DEFAULT_TOP = 1;
 
+/** The most frames of one camera decoded in a second, and in one burst: past the ladder's 30, and
+ *  far below a share's. A tile is shown without a click, up to nine at once. */
+export const CAMERA_VIEW_FPS_MAX = 45;
+/** The largest camera picture decoded (1920x1088): twice what the ladder's first rung sends, so a
+ *  later version's better camera still shows. */
+export const CAMERA_VIEW_PIXELS_MAX = 2_088_960;
+
+/** How many of a camera's frames may still be decoded: `CAMERA_VIEW_FPS_MAX` a second on average
+ *  and in one burst (the app's `FrameBudget`). */
+export class CameraFrameBudget {
+  private tokens = CAMERA_VIEW_FPS_MAX;
+  private at: number;
+
+  constructor(now: number) {
+    this.at = now;
+  }
+
+  /** Whether one more frame may be decoded at `now` (ms). */
+  take(now: number): boolean {
+    const since = Math.max(0, now - this.at) / 1000;
+    this.tokens = Math.min(CAMERA_VIEW_FPS_MAX, this.tokens + since * CAMERA_VIEW_FPS_MAX);
+    this.at = now;
+    if (this.tokens < 1) return false;
+    this.tokens -= 1;
+    return true;
+  }
+}
+
 /** The safety net: a keyframe at least this often while encoding (the share has its own, 30 s). */
 export const CAMERA_KEY_NET_MS = 20_000;
 /** Forced keyframes (viewers' asks) at most this often: 9 tiles joining are not 9 keys. */

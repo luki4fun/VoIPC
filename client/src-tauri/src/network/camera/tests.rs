@@ -328,6 +328,46 @@ async fn the_window_gone_to_the_tray_turns_the_camera_off_and_closes_its_device(
     assert!(s.events.lock().unwrap().is_empty());
 }
 
+/// A camera that takes its time (the system asks, a slow device) while its window goes to the
+/// tray: what opens then is closed, and nothing is on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_still_opening_when_the_window_goes_does_not_come_on() {
+    let mut s = scene();
+    let (asked_tx, asked) = tokio::sync::oneshot::channel();
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    let once = Mutex::new(Some((asked_tx, wait)));
+    let closed: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
+    let camera = s.camera.clone();
+    let device = closed.clone();
+    let opening = tokio::spawn(async move {
+        camera
+            .open_with(None, camera::DEFAULT_TOP, |_, _, slot| {
+                let (asked, wait) = once.lock().unwrap().take().expect("opened once");
+                let device = device.clone();
+                async move {
+                    let _ = asked.send(());
+                    let _ = wait.await;
+                    let (capture, closed) = stand_in(slot);
+                    *device.lock().unwrap() = Some(closed);
+                    Ok(capture)
+                }
+            })
+            .await
+    });
+    asked.await.unwrap();
+    s.camera.window_gone();
+    go.send(()).unwrap();
+    assert!(opening.await.unwrap().is_err(), "closed meanwhile");
+    let closed = closed.lock().unwrap().clone().expect("the device opened");
+    assert!(
+        came_within(Duration::from_secs(1), || closed.load(Ordering::Relaxed)),
+        "its device closed"
+    );
+    assert!(s.camera.turn_on().is_err());
+    assert_eq!(s.own()["on"], false);
+    assert!(s.sent().is_empty(), "the room heard of no camera");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_preview_closed_while_on_keeps_the_camera_on() {
     let s = scene();

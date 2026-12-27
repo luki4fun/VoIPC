@@ -66,6 +66,14 @@ pub(super) fn decode_loop(
             if let Ok(d) = decoded {
                 latest = d;
             }
+            // Its frame did not say so (`Tile::frame`)
+            let large = |p: &l4f_video::decoder::DecodedFrame| {
+                voipc_share::camera::picture_too_large(p.width, p.height)
+            };
+            if latest.iter().any(large) {
+                counts.is_too_large();
+                return;
+            }
             next = if batch < MAX_DECODE_BATCH {
                 from_tile.try_recv().ok()
             } else {

@@ -694,3 +694,64 @@ fn a_webview_tile_gives_way_to_a_share_drawn_behind_every_frame_decoded_every_nt
     assert_eq!(hidden(&frames), [false, false, false]);
     share_first::every_for_tests(None);
 }
+
+// ── What a camera may cost its viewers (up to nine tiles, shown without a click) ──
+
+/// A VP8 frame that says it holds a picture of this size; its fragment marked a delta, as a
+/// changed client would.
+fn sized(sender: u32, frame_id: u32, width: u16, height: u16) -> VideoPacket {
+    let mut payload = vec![0x10, 0, 0, 0x9d, 0x01, 0x2a];
+    payload.extend(width.to_le_bytes());
+    payload.extend(height.to_le_bytes());
+    payload.resize(64, 0);
+    VideoPacket {
+        payload,
+        ..camera_frame(sender, frame_id, false)
+    }
+}
+
+#[test]
+fn a_camera_larger_than_any_camera_sends_is_said_and_closed_before_it_is_decoded() {
+    crate::view_queue::set_codecs(&["Vp8".to_string()]);
+    let mut s = scene();
+    s.view.started(3, VideoCodec::Vp8, 640, 360);
+    s.view.started(5, VideoCodec::Vp8, 640, 360);
+    s.watch_settled(vec![3, 5]);
+    let gens = pulls(&s);
+    for user in [3, 5] {
+        s.view.packet(&camera_frame(user, 1, true), 100, 0);
+        assert_eq!(
+            pulled_frames(gens.iter().find(|p| p.0 == user).unwrap().1).len(),
+            1
+        );
+    }
+    // A share's largest picture for the one, a turned phone's for the other
+    s.view.packet(&sized(3, 2, 2048, 2048), 100, 33);
+    s.view.packet(&sized(5, 2, 720, 1280), 100, 33);
+    s.view.packet(&camera_frame(3, 3, false), 100, 66);
+    assert_eq!(s.received(3), 1, "neither it nor what follows is taken");
+    s.view.tick(Instant::now());
+    s.settle();
+    assert_eq!(s.tiles(), [5]);
+    assert_eq!(s.told().last(), Some(&vec![5]), "no longer asked for");
+    let events = s.events.lock().unwrap();
+    let said = events.iter().find(|(n, _)| *n == "camera-error").unwrap();
+    assert_eq!(said.1["user_id"], 3);
+    assert_eq!(
+        said.1["reason"],
+        "This camera's picture is larger than VoIPC shows"
+    );
+}
+
+#[test]
+fn a_camera_that_floods_frames_is_held_to_a_cameras_rate() {
+    crate::view_queue::set_codecs(&["Vp8".to_string()]);
+    let s = scene();
+    s.view.started(3, VideoCodec::Vp8, 640, 360);
+    s.watch_settled(vec![3]);
+    let started = Instant::now();
+    assert_eq!(hand(&s, 3, STREAM, 1..=400), 400);
+    let most = 46 + (started.elapsed().as_secs_f64() * 45.0) as u32;
+    let held = s.view.stats()[0].frames_dropped;
+    assert!(held >= 400 - most, "{held} of 400 held, {most} may pass");
+}

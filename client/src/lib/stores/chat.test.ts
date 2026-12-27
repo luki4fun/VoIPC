@@ -394,3 +394,26 @@ test("our own post that never went is marked not sent, its row shown before or a
   const back = fromArchived(toArchived(roomRows()[0]));
   assert.equal(back.not_sent, TOO_LARGE_REASON);
 });
+
+test("a message with a time no date can hold is shown as of now, live, stored and loaded", () => {
+  const drawn = (m: { timestamp: number }) => new Date(m.timestamp).toISOString();
+  const near = (m: { timestamp: number }) => Math.abs(m.timestamp - Date.now()) < 5_000;
+  for (const bad of [2 ** 63, -(2 ** 60), NaN, Infinity, 8.64e15 + 1]) {
+    channelMessages.set(new Map());
+    dmMessages.set(new Map());
+    addChannelMessage(S, "general", { ...message("live", bad), id: "live" });
+    fileStoredChannelMessage(S, "general", { ...message("kept", bad), id: "kept" });
+    addDmMessage(S, ME, 5, "bobby", ME, { ...message("direct", bad), id: "direct" });
+    fileStoredDm(S, { ...stored("stored", bad), message_id: "stored" }, { name: "me", account: "aa".repeat(16) }, undefined, 5);
+    const rows = [...get(channelMessages).values(), ...get(dmMessages).values()].flat();
+    assert.deepEqual(rows.map((m) => m.content).sort(), ["direct", "kept", "live", "stored"], `${bad}`);
+    for (const m of rows) assert.ok(near(m) && drawn(m), `${m.content} at ${bad}`);
+    const loaded = fromArchived(toArchived(message("archived", bad)));
+    assert.ok(near(loaded) && drawn(loaded), `loaded at ${bad}`);
+  }
+  // One a date can hold stays as it is, however wrong its clock was
+  assert.equal(fromArchived(toArchived(message("old", 5))).timestamp, 5);
+  channelMessages.set(new Map());
+  addChannelMessage(S, "general", message("ahead", 8.64e15));
+  assert.equal([...get(channelMessages).values()][0][0].timestamp, 8.64e15);
+});

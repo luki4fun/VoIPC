@@ -454,6 +454,15 @@ export function fileRef(v: unknown): FileRef | undefined {
   return out;
 }
 
+/**
+ * A message's time as a `Date` can hold it, or now. It is its writer's or the relay's word and may
+ * be any number; past what a `Date` holds, `toISOString` throws while the row draws, and with it
+ * the whole conversation, again each time it is opened.
+ */
+export function timeHeld(timestamp: number): number {
+  return Number.isFinite(new Date(timestamp).getTime()) ? timestamp : Date.now();
+}
+
 /** The fields the archive has a place of its own for (crypto.rs `ChatMessage`). */
 const ARCHIVE_FIELDS = new Set(["user_id", "username", "content", "timestamp", "kind", "id", "expires_at", "account"]);
 /** The fields `extra` holds that this version reads back (`fromArchived`). */
@@ -494,6 +503,7 @@ export function fromArchived(m: ChatMessage & { extra?: string | null }): ChatMe
   const { extra, ...rest } = m;
   // serde writes an absent field as null; the front end's shape has no nulls
   for (const k of Object.keys(rest) as (keyof ChatMessage)[]) if (rest[k] === null) delete rest[k];
+  rest.timestamp = timeHeld(rest.timestamp);
   if (typeof extra !== "string") return rest;
   try {
     const more = JSON.parse(extra) ?? {};
