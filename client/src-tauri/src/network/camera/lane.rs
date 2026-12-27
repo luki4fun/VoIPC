@@ -115,8 +115,9 @@ pub(super) fn soon(there: impl Fn() -> bool) -> bool {
 
 impl CameraSink for CameraLane {
     fn room(&self, cap: usize) -> bool {
-        // The share's fragments wait for its sender
-        if self.share_tx.capacity() < self.share_tx.max_capacity() {
+        // The share's fragments wait for its sender: not those of a frame handed over just now,
+        // which a camera in step with the share would meet at every picture
+        if !soon(|| self.share_tx.capacity() == self.share_tx.max_capacity()) {
             return false;
         }
         // A frame of the share's, or of ours, not delivered a round trip and 50 ms after it

@@ -337,6 +337,34 @@ test("WebTransport: a camera frame goes whole on a stream of its own under the s
   }
 });
 
+test("WebTransport: a share's stream that only just opens is no queue: the camera yields once the relay grants none or a second frame waits behind it (1.18)", async () => {
+  // A camera and a share at one rate drift into step, and then every camera frame meets the share's stream
+  // opening (0.3 ms on a good link): five in a second walked the camera down to its pause
+  const now = mock.method(performance, "now", () => 10_000);
+  const opens: ((stream: WritableStream<Uint8Array>) => void)[] = [];
+  (FakeWebTransport.prototype as any).createUnidirectionalStream = () => new Promise((open) => opens.push(open));
+  const opened = (i: number) => opens[i](new WritableStream<Uint8Array>({}));
+  try {
+    const { link } = await open({ WebTransport: FakeWebTransport, search: "", tcp: false });
+    link.uplinkPong(1, 40);
+    assert.ok(link.sendVideoFrame(frameOf(2, 1), true));
+    for (let i = 0; i < 3; i++) await settle();
+    assert.equal(opens.length, 1, "the share's stream is asked for, and not open yet");
+    assert.ok(link.cameraRoom(3), "it opens: no queue, the camera's frame goes");
+    assert.ok(link.sendVideoFrame(frameOf(2, 2), false));
+    for (let i = 0; i < 3; i++) await settle();
+    assert.ok(!link.cameraRoom(3), "a second frame waits behind it: the camera yields");
+    opened(0);
+    for (let i = 0; i < 3; i++) await settle();
+    opened(1);
+    for (let i = 0; i < 5; i++) await settle();
+    assert.ok(link.cameraRoom(3), "both open: room again");
+  } finally {
+    delete (FakeWebTransport.prototype as any).createUnidirectionalStream;
+    now.mock.restore();
+  }
+});
+
 test("the TCP fallback: a camera frame goes a record a message while the socket holds 8 KiB at most; a camera's records coming in are video (1.17)", async () => {
   const video: number[] = [];
   const { link } = await open({ WebTransport: undefined, search: "?transport=tcp", tcp: true }, (b) => void video.push(b[0]));

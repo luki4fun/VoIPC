@@ -734,6 +734,36 @@ fn on_the_tcp_fallback_a_camera_frame_goes_only_into_an_empty_lane() {
     assert!(!lane::soon(|| false));
 }
 
+/// A camera and a share at one rate drift into step: at each picture the share's frame was handed
+/// to its sender just now. That is no queue (1.18); one its sender does not take is.
+#[test]
+fn a_share_frame_handed_over_just_now_is_no_queue() {
+    use voipc_share::camera_send::CameraSink;
+    let (tx, _rx) = mpsc::channel(FRAMES_QUEUED);
+    let (share_tx, mut share_rx) = mpsc::channel(4);
+    let lane = CameraLane {
+        tx,
+        share_tx: share_tx.clone(),
+        share_in_flight: Arc::new(VideoInFlight::default()),
+        in_flight: Arc::new(VideoInFlight::default()),
+        way: Way::Streams,
+    };
+    // Its sender takes it a millisecond later; a machine too busy for that gets more tries
+    let went = (0..20).any(|_| {
+        share_tx.try_send(vec![1]).unwrap();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(1));
+                share_rx.try_recv().unwrap();
+            });
+            lane.room(3)
+        })
+    });
+    assert!(went, "a frame just handed over holds no camera frame");
+    share_tx.try_send(vec![2]).unwrap();
+    assert!(!lane.room(3), "nobody takes it: the camera yields");
+}
+
 #[test]
 fn on_the_tcp_fallback_a_camera_waits_while_its_ping_shows_the_socket_queued() {
     // cam-b review F3: Windows has no TCP_NOTSENT_LOWAT, so an empty lane said nothing of the

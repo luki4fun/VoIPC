@@ -401,6 +401,9 @@ No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.
   The price falls on a link too small for any camera (200 kbit/s), where the relay now takes longer to see that: in
   a four-minute call 5 % of the voice came more than 60 ms late, where it was under 3 %. Most of that is in the first
   minute; after two minutes it is about as before.
+- **Your camera no longer shrinks or pauses while you share your screen on a good connection.** When both ran in step, the
+  app took the moment in which each picture of the share sets off for a full line, and held back one camera picture after
+  the other until the camera said "Paused". It now yields only when the share really waits.
 - **Cameras come back after a screen share ends.** For a viewer whose link could not carry the share they stayed
   dark until that viewer reconnected.
 - A viewer with a slow link stays on a media edge that works, instead of being moved off it after 10 seconds.

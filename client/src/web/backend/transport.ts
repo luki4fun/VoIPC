@@ -227,11 +227,11 @@ export interface Transport {
   sendVideoFrame(body: Uint8Array, key: boolean): boolean;
   /**
    * Whether our camera's next frame would go now (1.17): the camera yields to the share and to
-   * voice (rule 6). Not while the share's pacer holds anything or its frames wait for a stream,
-   * nor past `inFlight` of the camera's own (camera-rules.ts cameraInFlightCap), nor where its
-   * stream would leave the share less than KEY_RESERVE of the relay's grant; on the TCP fallback,
-   * not while its last frame still waits to go nor behind more than TUNNEL_CAMERA_BACKLOG in the
-   * socket.
+   * voice (rule 6). Not while the share's pacer holds anything or its frames wait for a stream
+   * (`shareWaits`), nor past `inFlight` of the camera's own (camera-rules.ts cameraInFlightCap),
+   * nor where its stream would leave the share less than KEY_RESERVE of the relay's grant; on the
+   * TCP fallback, not while its last frame still waits to go nor behind more than
+   * TUNNEL_CAMERA_BACKLOG in the socket.
    */
   cameraRoom(inFlight: number): boolean;
   /**
@@ -590,6 +590,10 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
     if (!pacer.empty()) uplink.binding(now);
     return pacer.empty();
   };
+  /** Whether the share's frames wait: for the pacer, for the relay's grant, or behind one whose
+   *  stream opens. One that opens alone is no queue (0.3 ms on a good link): a camera in step with
+   *  the share met it with every frame, and stepped down to its pause. */
+  const shareWaits = () => !pacer.empty() || waitForGrant || unopened.length > 1;
   const pace = paceOn(letOut);
   /** Control frames handed to the stream and not taken yet. */
   let controlInFlight = 0;
@@ -669,7 +673,7 @@ async function wrapSession(wt: WebTransport, handlers: TransportHandlers): Promi
     },
     cameraRoom(inFlight) {
       cameraCap = inFlight;
-      return !closed && camerasInFlight < inFlight && pacer.empty() && unopened.length === 0 && !waitForGrant && cameraGranted();
+      return !closed && camerasInFlight < inFlight && !shareWaits() && cameraGranted();
     },
     sendCameraFrame(body) {
       if (closed || camerasInFlight >= cameraCap + CAMERA_ENCODER_SLACK || !cameraGranted()) return false;
