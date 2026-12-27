@@ -304,7 +304,7 @@ pub(super) async fn handle_kick_user(
         && state
             .sessions
             .get(&target_id)
-            .is_some_and(|t| t.is_admin || t.is_moderator);
+            .is_some_and(|t| t.is_spared());
     let is_text = state.is_text_channel(channel_id).await;
     let (creator, channel_key, channel_name) = state
         .channels

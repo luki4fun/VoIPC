@@ -43,6 +43,9 @@ pub struct ConnLimits {
     /// ...and per address, from `max_connections_per_ip`.
     pub(crate) max_per_ip: u32,
     pub(crate) per_ip: DashMap<IpAddr, u32>,
+    /// ...and per IPv6 /48, whose 65 536 /64s each count as an address of their own above.
+    pub(crate) max_per_site: u32,
+    pub(crate) per_site: DashMap<IpAddr, u32>,
     /// Connect *attempts* per IP, which the counts above do not bound at all:
     /// a peer that opens a connection and drops it again hands its slot back
     /// every time, so the counts stay at one while it makes us pay for a TLS
@@ -134,6 +137,10 @@ impl ConnLimits {
             max_total,
             max_per_ip,
             per_ip: DashMap::new(),
+            // About a quarter of `max_users` (`max_total` is twice that and a bit): a mobile
+            // carrier has many phones in one /48, so it grows with the relay
+            max_per_site: max_per_ip.max(max_total / 8),
+            per_site: DashMap::new(),
             connect_rate: DashMap::new(),
             last_sweep: std::sync::Mutex::new(Instant::now()),
             counts: Default::default(),
@@ -241,6 +248,16 @@ impl ConnLimits {
             }
             *count += 1;
         }
+        if let Some(site) = site_key(ip) {
+            let mut count = self.per_site.entry(site).or_insert(0);
+            if *count >= self.max_per_site {
+                drop(count);
+                decrement(&self.per_ip, key);
+                unreserve(&self.total);
+                return Err("too many connections from your network");
+            }
+            *count += 1;
+        }
         self.release(ip);
         Ok(())
     }
@@ -255,6 +272,9 @@ impl ConnLimits {
                 Some(v.saturating_sub(1))
             });
         decrement(&self.per_ip, key);
+        if let Some(site) = site_key(ip) {
+            decrement(&self.per_site, site);
+        }
         *self.pre_per_ip.entry(key).or_insert(0) += 1;
         if let Some(site) = site_key(ip) {
             *self.pre_per_site.entry(site).or_insert(0) += 1;

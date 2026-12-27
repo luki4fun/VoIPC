@@ -725,3 +725,43 @@ async fn with_the_key_off_a_relay_that_had_it_on_still_attaches_its_database_for
     crate::startup::gk_switch(&off, store, false).await.unwrap();
     assert_eq!(off.gk.id_for(LOUNGE, Some("conv")), "c:conv");
 }
+
+/// A group's name is 1 to 128 bytes, looked at before anything is kept of a message or comes
+/// back in a refusal; and what a fetch names past 16 epochs is refused once, not each.
+#[tokio::test]
+async fn a_message_for_no_groups_name_is_dropped_and_a_long_fetch_answered_once_for_the_rest() {
+    let state = crate::gk_e2e_r2::gk_state();
+    let ik = voipc_crypto::generate_identity_key_pair();
+    let mut ann = Conn::open(&state, "ann", &ik).await;
+    let long = "x".repeat(40_000);
+    let fetch = |group: &str, at: usize| ClientMessage::EpochFetch {
+        group: group.to_string(),
+        have: None,
+        at: vec![
+            voipc_protocol::gk::EpochRef {
+                gen: [1; 16],
+                epoch: 1
+            };
+            at
+        ],
+        seat: None,
+    };
+    let blob = ClientMessage::EpochBlobWanted {
+        group: long.clone(),
+        gen: [1; 16],
+        epoch: 1,
+        writer: voipc_protocol::gk::GkWriter {
+            m: voipc_protocol::gk::GkMember::Conn(1),
+            u: 1,
+        },
+    };
+    for msg in [fetch(&long, 0), fetch("", 0), blob] {
+        ann.send(&msg).await;
+    }
+    ann.send(&fetch("r:1", 1000)).await;
+    let frames = ann.settled().await;
+    assert_eq!(
+        refusals(&frames),
+        vec![(refused_what::FETCH, refused_why::NOT_STORED); 17]
+    );
+}

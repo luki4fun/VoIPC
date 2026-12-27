@@ -137,11 +137,45 @@ impl OpenCaps {
         }
     }
 
-    fn room(&self, sid: UserId, more: usize) -> bool {
-        let conn = self.by_conn.get(&sid).map_or(0, |c| *c);
-        conn + more <= OPEN_PER_CONN_BYTES
-            && self.relay.load(Ordering::Relaxed) + more <= OPEN_PER_RELAY_BYTES
+    /// Whether `sid` may hold `more` for a commit of `most` bytes at most: no more than that
+    /// itself, and the relay's sum has room. The last of that sum is for small commits alone,
+    /// so a few groups' large ones never stop every other group.
+    fn room(&self, sid: UserId, more: usize, most: usize) -> Room {
+        let conn = self.by_conn.get(&sid).map_or(0, |c| *c) + more;
+        if conn > most.min(OPEN_PER_CONN_BYTES) {
+            return Room::TooLarge;
+        }
+        let kept = if conn > OPEN_SMALL_BYTES {
+            OPEN_KEPT_FOR_SMALL_BYTES
+        } else {
+            0
+        };
+        if self.relay.load(Ordering::Relaxed) + more > OPEN_PER_RELAY_BYTES - kept {
+            return Room::RelayFull;
+        }
+        Room::Yes
     }
+}
+
+/// What `OpenCaps::room` says of one more part.
+#[derive(Debug, PartialEq, Eq)]
+enum Room {
+    Yes,
+    /// More than a commit of its group can be.
+    TooLarge,
+    /// Every open commit together: nothing its keyholder did.
+    RelayFull,
+}
+
+/// A commit up to this size may use all of `OPEN_PER_RELAY_BYTES`…
+const OPEN_SMALL_BYTES: usize = 256 * 1024;
+/// …and a larger one leaves this much of it.
+const OPEN_KEPT_FOR_SMALL_BYTES: usize = 16 * 1000 * 1000;
+
+/// What an open commit of a group of `seats` that seats `joiners` may hold, several times what
+/// the largest honest one takes: a row a seat, a welcome a joiner, and what any commit has.
+fn commit_most(seats: usize, joiners: usize) -> usize {
+    OPEN_SMALL_BYTES + 512 * seats + 8 * 1024 * joiners
 }
 
 #[derive(Clone)]
@@ -484,7 +518,7 @@ impl GroupState {
         let Some(m) = self.members.remove(&sid) else {
             return;
         };
-        self.holders.unable.remove(&sid);
+        self.holders.gone(sid);
         let voice = self.kind == GroupKind::Voice;
         let keyholder = voice && self.is_keyholder(sid);
         if let Some(v) = self.vols.get(&sid).filter(|_| keyholder) {
@@ -872,6 +906,7 @@ impl GroupState {
             mm.waiting = true;
             mm.have = f.have;
         }
+        self.joins.only(sid, &seat, self.stored);
         self.joins.add(
             Waiting {
                 joiner: Joiner {
@@ -1119,6 +1154,9 @@ impl GroupState {
             return;
         }
         self.retry_at = None;
+        if holders::starter(self.kind, &self.vols, self.gate, &self.holders.unable).is_none() {
+            self.holders.forgive_silent();
+        }
         let wanted = !self.joins.is_empty() || self.members.values().any(|m| m.waiting);
         if self.head.is_none() || self.new_gen {
             // A voice room's leaver waits on the start as a joiner would: a start one member
@@ -1131,11 +1169,7 @@ impl GroupState {
         let long = self.khs.len() >= KH_RESTART;
         if self.holders.online(&self.vols).is_empty() {
             self.no_keyholder_since.get_or_insert(now);
-            // Seated members are not "waiting", but past the writers' age limit (§5.5) none
-            // of them can post: an epoch near it with anyone following asks the new start
-            // as a waiting seat would (dive 2 F1)
-            let aged = !self.members.is_empty() && self.aged_at().is_some_and(|t| now >= t);
-            if (wanted || self.exits.waiting() > 0 || aged) && self.dues.is_empty() {
+            if self.start_wanted(now) && self.dues.is_empty() {
                 if !self.stored {
                     // Voice rooms and memory groups: a new generation at once
                     if holders::starter(self.kind, &self.vols, self.gate, &self.holders.unable)
@@ -1215,11 +1249,40 @@ impl GroupState {
             None => {
                 if !self.passed.is_empty() {
                     warn!(group = %self.id, missed = self.passed.len(), "every online keyholder missed its deadline");
-                    self.passed.clear();
+                    let passed = std::mem::take(&mut self.passed);
+                    let (kind, vols) = (self.kind, &self.vols);
+                    let since = self.holders.all_missed(kind, vols, self.gate, &passed, now);
+                    if let Some(since) = since.filter(|t| self.may_give_up(*t, now)) {
+                        warn!(group = %self.id, "its keyholders answer nothing: a new start");
+                        self.holders.give_up(&self.vols);
+                        self.no_keyholder_since = Some(since);
+                        return self.ask(now, out);
+                    }
                     self.retry_at = Some(now + retry_all_missed_ms(self.kind));
                 }
             }
         }
+    }
+
+    /// Whether anybody needs a new start while no keyholder is online: a seat that waits, an
+    /// exit, or an epoch too old to write in.
+    fn start_wanted(&self, now: u64) -> bool {
+        // Seated members are not "waiting", but past the writers' age limit (§5.5) none
+        // of them can post: an epoch near it with anyone following asks the new start
+        // as a waiting seat would (dive 2 F1)
+        let aged = !self.members.is_empty() && self.aged_at().is_some_and(|t| now >= t);
+        !self.joins.is_empty()
+            || self.members.values().any(|m| m.waiting)
+            || self.exits.waiting() > 0
+            || aged
+    }
+
+    /// Whether keyholders silent since `since` are given up now. A stored group's new start
+    /// waits (`regenesis_at`), up to an hour, and until then it would have nobody at all: so
+    /// they are asked on, and one that had a bad link for two minutes answers the next due.
+    fn may_give_up(&self, since: u64, now: u64) -> bool {
+        !self.stored
+            || (self.start_wanted(now) && self.regenesis_from(since).is_some_and(|t| now >= t))
     }
 
     /// An opening due of `kind` carrying the oldest closed exit batch, each exit in the
@@ -1480,7 +1543,11 @@ impl GroupState {
     }
 
     pub fn regenesis_at(&self) -> Option<u64> {
-        let since = self.no_keyholder_since?;
+        self.regenesis_from(self.no_keyholder_since?)
+    }
+
+    /// `regenesis_at`, had no keyholder been online from `since` on.
+    fn regenesis_from(&self, since: u64) -> Option<u64> {
         let head = self.head.as_ref()?;
         let set = head.kh.header();
         let base = since.max(head.sh.header().time.saturating_mul(1000));
@@ -1514,6 +1581,8 @@ impl GroupState {
         else {
             if !self.passed.is_empty() {
                 self.passed.clear();
+                // Who was given up for its silence may be well again
+                self.holders.forgive_silent();
                 self.retry_at = Some(now + retry_all_missed_ms(self.kind));
             }
             return;
@@ -1582,10 +1651,22 @@ impl GroupState {
                 }
             }
         }
-        if !self.caps.room(sid, bytes.max(piece_heap(&piece))) {
-            self.drop_open(sid);
-            self.stale(out, sid, due, stale::TOO_LARGE, "");
-            return None;
+        let most = commit_most(self.seats.len(), self.dues[at].due.joiners.len());
+        match self.caps.room(sid, bytes.max(piece_heap(&piece)), most) {
+            Room::Yes => {}
+            Room::TooLarge => {
+                self.drop_open(sid);
+                self.stale(out, sid, due, stale::TOO_LARGE, "");
+                return None;
+            }
+            // No miss, as with a store that failed: the due is asked again in a moment
+            Room::RelayFull => {
+                self.dues.remove(at);
+                self.drop_open(sid);
+                self.stale(out, sid, due, stale::STORE, "");
+                self.retry_at = Some(now + STORE_RETRY_MS);
+                return None;
+            }
         }
         let (parts, started) = self
             .open
@@ -2126,6 +2207,7 @@ impl GroupState {
         }
         self.head = Some(head);
         self.last_commit = now;
+        self.holders.answered();
         self.passed.clear();
         self.retry_at = None;
         self.store_fails = 0;
@@ -3277,4 +3359,24 @@ impl GroupState {
 fn piece_heap(p: &CommitPiece) -> usize {
     use voipc_protocol::gk::Footprint;
     p.heap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The end of the relay's sum is for small commits: large ones of a few groups leave it.
+    #[test]
+    fn large_open_commits_leave_room_for_every_groups_small_ones() {
+        let caps = OpenCaps::default();
+        let most = commit_most(100_000, 0);
+        assert!(most > OPEN_PER_CONN_BYTES, "100,000 seats re-keyed");
+        for sid in 0..4 {
+            assert_eq!(caps.room(sid, OPEN_PER_CONN_BYTES, most), Room::Yes);
+            caps.charge(sid, 0, OPEN_PER_CONN_BYTES);
+        }
+        assert_eq!(caps.room(5, 1000 * 1000, most), Room::RelayFull);
+        assert_eq!(caps.room(5, OPEN_SMALL_BYTES, most), Room::Yes);
+        assert_eq!(caps.room(5, 1000 * 1000, commit_most(3, 1)), Room::TooLarge);
+    }
 }

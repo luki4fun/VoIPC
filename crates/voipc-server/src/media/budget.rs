@@ -14,8 +14,17 @@
 //! A camera (0x16, 0x17; 1.17) spends from a budget of its own by the same frame rule
 //! (`FrameBudget::camera`), so a camera can never eat its sender's share's picture or sound.
 
+use std::time::{Duration, Instant};
+
 use voipc_protocol::video::VIDEO_HEADER_SIZE;
 use voipc_relay_rate::RateLimiter;
+
+/// What a video may send against the rate it is counted at (its ceiling): encoders overshoot
+/// for a second or two, and each fragment has its header.
+const SLACK: f64 = 1.6;
+
+/// How long after a share was refused a higher ceiling it may ask again.
+const RAISE_AGAIN: Duration = Duration::from_secs(1);
 
 /// What a sharer's packet may do (`ShareBudget::spend`).
 #[derive(Debug, PartialEq, Eq)]
@@ -37,7 +46,15 @@ pub struct ShareBudget {
     /// Video fragments (0x13, 0x14): 1200 a second ≈ 12 Mbit/s of 1280-byte fragments, which
     /// covers 1080p60 (~7.5 Mbit/s) with headroom; a burst of 400 takes a whole keyframe (up
     /// to 255 fragments).
+    ///
+    /// Their bytes too, by the ceiling the share is counted at (`SLACK`). One that needs more
+    /// is counted at the next ceiling when the relay has room (`ServerState::raise_share`):
+    /// an app may go on to a larger picture without a word.
     video: FrameBudget,
+    /// What `video` was made for (kbit/s).
+    ceiling: u32,
+    /// When a higher ceiling was refused last.
+    raise_refused: Option<Instant>,
     /// Share sound (0x15): one Opus frame per 20 ms is 50 a second; 120 leaves room for a
     /// delayed copy of each while loss is reported (row 5.4), the burst 2 s of it.
     sound: RateLimiter,
@@ -45,19 +62,44 @@ pub struct ShareBudget {
 
 impl Default for ShareBudget {
     fn default() -> Self {
-        Self {
-            video: FrameBudget::new(400.0, 1200.0),
-            sound: RateLimiter::new(100.0, 120.0),
-        }
+        Self::of(SHARE_TOP_KBPS)
     }
 }
 
+/// The highest rate a share is counted at (`share_ceiling_kbps`).
+pub const SHARE_TOP_KBPS: u32 = 7500;
+
 impl ShareBudget {
+    /// The budget of a share counted at `ceiling` kbit/s.
+    pub fn of(ceiling: u32) -> Self {
+        Self {
+            video: FrameBudget::new(400.0, 1200.0).at(ceiling),
+            ceiling,
+            raise_refused: None,
+            sound: RateLimiter::new(100.0, 120.0),
+        }
+    }
+
+    /// The ceiling it was made for, if a higher one may be asked for now.
+    pub fn wants_more(&self) -> Option<u32> {
+        let again = self
+            .raise_refused
+            .is_none_or(|at| at.elapsed() >= RAISE_AGAIN);
+        (again && self.ceiling < SHARE_TOP_KBPS).then_some(self.ceiling)
+    }
+
+    /// The relay has no room for a higher ceiling now.
+    pub fn no_more(&mut self) {
+        self.raise_refused = Some(Instant::now());
+    }
+
     /// A budget with these buckets, (burst, per second) each (tests).
     #[cfg(test)]
     pub fn with(video: (f64, f64), sound: (f64, f64)) -> Self {
         Self {
             video: FrameBudget::new(video.0, video.1),
+            ceiling: SHARE_TOP_KBPS,
+            raise_refused: None,
             sound: RateLimiter::new(sound.0, sound.1),
         }
     }
@@ -81,6 +123,8 @@ impl ShareBudget {
 /// rest of that frame is refused too, without spending.
 pub struct FrameBudget {
     bucket: RateLimiter,
+    /// Its bytes, where they are counted.
+    bytes: Option<RateLimiter>,
     /// The frame one of whose fragments was refused last: the rest of it goes nowhere.
     refused_frame: Option<u32>,
 }
@@ -90,8 +134,17 @@ impl FrameBudget {
     pub fn new(burst: f64, per_second: f64) -> Self {
         Self {
             bucket: RateLimiter::new(burst, per_second),
+            bytes: None,
             refused_frame: None,
         }
+    }
+
+    /// Its bytes counted too, for a video counted at `ceiling` kbit/s (`SLACK`); the burst is
+    /// that of a keyframe with every fragment full, twice over.
+    fn at(mut self, ceiling: u32) -> Self {
+        let per_second = ceiling as f64 * 1000.0 / 8.0 * SLACK;
+        self.bytes = Some(RateLimiter::new(640.0 * 1024.0, per_second));
+        self
     }
 
     /// A camera's (`UserSession::camera_budget`): 220 fragments a second ≈ 2.2 Mbit/s of
@@ -99,7 +152,7 @@ impl FrameBudget {
     /// 30 fps, 1100 kbit/s: some 130, since a frame's last fragment is rarely full); a burst of 100
     /// takes a camera's keyframe (some 20-40 fragments) twice over. Relays before 1.18.0 allow 150.
     pub fn camera() -> Self {
-        Self::new(100.0, 220.0)
+        Self::new(100.0, 220.0).at(crate::state::CAMERA_TOP_KBPS)
     }
 
     /// Spend for `packet`, a video fragment. Reads only `frame_id` (bytes 5..9),
@@ -112,7 +165,8 @@ impl FrameBudget {
         if self.refused_frame == Some(frame) {
             return Spent::Rest;
         }
-        if self.bucket.try_consume() {
+        let bytes = packet.len() as f64;
+        if self.bucket.try_consume() && self.bytes.as_mut().is_none_or(|b| b.try_consume_n(bytes)) {
             Spent::Pass
         } else {
             self.refused_frame = Some(frame);

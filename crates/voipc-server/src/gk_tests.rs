@@ -7660,3 +7660,172 @@ async fn a_join_due_never_names_a_seat_the_group_holds() {
         "and the other is off the queue"
     );
 }
+
+/// A voice room whose only keyholder answers nothing starts anew with somebody else, in under a
+/// minute, rather than leave who comes without keys for as long as that one stays.
+#[tokio::test]
+async fn a_voice_room_whose_only_keyholder_answers_nothing_starts_anew_with_another() {
+    let store = Store::memory();
+    let two = [2, 3].map(Person::guest).into();
+    let (mut g, _, _, mut now, (due, _)) = voice_room_promoting(&store, two, false).await;
+    g.decline(2, due, gk::decline::CANDIDATE, now, &mut vec![]);
+    let came = now;
+    let mut out = comes_to_the_room(&mut g, &Person::guest(4), &mut now);
+    let anew = loop {
+        let genesis = dues(&out, 3)
+            .into_iter()
+            .find(|(_, p)| p.kind == gk::due::GENESIS);
+        if genesis.is_some() {
+            break genesis;
+        }
+        if now > came + 60_000 {
+            break None;
+        }
+        now += 500;
+        out = vec![];
+        g.tick(now, &mut out);
+    };
+    assert!(anew.is_some(), "guest 3 was not asked within a minute");
+    // With nobody else left, the silent one is asked again
+    let mut out = vec![];
+    for sid in [3, 4] {
+        g.leave(sid, cause::LEAVE, now, &mut out);
+    }
+    now += 5_000;
+    g.tick(now, &mut out);
+    assert!(!dues(&out, 2).is_empty(), "or the room would have no start");
+}
+
+/// Ticks `g` for `ms` while nobody answers: what sessions 1 and 5 were asked, and when.
+fn nobody_answers(g: &mut GroupState, now: &mut u64, ms: u64) -> Vec<(UserId, u64, DuePiece)> {
+    let mut asked = vec![];
+    for _ in 0..ms / 1_000 {
+        *now += 1_000;
+        let mut out = vec![];
+        g.tick(*now, &mut out);
+        for sid in [1, 5] {
+            asked.extend(dues(&out, sid).into_iter().map(|(_, p)| (sid, *now, p)));
+        }
+    }
+    asked
+}
+
+/// Where a desktop holds a stored group's keys, a new start waits an hour. So a keyholder that
+/// misses a few dues (a bad link) is asked on until then, and its next answer counts. After an
+/// hour of silence somebody else is asked, and if that one is silent too, the first one again.
+#[tokio::test]
+async fn a_stored_groups_silent_keyholder_is_asked_on_until_a_new_start_is_allowed() {
+    let store = Store::memory();
+    let (mut g, (k, _), mut h, d, mut now, (due, _)) = promote_out(&store, [5; 16]).await;
+    g.stored = true;
+    g.decline(k.sid, due, gk::decline::CANDIDATE, now, &mut vec![]);
+    let comes = |g: &mut GroupState, sid: UserId, now: u64| {
+        let p = Person::account(sid, [sid as u8; 16]);
+        g.follow(p.sid, p.account);
+        g.fetch(p.sid, p.fetch(), now, &mut vec![]);
+        p
+    };
+    const MIN: u64 = 60_000;
+
+    // Ten minutes of a bad link, then it answers what it is asked
+    let first = comes(&mut g, 7, now);
+    let asked = nobody_answers(&mut g, &mut now, 10 * MIN);
+    assert!(asked.iter().all(|(sid, ..)| *sid == k.sid));
+    assert!(asked.last().unwrap().1 + MIN > now, "still asked");
+    let well = now;
+    while !g.seats.contains_key(&first.seat()) {
+        assert!(now < well + 2 * MIN, "the newcomer has no keys");
+        now += 1_000;
+        let mut out = vec![];
+        g.tick(now, &mut out);
+        let Some((due, piece)) = dues(&out, k.sid).pop() else {
+            continue;
+        };
+        if piece.kind == gk::due::PROMOTE {
+            g.decline(k.sid, due, gk::decline::CANDIDATE, now, &mut vec![]);
+            continue;
+        }
+        let b = match piece.kind {
+            gk::due::JOIN => join(&g, &k, &mut h, &piece, now),
+            _ => opening(&g, &k, &mut h, &piece, now),
+        };
+        let t = send(&mut g, k.sid, due, &b, now, &mut vec![]).expect("taken");
+        land(&mut g, &store, t, now, &mut vec![]).await;
+        h.took(b);
+    }
+
+    // The hour counts from that answer on
+    comes(&mut g, 8, now);
+    let asked = nobody_answers(&mut g, &mut now, 59 * MIN);
+    assert!(asked.iter().all(|(sid, ..)| *sid == k.sid));
+    assert!(asked.last().unwrap().1 + 2 * MIN > now, "still asked");
+    let asked = nobody_answers(&mut g, &mut now, 5 * MIN);
+    let other = asked.iter().position(|(sid, ..)| *sid == d.sid);
+    let other = other.expect("somebody else after the hour");
+    assert_eq!(asked[other].2.kind, gk::due::REGENESIS);
+    assert!(
+        asked[other..].iter().any(|(sid, ..)| *sid == k.sid),
+        "both silent: the first one is asked again"
+    );
+}
+
+/// One session waits for one seat: a room with no start yet keeps no seat for each pair it
+/// names, and another session's stay.
+#[test]
+fn a_session_that_names_pair_after_pair_waits_for_one_seat() {
+    let mut g = voice_group();
+    let now = now_ms();
+    g.follow(3, None);
+    g.follow(4, None);
+    g.fetch(4, Person::guest(4).fetch(), now, &mut vec![]);
+    let mut last = None;
+    for _ in 0..5 {
+        let p = Person::guest(3);
+        g.fetch(3, p.fetch(), now, &mut vec![]);
+        last = Some(p);
+    }
+    assert_eq!(g.joins.len(), 2);
+    assert!(g.joins.has(&last.unwrap().seat()), "its newest");
+}
+
+/// An open commit holds what a commit of its group can take, not what the largest group's may;
+/// and with the relay's sum near its end small ones still go, while a large one's due is asked
+/// again and counts as no miss.
+#[tokio::test]
+async fn a_small_groups_commit_cannot_hold_megabytes_and_a_full_relay_is_no_miss() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let store = Store::memory();
+    for full in [false, true] {
+        let (mut g, _, _, people, mut now) = seated_group(&store).await;
+        g.leave(people[0].sid, cause::LEAVE, now, &mut vec![]);
+        now += 2_100;
+        let mut out = vec![];
+        g.tick(now, &mut out);
+        let (due, _) = dues(&out, 1).pop().unwrap();
+        let caps = g.caps.clone();
+        if full {
+            caps.relay.store(63_950_000, Relaxed);
+        }
+        let before = caps.relay.load(Relaxed);
+        let mut told = vec![];
+        for part in 0..200 {
+            let mut out = vec![];
+            let piece = CommitPiece::default();
+            g.commit_part(1, due, part, false, piece, 50_000, now, &mut out);
+            assert!(caps.relay.load(Relaxed) - before < 1_000_000);
+            told = stales(&out, 1);
+            if !told.is_empty() {
+                break;
+            }
+        }
+        let why = if full { stale::STORE } else { stale::TOO_LARGE };
+        assert_eq!(told, vec![why]);
+        assert_eq!(caps.relay.load(Relaxed), before, "given back");
+        assert_eq!(g.missed_total, 0);
+        if full {
+            let mut out = vec![];
+            g.tick(now + 1_500, &mut out);
+            assert_eq!(dues(&out, 1).len(), 1, "asked again");
+        }
+    }
+}

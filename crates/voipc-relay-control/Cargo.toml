@@ -13,6 +13,9 @@ bytes = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [features]
 # Hooks for the tests of crates that use this one
 test-support = []

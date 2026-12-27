@@ -117,6 +117,10 @@ pub const TICKET_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// connection ends.
 pub const GET_BYTES_IN_FLIGHT: usize = 64 * 1024 * 1024;
 
+/// Most of those for the tickets of one address (IPv4) or /64 (IPv6): readers that take
+/// nothing hold up only who shares their address.
+pub const GET_BYTES_PER_ADDRESS: usize = 8 * 1024 * 1024;
+
 /// The unit `GET_BYTES_IN_FLIGHT` is counted in.
 pub const KIB: usize = 1024;
 
@@ -231,6 +235,9 @@ pub const GUESSES: (f64, f64) = (30.0, 0.1);
 pub struct Ticket {
     secret: String,
     session: SessionId,
+    /// The address a download ticket was handed out to: its reads share that one's part
+    /// (`GET_BYTES_PER_ADDRESS`).
+    ip: Option<IpAddr>,
     /// The conversation a download ticket was handed out for: it ends when
     /// its holder leaves that channel (S-021). An upload's names none.
     place: Option<Place>,
@@ -248,6 +255,7 @@ impl Ticket {
         Ticket {
             secret: hex(&rand::random::<[u8; 16]>()),
             session,
+            ip: None,
             place: None,
             expires: now + TICKET_LIFETIME,
             left: 0,
@@ -485,6 +493,8 @@ pub struct FileStore {
     inner: Mutex<Inner>,
     /// `GET_BYTES_IN_FLIGHT`, in KiB.
     in_flight: Arc<Semaphore>,
+    /// `GET_BYTES_PER_ADDRESS`, in KiB, by `limit_key`: while one is held or waited for.
+    in_flight_of: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
 }
 
 /// A blob's file name: its hash in hex. An upload in progress, or a blob on
@@ -577,6 +587,7 @@ impl FileStore {
             },
             inner: Mutex::new(Inner::default()),
             in_flight: Arc::new(Semaphore::new(GET_BYTES_IN_FLIGHT / KIB)),
+            in_flight_of: Mutex::default(),
         }
     }
 
@@ -975,6 +986,7 @@ impl FileStore {
         let ticket = Ticket {
             left: size.saturating_mul(2),
             place: Some(place.clone()),
+            ip: Some(ip),
             ..Ticket::new(session, now)
         };
         if let Some(entry) = inner.entries.get_mut(&hash) {
@@ -1615,7 +1627,7 @@ impl FileStore {
         let Ok(turn) = gate.acquire_owned().await else {
             return Get::Gone;
         };
-        {
+        let ip = {
             // Checked again after the wait: the ticket may have ended, or
             // the blob gone, while an earlier request held the turn
             let mut inner = self.lock();
@@ -1632,8 +1644,17 @@ impl FileStore {
                 return Get::Gone;
             }
             ticket.left -= len;
-        }
+            ticket.ip
+        };
         let kib = (len as usize).div_ceil(KIB) as u32;
+        // The address's part first: who waits for it holds nothing of the whole
+        let part = match ip {
+            Some(ip) => match self.part_of(ip).acquire_many_owned(kib).await {
+                Ok(part) => Some(part),
+                Err(_) => return Get::Gone,
+            },
+            None => None,
+        };
         let Ok(share) = self.in_flight.clone().acquire_many_owned(kib).await else {
             return Get::Gone;
         };
@@ -1651,7 +1672,7 @@ impl FileStore {
                 total,
                 data: Bytes::from_owner(Held {
                     data,
-                    _permits: (turn, share),
+                    _permits: (turn, part, share),
                 }),
             },
             // Deleted since the ticket was checked: fetch again
@@ -1662,6 +1683,25 @@ impl FileStore {
                 Get::Gone
             }
         }
+    }
+
+    /// The part of `GET_BYTES_IN_FLIGHT` that `ip`'s reads share.
+    fn part_of(&self, ip: IpAddr) -> Arc<Semaphore> {
+        let mut parts = self
+            .in_flight_of
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // One nobody holds or waits for is whole: a new one says the same
+        if parts.len() > 1024 {
+            parts.retain(|_, part| {
+                Arc::strong_count(part) > 1
+                    || part.available_permits() < GET_BYTES_PER_ADDRESS / KIB
+            });
+        }
+        parts
+            .entry(voipc_relay_rate::limit_key(ip))
+            .or_insert_with(|| Arc::new(Semaphore::new(GET_BYTES_PER_ADDRESS / KIB)))
+            .clone()
     }
 
     /// The blob's size and the ticket's turn, for a download ticket that
@@ -1758,7 +1798,11 @@ pub enum Get {
 /// flight: both are given back when the last copy of the chunk is dropped.
 pub struct Held {
     data: Vec<u8>,
-    _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+    _permits: (
+        OwnedSemaphorePermit,
+        Option<OwnedSemaphorePermit>,
+        OwnedSemaphorePermit,
+    ),
 }
 
 impl AsRef<[u8]> for Held {

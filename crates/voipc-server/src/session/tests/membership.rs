@@ -109,6 +109,39 @@ async fn an_anonymous_rooms_maker_and_members_stay_unnamed_outside_it() {
             assert_eq!(theirs.created_by, Some(uid));
             assert_eq!(user.user_id, uid);
         }
+        // Asked outright, by either question: a row has the user id beside the pseudonym. No
+        // answer rather than an empty one, which older apps show as nobody there
+        other
+            .send(&ClientMessage::RequestChannelUsers { channel_id: id })
+            .await;
+        other
+            .send(&ClientMessage::RequestChannelPage {
+                channel_id: id,
+                after: 0,
+            })
+            .await;
+        let stamp = u64::from(id);
+        other.send(&ClientMessage::Ping { timestamp: stamp }).await;
+        let mut told = (0, 0);
+        loop {
+            match other.next().await.expect("the connection stays") {
+                ServerMessage::ChannelUsers { channel_id, users } if channel_id == id => {
+                    told.0 = users.len()
+                }
+                ServerMessage::ChannelPage {
+                    channel_id, total, ..
+                } if channel_id == id => told.1 = total,
+                ServerMessage::Pong { timestamp } if timestamp == stamp => break,
+                m => assert!(
+                    !matches!(
+                        m,
+                        ServerMessage::ChannelUsers { .. } | ServerMessage::ChannelPage { .. }
+                    ),
+                    "{m:?}"
+                ),
+            }
+        }
+        assert_eq!(told, if anonymous { (0, 0) } else { (1, 1) }, "{name}");
     }
 }
 

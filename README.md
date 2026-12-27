@@ -112,7 +112,7 @@ No accounts required. No telemetry. No compromises.
   which you want on the first connection, a layout you picked is kept, and the other is one
   click away in Settings → Appearance
 - Seeing who is in a channel you are not in respects the same rules as everything else: a channel
-  that hides its members or has a password shows nobody, an anonymous one shows its pseudonyms, and
+  that hides its members or has a password shows nobody, an anonymous one only how many are in it, and
   the server decides — the client is told, it does not work it out
 - On a phone the modern layout is the phone shape you already know: channels swipe in from the left,
   members from the right, with buttons for both

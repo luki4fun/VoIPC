@@ -501,9 +501,10 @@ pub async fn handle(
     }
     let target = state.sessions.get(&target_id).map(|s| {
         let account = s.account.as_ref().map(|a| a.scopes.clone());
-        (s.is_admin, account, key_of(state, &s))
+        let waiting = s.account.as_ref().is_some_and(|a| a.needs_2fa);
+        (s.is_admin, waiting, account, key_of(state, &s))
     });
-    let Some((is_admin, target_scopes, key)) = target else {
+    let Some((is_admin, waiting, target_scopes, key)) = target else {
         admin_error(tx, "user not found").await;
         return;
     };
@@ -511,6 +512,8 @@ pub async fn handle(
     let target_scopes = target_scopes.unwrap_or_default();
     let spared = !by_admin
         && (is_admin
+            // Privileges that wait for codes: `target_scopes` does not say which
+            || waiting
             || (holds_power(&target_scopes)
                 && !scope::covers(&actor_scopes, &without_share(&target_scopes))));
     if spared {

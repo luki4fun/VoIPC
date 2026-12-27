@@ -65,6 +65,8 @@ export function worthAsking(
   // came and went, in exactly the channels where that matters most.
   if (joinedTextChannelIds.has(channel.channel_id)) return true;
   if (channel.hide_members) return false;
+  // Its rows would tie a pseudonym to a user id, so nobody outside is answered (1.18.1)
+  if (channel.anonymous) return false;
   if (channel.has_password) return false;
   return true;
 }
@@ -172,8 +174,7 @@ export function listedHere(
  * The people to draw under a channel row.
  *
  * A roster we fetched before joining a channel must not shadow the push we get
- * once we are in it — those differ, because an anonymous channel answers an
- * outsider with pseudonyms and a member with names.
+ * once we are in it: the channel can have changed in between.
  */
 export function rosterOf(
   channelId: number,

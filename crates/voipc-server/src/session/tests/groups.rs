@@ -1005,3 +1005,93 @@ async fn a_slower_read_of_an_accounts_scopes_does_not_undo_a_newer_one() {
         .unwrap();
     assert!(!scopes_now().contains(&"roles:admin".to_string()));
 }
+
+/// Someone put out has no privileges from that moment, whatever their connection still had
+/// to do, and a late read of the database gives none back.
+#[tokio::test]
+async fn an_admin_put_out_can_hand_out_nothing_any_more() {
+    let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    let relay = state.accounts.clone().unwrap();
+    let (_ann, ai, _) = admin_account(&state, "ann").await;
+    let (_bob, bi) = register(&state, "bob").await;
+    let sid = *state.account_sessions.get(&ai.id).unwrap();
+    state.mark_stepped_up(sid);
+    let late = crate::accounts::scope_read(&state, sid);
+    let user = relay
+        .store()
+        .user_by_id(AccountId(ai.id))
+        .await
+        .unwrap()
+        .unwrap();
+    let (tx, mut rx) = voipc_relay_control::control_queue(Arc::default());
+    let grant_bob = || AccountRequest::Admin {
+        op: AdminOp::Grant {
+            id: bi.id,
+            group: "admin".into(),
+        },
+        code: None,
+    };
+
+    // The demotion is in the database and has not reached the session yet
+    relay
+        .accounts
+        .logout(
+            &state
+                .sessions
+                .get(&sid)
+                .unwrap()
+                .account
+                .as_ref()
+                .unwrap()
+                .token
+                .clone(),
+        )
+        .await
+        .unwrap();
+    assert!(state.is_admin(sid), "the session still says so");
+    crate::accounts::handle_request(&state, sid, grant_bob(), &tx)
+        .await
+        .unwrap();
+    let answer = decode_server_msg(&rx.recv().await.unwrap()[4..]).unwrap();
+    assert!(
+        matches!(&answer, ServerMessage::Account(AccountReply::Error { .. })),
+        "{answer:?}"
+    );
+
+    // Taken off the map's guard first: the loop would clean the session up meanwhile
+    {
+        let mut s = state.sessions.get_mut(&sid).unwrap();
+        s.strip_powers();
+        assert!(!s.is_admin && !s.is_moderator && s.powers == Default::default());
+    }
+    crate::accounts::apply_scopes(&state, &relay, sid, user, vec!["*".into()], late)
+        .await
+        .unwrap();
+    assert!(!state.is_admin(sid), "a late read gave the powers back");
+    assert!(!relay
+        .store()
+        .user_scopes(AccountId(bi.id))
+        .await
+        .unwrap()
+        .contains(&"*".to_string()));
+}
+
+/// Told to go, a connection's loop does nothing more of what it was sent.
+#[tokio::test]
+async fn nothing_sent_is_done_once_the_connection_was_told_to_go() {
+    let state = admin_state();
+    let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut ann = connect(&state, "ann", lo).await; // user 1
+    settled(&mut ann).await;
+    state.sessions.get_mut(&1).unwrap().closing = true;
+    ann.send(&ClientMessage::CreateChannel {
+        name: "late".into(),
+        password: None,
+        proximity: ProximityMode::Off,
+        anonymous: false,
+        text: false,
+    })
+    .await;
+    ann.assert_closed().await;
+    assert_eq!(state.channels.read().await.len(), 1, "the lobby alone");
+}

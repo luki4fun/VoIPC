@@ -333,7 +333,8 @@ pub(super) async fn on_send_encrypted_direct_message(
         ..
     } = *cx;
     if relayable(&ciphertext, tx).await {
-        let allowed = state.spend(session_id, |s| &mut s.chat_rate);
+        let allowed = state.spend(session_id, |s| &mut s.chat_rate)
+            && state.may_send_to(session_id, target_user_id, ciphertext.len());
         if !allowed {
             channel_error(tx, "sending too fast, slow down").await;
         } else {
@@ -417,7 +418,8 @@ pub(super) async fn on_send_channel_history(
         ..
     } = *cx;
     if relayable(&ciphertext, tx).await {
-        let allowed = state.spend(session_id, |s| &mut s.chat_rate);
+        let allowed = state.spend(session_id, |s| &mut s.chat_rate)
+            && state.may_send_to(session_id, target_user_id, ciphertext.len());
         if allowed {
             handle_send_channel_history(
                 state,

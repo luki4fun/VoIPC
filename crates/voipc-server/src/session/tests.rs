@@ -641,7 +641,11 @@ async fn totp_on(c: &mut Client) -> Vec<u8> {
     c.send(&ClientMessage::Account(AccountRequest::TotpSetup))
         .await;
     let ServerMessage::Account(AccountReply::TotpSetup { secret, sealed, .. }) =
-        c.expect("TotpSetup", |m| reply(m).is_some()).await
+        // An `Info` may come first: a role given since the connect is told at any time
+        c.expect("TotpSetup", |m| {
+            reply(m).is_some_and(|r| !matches!(r, AccountReply::Info(_)))
+        })
+        .await
     else {
         panic!("TotpSetup")
     };

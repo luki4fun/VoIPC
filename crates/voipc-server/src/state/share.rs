@@ -41,6 +41,7 @@ impl ServerState {
                 anyhow::bail!("already screen sharing");
             }
             session.is_screen_sharing = true;
+            session.share_budget = crate::media::ShareBudget::of(share_ceiling_kbps(resolution));
             session.control_tx.clone()
         } else {
             anyhow::bail!("session not found");
@@ -63,6 +64,51 @@ impl ServerState {
             .collect();
 
         Ok(others)
+    }
+
+    /// A share over its budget: counted at the next ceiling from now on, with the budget that
+    /// goes with it, if this relay and the edges that carry it have room for the difference.
+    /// Whether it was. An app may have gone on to a larger picture, which it does not say;
+    /// what is counted is then what goes out all the same.
+    pub(crate) async fn raise_share(&self, sharer: SessionId) -> bool {
+        let Some((from, user_id, channel_id)) = self
+            .sessions
+            .get(&sharer)
+            .and_then(|s| Some((s.share_budget.wants_more()?, s.user_id, s.channel_id)))
+        else {
+            return false;
+        };
+        let raised = {
+            let mut channels = self.channels.write().await;
+            let sent = video_egress_kbps(&channels);
+            let share = channels
+                .get_mut(&channel_id)
+                .and_then(|c| c.screen_shares.get_mut(&user_id))
+                .filter(|s| s.ceiling_kbps == from);
+            share.and_then(|share| {
+                let more = next_ceiling_kbps(from) - from;
+                let copies = (share.local_viewers() + share.edges_fed()) as u64;
+                let room = copies == 0
+                    || sent + more as u64 * copies <= self.media.video_egress_mbit as u64 * 1000;
+                let edges = || {
+                    self.pool
+                        .as_deref()
+                        .is_none_or(|pool| pool.raise(share.on_edge.values(), more))
+                };
+                (room && edges()).then(|| {
+                    share.ceiling_kbps += more;
+                    share.ceiling_kbps
+                })
+            })
+        };
+        let Some(mut session) = self.sessions.get_mut(&sharer) else {
+            return false;
+        };
+        match raised {
+            Some(ceiling) => session.share_budget = crate::media::ShareBudget::of(ceiling),
+            None => session.share_budget.no_more(),
+        }
+        raised.is_some()
     }
 
     /// Stop a screen share. Returns (viewer_session_ids, channel_member_session_ids).
@@ -1115,9 +1161,18 @@ pub struct LinkCounts {
 /// What a share may send each viewer, by its resolution (kbit/s): the encoders' top rates.
 pub fn share_ceiling_kbps(resolution: u16) -> u32 {
     match resolution {
-        1080.. => 7500,
+        1080.. => crate::media::SHARE_TOP_KBPS,
         720.. => 4000,
         _ => 2000,
+    }
+}
+
+/// The ceiling above `kbps` (`share_ceiling_kbps`).
+fn next_ceiling_kbps(kbps: u32) -> u32 {
+    if kbps < share_ceiling_kbps(720) {
+        share_ceiling_kbps(720)
+    } else {
+        share_ceiling_kbps(1080)
     }
 }
 

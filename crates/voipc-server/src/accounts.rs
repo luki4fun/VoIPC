@@ -106,7 +106,7 @@ pub(crate) use self::relay::{Relay, GK_NS, PINS_NS};
 use self::revalidate::tell;
 #[cfg(test)]
 pub(crate) use self::revalidate::{apply_scopes, scope_read};
-pub(crate) use self::revalidate::{refresh, revalidate, REVALIDATE_MINUTES};
+pub(crate) use self::revalidate::{recheck, refresh, revalidate, REVALIDATE_MINUTES};
 #[cfg(test)]
 use self::seats::{makers_page, ROW_MAKERS_PAGE};
 use self::seats::{row_makers, seat_keys_publish};

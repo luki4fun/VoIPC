@@ -7,12 +7,15 @@ use super::share::{video_egress_kbps, LinkCounts, LocalViewers};
 use super::*;
 use crate::video_stream::{FrameKey, Stream};
 
+/// The highest `camera_ceiling_kbps`: what a camera's own budget is made for.
+pub(crate) const CAMERA_TOP_KBPS: u32 = 1250;
+
 /// What a camera may send each viewer (kbit/s) while `cameras_on` are on in its room, for
 /// `[media] video_egress_mbit`: the best quality the apps send then (`top_among` in
 /// `voipc_share::camera`: 1100, 850 or 600 kbit/s), with its headers.
 pub(crate) fn camera_ceiling_kbps(cameras_on: usize) -> u64 {
     match cameras_on {
-        0..=2 => 1250,
+        0..=2 => CAMERA_TOP_KBPS as u64,
         3..=4 => 950,
         _ => 700,
     }

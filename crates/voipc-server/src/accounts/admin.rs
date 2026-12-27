@@ -133,6 +133,40 @@ fn out(r: AdminReply) -> Result<AccountReply> {
     Ok(AccountReply::Admin(r))
 }
 
+/// The steps whose effect outlives whoever took them: a demoted admin's own must not undo the
+/// demotion.
+fn hands_out_power(op: &AdminOp) -> bool {
+    matches!(
+        op,
+        AdminOp::Grant { .. }
+            | AdminOp::GroupSave { .. }
+            | AdminOp::PowerAnswer { .. }
+            | AdminOp::InviteLinkNew { .. }
+    )
+}
+
+/// What the account on `session_id` may do by the database, and by its session: a demotion is
+/// in the first a moment before it reaches the second. None once its sign-in has ended.
+async fn held_now(relay: &Relay, state: &ServerState, session_id: u32) -> Result<Vec<String>> {
+    let token = state
+        .sessions
+        .get(&session_id)
+        .and_then(|s| s.account.as_ref().map(|a| a.token.clone()));
+    let Some(token) = token else {
+        return Ok(Vec::new());
+    };
+    let held = relay
+        .accounts
+        .session_from_token(&token, l4f_accounts::util::now())
+        .await?
+        .map_or_else(Vec::new, |(_, _, scopes)| scopes);
+    // Put out while that was read
+    if state.scopes_of(session_id).is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(held)
+}
+
 /// Routes one admin step to its area (`admin/`); the step holds the rules.
 pub(super) async fn handle(
     rq: &AccountCx<'_>,
@@ -140,7 +174,11 @@ pub(super) async fn handle(
     code: Option<String>,
 ) -> Result<AccountReply> {
     let (state, session_id) = (rq.state, rq.session_id);
-    let scopes = state.scopes_of(session_id);
+    let scopes = if hands_out_power(&op) {
+        held_now(rq.relay, state, session_id).await?
+    } else {
+        state.scopes_of(session_id)
+    };
     let cx = Cx {
         state,
         relay: rq.relay,

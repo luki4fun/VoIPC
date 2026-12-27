@@ -2,6 +2,30 @@
 
 All notable changes to VoIPC are documented here.
 
+## [1.18.1] - 2026-12-27
+
+No protocol change: talks to 1.17.0 and 1.18.0 apps and relays as 1.18.0 does. **Update your server**; the apps can
+follow when it suits you.
+
+### Security
+These come from a review of the server. We know of nobody who used any of them.
+- **Taking somebody's rights away, kicking or banning them now holds from that moment**, also while they are just signing
+  in or have messages on the way.
+- **Guests can no longer take every seat.** A server with accounts keeps some for people who have one, and whoever holds a
+  privilege gets in when it is full.
+- **A voice room no longer waits for keys from an app that does not answer.** After about half a minute somebody else in the
+  room takes over.
+- **Connections that read nothing can no longer fill the server's memory**, and a few of them no longer hold up everybody's
+  file downloads or key changes.
+- **Nobody can be pushed off the server by a flood of large direct messages.** What one address may send one person is
+  limited in size, not only in number.
+- **A screen share is counted by what it sends**, not by the size it announced, so shares cannot take the bandwidth voice
+  needs.
+- **Outside an anonymous room you see how many are in it, not their pseudonyms any more.** Members and admins see them as
+  before.
+- A ban by id no longer hits a moderator who has yet to enter the two-factor code.
+- Requests without a token no longer lock the game link out, and wrong game tokens no longer lock out the admin token.
+
 ## [1.18.0] - 2026-12-27
 
 No protocol change: talks to 1.17.0 apps and relays as 1.17.0 does.

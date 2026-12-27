@@ -120,7 +120,8 @@ const browser = async (cdpPort) => {
 };
 // frames: what each page read off its control stream, for a check about a post that never
 // showed (CI run 42542682190: fay, back from three reloads, got neither of two live posts)
-const newTab = (cdpPort) => openTab(cdpPort, { dom: true, frames: true });
+// ownCodeOnly: a desktop's own browser extension breaks now and then while carla shares
+const newTab = (cdpPort) => openTab(cdpPort, { dom: true, frames: true, ownCodeOnly: true, detailed: true });
 
 const setInput = (selector, value) =>
   `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return false;

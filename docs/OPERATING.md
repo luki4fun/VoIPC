@@ -454,7 +454,7 @@ The simplest way is a host directory that user 65532 owns:
     install -d -o 65532 -g 65532 -m 0700 /srv/voipc
     install -o 65532 -g 65532 -m 0600 server.toml cert.pem key.pem /srv/voipc/
     docker run -d --name voipc -v /srv/voipc:/data:Z \
-      --network host ghcr.io/luki4fun/voipc-server:1.18.0
+      --network host ghcr.io/luki4fun/voipc-server:1.18.1
     docker exec voipc /voipc-server --config /data/server.toml admin grant <name> admin
 
 `:Z` gives the directory the label a container needs where SELinux is on (Fedora, RHEL and relatives);
@@ -534,8 +534,10 @@ connection, with no measurable cost: 2000 clients joined in 2.4 s (2.6 s on 2 co
 
 So the relay itself carries 2000 connections. What a connection may have waiting is bounded at 16 MiB
 of messages. Past that its client has stopped reading, and the relay ends the connection (the log says so)
-rather than let it fall behind quietly: the app reconnects and gets the whole state again. The limits a
-real community meets first are these:
+rather than let it fall behind quietly: the app reconnects and gets the whole state again. Since 1.18.1 one that
+takes nothing for 30 s ends at 1 MiB, and so does every connection with more than that waiting while all of them
+together hold more than 256 KiB for each of `max_users` (256 MiB at least). The limits a real community meets first
+are these:
 
 - **One message holds one list.** `UserList` fits 2621 guests, 1598 accounts, or 789 accounts with three
   badges each; `ChannelList` 1213 channels, 555 with a 64-byte description, 210 with 256 bytes. Past that
@@ -786,7 +788,8 @@ HD viewers on 10 Gbit/s (§10a). Two things keep that in hand.
 **The caps, on every relay** (`[media]`, 1.14, §13):
 - `share_viewers` (100): the viewers of one share this relay serves itself.
 - `video_egress_mbit` (1000, a 1 Gbit port): the video it sends in all, counted at each share's resolution: 7.5 Mbit/s a
-  viewer at 1080p, 4 at 720p, 2 below. Give it what the port carries with room to spare for voice and the rest, about
+  viewer at 1080p, 4 at 720p, 2 below. A share that sends more than its resolution takes is counted at the next one up
+  while there is room, and held to its own when there is not (1.18.1). Give it what the port carries with room to spare for voice and the rest, about
   8000 on a 10 Gbit port.
 - A viewer past either is told the share is full, or that the server is sending all the video it can, with a Retry.
   Nothing else changes, and the sharer's own share goes on.
@@ -1164,7 +1167,7 @@ The [setup page](https://voipc.l4f.cc/config.html) shows the same list.
 | `cert_path` | required |  | The TLS certificate (PEM). Required in every file. Read once, at start: a renewed certificate takes a restart. A relative path is relative to the working directory. `--cert` overrides it, as the systemd unit does with LoadCredential. [more](#4-tls) |
 | `key_path` | required |  | The certificate's private key (PEM). Required in every file. Readable by the relay's user only. `--key` overrides it. [more](#4-tls) |
 | `admin_token` | unset | 16 characters or more | Turns a session into an admin. Unset: a new random one is printed in the log at every start. At least 16 characters, or the relay refuses to start (`openssl rand -hex 32` makes one). With accounts, it only makes the first admin account, then is refused. `--admin-token` and VOIPC_ADMIN_TOKEN win over it. [more](#13-configuration-files) |
-| `max_users` | `64` | at least 1 | People connected at once. With accounts in SQLite, the relay warns above 10,000: use Postgres for that many. §10a has what one relay carries. [more](#10a-how-big-one-relay-goes) |
+| `max_users` | `64` | at least 1 | People connected at once. With accounts, one seat in 16 (1 to 100) is kept for people with an account, and whoever holds a privilege gets in when all are taken (1.18.1). With accounts in SQLite, the relay warns above 10,000: use Postgres for that many. §10a has what one relay carries. [more](#10a-how-big-one-relay-goes) |
 | `live_lobby` | `2000` |  | While General holds at most this many, an app's list hears each join there by name; above it, counts and pages. Each join told is a message to every watcher, so a big relay lists the lobby in pages instead. [more](#13-configuration-files) |
 | `[media] share_viewers` (1.14) | `100` |  | Viewers of one screen share this relay serves itself; one more is told it is full. With media edges, this is the relay's own part of a share, not the whole. [more](#10b-big-screen-shares) |
 | `[media] video_egress_mbit` (1.14) | `1000` |  | Video this relay sends, all shares together, counted at each share's resolution. 7.5 Mbit/s a viewer at 1080p, 4 at 720p, 2 below, one copy per edge fed. Give it what the port carries with room for voice: about 8000 on a 10 Gbit port. [more](#10b-big-screen-shares) |

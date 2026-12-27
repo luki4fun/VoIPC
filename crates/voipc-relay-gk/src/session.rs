@@ -369,9 +369,9 @@ impl Groups {
 
     /// The `at` entries of a kept read (C4, plan 2d), each answered in the order asked by
     /// one reply: an `EpochIn` with `past` set to it, or `EpochRefused{FETCH, NOT_STORED}`
-    /// when it is not to be had (an `r:` group, the material swept, no seat then, past the
-    /// 16 a frame). Served to a follower of the group, or to an account that keeps its
-    /// conversation's log (`voipc_members`): a kept read needs no follow. Never a live
+    /// when it is not to be had (an `r:` group, the material swept, no seat then), and one for
+    /// all those past the 16 a frame. Served to a follower of the group, or to an account that
+    /// keeps its conversation's log (`voipc_members`): a kept read needs no follow. Never a live
     /// fetch: nobody is queued or seated by it.
     async fn past(
         &self,
@@ -390,7 +390,7 @@ impl Groups {
             _ => follows,
         };
         let m = account.map_or(MemberId::Conn(sid), MemberId::Account);
-        for (i, e) in at.iter().enumerate() {
+        for (i, e) in at.iter().take(PAST_A_FETCH + 1).enumerate() {
             let piece = if member && i < PAST_A_FETCH {
                 self.past_epoch(group, m, *e, have).await
             } else {
