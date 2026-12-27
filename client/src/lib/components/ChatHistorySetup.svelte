@@ -22,6 +22,7 @@
     | "first_run"
     | "unlock"
     | "create_new"
+    | "forgot"
     | "delete_confirm"
     | "change_path"
     | "change_path_unlock"
@@ -79,6 +80,12 @@
     previousMode = mode;
     resetFields();
     mode = "delete_confirm";
+  }
+
+  function goToForgot() {
+    previousMode = mode;
+    resetFields();
+    mode = "forgot";
   }
 
   function goToChangePath() {
@@ -346,6 +353,18 @@
   }
 </script>
 
+{#snippet onlyThis()}
+  <p class="hint">Only this password opens it. It is not your account password, and nobody can reset it.</p>
+{/snippet}
+
+{#snippet notNow()}
+  <!-- Into a call first, the password later: this session keeps chat in
+       memory, the history stays as it is, and the next start asks again -->
+  <button class="text-link skip-link" onclick={() => chatHistoryLater.set(true)} disabled={loading}>
+    Not now: chat stays in memory, accounts ask for their password, and the next start asks again
+  </button>
+{/snippet}
+
 <div class="overlay">
   <!-- A gate with nothing to go back to: Back puts the app away until later -->
   <div class="dialog" use:dialog={{ back: "leave" }}>
@@ -376,7 +395,7 @@
         <button class="text-link" onclick={goToChangePath}>Change storage location</button>
       </div>
       <button class="text-link skip-link" onclick={skipVault} disabled={loading}>
-        Skip — don't save chat history (kept in memory only, lost on exit)
+        Skip: chat is kept until you close VoIPC, and accounts ask for their password at every start
       </button>
 
     {:else if mode === "first_run"}
@@ -422,6 +441,8 @@
         />
       </div>
 
+      {@render onlyThis()}
+
       {#if error}
         <div class="error" role="alert">{error}</div>
       {/if}
@@ -430,7 +451,7 @@
         {loading ? "Processing..." : "Create"}
       </button>
       <button class="text-link skip-link" onclick={skipVault} disabled={loading}>
-        Skip — don't save chat history (kept in memory only, lost on exit)
+        Skip: chat is kept until you close VoIPC, and accounts ask for their password at every start
       </button>
 
     {:else if mode === "unlock"}
@@ -459,14 +480,11 @@
       </button>
 
       <div class="secondary-actions">
+        <button class="text-link" onclick={goToForgot}>Forgot it?</button>
         <button class="text-link danger-link" onclick={goToDeleteConfirm}>Delete history</button>
         <button class="text-link" onclick={goToChangePath}>Change storage location</button>
       </div>
-      <!-- Into a call first, the password later: this session keeps chat in
-           memory, the history stays as it is, and the next start asks again -->
-      <button class="text-link skip-link" onclick={() => chatHistoryLater.set(true)} disabled={loading}>
-        Not now — keep this session's chat in memory, ask again next start
-      </button>
+      {@render notNow()}
 
     {:else if mode === "create_new"}
       <h2>Chat history not found</h2>
@@ -499,6 +517,8 @@
         />
       </div>
 
+      {@render onlyThis()}
+
       {#if error}
         <div class="error" role="alert">{error}</div>
       {/if}
@@ -509,6 +529,27 @@
 
       <div class="secondary-actions">
         <button class="text-link" onclick={goToChangePath}>Change storage location</button>
+      </div>
+      {@render notNow()}
+
+    {:else if mode === "forgot"}
+      <h2>Forgotten password</h2>
+      <p class="hint">
+        Nobody can open this history without its password. VoIPC can keep the file as it is, for the day you
+        remember, and start a new history in its place. The accounts this device remembers are in that file
+        too: each asks for its password again.
+      </p>
+      <p class="path-info" title={currentPath}>{truncatePath(currentPath)}</p>
+
+      {#if error}
+        <div class="error" role="alert">{error}</div>
+      {/if}
+
+      <div class="button-row">
+        <button class="cancel-btn" onclick={goBack} disabled={loading}>Cancel</button>
+        <button class="submit-btn btn btn-primary" onclick={moveAside} disabled={loading}>
+          {loading ? "Processing..." : "Keep it and start new"}
+        </button>
       </div>
 
     {:else if mode === "delete_confirm"}
@@ -618,6 +659,8 @@
         />
       </div>
 
+      {@render onlyThis()}
+
       {#if error}
         <div class="error" role="alert">{error}</div>
       {/if}
@@ -653,7 +696,7 @@
     flex-direction: column;
     gap: 16px;
     /* The window can be 640×480: the dialog scrolls, its buttons stay reachable */
-    max-height: calc(100dvh - 32px);
+    max-height: calc(100% - 32px);
     overflow-y: auto;
   }
 

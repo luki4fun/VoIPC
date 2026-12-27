@@ -152,6 +152,11 @@ enum Msg {
         sid: UserId,
         f: Fetch,
     },
+    /// A voice room's member that sits fetched again, answered from the snapshot: its roster
+    /// goes to it whole again (`GroupState::room_roster_again`).
+    RosterAgain {
+        sid: UserId,
+    },
     Commit {
         sid: UserId,
         due: u64,
@@ -1612,12 +1617,7 @@ fn publish(h: &Handle, g: &GroupState, now: u64) {
 
 /// One session's entries in what is read outside the actor.
 fn touch(h: &Handle, g: &GroupState, sid: UserId) {
-    match g
-        .members
-        .get(&sid)
-        .and_then(|m| m.seat)
-        .filter(|s| g.seats.contains_key(s))
-    {
+    match g.seat_of(sid) {
         Some(seat) if g.head.is_some() && !g.new_gen => {
             h.seated.insert(sid, seat);
         }
@@ -1882,6 +1882,19 @@ async fn actor(
                 handle_msg(&shared, &h, &mut g, m, now, o, a, s, &mut exit_asks).await
             }
         }
+        if let Some(t) = g.unsure_due(now) {
+            settle_unsure(
+                &shared,
+                &h,
+                &mut g,
+                t,
+                now,
+                &mut out,
+                &mut answers,
+                &mut settled,
+            )
+            .await;
+        }
         all |= (g.anonymous, g.gate) != named;
         // The turn's exits, and any a failed write left, from the first not written
         if g.exits.next != exits_from || unwritten.is_some() {
@@ -2028,6 +2041,68 @@ async fn page_keys(shared: &Shared, g: &GroupState, seats: &[SeatRef]) -> PageKe
         }
     }
     (keyed, gone)
+}
+
+/// Commit `t` is in the store: the group takes it, and what waited for it is answered.
+#[allow(clippy::too_many_arguments)]
+async fn commit_stored(
+    shared: &Arc<Shared>,
+    h: &Handle,
+    g: &mut GroupState,
+    t: group::Taken,
+    now: u64,
+    out: &mut Vec<Out>,
+    answers: &mut Vec<Answer>,
+    settled: &mut Vec<SeatRef>,
+) {
+    let dealt: Vec<SeatRef> = t
+        .applied
+        .seated
+        .iter()
+        .map(|(s, _)| *s)
+        .chain(t.applied.refused.iter().map(|r| r.seat))
+        .collect();
+    let anew = t.applied.header.header().kind.starts_anew();
+    let applied = g.apply(t, now, out);
+    answers.extend(answers_after(g, applied));
+    h.store.prune(g);
+    if let (Some(step), Some(gen)) = (g.names.take_swept(), g.gen()) {
+        h.store.names_step(&h.id, &gen, &step).await;
+    }
+    for s in &dealt {
+        shared.reseat_done(&h.id, s);
+    }
+    // Eager seats seated or refused: asked no more
+    settled.extend(dealt);
+    if let Some(gen) = g.gen().filter(|_| anew && g.stored) {
+        eager_all(shared, h, g.kept_seats, gen, None);
+    }
+}
+
+/// How long one look for a commit whose answer was lost may take.
+const LANDED_WAIT: Duration = Duration::from_secs(2);
+
+/// A commit whose COMMIT had no answer, looked for in the database again: there, it is taken
+/// as if its answer had just come; not there, its due is asked again. Told as failed while it
+/// was there, the group stayed a head behind until the relay restarted, and every later
+/// commit was refused as built on another.
+#[allow(clippy::too_many_arguments)]
+async fn settle_unsure(
+    shared: &Arc<Shared>,
+    h: &Handle,
+    g: &mut GroupState,
+    t: group::Taken,
+    now: u64,
+    out: &mut Vec<Out>,
+    answers: &mut Vec<Answer>,
+    settled: &mut Vec<SeatRef>,
+) {
+    // Sessions wait on this actor for some answers: a database that hangs holds it no longer
+    match tokio::time::timeout(LANDED_WAIT, h.store.landed(&h.id, &t)).await {
+        Ok(Ok(true)) => commit_stored(shared, h, g, t, now, out, answers, settled).await,
+        Ok(Ok(false)) => g.commit_lost(t, now, out),
+        Ok(Err(_)) | Err(_) => g.commit_unsure(t, now),
+    }
 }
 
 /// Whether `seat`'s keying is gone for a new connection: a memory group keeps a welcome
@@ -2306,37 +2381,18 @@ async fn handle_msg(
             #[cfg(any(test, feature = "test-support"))]
             shared.stall_commit().await;
             match h.store.commit(g, &t, now).await {
-                Ok(()) => {
-                    let dealt: Vec<SeatRef> = t
-                        .applied
-                        .seated
-                        .iter()
-                        .map(|(s, _)| *s)
-                        .chain(t.applied.refused.iter().map(|r| r.seat))
-                        .collect();
-                    let anew = t.applied.header.header().kind.starts_anew();
-                    let applied = g.apply(t, now, out);
-                    answers.extend(answers_after(g, applied));
-                    h.store.prune(g);
-                    if let (Some(step), Some(gen)) = (g.names.take_swept(), g.gen()) {
-                        h.store.names_step(&h.id, &gen, &step).await;
-                    }
-                    for s in &dealt {
-                        shared.reseat_done(&h.id, s);
-                    }
-                    // Eager seats seated or refused: asked no more
-                    settled.extend(dealt);
-                    if let Some(gen) = g.gen().filter(|_| anew && g.stored) {
-                        eager_all(shared, h, g.kept_seats, gen, None);
-                    }
-                }
+                Ok(()) => commit_stored(shared, h, g, t, now, out, answers, settled).await,
                 Err(Fail::Check(d)) => {
                     warn!(group = %h.id, "a commit's version ids were used: {d}");
-                    g.store_failed(t, now, out);
+                    g.versions_used(t, now, out);
                 }
                 Err(Fail::Store(e)) => {
                     warn!(group = %h.id, "storing a commit failed: {e}");
                     g.store_failed(t, now, out);
+                }
+                Err(Fail::Unsure(e)) => {
+                    warn!(group = %h.id, "a commit's answer was lost, and the database does not say yet whether its head moved: {e}");
+                    g.commit_unsure(t, now);
                 }
             }
         }
@@ -2386,6 +2442,7 @@ async fn handle_msg(
         Msg::FloorAhead { sid, header } => g.floor_ahead(sid, &header, now, out),
         Msg::Gate { gated } => g.set_gate(gated, now, out),
         Msg::Anonymous { anonymous } => g.room_anonymous(anonymous, now, out),
+        Msg::RosterAgain { sid } => g.room_roster_again(sid, out),
         Msg::Welcomes {
             sid,
             due,

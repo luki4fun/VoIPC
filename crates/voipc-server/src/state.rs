@@ -126,8 +126,13 @@ pub struct ServerState {
     pub ban_salt: [u8; 32],
     /// `bans.json`, on a relay without accounts; None keeps bans in memory.
     pub bans_file: Option<std::path::PathBuf>,
+    /// The channels.json this relay started from; None without one: what is changed in the app
+    /// on its channels is written back into it (`layout::keep_through`).
+    pub channels_file: Option<crate::channels::keep::ChannelsFile>,
     /// One writer of `bans.json` at a time.
     pub bans_writer: std::sync::Mutex<()>,
+    /// When the server's certificate ends (`tls.rs`); None where that cannot be read.
+    pub(crate) cert_end: Option<crate::tls::CertEnd>,
     /// Next user_id counter (session_id is always equal to user_id).
     next_user_id: AtomicU32,
     /// Next channel_id counter (0 is reserved for General).
@@ -299,7 +304,9 @@ impl ServerState {
             chat_mods_reads: Default::default(),
             ban_salt: rand::random(),
             bans_file: None,
+            channels_file: None,
             bans_writer: std::sync::Mutex::new(()),
+            cert_end: None,
             next_user_id: AtomicU32::new(1),
             next_channel_id: AtomicU32::new(next_id),
             routing: crate::routing::Routing::default(),

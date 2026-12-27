@@ -19,8 +19,22 @@ pub struct Rung {
 
 /// The face ladder (camera-c0 "Sender", `CAMERA_LEVELS` on the page): a face keeps its frame
 /// rate and gives up size first, then half its frames, then the camera pauses ("paused: weak
-/// link"). Level 0 is the top.
-pub const LEVELS: [Rung; 4] = [
+/// link"). The first [`QUALITIES`] rungs are the qualities a person picks from: a camera starts at
+/// the one picked ([`top`]) and never climbs above it. The best one stays within what every relay
+/// since 1.17.0 lets a camera send (150 fragments a second, some 1.4 Mbit/s).
+pub const LEVELS: [Rung; 6] = [
+    Rung {
+        width: 1280,
+        height: 720,
+        fps: 30,
+        kbps: 1100,
+    },
+    Rung {
+        width: 960,
+        height: 540,
+        fps: 30,
+        kbps: 850,
+    },
     Rung {
         width: 640,
         height: 360,
@@ -46,15 +60,22 @@ pub const LEVELS: [Rung; 4] = [
         kbps: 120,
     },
 ];
-/// The level past the last rung: nothing is encoded, the tile says "paused: weak link".
+/// The level past the last rung: nothing is encoded, our own tile says "paused: weak link".
 pub const PAUSED: usize = LEVELS.len();
+/// How many of the ladder's first rungs a person may pick as their camera's quality.
+pub const QUALITIES: usize = 3;
+/// The quality of a camera nobody picked one for: 960x540 (`CAMERA_DEFAULT_TOP` on the page).
+pub const DEFAULT_TOP: usize = 1;
 
-/// The safety net: a keyframe at least this often while encoding (never the share's 4 s).
+/// The safety net: a keyframe at least this often while encoding (the share has its own, 30 s).
 pub const KEY_NET_MS: u64 = 20_000;
 /// Forced keyframes (viewers' asks) at most this often: 9 tiles joining are not 9 keys.
 pub const KEY_SPACING_MS: u64 = 500;
 /// A step down waits this long after the last change, so one trouble is one step.
 pub const STEP_HOLD_MS: u64 = 2_000;
+/// Trouble seen this soon after a change is still the trouble that made it: the relay says one
+/// drop at its next tick or two, before the lower rung had time to help.
+pub const STEP_SETTLE_MS: u64 = 1_500;
 /// A climb (or a paused camera's return) needs this long without trouble since the last one.
 pub const CLIMB_AFTER_MS: u64 = 8_000;
 /// The most cameras a viewer watches at once: the relay's default cap (`cameras_watched`),
@@ -71,14 +92,35 @@ pub const ACK_MARGIN_MS: u64 = 50;
 /// holds a frame or two, which is no trouble.
 pub const YIELDS_FOR_TROUBLE: usize = 5;
 
+/// The rung a camera starts at and climbs back to for the quality picked, given by its picture's
+/// height (`cameraTop` on the page): [`DEFAULT_TOP`] for none picked, or one that is not offered.
+pub fn top(height: Option<u32>) -> usize {
+    LEVELS[..QUALITIES]
+        .iter()
+        .position(|r| Some(r.height) == height)
+        .unwrap_or(DEFAULT_TOP)
+}
+
+/// The top of a camera picked at `picked` while `cameras_on` cameras are on in its room, ours
+/// included (`cameraTopAmong` on the page). Every viewer decodes them all, in tiles the smaller the
+/// more there are: two go out at 1280x720 at most, three or four at 960x540, more at 640x360, so
+/// they never cost a viewer more than nine cameras at 640x360 do.
+pub fn top_among(picked: usize, cameras_on: usize) -> usize {
+    picked.max(match cameras_on {
+        0..=2 => 0,
+        3..=4 => 1,
+        _ => 2,
+    })
+}
+
 /// The rung a level encodes at; None while paused.
 pub fn rung(level: usize) -> Option<Rung> {
     LEVELS.get(level).copied()
 }
 
-/// The size a camera sends at `level`: the source's shape within the rung's box, never larger
-/// than the source, in even numbers (H.264's 4:2:0 needs them); (0, 0) while paused
-/// (`cameraSize` on the page).
+/// The size a camera sends at `level`: the source's shape within the rung's box, which stands
+/// for a picture that does (a phone held upright), never larger than the source, in even numbers
+/// (H.264's 4:2:0 needs them); (0, 0) while paused (`cameraSize` on the page).
 pub fn size(source: (u32, u32), level: usize) -> (u32, u32) {
     let Some(rung) = rung(level) else {
         return (0, 0);
@@ -87,9 +129,14 @@ pub fn size(source: (u32, u32), level: usize) -> (u32, u32) {
     if sw == 0 || sh == 0 {
         return (0, 0);
     }
+    let (box_w, box_h) = if sh > sw {
+        (rung.height, rung.width)
+    } else {
+        (rung.width, rung.height)
+    };
     let scale = 1f64
-        .min(f64::from(rung.width) / f64::from(sw))
-        .min(f64::from(rung.height) / f64::from(sh));
+        .min(f64::from(box_w) / f64::from(sw))
+        .min(f64::from(box_h) / f64::from(sh));
     // Math.round on the page: halves up
     let even =
         |n: u32| -> u32 { (2.0 * (f64::from(n) * scale / 2.0 + 0.5).floor()).max(2.0) as u32 };
@@ -100,14 +147,24 @@ pub fn size(source: (u32, u32), level: usize) -> (u32, u32) {
 /// sign that the camera is too much (its viewers' links dropped or fell behind,
 /// `CameraLinkSummary`; our uplink queued; frames that had to yield to the share); None: never.
 /// `since_change_ms`: since the level last changed. Trouble steps it down one rung (to the pause
-/// at most), at most once per [`STEP_HOLD_MS`]; a quiet [`CLIMB_AFTER_MS`] climbs one rung.
-pub fn next_level(level: usize, since_trouble_ms: Option<u64>, since_change_ms: u64) -> usize {
-    let fresh = since_trouble_ms.is_some_and(|t| t < since_change_ms);
+/// at most), at most once per [`STEP_HOLD_MS`] and only if it went on past [`STEP_SETTLE_MS`]
+/// after the last change; a quiet [`CLIMB_AFTER_MS`] climbs one rung, up to `top`, which a camera
+/// above it goes down to at once ([`top_among`]).
+pub fn next_level(
+    level: usize,
+    top: usize,
+    since_trouble_ms: Option<u64>,
+    since_change_ms: u64,
+) -> usize {
+    if level < top {
+        return top;
+    }
+    let fresh = since_trouble_ms.is_some_and(|t| since_change_ms >= t + STEP_SETTLE_MS);
     if fresh && level < PAUSED && since_change_ms >= STEP_HOLD_MS {
         return level + 1;
     }
     let quiet = since_trouble_ms.is_none_or(|t| t >= CLIMB_AFTER_MS);
-    if level > 0 && quiet && since_change_ms >= CLIMB_AFTER_MS {
+    if level > top && quiet && since_change_ms >= CLIMB_AFTER_MS {
         return level - 1;
     }
     level
@@ -129,9 +186,14 @@ pub fn in_flight_cap(fps: u32, least_ms: Option<u64>) -> usize {
 }
 
 /// Whether the camera's link summary counts as trouble (`cameraLinkTrouble` on the page): most of
-/// its viewers' links dropped for or behind (as a share's), or most of them reported loss.
+/// its viewers' links dropped for or behind (as a share's), or most of them reported loss while
+/// the relay says so of at least one. Reports alone never count (a share's do from two viewers
+/// on, the app's `reports_step_down`): a viewer reports the gap a drop left up to 2 s after the
+/// relay counted the drop, and the relay keeps that report for 2 s more, so one drop walked a
+/// camera down to its pause; and a lone lost frame is a keyframe's to repair.
 pub fn link_trouble(viewers: u32, reporters: u32, dropped: u32, behind: u32) -> bool {
-    viewers > 0 && 2 * u64::from(dropped.max(behind).max(reporters)) > u64::from(viewers)
+    let said = dropped.max(behind);
+    viewers > 0 && said > 0 && 2 * u64::from(said.max(reporters)) > u64::from(viewers)
 }
 
 /// Whether the next frame is a keyframe (`cameraWantsKey` on the page): the first since the

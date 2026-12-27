@@ -5,7 +5,17 @@ import { MAX_MESSAGES, readingAt } from "../chat-rules.js";
 import { serverKey } from "./connection.js";
 import { historyPrefix, onServer } from "./history-scope.js";
 import type { ChatMessage } from "../types.js";
-import { clearedBefore, chatKey, unreadPerChannel, unseenChannels, openedIds } from "./chat-state.js";
+import {
+  channelMessages,
+  chatKey,
+  clearedBefore,
+  dmConversations,
+  dmKey,
+  dmMessages,
+  openedIds,
+  unreadPerChannel,
+  unseenChannels,
+} from "./chat-state.js";
 import { scheduleSave } from "./chat-save.js";
 import { thisConnection, held, hidesSeen, postsMarks, postsMarkCount } from "./chat-hides.js";
 
@@ -154,6 +164,37 @@ export function clearChannelUnread(server: string, channelName: string) {
     map.delete(key);
     return new Map(map);
   });
+}
+
+/**
+ * We wrote in this conversation at `at` on another device (`own`: our account), so what stands
+ * before that was read there: only what came after goes on counting, and "New" begins there.
+ */
+export function readElsewhere(server: string, kind: "channel" | "dm", name: string, at: number, own: string): void {
+  const key = kind === "dm" ? dmKey(server, name) : chatKey(server, name);
+  const rows = get(kind === "dm" ? dmMessages : channelMessages).get(key) ?? [];
+  const later = rows.filter((m) => !m.kind && m.account !== own && readingAt(m) > at);
+  const counted =
+    kind === "dm"
+      ? (get(dmConversations.peek(server)).find((c) => c.username === name)?.unread ?? 0)
+      : (get(unreadPerChannel).get(key) ?? 0);
+  const count = Math.min(counted, later.length);
+  if (count > 0) unreadSince.set(key, later[0].timestamp);
+  else unreadSince.delete(key);
+  if (kind === "channel" && later.length === 0 && get(unseenChannels).has(key)) {
+    unseenChannels.update((set) => new Set([...set].filter((k) => k !== key)));
+  }
+  if (count === counted) return;
+  if (kind === "dm") {
+    dmConversations.of(server).update((convos) => convos.map((c) => (c.username === name ? { ...c, unread: count } : c)));
+  } else {
+    unreadPerChannel.update((map) => {
+      const next = new Map(map);
+      if (count > 0) next.set(key, count);
+      else next.delete(key);
+      return next;
+    });
+  }
 }
 
 /**

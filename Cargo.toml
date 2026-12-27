@@ -24,7 +24,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "1.17.0"
+version = "1.18.0"
 edition = "2021"
 license = "MIT"
 # The toolchain CI tests with (rust-toolchain.toml)
@@ -42,9 +42,9 @@ voipc-relay-gk = { path = "crates/voipc-relay-gk" }
 voipc-relay-rate = { path = "crates/voipc-relay-rate" }
 # Our libraries in their own repositories; a bump is a new tag here (and in fuzz/,
 # crates/voipc-media-wasm), with the CHANGELOG naming it.
-l4f-audio = { git = "https://github.com/luki4fun/l4f-audio.git", tag = "v0.1.1" }
-l4f-media = { git = "https://github.com/luki4fun/l4f-media.git", tag = "v0.1.0" }
-l4f-video = { git = "https://github.com/luki4fun/l4f-video.git", tag = "v0.1.1" }
+l4f-audio = { git = "https://github.com/luki4fun/l4f-audio.git", tag = "v0.1.3" }
+l4f-media = { git = "https://github.com/luki4fun/l4f-media.git", tag = "v0.1.1" }
+l4f-video = { git = "https://github.com/luki4fun/l4f-video.git", tag = "v0.1.2" }
 # The relay's accounts. To build against a checkout of l4f-accounts next to this repo, add
 #   [patch."https://github.com/luki4fun/l4f-accounts.git"]
 #   l4f-accounts = { path = "../l4f-accounts" }
@@ -91,12 +91,16 @@ debug = false
 
 # wtransport 0.7.2 drops half-read control-stream frames, closing about 2 connects in 1000
 # on a busy relay (upstream issue #331; test: settings_split_by_the_session_request_still_open_the_session
-# in crates/voipc-server/src/web.rs). The fork is upstream's 0.7.2 tag plus that one fix.
+# in crates/voipc-server/src/web/tests.rs), and leaves a connection open for good once a
+# stream's first bytes never come (issue #330; test: half_a_stream_type_does_not_outlive_the_setup_deadline).
+# The fork is upstream's 0.7.2 tag plus the first fix, upstream's #324 from after it, and two
+# commits of the open pull request #334: the driver ends its stream tasks (#330) and unknown
+# frames are skipped (#327).
 # The nightly job wtransport-fork says when upstream releases again; then this block goes,
-# or the fork's commit moves onto the release. It must stay a 0.7.x version, or cargo
+# or what is still missing moves onto the release. It must stay a 0.7.x version, or cargo
 # quietly ignores it.
 [patch.crates-io]
-wtransport = { git = "https://github.com/luki4fun/wtransport.git", tag = "0.7.2-voipc.1" }
+wtransport = { git = "https://github.com/luki4fun/wtransport.git", tag = "0.7.2-voipc.2" }
 # The one libopus every build links (1.15.0): audiopus_sys 0.2.2's bindings over
 # xiph's libopus 1.6.1, built from the release tarball pinned by SHA-256 and
 # linked statically, never the system's (l4f-audiopus-sys's README.md).

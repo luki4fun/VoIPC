@@ -218,10 +218,20 @@ fn a_device_list_serializes_as_the_pages() {
     let d = CameraDevice {
         id: "v4l2_input.usb".into(),
         label: "Webcam".into(),
+        facing: None,
     };
     assert_eq!(
         serde_json::to_value(&d).unwrap(),
         serde_json::json!({"deviceId": "v4l2_input.usb", "label": "Webcam"})
+    );
+    let back = CameraDevice {
+        id: "0".into(),
+        label: "Back camera".into(),
+        facing: Some(Facing::Environment),
+    };
+    assert_eq!(
+        serde_json::to_value(&back).unwrap(),
+        serde_json::json!({"deviceId": "0", "label": "Back camera", "facing": "environment"})
     );
 }
 
@@ -230,7 +240,8 @@ fn mode(width: u32, height: u32, fps: f64) -> Mode {
 }
 
 #[test]
-fn a_device_is_asked_for_the_smallest_fluid_mode_that_holds_the_top_rung() {
+fn a_device_is_asked_for_the_smallest_fluid_mode_that_holds_the_quality() {
+    let [hd, high, small] = [0, 1, 2].map(|top| LEVELS[top]);
     let modes = [
         mode(1920, 1080, 30.0),
         mode(640, 480, 30.0),
@@ -238,16 +249,130 @@ fn a_device_is_asked_for_the_smallest_fluid_mode_that_holds_the_top_rung() {
         mode(320, 240, 30.0),
         mode(640, 360, 15.0),
     ];
-    assert_eq!(pick_mode(&modes), Some(2));
+    assert_eq!(pick_mode(&modes, small), Some(2));
+    assert_eq!(pick_mode(&modes, high), Some(0));
+    assert_eq!(pick_mode(&modes, hd), Some(0));
     // Only slow modes hold it: a fluid smaller one is better than a slow larger one
     let modes = [
         mode(1280, 720, 10.0),
         mode(424, 240, 30.0),
         mode(320, 180, 30.0),
     ];
-    assert_eq!(pick_mode(&modes), Some(1));
+    assert_eq!(pick_mode(&modes, small), Some(1));
     // Nothing fluid at all: the smallest that holds it
     let modes = [mode(1920, 1080, 5.0), mode(1280, 720, 10.0)];
-    assert_eq!(pick_mode(&modes), Some(1));
-    assert_eq!(pick_mode(&[]), None);
+    assert_eq!(pick_mode(&modes, small), Some(1));
+    assert_eq!(pick_mode(&[], small), None);
+}
+
+/// A device that opens and never sends a picture (the v4l2 link whose buffers were refused).
+fn silent(slot: Arc<PictureSlot>) -> (Capture, Arc<AtomicBool>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
+    let thread = std::thread::spawn({
+        let (stop, closed) = (stop.clone(), closed.clone());
+        move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            closed.store(true, Ordering::Relaxed);
+        }
+    });
+    (Capture::new(stop, thread, slot), closed)
+}
+
+#[test]
+fn an_open_answers_once_the_first_picture_came_and_leaves_it_for_the_camera() {
+    let slot = PictureSlot::new();
+    let (capture, _) = stand_in(slot.clone());
+    let capture = tauri::async_runtime::block_on(first_picture(capture, Duration::from_secs(2)))
+        .expect("it sends");
+    assert!(capture.alive());
+    assert!(
+        slot.take(Duration::ZERO).is_some(),
+        "the picture was not taken"
+    );
+}
+
+#[test]
+fn a_camera_that_sends_nothing_fails_in_words_and_closes() {
+    let slot = PictureSlot::new();
+    let (capture, closed) = silent(slot.clone());
+    let started = Instant::now();
+    let err = tauri::async_runtime::block_on(first_picture(capture, Duration::from_millis(100)))
+        .err()
+        .expect("no picture: no camera");
+    assert_eq!(err, NO_PICTURE);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(came_within(Duration::from_secs(2), || closed.load(Ordering::Relaxed)));
+}
+
+#[test]
+fn a_capture_that_ended_says_its_first_reason_at_once() {
+    let slot = PictureSlot::new();
+    let (capture, _) = silent(slot.clone());
+    slot.end("The camera could not start: no buffers".into());
+    slot.end("a later reason".into());
+    assert!(!slot.is_open());
+    assert!(!capture.alive());
+    assert_eq!(
+        capture.why_ended().as_deref(),
+        Some("The camera could not start: no buffers")
+    );
+    let started = Instant::now();
+    let err = tauri::async_runtime::block_on(first_picture(capture, Duration::from_secs(5)))
+        .err()
+        .expect("ended");
+    assert_eq!(err, "The camera could not start: no buffers");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "not the whole wait"
+    );
+}
+
+#[test]
+fn a_camera_whose_pictures_stop_is_not_alive_and_says_so() {
+    let Some(born) = Instant::now().checked_sub(STALL * 2) else {
+        return;
+    };
+    // A slot made long ago whose one picture came at its start
+    let slot = Arc::new(PictureSlot {
+        picture: Mutex::new(None),
+        came: Condvar::new(),
+        open: AtomicBool::new(true),
+        born,
+        last: AtomicU64::new(1),
+        ended: Mutex::new(None),
+    });
+    assert!(slot.since_last().unwrap() > STALL);
+    let (capture, _) = silent(slot);
+    assert!(!capture.alive());
+    assert_eq!(capture.why_ended().as_deref(), Some(STALLED));
+    // A fresh one: no picture yet is the first-picture wait's to judge, not a stall
+    let (fresh, _) = silent(PictureSlot::new());
+    assert!(fresh.alive());
+    assert_eq!(fresh.why_ended(), None);
+}
+
+#[test]
+fn a_camera_asked_for_by_where_it_looks_is_the_picked_one_if_it_does() {
+    let list = [
+        ("1", Some(Facing::User)),
+        ("0", Some(Facing::Environment)),
+        ("2", Some(Facing::Environment)),
+        ("9", None),
+    ]
+    .map(|(id, facing)| CameraDevice {
+        id: id.into(),
+        label: String::new(),
+        facing,
+    });
+    let asked = |facing, picked| looking(&list, facing, picked);
+    assert_eq!(asked(Facing::Environment, None).as_deref(), Some("0"));
+    assert_eq!(asked(Facing::Environment, Some("2")).as_deref(), Some("2"));
+    // Picked, but it looks the other way, or is gone
+    assert_eq!(asked(Facing::User, Some("2")).as_deref(), Some("1"));
+    assert_eq!(asked(Facing::User, Some("7")).as_deref(), Some("1"));
+    // A computer's cameras do not say
+    assert_eq!(looking(&list[3..], Facing::User, Some("9")), None);
 }

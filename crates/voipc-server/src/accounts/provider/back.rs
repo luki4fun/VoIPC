@@ -435,5 +435,7 @@ async fn finish<S: AsyncRead + AsyncWrite + Unpin>(
         prekey_bundle,
         vault_proven: true,
         by_secret: false,
+        device: None,
+        auto: false,
     })
 }

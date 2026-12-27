@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isAnimated, sniff } from "./file-sniff.ts";
+import { askedAs, isAnimated, sniff } from "./file-sniff.ts";
 
 const bytes = (...parts: (number[] | string)[]) =>
   Uint8Array.from(parts.flatMap((p) => (typeof p === "string" ? Array.from(p, (c) => c.charCodeAt(0)) : p)));
@@ -44,6 +44,11 @@ test("whatever could run or be drawn as a page is never shown, only saved", () =
   ]) {
     assert.equal(sniff(b), null, String.fromCharCode(...b.subarray(0, 12)));
   }
+});
+
+test("a QuickTime video is asked about as an MP4", () => {
+  assert.equal(askedAs(sniff(bytes([0, 0, 0, 0x20], "ftypqt  "))!.mime), "video/mp4");
+  assert.equal(askedAs("video/webm"), "video/webm");
 });
 
 test("a moving picture is told apart from a still one", () => {

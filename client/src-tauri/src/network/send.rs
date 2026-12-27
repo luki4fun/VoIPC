@@ -335,7 +335,6 @@ impl VideoInFlight {
 
     /// Whether a frame of ours waits for the link at `now`: the oldest not yet delivered was
     /// written longer ago than the least round trip and `WAITS_PAST_RTT`.
-    #[cfg(not(target_os = "android"))]
     pub(crate) fn waits(&self, now: std::time::Instant) -> bool {
         let mut inner = self.lock();
         inner.prune(now);

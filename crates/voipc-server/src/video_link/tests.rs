@@ -1,4 +1,5 @@
 use super::*;
+use crate::video_stream::Stream;
 
 const SHARER: SessionId = 7;
 
@@ -13,10 +14,14 @@ fn window_queued(link: &ViewerLink, at: Instant) -> Option<u64> {
     link.window(at)
 }
 
-/// Which of a viewer's asks, one each second for `seconds`, reach the sharer.
+/// Which of a viewer's asks, one each second for `seconds`, reach the sharer, whose share goes
+/// on meanwhile.
 fn asks_sent(link: &ViewerLink, start: Instant, seconds: u64) -> Vec<u64> {
     (0..seconds)
-        .filter(|&s| link.ask_keyframe(SHARER, start + secs(s), || true))
+        .filter(|&s| {
+            link.saw_share(start + secs(s));
+            link.ask_keyframe(SHARER, start + secs(s), || true)
+        })
         .collect()
 }
 
@@ -33,6 +38,7 @@ fn with_room(t0: Instant) -> ViewerLink {
 fn held(t0: Instant) -> ViewerLink {
     let link = with_room(t0);
     link.saw_rtt(Duration::from_millis(120), t0);
+    link.saw_share(t0);
     link.dropped(t0);
     link
 }
@@ -73,6 +79,7 @@ fn a_viewer_that_was_quiet_starts_from_the_first_gap_again() {
     assert!(link.ask_keyframe(SHARER, t0 + secs(34), || true));
     // An ask that comes after the gap with none refused in it keeps the first gap
     assert!(link.ask_keyframe(SHARER, t0 + secs(39), || true));
+    link.saw_share(t0 + secs(42));
     assert!(!link.ask_keyframe(SHARER, t0 + secs(42), || true));
 }
 
@@ -108,15 +115,17 @@ fn the_gap_follows_the_path() {
     );
     // A queue and a drop again: held, the gap 4 s from the last ask, doubled after it as the
     // viewer kept asking
-    link.saw_rtt(ms(120), t0 + secs(7));
+    link.saw_rtt(ms(121), t0 + secs(7));
     link.dropped(t0 + secs(7));
     for s in 7..=10 {
+        link.saw_share(t0 + secs(s));
         assert!(
             !link.ask_keyframe(SHARER, t0 + secs(s), || true),
             "held: 4 s, at {s} s"
         );
     }
     assert!(link.ask_keyframe(SHARER, t0 + ms(10_500), || true));
+    link.saw_share(t0 + secs(18));
     assert!(
         !link.ask_keyframe(SHARER, t0 + ms(18_499), || true),
         "held: 8 s"
@@ -193,6 +202,7 @@ fn drop_asks_sent(link: &ViewerLink, from: Instant, seconds: u64) -> (Vec<Durati
     let sent = (0..seconds * 10)
         .map(|tenth| Duration::from_millis(100 * tenth))
         .filter(|&after| {
+            link.saw_share(from + after);
             link.drop_waits(SHARER, from + after, after.is_zero(), || {
                 tried += 1;
                 true
@@ -447,6 +457,7 @@ fn a_drop_while_held_keeps_the_window_until_its_keyframe_is_delivered() {
     // Ten seconds of a drained path (its least round trip): still held
     for s in 1..=10 {
         link.saw_rtt(ms(50), t0 + secs(s));
+        link.saw_share(t0 + secs(s));
         assert_eq!(link.window(t0 + secs(s)), Some(12_000), "at {s} s");
     }
     // The drop's keyframe goes alone, and the delta behind it waits for room
@@ -455,6 +466,7 @@ fn a_drop_while_held_keeps_the_window_until_its_keyframe_is_delivered() {
     assert!(!link.fits(1, key_at));
     // One the viewer stopped does not end the drop
     link.delivered(3, key_at + ms(10), false);
+    link.saw_share(key_at + secs(5));
     assert_eq!(link.window(key_at + secs(5)), Some(12_000));
     // The next one delivered does, `HELD_FOR` later as after a queue the path showed
     link.admitted(4, 20_000, true, key_at + secs(5));
@@ -473,20 +485,226 @@ fn a_drop_while_held_keeps_the_window_until_its_keyframe_is_delivered() {
     assert_eq!(other.window(t0), None);
 }
 
+/// A share that ends in a drop (its sharer stopped, the viewer closed it or went to an edge)
+/// sends no keyframe over this link any more: the drop's hold ends with it, or the viewer's
+/// cameras would give way to nothing until it reconnects.
+#[test]
+fn a_drops_hold_ends_with_the_share() {
+    let t0 = Instant::now();
+    let link = ViewerLink::default();
+    link.track_deliveries();
+    link.saw_rtt(Duration::from_millis(50), t0);
+    link.admitted(1, 10_000, false, t0);
+    link.delivered(1, t0 + Duration::from_millis(100), true);
+    assert!(window_queued(&link, t0).is_some());
+    link.saw_share(t0);
+    link.dropped(t0);
+    // Its refused frames go on: held, however long
+    link.saw_share(t0 + secs(20));
+    assert!(link.window(t0 + secs(20) + SHARE_LATELY / 2).is_some());
+    // They end
+    assert_eq!(link.window(t0 + secs(20) + SHARE_LATELY), None);
+}
+
+/// A frame of camera 8.
+fn camera(id: u32) -> FrameKey {
+    FrameKey {
+        stream: Stream::camera(8),
+        id,
+    }
+}
+
+/// `link` measures a round trip of about `rtt` every 40 ms for `lasts` (somebody talks), with a
+/// frame of a camera let in each time cameras need not yield, and delivered before the next.
+/// When it ended.
+fn cameras_come(link: &ViewerLink, rtt: Duration, lasts: Duration, from: Instant) -> Instant {
+    let mut now = from;
+    let mut wobble = Duration::ZERO;
+    while now < from + lasts {
+        link.saw_rtt(rtt + wobble, now);
+        wobble = Duration::from_micros(300) - wobble;
+        if !link.cameras_yield(now) {
+            link.admitted(camera(1), 500, false, now);
+            link.delivered(camera(1), now + Duration::from_millis(20), true);
+        }
+        now += Duration::from_millis(40);
+    }
+    now
+}
+
+/// A round trip that rises and stays so whether the cameras send or not (a download on the same
+/// line, a longer way) is that path from then on: they wait until the least one is forgotten.
+#[test]
+fn a_rise_that_stays_holds_cameras_back_until_the_least_round_trip_is_forgotten() {
+    let t0 = Instant::now();
+    let link = with_room(t0);
+    let raised = Duration::from_millis(105);
+    let gives_way = |now| link.cameras_yield(now) && link.window(now).is_some();
+    let now = cameras_come(&link, raised, Duration::from_millis(1_500), t0);
+    assert!(gives_way(now));
+    let now = cameras_come(&link, raised, LEAST_RTT_WINDOW + HELD_FOR, now);
+    assert!(!gives_way(now), "that is its way now");
+}
+
+/// A second is long when the queue grows fast: one deeper than Wi-Fi's delays stops them at once.
+#[test]
+fn a_deep_queue_stops_cameras_without_waiting_a_second() {
+    let t0 = Instant::now();
+    let link = with_room(t0);
+    link.saw_rtt(Duration::from_millis(145), t0 + Duration::from_millis(40));
+    assert!(!link.cameras_yield(t0 + Duration::from_millis(40)));
+    link.saw_rtt(Duration::from_millis(155), t0 + Duration::from_millis(80));
+    assert!(link.cameras_yield(t0 + Duration::from_millis(80)));
+}
+
+/// In a call where nobody talks nothing measures the round trip while the cameras are refused:
+/// each refused frame brings the old value again. That is no queue, or one hiccup would hold them
+/// until the least round trip is forgotten. With a frame still on its way it is one.
+#[test]
+fn a_round_trip_nobody_measured_again_shows_no_queue() {
+    let deep = Duration::from_millis(400);
+    for on_its_way in [false, true] {
+        let t0 = Instant::now();
+        let link = with_room(t0);
+        link.admitted(camera(0), 500, false, t0);
+        link.delivered(camera(0), t0 + Duration::from_millis(20), true);
+        if on_its_way {
+            link.admitted(camera(1), 500, false, t0);
+        }
+        for frame in 0..=50 {
+            link.saw_rtt(deep, t0 + Duration::from_millis(40) * frame);
+        }
+        assert_eq!(link.window(t0 + HELD_FOR).is_some(), on_its_way);
+        // Its next measurement counts again
+        link.saw_rtt(deep - Duration::from_millis(1), t0 + HELD_FOR);
+        assert!(link.window(t0 + HELD_FOR).is_some());
+    }
+}
+
+/// A queue that goes when the cameras stop was theirs: they wait their time.
+#[test]
+fn a_queue_that_drains_without_the_cameras_was_theirs() {
+    let t0 = Instant::now();
+    let link = with_room(t0);
+    let now = cameras_come(
+        &link,
+        Duration::from_millis(120),
+        Duration::from_millis(1_500),
+        t0,
+    );
+    let now = cameras_come(&link, Duration::from_millis(50), secs(10), now);
+    assert!(link.cameras_yield(now));
+}
+
+/// The voice that queued behind the cameras' last frame keeps the round trip up for seconds
+/// after it was acked, on a link the voice fills to a good part: still their queue, and with
+/// nobody talking it is not even measured again.
+#[test]
+fn what_the_cameras_queue_leaves_behind_is_still_their_queue() {
+    let t0 = Instant::now();
+    let link = with_room(t0);
+    let step = Duration::from_millis(40);
+    link.admitted(camera(1), 100_000, false, t0);
+    let mut now = t0;
+    for more in 0..100u32 {
+        link.saw_rtt(Duration::from_millis(1_600 + u64::from(more)), now);
+        now += step;
+    }
+    link.delivered(camera(1), now, true);
+    // 150 kbit/s with somebody talking: 0.43 s less a second
+    for tenth in 0..75u32 {
+        link.saw_rtt(Duration::from_millis(1_600) - step * tenth * 43 / 100, now);
+        assert!(link.cameras_yield(now), "{:?} in", now - t0);
+        now += step;
+    }
+    for _ in 0..250 {
+        link.saw_rtt(Duration::from_millis(400), now);
+        assert!(link.cameras_yield(now), "{:?} in", now - t0);
+        now += step;
+    }
+}
+
+/// A share the viewer's link could not carry says nothing of its cameras: once it is gone, a
+/// round trip raised for a moment stops none.
+#[test]
+fn a_shares_queue_does_not_make_the_path_too_small_for_cameras() {
+    let t0 = Instant::now();
+    let link = with_room(t0);
+    let raised = Duration::from_millis(120);
+    for tenth in 0..80 {
+        let at = t0 + Duration::from_millis(100) * tenth;
+        link.saw_share(at);
+        link.saw_rtt(raised, at);
+    }
+    let gone = t0 + secs(8) + SHARE_LATELY;
+    link.saw_rtt(Duration::from_millis(50), gone);
+    link.saw_rtt(raised, gone + secs(1));
+    assert!(!link.cameras_yield(gone + secs(1)));
+}
+
+/// A path whose queue lasted once is tried again after a while; one that is too small each time
+/// is tried less and less, since each trial costs the viewer's voice a second in that queue.
+#[test]
+fn a_path_that_stays_too_small_for_cameras_is_tried_less_and_less() {
+    let link = with_room(Instant::now());
+    let mut now = Instant::now();
+    // The queue shows for `QUEUE_LASTS`, then drains: until when cameras yield to it after that
+    let mut yields_for = |after: Duration| {
+        now += after;
+        link.saw_rtt(Duration::from_millis(50), now);
+        for wobble in 0..11 {
+            link.saw_rtt(Duration::from_micros(120_000 + wobble), now);
+            now += Duration::from_millis(100);
+        }
+        link.saw_rtt(Duration::from_millis(50), now);
+        let from = now - Duration::from_millis(100);
+        (0..600)
+            .map(secs)
+            .find(|&s| !link.cameras_yield(from + s))
+            .unwrap()
+    };
+    assert_eq!(yields_for(secs(1)), SMALL_FIRST);
+    assert_eq!(yields_for(secs(31)), 2 * SMALL_FIRST);
+    assert_eq!(yields_for(secs(70)), 4 * SMALL_FIRST);
+    assert_eq!(yields_for(secs(150)), SMALL_MOST);
+    assert_eq!(yields_for(secs(260)), SMALL_MOST, "no longer than that");
+    assert_eq!(
+        yields_for(secs(600)),
+        SMALL_FIRST,
+        "a path that was fine since"
+    );
+}
+
+/// With no share over the link lately a raised round trip holds no camera back, so a camera's
+/// keyframe is asked for within the short gap; beside a share, within the long one.
+#[test]
+fn a_cameras_asks_keep_the_long_gap_only_beside_a_share() {
+    let t0 = Instant::now();
+    let link = with_room(t0);
+    for s in [0, 2, 4] {
+        link.saw_rtt(Duration::from_millis(120 + s), t0 + secs(s));
+        assert!(
+            link.ask_camera_keyframe(8, t0 + secs(s), || true),
+            "alone, at {s} s"
+        );
+    }
+    let t1 = t0 + secs(6);
+    link.saw_share(t1);
+    link.saw_rtt(Duration::from_millis(120), t1);
+    assert!(!link.ask_camera_keyframe(8, t1, || unreachable!()));
+    link.saw_rtt(Duration::from_millis(121), t0 + secs(8));
+    assert!(link.ask_camera_keyframe(8, t0 + secs(8), || true));
+}
+
 /// 1.17: a camera's frames share the link's flight (they are on the path) but none of the
 /// share's own: a camera's keyframe is no keyframe of the share's (it ends no drop hold), a
 /// camera's frame of the same id is another frame, and its drops and keyframe asks are its
 /// own, per camera, never in the share's link counts or gap.
 #[test]
 fn a_cameras_frames_share_the_flight_but_not_the_shares_drops_or_gap() {
-    use crate::video_stream::{FrameKey, Stream};
     let link = ViewerLink::default();
     link.track_deliveries();
     let t0 = Instant::now();
-    let camera = |id| FrameKey {
-        stream: Stream::camera(8),
-        id,
-    };
     let share = |id| FrameKey {
         stream: Stream::share(7),
         id,
@@ -562,6 +780,7 @@ fn a_cameras_keyframe_ends_no_drop_hold_of_the_shares() {
     link.delivered(camera_key, t1 + Duration::from_millis(5), true);
     // Long past the queue: still held, the share's keyframe has not come
     let later = t1 + HELD_FOR * 3;
+    link.saw_share(later);
     assert!(
         link.window(later).is_some(),
         "a camera's keyframe ended the share's hold"

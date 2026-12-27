@@ -12,7 +12,9 @@
 //!   commit point;
 //! - the old binary stays as `<exe>.previous`; a new one that never gets as
 //!   far as serving is replaced by it again at its next start, and its
-//!   version is not taken again (`<exe>.failed`).
+//!   version is not taken again (`<exe>.failed`), nor is one that is not signed for this or
+//!   does not run here. What only stood in the way (a broken download, a full disk) is tried
+//!   again an hour later.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,6 +45,9 @@ const STABLE_FEED: &str = "https://github.com/luki4fun/voipc/releases/latest/dow
 const RC_FEED: &str = "https://github.com/luki4fun/voipc/releases/download/updater-rc/latest.json";
 
 const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// After a try that failed on the way to the release. Not at the next check: each try loads the
+/// binary again and copies the accounts database, on a disk that may be nearly full.
+const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 const MAX_FEED: usize = 1 << 20;
 const MAX_BINARY: usize = 200 << 20;
 /// Copies of the accounts database kept from before an update.
@@ -105,6 +110,19 @@ impl Paths {
         let mut s = self.exe.clone().into_os_string();
         s.push(format!(".accounts-before-{version}.db"));
         PathBuf::from(s)
+    }
+
+    /// The backup while it is being written.
+    fn backup_part(&self, version: &str) -> PathBuf {
+        let mut s = self.backup(version).into_os_string();
+        s.push(".part");
+        PathBuf::from(s)
+    }
+
+    /// What a try that did not get through leaves behind, on a disk it may just have filled.
+    fn clear_attempt(&self, version: &str) {
+        let _ = std::fs::remove_file(&self.download);
+        let _ = std::fs::remove_file(self.backup_part(version));
     }
 
     fn failed_versions(&self) -> Vec<String> {
@@ -284,6 +302,22 @@ fn verify(data: &[u8], sig: &str, pubkey: &str, file: &str, version: &str) -> Re
     Ok(())
 }
 
+/// Why a release was not taken.
+#[derive(Debug)]
+enum NotTaken {
+    /// The release itself: not signed for this, or it does not run here. Not tried again.
+    Bad(anyhow::Error),
+    /// Something on the way to it: a download that broke, a full disk. Tried again later.
+    Later(anyhow::Error),
+}
+
+/// Every step but the two that judge the release.
+impl From<anyhow::Error> for NotTaken {
+    fn from(e: anyhow::Error) -> Self {
+        NotTaken::Later(e)
+    }
+}
+
 fn http_client() -> Result<reqwest::Client> {
     // The bundled roots: a static binary on a host without a CA store still
     // reaches GitHub
@@ -366,7 +400,8 @@ pub fn spawn(
         };
         let delay = Duration::from_secs(60 * u64::from(cfg.delay_minutes));
         info!(feed = %feed_url, delay_minutes = cfg.delay_minutes, "update: checking for newer releases");
-        let mut seen: Option<(Version, tokio::time::Instant)> = None;
+        // The release waited for, and from when it is taken
+        let mut waiting: Option<(Version, tokio::time::Instant)> = None;
         let mut every = tokio::time::interval(CHECK_EVERY);
         loop {
             // The tick's own time, so a delay of one period is taken at the next
@@ -384,15 +419,15 @@ pub fn spawn(
             let Some((version, asset)) = pick(&feed, &ours, &paths.failed_versions()) else {
                 continue;
             };
-            let since = match &seen {
+            let from = match &waiting {
                 Some((v, at)) if *v == version => *at,
                 _ => {
                     info!(%version, "update: found; taking it {} minutes after first seeing it", cfg.delay_minutes);
-                    seen = Some((version.clone(), now));
-                    now
+                    waiting = Some((version.clone(), now + delay));
+                    now + delay
                 }
             };
-            if now - since < delay {
+            if now < from {
                 continue;
             }
             let v = version.to_string();
@@ -402,9 +437,18 @@ pub fn spawn(
                     let _ = ready.send(v).await;
                     return;
                 }
-                Err(e) => {
-                    error!("update: {v} not taken, staying on {ours}: {e:#}");
-                    paths.mark_failed(&v);
+                Err(why) => {
+                    paths.clear_attempt(&v);
+                    match why {
+                        NotTaken::Bad(e) => {
+                            error!("update: {v} not taken, staying on {ours}: {e:#}");
+                            paths.mark_failed(&v);
+                        }
+                        NotTaken::Later(e) => {
+                            warn!("update: {v} not taken yet, trying again in an hour: {e:#}");
+                            waiting = Some((version, now + RETRY_AFTER));
+                        }
+                    }
                 }
             }
         }
@@ -420,18 +464,23 @@ async fn stage(
     asset: &Asset,
     key: &str,
     state: &ServerState,
-) -> Result<()> {
+) -> Result<(), NotTaken> {
     let bytes = get(client, &asset.url, MAX_BINARY)
         .await
         .context("downloading")?;
-    verify(&bytes, &asset.signature, key, ASSET, version).context("checking it")?;
+    verify(&bytes, &asset.signature, key, ASSET, version)
+        .context("checking it")
+        .map_err(NotTaken::Bad)?;
     write_executable(&paths.download, &bytes).context("writing it")?;
-    preflight(&paths.download, version).await?;
+    preflight(&paths.download, version)
+        .await
+        .map_err(NotTaken::Bad)?;
     if let Some(relay) = &state.accounts {
         backup(relay.store(), paths, version).await?;
     }
     std::fs::copy(&paths.exe, &paths.previous).context("keeping the running binary")?;
-    std::fs::rename(&paths.download, &paths.exe).context("putting the new binary in place")
+    std::fs::rename(&paths.download, &paths.exe).context("putting the new binary in place")?;
+    Ok(())
 }
 
 fn write_executable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -475,9 +524,7 @@ async fn backup(store: &l4f_accounts::store::Store, paths: &Paths, version: &str
         return Ok(());
     }
     let to = paths.backup(version);
-    let mut part = to.clone().into_os_string();
-    part.push(".part");
-    let part = PathBuf::from(part);
+    let part = paths.backup_part(version);
     let _ = std::fs::remove_file(&part);
     crate::accounts::sqlite_backup(store, &part)
         .await
@@ -675,6 +722,54 @@ mod tests {
         prune_backups(&paths);
         assert!(!paths.backup("1.6.2").exists());
         assert!(paths.backup("1.6.3").exists() && paths.backup("1.6.4").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A download that breaks is not the release's fault: only a release that is wrong itself
+    /// is left out for good.
+    #[tokio::test]
+    async fn a_broken_download_is_tried_again_and_a_wrong_release_is_not() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (paths, dir) = temp_paths("not-taken");
+        let state = ServerState::new(
+            &crate::config::ServerConfig::default(),
+            crate::settings::ServerSettings::default(),
+            Vec::new(),
+            "token".into(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/relay", listener.local_addr().unwrap());
+        // The first answer ends early, the second is whole and signed by nobody
+        tokio::spawn(async move {
+            for promised in [100, 4] {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = s.read(&mut [0; 1024]).await;
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {promised}\r\nconnection: close\r\n\r\ntest");
+                s.write_all(head.as_bytes()).await.unwrap();
+            }
+        });
+        let asset = Asset {
+            url,
+            signature: b64(SIG),
+        };
+        let client = http_client().unwrap();
+        let key = b64(KEY);
+        let first = stage(&client, &paths, "2.0.0", &asset, &key, &state).await;
+        assert!(matches!(first, Err(NotTaken::Later(_))), "{first:?}");
+        let second = stage(&client, &paths, "2.0.0", &asset, &key, &state).await;
+        let Err(NotTaken::Bad(e)) = second else {
+            panic!("{second:?}")
+        };
+        assert!(format!("{e:#}").contains("another file"), "{e:#}");
+
+        // What a try leaves on the disk goes, and nothing else does
+        for left in [&paths.download, &paths.backup_part("2.0.0")] {
+            std::fs::write(left, "half").unwrap();
+        }
+        std::fs::write(paths.backup("1.9.0"), "db").unwrap();
+        paths.clear_attempt("2.0.0");
+        assert!(!paths.download.exists() && !paths.backup_part("2.0.0").exists());
+        assert!(paths.backup("1.9.0").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

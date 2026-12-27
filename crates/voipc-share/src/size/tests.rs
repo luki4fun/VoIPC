@@ -87,3 +87,27 @@ fn every_size_sent_fits_the_viewers_decode_cap() {
         }
     }
 }
+
+/// The sharer's own preview is drawn at the size its box shows, in steps: the floating card
+/// (280 px wide) no longer costs a full-size JPEG ten times a second.
+#[test]
+fn the_preview_is_no_wider_than_its_box_in_steps_and_never_larger_than_the_stream() {
+    let hd = (1920, 1080);
+    assert_eq!(preview_size(hd, 0), hd, "not said: the stream's own size");
+    assert_eq!(preview_size(hd, 280), (320, 180), "the floating card");
+    assert_eq!(preview_size(hd, 321), (480, 270), "up to the next step");
+    assert_eq!(preview_size(hd, 640), (640, 360));
+    assert_eq!(preview_size(hd, 1900), hd, "big: the stream as it goes out");
+    assert_eq!(preview_size(hd, 5000), hd, "never larger than the stream");
+    assert_eq!(preview_size((854, 480), 2000), (854, 480));
+    // Its shape kept, both sides even
+    assert_eq!(preview_size((1920, 1200), 640), (640, 400));
+    assert_eq!(preview_size((1080, 1920), 320), (320, 568));
+    for wanted in 1..2000u32 {
+        let (w, h) = preview_size((1366, 768), wanted);
+        assert!(
+            w % 2 == 0 && h % 2 == 0 && w <= 1366 && h <= 768,
+            "{wanted}: {w}x{h}"
+        );
+    }
+}

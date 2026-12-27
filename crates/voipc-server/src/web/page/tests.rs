@@ -125,3 +125,35 @@ async fn a_response_going_out_when_the_lifetime_ends_reaches_the_browser_whole()
     assert_eq!(got, BODY);
     server.await.unwrap();
 }
+
+/// A bundle file goes out packed to a browser that takes Brotli and has one, under the file's
+/// own type (the browser compiles the wasm as it streams in), and as it is to any other.
+#[tokio::test]
+async fn a_bundle_file_goes_out_packed_only_to_a_browser_that_takes_it() {
+    let takes = |v: &'static str| takes_br(Some(&HeaderValue::from_static(v)));
+    assert!(takes("gzip, deflate, br, zstd"));
+    assert!(takes("br;q=0.5"));
+    assert!(!takes("br;q=0, gzip"), "refused by name");
+    assert!(!takes("gzip, brotli"));
+    assert!(!takes_br(None));
+
+    for packed in [None, Some(Bytes::from_static(b"small"))] {
+        let br = packed.is_some();
+        let resp = asset(
+            "assets/x.wasm",
+            "application/wasm",
+            Bytes::from_static(b"plain bytes"),
+            packed,
+        );
+        let h = resp.headers().clone();
+        assert_eq!(h[header::CONTENT_TYPE], "application/wasm");
+        assert_eq!(
+            h[header::VARY],
+            "accept-encoding",
+            "a cache keeps both apart"
+        );
+        assert_eq!(h.contains_key(header::CONTENT_ENCODING), br);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], if br { &b"small"[..] } else { b"plain bytes" });
+    }
+}

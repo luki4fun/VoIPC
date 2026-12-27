@@ -291,7 +291,10 @@ pub async fn members(
         let Some((account, open)) = account else {
             continue;
         };
-        if open {
+        // The importer's row for someone not on this Discord server any more: it knows no name and
+        // no date, and they may be on another server moved here, which gave both
+        let gone = m.joined_at == 0 && m.shown_as.is_empty() && m.roles.is_empty();
+        if open && !gone {
             db!(relay.store(), pool => {
                 sqlx::query("UPDATE voipc_placeholders SET joined_at = $1 WHERE account = $2")
                     .bind(joined)

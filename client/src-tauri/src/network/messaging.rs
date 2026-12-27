@@ -98,12 +98,6 @@ pub(super) async fn on_poke_received(
             }),
         );
     }
-
-    // Flash/blink the window to get user attention (desktop only)
-    #[cfg(not(target_os = "android"))]
-    if let Some(window) = app_handle.get_webview_window("main") {
-        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
-    }
 }
 
 /// `ServerMessage::DirectMessageUndelivered`.
@@ -403,13 +397,6 @@ pub(super) fn handle_encrypted_direct_message(
                     "encrypted": true,
                 }),
             );
-
-            // Flash/blink the window like a poke does (desktop only)
-            #[cfg(not(target_os = "android"))]
-            if let Some(window) = app_handle.get_webview_window("main") {
-                let _ =
-                    window.request_user_attention(Some(tauri::UserAttentionType::Informational));
-            }
         }
         Err(e) => {
             warn!(from_user_id, "failed to decrypt direct message: {}", e);
@@ -1051,6 +1038,8 @@ pub async fn send_channel_message(
     // delete, a reaction or a pin, which then carries nothing else.
     fwd: Option<serde_json::Value>,
     event: Option<serde_json::Value>,
+    // The id a message of ours had that did not go (`id_to_send`).
+    message_id: Option<String>,
 ) -> Result<(), String> {
     let (user_id, username, current_channel_id, tcp_tx, signal, account, channels, gk) = {
         let conns = state.connections.read().await;
@@ -1096,7 +1085,7 @@ pub async fn send_channel_message(
 
     // The id travels inside the ciphertext, so our own echo below and every
     // receiver's copy file the message under the same one.
-    let message_id = crypto::new_message_id();
+    let message_id = id_to_send(message_id)?;
     let extras = checked_extras(reply_to, thread, file, fwd, event)?;
     let payload = crypto::envelope_with(&message_id, &content, ttl_secs, &extras);
     // One the relay would refuse as too large, sealed as it goes (a forward of a long message,
@@ -1156,7 +1145,7 @@ pub async fn send_channel_message(
 
     if group_key {
         let kept = kept_later.then_some((log, now, ttl_secs));
-        crate::gk_net::post(&gk, channel_id, &payload, kept).await?;
+        crate::gk_net::post(&gk, channel_id, &message_id, &payload, kept).await?;
         // Their own row shows it as sent; `gk-post-dropped` says so if it could not go.
         network::emit_server(
             &app_handle,
@@ -1325,6 +1314,16 @@ pub async fn send_channel_message(
     }
 }
 
+/// The id a message goes under: a fresh one, or `given`, the one it had when it did not go, so
+/// whoever got it after all has it once.
+pub(crate) fn id_to_send(given: Option<String>) -> Result<String, String> {
+    match given {
+        None => Ok(crypto::new_message_id()),
+        Some(id) if voipc_protocol::conv::unhex16(&id).is_some() => Ok(id),
+        Some(_) => Err("not a message id".into()),
+    }
+}
+
 /// Everything a message carries beside its text, checked as a receiver
 /// will check it (`checked_file`): a forwarded message's label, or an
 /// event, which would otherwise arrive as no label, or as a placeholder.
@@ -1374,6 +1373,7 @@ pub async fn send_direct_message(
     file: Option<serde_json::Value>,
     fwd: Option<serde_json::Value>,
     event: Option<serde_json::Value>,
+    message_id: Option<String>,
 ) -> Result<(), String> {
     let (tcp_tx, own_user_id, own_username, signal, account) = {
         let conns = state.connections.read().await;
@@ -1391,7 +1391,7 @@ pub async fn send_direct_message(
     // which left nowhere to put a destruction timer. It is the same envelope a
     // channel message uses now — which also gives a DM the id it never had, and
     // costs nothing on the far side: `open_envelope` reads plain text as text.
-    let message_id = crypto::new_message_id();
+    let message_id = id_to_send(message_id)?;
     let extras = checked_extras(reply_to, thread, file, fwd, event)?;
     let payload = crypto::envelope_with(&message_id, &content, ttl_secs, &extras);
 

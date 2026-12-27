@@ -2,11 +2,12 @@
 // (updater.rs) chooses the feed, checks the signature and installs; this only
 // asks it, and only in the NSIS and AppImage builds that update themselves.
 
-import { get, writable } from "svelte/store";
+import { derived, get, writable } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { isWeb } from "./platform.js";
 import { flushChatSave } from "./chat-save.js";
-import type { UpdateInfo } from "../update-rules.js";
+import { updatingText, type UpdateInfo, type UpdateProgress } from "../update-rules.js";
 
 /** This build installs its own updates (else: the download page). */
 export const updatesSupported = writable(false);
@@ -16,6 +17,9 @@ export const checkUpdates = writable(true);
 export const availableUpdate = writable<UpdateInfo | null>(null);
 /** What the updater is doing now. */
 export const updateBusy = writable<"checking" | "installing" | null>(null);
+const progress = writable<UpdateProgress | null>(null);
+/** What a button that installs says meanwhile. */
+export const updating = derived(progress, updatingText);
 
 /** Read what the backend knows; the app calls this once at start. */
 export async function initUpdates(): Promise<void> {
@@ -30,17 +34,16 @@ export async function initUpdates(): Promise<void> {
   }
 }
 
-/** Look at the feed now. Nothing when this build cannot update itself or
- *  checking is switched off. */
-export async function checkForUpdate(): Promise<UpdateInfo | null> {
-  if (!get(updatesSupported) || !get(checkUpdates) || get(updateBusy)) return get(availableUpdate);
+/** Look at the feed now, into `availableUpdate`. Nothing when this build cannot update itself or
+ *  checking is switched off. Answers why it could not look, or "". */
+export async function checkForUpdate(): Promise<string> {
+  if (!get(updatesSupported) || !get(checkUpdates) || get(updateBusy)) return "";
   updateBusy.set("checking");
   try {
-    const found = await invoke<UpdateInfo | null>("check_for_update");
-    availableUpdate.set(found);
-    return found;
-  } catch {
-    return get(availableUpdate);
+    availableUpdate.set(await invoke<UpdateInfo | null>("check_for_update"));
+    return "";
+  } catch (e) {
+    return String(e);
   } finally {
     updateBusy.set(null);
   }
@@ -50,6 +53,7 @@ export async function checkForUpdate(): Promise<UpdateInfo | null> {
  *  with what went wrong (the backend refuses during a call). */
 export async function installUpdate(): Promise<string> {
   updateBusy.set("installing");
+  const off = await listen<UpdateProgress>("update-progress", (e) => progress.set(e.payload));
   try {
     await flushChatSave();
     await invoke("install_update");
@@ -57,6 +61,8 @@ export async function installUpdate(): Promise<string> {
   } catch (e) {
     return String(e);
   } finally {
+    off();
+    progress.set(null);
     updateBusy.set(null);
   }
 }

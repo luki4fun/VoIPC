@@ -59,7 +59,8 @@ In this order. The intents have to be on before the bot is invited.
    The same application does both jobs: the sign-in and the reading.
 4. Invite the bot with the link the wizard shows (`scope=bot&permissions=8`). It asks for Administrator because from
    2026-11-16 Discord leaves channels the bot cannot view out of the channel list, and nothing tells you which. It
-   only reads, apart from the one post you may ask for.
+   only reads, apart from the one post you may ask for. Then press **Check again**: the wizard still holds the token,
+   which Discord shows only once.
 
 **Over 10,000 people who can see the app.** Since 2026-06-10, Discord's docs say: "If your app has fewer than 10,000
 users, you can continue accessing Privileged Intents by toggling them on", counted as "unique users who can see your
@@ -154,7 +155,7 @@ still there. Waiting on the code, it goes back to the choices. A run lands on it
 copy, with *Go on*. Each new connection asks for a code again, and **an account has five tries in fifteen minutes, right
 or wrong**, so someone whose connection keeps dropping during a move can meet "Too many attempts. Wait a few minutes."
 A code holds ten minutes on a connection, so a steady run does not. **Past five minutes without a connection** the app
-gives up, and the wizard, its ticks, the end screen's notes and the token go. What the run stored is safe on the relay:
+keeps trying to reconnect, but the wizard, its ticks, the end screen's notes and the token go. What the run stored is safe on the relay:
 connect, enter the token, and make a new dry-run, whose warning covers the channels the run had not reached.
 
 **A run can stop itself on what Discord sends.** If a channel's first page comes back with blank messages, the run stops
@@ -196,6 +197,9 @@ The dashboard says "412 of 1,530 signed in".
 
 - **A role's plain groups** come with their badge, colour and order, and hold no privileges. They do not lift the wait
   for new members.
+- **Roles Discord hands out itself** (Server Booster, the subscribers of a linked Twitch, YouTube or Patreon) come as
+  groups like any other. Only a bot's own role does not. Before 1.18 none of them came: on a server moved before that,
+  a later run makes the group but leaves the gates as they are, so add it there by hand.
 - **What a role could do on Discord waits for your OK.** Each role with permissions gets a second group, named
   `<role>-power`, with the matching privileges, and nobody holds it until you press **OK** on *Waiting for your OK*,
   with a code. That list greys out anyone who has not signed in yet, and a row can only be answered once they have.
@@ -206,6 +210,11 @@ The dashboard says "412 of 1,530 signed in".
 - **Two-factor codes:** a privilege takes effect once its holder has codes on, and the app asks them. Someone with no
   password, back on a remembered device, confirms with their provider first: the question has the button.
 - **An account nobody opens** goes after `unclaimed_days` (90 by default, 0 is never), and its name with it.
+- **Someone who left Discord or was kicked since the last run:** with Members on, the next run takes the groups they had
+  from there, so what their roles opened closes, as long as nobody has opened the account. The account and its name stay
+  until `unclaimed_days`. An account someone has opened keeps its groups, since they may have moved here for good: the end
+  screen says how many there are, and you take groups away on the Users tab. All of this needs the whole member list. If
+  Discord cuts it short, nobody loses anything, and the end screen says so.
 - **Someone who joins during a run,** with Anonymise on, goes in under their name, though the member list was read
   before they came: the app asks Discord once about anyone who wrote since then and is not on it. Their account comes
   with the next run. If Discord will not say, their posts go in as a former member's for good, and the end screen says so
@@ -236,7 +245,7 @@ join link for newcomers, without touching what you wrote.
 
 ## What members see
 
-Their first sign-in is *Continue with Discord*. The name screen starts with the name they had, as far as names here
+Their first sign-in is *Continue with Discord*, under *Account*. The name screen starts with the name they had, as far as names here
 allow. A dot becomes `_`, and `a.b` and `a_b` are then one name, which whoever the import reaches first holds. If
 cleaning took anything else away, or someone holds the name, the end of their Discord id follows it, so `_alice` never
 takes `alice`. It cannot be changed later, and they get a recovery key. Their badges and gates are there at once.

@@ -94,8 +94,9 @@ out of servers that have not upgraded yet.
   `golden/pool-v<N>.json`, and `what_says_wrong_pool_version_never_changes` holds the frozen bytes.
 - `compat.rs`'s tests fail when a message's layout at an older protocol differs from today's
   and `RESHAPED` does not name it, and when an old shape there differs from its golden file.
-- The nightly `old-relays` job runs the released 1.0, 1.3, 1.4, 1.6, 1.7.0-rc.1, 1.11.0-rc.1
-  (protocol 20), 1.11.0 and 1.12.0 relays and speaks to each in its own protocol (`voice_load`). A
+- The `old-relays` job (`test.yml`, on every pull request and before a release) runs the released
+  1.0, 1.3, 1.4, 1.6, 1.7.0-rc.1, 1.11.0-rc.1 (protocol 20), 1.11.0, 1.12.0, 1.14.0 and 1.15.0-rc.1
+  (protocol 27) relays and speaks to each in its own protocol (`voice_load`). A
   release joins the list once it is tagged. 1.8 to 1.10 were never tagged, so protocols 17 to 19
   have no relay there, and neither has 25.
 - **Since 1.12 an app's sign-in is bound to its TLS session** (`voipc_crypto::bind`): the relay must
@@ -240,7 +241,7 @@ storage, the accounts database, the kept-message log and its crypto labels.
 |---|---|
 | desktop chat history | "written by a newer VoIPC"; the file is not touched, and "create" refuses to replace it |
 | `settings.json` | read, never saved over (`format` above this build's) |
-| TOFU pins | an unreadable file is kept, and self-signed servers are refused until it is reset |
+| TOFU pins | an unreadable file is kept, and self-signed servers are refused until it is reset. An empty fingerprint (1.18) stands for a public certificate; an older app reads it as one that changed |
 | vault items | read-only for the session, with a warning (item `0x02` + `gen`) |
 | browser IndexedDB | refused by its version check |
 | `gk_local.bin` (1.14) | read as empty, and never written over |

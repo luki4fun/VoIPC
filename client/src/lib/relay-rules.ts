@@ -35,6 +35,10 @@ export function newRecoveryKey(p: number | null): boolean {
  *  (protocol 20). The same code goes again once a provider has said it's them. */
 export const PROVE_FIRST = "Confirm it's you with a provider you have linked first.";
 
+/** What it answers there when the account has a password and none was given a short while ago:
+ *  this device signed in with its own key, or the sign-in is old. The dialog asks for it. */
+export const PASSWORD_FIRST = "Sign in with your password again to turn codes on.";
+
 /** Users, groups and channel gates in the admin panel (protocol 16). */
 export function adminOps(p: number | null): boolean {
   return p === null || p >= 16;

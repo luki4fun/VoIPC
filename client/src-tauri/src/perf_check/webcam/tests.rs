@@ -50,6 +50,7 @@ fn the_label_is_the_chosen_cameras_or_the_first() {
     let cam = |id: &str, label: &str| CameraDevice {
         id: id.into(),
         label: label.into(),
+        facing: None,
     };
     let known = [cam("a", "Front"), cam("b", "Desk")];
     assert_eq!(label_of(&known, Some("b")), "Desk");

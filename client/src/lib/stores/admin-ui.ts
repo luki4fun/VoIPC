@@ -14,7 +14,7 @@ import { serverAddress } from "./connection.js";
 import { can } from "./powers.js";
 import { relayAccounts } from "./account.js";
 import { olderRelay } from "./relay.js";
-import { community, moderation, moves } from "../relay-rules.js";
+import { adminOps, community, moderation, moves } from "../relay-rules.js";
 import { mergeBanPage, type BanPage } from "../move-rules.js";
 import { mergeModRows, removalDone } from "../modlog-rules.js";
 import { addNotification } from "./notifications.js";
@@ -44,6 +44,8 @@ import {
 
 export const showAdminLogin = writable(false);
 export const showAdminPanel = writable(false);
+/** The tab the panel is opened at, until it is there; null leaves the last one. */
+export const adminPanelAt = writable<"users" | null>(null);
 export const adminToken = writable("");
 /** Each server's ban list; the dialogs show the one on screen. */
 export const bans = scoped<BanInfo[]>(() => []);
@@ -51,6 +53,12 @@ export const bans = scoped<BanInfo[]>(() => []);
 export const banTotal = scoped<number>(() => 0);
 /** What the list on screen was asked for. */
 export const banSearch = scoped<string>(() => "");
+
+/** Who finds the invites in it: they are on the Users tab, which needs both. */
+export const mayInvite = derived(
+  [can, relayAccounts, olderRelay],
+  ([$can, $accounts, $older]) => !!$accounts && adminOps($older?.protocol ?? null) && $can("users:read") && $can("users:admin"),
+);
 
 /** Whoever holds one of the panel's privileges (or is admin) opens it. */
 export const panelAllowed = derived(
@@ -130,7 +138,8 @@ export async function submitAdminLogin(): Promise<void> {
   }
 }
 
-export function openAdminPanel(): void {
+export function openAdminPanel(at: "users" | null = null): void {
+  adminPanelAt.set(at);
   showAdminPanel.set(true);
   if (!get(can)("voipc:bans")) return;
   const server = get(serverAddress);

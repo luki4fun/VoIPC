@@ -525,6 +525,8 @@ check "bob saw alice stop speaking"     "$WORK/bob.txt"   'user-speaking.*speaki
 check "bob played voice frames"         "$WORK/bob.txt"   'voice-stats.*played.*:[1-9]'
 check "alice's channel is 2d"           "$WORK/alice.txt" 'event channel-created.*"name":"e2e".*"proximity":"2d"'
 check "bob sees the channel as 2d"      "$WORK/bob.txt"   'event channel-list.*"name":"e2e".*"proximity":"2d"'
+# As the desktop app has it: "undefined" is left out here, and kept browsers out of the call after a restart
+check "bob gets an absent maker as null" "$WORK/bob.txt"  'event channel-list.*"name":"lobby-chat"[^}]*"created_by":null'
 check "alice's spatial maths matches"   "$WORK/alice.txt" 'SELFTEST spatial ok'
 check "bob's spatial maths matches"     "$WORK/bob.txt"   'SELFTEST spatial ok'
 check "bob placed alice from her beacon" "$WORK/bob.txt"  'event user-position.*"x":3'

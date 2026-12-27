@@ -62,6 +62,10 @@ pub struct SignedIn {
     /// (`confirm_again`): it may move the password to its login key
     /// (`AccountRequest::LoginKeySet` without a slot), once.
     pub by_secret: bool,
+    /// The device it signed in as, by its key (`AccountSession::device`).
+    pub device: Option<Vec<u8>>,
+    /// The app came back by itself: `take_name` leaves another device's session alone.
+    pub auto: bool,
 }
 
 pub(super) async fn send<S: AsyncWrite + Unpin>(
@@ -112,9 +116,33 @@ pub(super) const DEVKEY_KIND: &str = "devkey";
 /// relay passed it on (W1-24), or the device's key is gone.
 pub(crate) const NOT_THIS_CONNECTION: &str = voipc_crypto::bind::NOT_THIS_CONNECTION;
 
+/// A device key this relay does not have (any more: a new password, codes turned on or reset,
+/// 90 days unused). The apps open the password form on "not remembered".
+const NOT_REMEMBERED: &str =
+    "This device is not remembered here any more. Sign in with your password.";
+
+/// What an app's own reconnect hears while the account is signed in on another device. The app
+/// goes by these words.
+pub(crate) const IN_USE_ELSEWHERE: &str = "You are signed in on another device.";
+
+/// Whether the account is live on another device than `device`. A session that has not said
+/// which device it is (signed in with the password, its key not added yet) is another one, and
+/// so is one that holds the account and is not listed yet: it signed in this very moment.
+pub(crate) fn in_use_elsewhere(state: &ServerState, user: &[u8; 16], device: &[u8]) -> bool {
+    let Some(sid) = state.account_sessions.get(user).map(|s| *s) else {
+        return false;
+    };
+    let same = state.sessions.get(&sid).is_some_and(|s| {
+        let live = s.account.as_ref().and_then(|a| a.device.as_deref());
+        live == Some(device)
+    });
+    !same
+}
+
 /// Runs an account sign-in on a connection whose `Authenticate` named one, up
 /// to the keys. `Err` is the reason for the client (`AuthError`). A session
-/// made on the way is ended again when a later step fails.
+/// made on the way is ended again when a later step fails. `auto`: the app came back by
+/// itself, which never takes the account from another device.
 #[allow(clippy::too_many_arguments)]
 pub async fn sign_in<S: AsyncRead + AsyncWrite + Unpin>(
     state: &ServerState,
@@ -125,12 +153,14 @@ pub async fn sign_in<S: AsyncRead + AsyncWrite + Unpin>(
     start: AccountStart,
     ip: IpAddr,
     app_version: &str,
+    auto: bool,
     binding: Option<[u8; voipc_crypto::bind::BIND_LEN]>,
 ) -> Result<SignedIn, String> {
     let ctx = relay.ctx(ip, app_version);
     let mut answers = 0u32;
     let mut registered = false;
     let mut by_secret = false;
+    let mut device = None;
     // What the long steps take; the short ones below still take the handles one by one
     let mut cx = Start {
         relay,
@@ -145,7 +175,10 @@ pub async fn sign_in<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let session: NewSession = match start {
         AccountStart::Login => login(&mut cx).await?,
-        AccountStart::DeviceKey { device_id } => device_key(&mut cx, device_id).await?,
+        AccountStart::DeviceKey { device_id } => {
+            device = Some(device_id.clone());
+            device_key(state, &mut cx, device_id, auto).await?
+        }
         AccountStart::Reset => {
             return reset(
                 state,
@@ -226,7 +259,12 @@ pub async fn sign_in<S: AsyncRead + AsyncWrite + Unpin>(
         ip,
     )
     .await
-    .map(|s| SignedIn { by_secret, ..s });
+    .map(|s| SignedIn {
+        by_secret,
+        device,
+        auto,
+        ..s
+    });
     if r.is_err() {
         let _ = relay.accounts.logout(&token).await;
     }
@@ -337,8 +375,10 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// `AccountStart::DeviceKey`: the device's own key, over this connection.
 async fn device_key<S: AsyncRead + AsyncWrite + Unpin>(
+    state: &ServerState,
     cx: &mut Start<'_, S>,
     device_id: Vec<u8>,
+    auto: bool,
 ) -> Result<NewSession, String> {
     let ip = cx.ip;
     let relay = cx.relay;
@@ -372,22 +412,28 @@ async fn device_key<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let _work = work().await?;
     // Before l4f makes a session: the device's own key over this connection
-    let key = relay
+    let known = relay
         .store()
         .credential(DEVKEY_KIND, &device_id)
         .await
         .map_err(|e| e.to_string())?
-        .and_then(|c| c.public_key);
+        .and_then(|c| Some((c.user_id, c.public_key?)));
+    // Nothing to hold the answer to, which says nothing about the connection
+    let Some((user, key)) = known else {
+        return Err(NOT_REMEMBERED.into());
+    };
     let bound = Binding::claimed(web, binding).is_some_and(|b| {
-        key.as_deref().is_some_and(|k| {
-            voipc_crypto::bind::devkey_ok(k, &relay.relay_id, &device_id, &challenge, &b, &bind)
-        })
+        voipc_crypto::bind::devkey_ok(&key, &relay.relay_id, &device_id, &challenge, &b, &bind)
     });
     if !bound {
         // An operator's one sign of a proxy that ends TLS in front of the relay, or of
         // a server passing sign-ins on (rc.2 device run: this said nothing)
         info!("device key sign-in refused: not made on this connection");
         return Err(NOT_THIS_CONNECTION.into());
+    }
+    // Before a session is made of it: an app that waits for its turn asks again and again
+    if auto && in_use_elsewhere(state, &user.0, &device_id) {
+        return Err(IN_USE_ELSEWHERE.into());
     }
     let session = relay
         .accounts
@@ -900,5 +946,7 @@ pub(super) async fn finish<S: AsyncRead + AsyncWrite + Unpin>(
         prekey_bundle,
         vault_proven: false,
         by_secret: false,
+        device: None,
+        auto: false,
     })
 }

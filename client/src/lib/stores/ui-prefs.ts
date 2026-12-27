@@ -19,6 +19,7 @@ import {
   type StreamChatPrefs,
   type UiPrefs,
 } from "../ui-prefs.js";
+import { applyScale } from "../ui-scale.js";
 
 export const uiPrefs = writable<UiPrefs>(defaultUiPrefs());
 
@@ -31,10 +32,27 @@ export const layoutAskedVersion = derived(uiPrefs, (p) => p.layout_asked_version
 /** The panel sizes belonging to the layout that is on screen. */
 export const activePanels = derived(uiPrefs, (p): PanelPrefs => p.panels[p.layout]);
 
+/** A phone held on its side. Asked of the screen, not of the window: a keyboard makes that one low
+ *  and wide as well, and the chat being written in would go. */
+const PHONE_ON_SIDE = "(pointer: coarse) and (min-device-aspect-ratio: 1/1) and (max-device-height: 520px)";
+
+/** Whether the docked chat is open on a phone on its side, null while it is not on one. There it
+ *  left the share nothing, so each turn starts with the picture alone, and nothing is kept. */
+const sideChatOpen = writable<boolean | null>(null);
+if (typeof matchMedia === "function") {
+  const onSide = matchMedia(PHONE_ON_SIDE);
+  const turned = () => sideChatOpen.set(onSide.matches ? false : null);
+  turned();
+  onSide.addEventListener?.("change", turned);
+}
+
 /** How the chat docks to a screen share in the layout on screen. */
 export const activeStreamChat = derived(
-  uiPrefs,
-  (p): StreamChatPrefs => p.stream_chat[p.layout],
+  [uiPrefs, sideChatOpen],
+  ([p, side]): StreamChatPrefs => {
+    const chat = p.stream_chat[p.layout];
+    return side === null ? chat : { ...chat, open: side };
+  },
 );
 
 /**
@@ -138,7 +156,16 @@ export function updateActivePanels(change: (panels: PanelPrefs) => void): void {
 
 /** Change the stream view's chat of the layout currently on screen. */
 export function updateActiveStreamChat(change: (chat: StreamChatPrefs) => void): void {
-  updateUiPrefs((p) => change(p.stream_chat[p.layout]));
+  updateUiPrefs((p) => {
+    const chat = p.stream_chat[p.layout];
+    const side = get(sideChatOpen);
+    if (side === null) return change(chat);
+    const upright = chat.open;
+    chat.open = side;
+    change(chat);
+    sideChatOpen.set(chat.open);
+    chat.open = upright;
+  });
 }
 
 // ── Saving ─────────────────────────────────────────────────────────────────
@@ -201,9 +228,7 @@ export function startTheming(): void {
 
     if (typeof document !== "undefined") {
       const root = document.documentElement;
-      // `zoom` rather than a transform: a transform would take the fixed-position
-      // overlays out of the viewport and move every hit-test with them.
-      root.style.setProperty("zoom", p.zoom === 1 ? "" : String(p.zoom));
+      applyScale(p.zoom);
       root.style.setProperty("--chat-font-size", `${p.chat_font_size}px`);
       root.dataset.density = p.density;
     }

@@ -237,6 +237,39 @@ fn a_camera_started_again_in_another_codec_gets_a_new_tile() {
     assert!(s.told().iter().all(|t| t == &[3]));
 }
 
+/// ivy, 2026-12-22: a viewer without the room's keys watched a camera. Its tile got no
+/// picture, so it asked the camera for a keyframe every second for the whole call, and the
+/// camera of someone everyone else could see went to a keyframe a second for all of them.
+/// A tile whose frames do not open here (`key_health.rs`) asks its sender nothing.
+#[test]
+fn a_tile_whose_frames_do_not_open_asks_its_camera_for_no_keyframe() {
+    let mut s = scene();
+    s.view.started(3, VideoCodec::H264, 640, 360);
+    s.view.watch(vec![3]);
+    s.settle();
+    s.sent();
+    let asks = |s: &mut Scene| {
+        s.sent()
+            .into_iter()
+            .filter(|m| matches!(m, ClientMessage::RequestCameraKeyframe { user_id: 3 }))
+            .count()
+    };
+    // No fragment of it opened: the tile waits, with nothing in it
+    s.view.sealed(&[3]);
+    s.view
+        .tick(Instant::now() + WATCH_SETTLE + KEYFRAME_REASK_FOR_TESTS);
+    assert_eq!(
+        asks(&mut s),
+        0,
+        "nothing is asked while its frames do not open"
+    );
+    // They open again: the tile asks as any tile waiting for its first keyframe
+    s.view.sealed(&[]);
+    s.view
+        .tick(Instant::now() + WATCH_SETTLE + KEYFRAME_REASK_FOR_TESTS);
+    assert_eq!(asks(&mut s), 1);
+}
+
 #[test]
 fn a_tile_waiting_for_a_keyframe_asks_on_a_delta_at_most_once_a_second() {
     let mut s = scene();

@@ -186,3 +186,101 @@ test("signed in again, the session hears the device this browser held for that a
   assert.deepEqual(told, [[3]], "only the record of this account on this relay");
   d.dispose();
 });
+
+// MOV-7: the desktop says so too (account.rs), and nobody ran out of time.
+test("a Cancel at a question says it was cancelled", async () => {
+  const asks = [
+    { step: { needTotp: true }, event: "account-need-totp" },
+    { step: { providerSignup: { suggestion: "luki", problem: "" } }, event: "account-provider-signup" },
+    { step: { providerChoice: choice }, event: "account-provider-choice" },
+    { step: { pairSame: { code: "123456", known_as: "" } }, event: "account-pair-same" },
+  ];
+  for (const { step, event } of asks) {
+    const { d, host } = driver([[step]]);
+    d.onPayload(host, new Uint8Array());
+    assert.equal(asked(host), event);
+    d.cancel();
+    await tick();
+    assert.deepEqual(host.failed, ["Sign-in cancelled."], event);
+    d.dispose();
+  }
+  const { d, host } = driver([[{ providerChoice: { ...choice, claim: true } }]]);
+  d.onPayload(host, new Uint8Array());
+  d.answerProvider({ kind: "claim" });
+  await tick();
+  d.cancel();
+  await tick();
+  assert.deepEqual(host.failed, ["Sign-in cancelled."], "at the first vault's key");
+  d.dispose();
+});
+
+/** Stands in for the browser's IndexedDB: `full` ends each write as a full disk does, after
+ *  the request itself went through. `log` hears when one is kept. */
+function storage(full: boolean, log: string[]) {
+  const later = <T extends object>(r: T, on: string, extra: object = {}) => (setImmediate(() => (r as any)[on]?.()), Object.assign(r, extra));
+  return {
+    open: () =>
+      later({}, "onsuccess", {
+        result: {
+          transaction: () => {
+            const tx: any = { error: new Error("QuotaExceededError") };
+            tx.objectStore = () => ({
+              get: () => later({}, "onsuccess", { result: wrap }),
+              put: () => {
+                setImmediate(() => setImmediate(() => (full ? tx.onabort?.() : (log.push("kept"), tx.oncomplete?.()))));
+                return later({}, "onsuccess");
+              },
+            });
+            return tx;
+          },
+        },
+      }),
+  };
+}
+const wrap = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+
+/** A driver signed in, and the steps its session is about to answer with. */
+function signedIn(answers: object[]) {
+  const { d, host } = driver([]);
+  const step = (a: object) => ({ send: [], emit: [], ...a });
+  d.session = { onReply: () => step(answers.shift() ?? {}), free: () => {} };
+  return { d, host };
+}
+const remember = { relay_id: [1], name: "luki", device_id: [2], device_key: [3], dek: [4] };
+const added = { send: [new Uint8Array([7])], emit: [{ name: "account-reply", payload: "DeviceAdded" }], remember };
+
+// WEBX-3: the older key goes (the frame of this step) and the page says "remembered" only now.
+test("a remembered device is told of once this browser has kept it, and what follows waits", async () => {
+  const log: string[] = [];
+  (globalThis as any).indexedDB = storage(false, log);
+  const { d, host } = signedIn([added, { emit: [{ name: "next", payload: null }] }]);
+  host.sendRaw = () => log.push("sent");
+  host.emit = (name: string) => log.push(name);
+  d.onReply(host, "DeviceAdded");
+  d.onReply(host, "Info");
+  assert.deepEqual(log, [], "nothing before the write");
+  await d.keeping;
+  assert.deepEqual(log, ["kept", "sent", "account-reply", "next"]);
+  assert.equal(d.keeping, null, "later steps go at once again");
+  d.dispose();
+});
+
+test("a device key this browser cannot keep is said so, and not called remembered", async () => {
+  (globalThis as any).indexedDB = storage(true, []);
+  const { d, host } = signedIn([added]);
+  d.onReply(host, "DeviceAdded");
+  await d.keeping;
+  assert.deepEqual(host.emitted.map(([name]) => name), ["device-not-kept"]);
+  assert.equal(host.sent.length, 1, "the session's frames still go: it has counted them");
+  d.dispose();
+});
+
+test("a connection that ended while its key was being kept says nothing more", async () => {
+  (globalThis as any).indexedDB = storage(false, []);
+  const { d, host } = signedIn([added]);
+  d.onReply(host, "DeviceAdded");
+  const keeping = d.keeping;
+  d.dispose();
+  await keeping;
+  assert.deepEqual([host.emitted, host.sent], [[], []]);
+});

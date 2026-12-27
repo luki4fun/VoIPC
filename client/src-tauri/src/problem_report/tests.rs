@@ -47,3 +47,14 @@ fn a_url_over_2_kib_is_refused() {
     assert!(issue_url_ok(&at_most));
     assert!(!issue_url_ok(&format!("{at_most}a")));
 }
+
+#[test]
+fn a_panic_is_told_from_a_line_about_one() {
+    assert!(is_panic(
+        "2026-12-17T20:31:05.123Z PANIC thread 'main' at src/a.rs:1:2: boom"
+    ));
+    assert!(!is_panic(
+        "2026-12-17T20:31:05.123Z  WARN x: a PANIC thread 'main'"
+    ));
+    assert!(!is_panic(""));
+}

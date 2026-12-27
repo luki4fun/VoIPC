@@ -85,7 +85,7 @@ const SUBSCRIBE_PER_SEC_PER_SHARE: f64 = 1.0;
 /// `KeyframeWanted`, apart, so asks for keyframes never use up what a share's `Subscribe`
 /// needs: an edge merges its own to one a second per share, and twice that leaves room for
 /// the way bunching them. A dropped one leaves its share's joiners waiting for the
-/// sharer's next keyframe, up to 4 s.
+/// sharer's next keyframe, up to 30 s.
 const KEYFRAME_BURST_PER_SHARE: f64 = 2.0;
 const KEYFRAME_PER_SEC_PER_SHARE: f64 = 2.0;
 /// An edge reports its load every 2 s; more often than this is ignored.

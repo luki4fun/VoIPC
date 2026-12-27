@@ -9,10 +9,10 @@
   // else is only saved.
   import { onDestroy, tick, untrack } from "svelte";
   import type { FileConv, FileRef } from "../../types.js";
-  import { FILE_UNAVAILABLE, cancelFile, fetchFile, fileProgress, forgetProgress, newOp, saveFile } from "../../files.js";
-  import { formatSize, PREVIEW_SIDE } from "../../file-rules.js";
+  import { cancelFile, downloadFile, downloads, fetchFile, fileProgress, forgetProgress, newOp, saveFile } from "../../files.js";
+  import { formatSize, loadKey, PREVIEW_SIDE } from "../../file-rules.js";
   import { preview } from "../../actions/preview.js";
-  import { sniff, type Shown } from "../../file-sniff.js";
+  import { askedAs, sniff, type Shown } from "../../file-sniff.js";
   import { fileImage, knownPictures, pictureUrl, playableUrl, playsMedia } from "../../media.js";
   import { uiPrefs } from "../../stores/ui-prefs.js";
   import { settingsAsk } from "../../stores/channel-ui.js";
@@ -52,7 +52,9 @@
   /** A sound: its player is one row, not a picture's box (D2-14). */
   const sound = $derived(/^audio\//.test(file.mime ?? "") && !(file.w && file.h) && !file.px);
 
-  let op = $state<string | null>(null);
+  /** A load of this card's own, to draw what came. It ends with the card; a Download does not. */
+  let loading = $state<string | null>(null);
+  const op = $derived(loading ?? $downloads.get(loadKey(server, file)) ?? null);
   let error = $state<string | null>(null);
   let bytes = $state.raw<Uint8Array | null>(null);
   let shown = $state.raw<Shown | null>(null);
@@ -83,11 +85,26 @@
     }
   });
 
+  const CANNOT_PLAY = "This device cannot play this file.";
+  /** The player gave up on it. The plain card takes over, which says so and offers the download. */
+  function cannotPlay() {
+    if (!url) return;
+    ongone?.(url);
+    URL.revokeObjectURL(url);
+    url = null;
+    shown = null;
+    withheld = CANNOT_PLAY;
+  }
+
+  /** Where to fetch it from. No conversation to name: only this device's copy can open it (channel
+   *  0 is never one, so the relay refuses anything further). */
+  const at = (): FileConv => conv ?? { channel: 0 };
+
   let autoTried = false;
   $effect(() => {
     if (auto && !autoTried && /^image\//.test(file.mime ?? "") && !bytes && !url && !op) {
       autoTried = true;
-      void fetchIt();
+      void load();
     }
   });
 
@@ -101,9 +118,8 @@
     untrack(() => {
       if (drawnStill === null || want === drawnStill || shown?.kind !== "image" || !url || op) return;
       drawnStill = want;
-      const at = conv ?? { channel: 0 };
       const was = loadedFor;
-      void fileImage(server, at, file, undefined, want)
+      void fileImage(server, at(), file, undefined, want)
         .then((pic) => {
           if (destroyed || was !== loadedFor || !url) return;
           ongone?.(url);
@@ -125,6 +141,11 @@
     await tick();
     if (had && !card?.contains(document.activeElement)) card?.focus();
   }
+  // Before each change that swaps them, whoever's transfer it was
+  $effect.pre(() => {
+    void [op, bytes, url, error];
+    void untrack(keepFocus);
+  });
 
   /** Which file what is loaded here is: a row's file can change under its
    *  card (a member's copy replaced by the message itself, `mergeHistory`),
@@ -136,8 +157,8 @@
     if (now === loadedFor) return;
     loadedFor = now;
     untrack(() => {
-      if (op) void cancelFile(op);
-      op = null;
+      if (loading) void cancelFile(loading);
+      loading = null;
       error = null;
       if (url) {
         ongone?.(url);
@@ -152,73 +173,85 @@
     });
   });
 
-  /** Fetch it; `draw`: and show it, where it is something to show. */
-  async function fetchIt(draw = true): Promise<Uint8Array | null> {
-    if (bytes) return bytes;
-    if (op) return null;
+  /** Fetch it to show it, where it is something to show. */
+  async function load() {
+    if (bytes || op) return;
     const mine = newOp();
     const wanted = loadedFor;
-    op = mine;
+    loading = mine;
     error = null;
-    void keepFocus();
     try {
-      // No conversation to name: only this device's copy can open it (channel
-      // 0 is never one, so the relay refuses anything further)
-      const at = conv ?? { channel: 0 };
-      const known = draw && !url ? knownPictures.get(file.hash) : undefined;
+      const known = !url ? knownPictures.get(file.hash) : undefined;
       if (known) {
-        const pic = await fileImage(server, at, file, mine, still);
-        if (destroyed || wanted !== loadedFor) return null;
+        const pic = await fileImage(server, at(), file, mine, still);
+        if (destroyed || wanted !== loadedFor) return;
         url = pictureUrl(pic.png);
         stilled = pic.stilled;
         drawnStill = still;
         shown = known;
-        return null;
+        return;
       }
-      const got = await fetchFile(server, at, file, mine);
-      if (destroyed || wanted !== loadedFor) return null;
-      if (draw) {
-        const is = sniff(got);
-        if (is?.kind === "image") {
-          try {
-            const pic = await fileImage(server, at, file, mine, still);
-            if (destroyed || wanted !== loadedFor) return null;
-            url = pictureUrl(pic.png);
-            stilled = pic.stilled;
-            drawnStill = still;
-            shown = is;
-            knownPictures.set(file.hash, is);
-          } catch (e) {
-            if (destroyed || wanted !== loadedFor) return null;
-            withheld = sentence(e);
-          }
-        } else if (is && !playsMedia($uiPrefs)) {
-          withheld = "Videos and sounds play here once Settings → Files allows it.";
-          held = is;
-        } else if (is) {
-          url = playableUrl(got, is.mime);
-          shown = is;
-        }
-      }
-      bytes = got;
-      return got;
+      const got = await fetchFile(server, at(), file, mine);
+      if (destroyed || wanted !== loadedFor) return;
+      await draw(got, mine);
     } catch (e) {
       const why = String(e);
-      if (why !== "cancelled" && wanted === loadedFor) error = why === FILE_UNAVAILABLE ? "Nobody online has this file" : why;
-      return null;
+      if (why !== "cancelled" && wanted === loadedFor) error = why;
     } finally {
       forgetProgress(mine);
-      if (op === mine) op = null;
-      if (!destroyed) void keepFocus();
+      if (loading === mine) loading = null;
     }
   }
 
-  /** Download: a card with no Load is not drawn by it (R3-12). */
+  /** Show what came, by what it is; `mine` is the op it came under. */
+  async function draw(got: Uint8Array, mine: string) {
+    const wanted = loadedFor;
+    const is = sniff(got);
+    if (is?.kind === "image") {
+      try {
+        const pic = await fileImage(server, at(), file, mine, still);
+        if (destroyed || wanted !== loadedFor) return;
+        url = pictureUrl(pic.png);
+        stilled = pic.stilled;
+        drawnStill = still;
+        shown = is;
+        knownPictures.set(file.hash, is);
+      } catch (e) {
+        if (destroyed || wanted !== loadedFor) return;
+        withheld = sentence(e);
+      }
+    } else if (is && document.createElement(is.kind).canPlayType(askedAs(is.mime)) === "") {
+      // Asked before, not only on the player's error: WebKit without its plugins (the
+      // AppImage) shows a player that never starts and never says why
+      withheld = CANNOT_PLAY;
+    } else if (is && !playsMedia($uiPrefs)) {
+      withheld = "Videos and sounds play here once Settings → Files allows it.";
+      held = is;
+    } else if (is) {
+      url = playableUrl(got, is.mime);
+      shown = is;
+    }
+    bytes = got;
+  }
+
+  /** Download. A press here, but not this card's: files.ts sees it through (`downloadFile`). */
   async function save() {
-    // A known picture is drawn without its file: fetched now, to be saved
-    // Drawn already: fetched, not drawn again over its own object URL
-    const got = (await fetchIt(media && !url)) ?? (url && !bytes ? await fetchIt(false) : null);
-    if (got) await saveFile(got, file.name, (shown ?? sniff(got))?.mime).catch((e) => (error = String(e)));
+    if (op) return;
+    error = null;
+    if (bytes) {
+      await saveFile(bytes, file.name, (shown ?? sniff(bytes))?.mime).catch((e) => (error = String(e)));
+      return;
+    }
+    const wanted = loadedFor;
+    await downloadFile(server, at(), file, {
+      here: () => !destroyed && wanted === loadedFor,
+      loaded: async (got, mine) => {
+        // A card with no Load is not drawn by it (R3-12), nor one that shows it already
+        if (media && !url) await draw(got, mine);
+        else bytes = got;
+      },
+      failed: (why) => (error = why),
+    });
   }
 
   function cancel() {
@@ -227,7 +260,7 @@
 
   onDestroy(() => {
     destroyed = true;
-    if (op) void cancelFile(op);
+    if (loading) void cancelFile(loading);
     if (url) {
       ongone?.(url);
       URL.revokeObjectURL(url);
@@ -249,9 +282,9 @@
     </button>
   {:else if url && shown?.kind === "video"}
     <!-- svelte-ignore a11y_media_has_caption -->
-    <video class="file-media" src={url} controls preload="metadata" {tabindex} style="aspect-ratio: {aspect}"></video>
+    <video class="file-media" src={url} controls preload="metadata" onerror={cannotPlay} {tabindex} style="aspect-ratio: {aspect}"></video>
   {:else if url && shown?.kind === "audio"}
-    <audio class="file-audio" src={url} controls preload="metadata" {tabindex}></audio>
+    <audio class="file-audio" src={url} controls preload="metadata" onerror={cannotPlay} {tabindex}></audio>
   {:else if media && !bytes}
     <div class="file-media file-preview" class:sound style={sound ? undefined : `aspect-ratio: ${aspect}`}>
       {#if file.px}
@@ -268,7 +301,7 @@
           <!-- Where "Asking members…" was, so it is seen where the eyes are (D2-11) -->
           {#if error}<span class="file-state file-error-over" role="alert">{error}</span>{/if}
           <div class="file-over-row">
-            <button class="btn btn-secondary" type="button" {tabindex} onclick={() => fetchIt()} aria-label="{error ? 'Try loading' : 'Load'} {file.name}{error ? ' again' : ''}"
+            <button class="btn btn-secondary" type="button" {tabindex} onclick={load} aria-label="{error ? 'Try loading' : 'Load'} {file.name}{error ? ' again' : ''}"
               >{error ? "Try again" : "Load"}</button
             >
             <button class="btn btn-secondary" type="button" {tabindex} onclick={save} aria-label="Download {file.name}"><Icon name="download" size={14} /> Download</button>

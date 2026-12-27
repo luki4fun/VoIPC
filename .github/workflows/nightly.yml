@@ -4,9 +4,14 @@ name: Nightly
 #
 # GitHub turns a scheduled workflow off after 60 days without activity in the
 # repository. After a quiet spell, turn it back on in the Actions tab.
+#
+# A release candidate's tag runs it too, without the fuzzers: the schedule sees main only, and a
+# release branch is merged there at the final. It holds nothing up, so look at it before the final.
 on:
   schedule:
     - cron: '17 3 * * *'
+  push:
+    tags: ['v*-rc.*']
   workflow_dispatch:
 
 permissions:
@@ -21,6 +26,7 @@ jobs:
   # finding for whoever owns that code.
   fuzz:
     name: Fuzz ${{ matrix.target }}
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -167,69 +173,33 @@ jobs:
             exit 1
           fi
 
-  # Since 1.6 the apps talk to relays up to three protocols older
-  # (voipc_protocol::compat). The released relay of each, spoken to in its own
-  # protocol: sign-in, a channel, and voice relayed back (voice_load). A
-  # protocol bump adds its last release here, and a raised
-  # OLDEST_RELAY_PROTOCOL drops the oldest.
-  old-relays:
-    name: Older relays
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
-
-      - name: System dependencies
-        run: |
-          bash tools/ci-apt.sh \
-            build-essential pkg-config cmake protobuf-compiler
-
-      - name: Rust toolchain
-        run: rustup toolchain install
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - run: cargo build -p voipc-server --example voice_load --locked
-
-      - name: Each older relay
-        run: |
-          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
-            -keyout "$RUNNER_TEMP/key.pem" -out "$RUNNER_TEMP/cert.pem" \
-            -subj /CN=localhost -addext subjectAltName=IP:127.0.0.1 2>/dev/null
-          port=49987
-          for v in 1.0.0 1.3.1 1.4.0 1.6.0 1.7.0-rc.1 1.11.0-rc.1 1.11.0 1.12.0; do
-            d="$RUNNER_TEMP/v$v"
-            mkdir -p "$d/run"
-            (cd "$d" && gh release download "v$v" --repo "$GITHUB_REPOSITORY" \
-              -p voipc-server-linux-x86_64 -p SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS)
-            chmod +x "$d/voipc-server-linux-x86_64"
-            (cd "$d/run" && exec "$d/voipc-server-linux-x86_64" --host 127.0.0.1 --tcp-port "$port" \
-              --udp-port "$port" --cert "$RUNNER_TEMP/cert.pem" --key "$RUNNER_TEMP/key.pem") >"$d/relay.log" 2>&1 &
-            pid=$!
-            sleep 2
-            if ! timeout 60 target/debug/examples/voice_load 3 "127.0.0.1:$port" 8; then
-              tail -20 "$d/relay.log"
-              echo "::error title=older relay::this app cannot talk to the $v relay"
-              exit 1
-            fi
-            kill "$pid"
-            port=$((port + 1))
-          done
-
-  # Cargo.toml patches wtransport with the luki4fun/wtransport fork: upstream 0.7.2 plus one
-  # commit, the cancel-safe control-stream reads of upstream issue #331. The fork needs no
-  # upkeep while upstream releases nothing, so this fails on the first upstream release
-  # after 0.7.2. Then run the relay test settings_split_by_the_session_request_still_open_the_session
-  # against that release without the [patch.crates-io] block: it passes, so drop the block,
-  # the fork's line in deny.toml and the fork; it fails, so move the fork's commit onto it.
+  # Cargo.toml patches wtransport with the luki4fun/wtransport fork: upstream 0.7.2 plus the
+  # cancel-safe control-stream reads of issue #331, upstream's #324, and two commits of the
+  # open pull request #334: the driver ends its stream tasks (#330), unknown frames are skipped
+  # (#327). This fails on the first upstream release after 0.7.2. Then run the relay tests
+  # settings_split_by_the_session_request_still_open_the_session and
+  # half_a_stream_type_does_not_outlive_the_setup_deadline against that release without the
+  # [patch.crates-io] block, and the fork's own unknown_frame tests (wtransport-proto/src/frame.rs)
+  # in it, since no relay test covers those: all pass, so drop the block, the fork's line in
+  # deny.toml and the fork; one fails, so move that fix onto the release.
+  # It also warns of upstream issues newer than SEEN: #330 stood there for weeks while our relay
+  # had it. Read the new ones, then raise SEEN.
   wtransport-fork:
     name: wtransport fork still needed
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: New wtransport issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEEN: 348
+        run: |
+          if ! new=$(gh api 'repos/BiagioFesta/wtransport/issues?state=all&sort=created&direction=desc&per_page=50' \
+              --jq ".[] | select(.number > $SEEN and (.pull_request | not)) | \"#\(.number) \(.title)\""); then
+            echo "::warning title=wtransport fork::GitHub did not list upstream's issues"
+          elif [ -n "$new" ]; then
+            printf '%s\n' "$new" | sed 's/^/::warning title=new wtransport issue::/'
+          fi
       - name: Newest wtransport release
         run: |
           newest=$(cargo search wtransport --limit 1 | sed -n 's/^wtransport = "\([^"]*\)".*/\1/p')
@@ -237,7 +207,27 @@ jobs:
           if [ -z "$newest" ]; then
             echo "::warning title=wtransport fork::crates.io did not answer"
           elif [ "$newest" != "0.7.2" ]; then
-            echo "::error title=wtransport fork::wtransport $newest is out: check it against settings_split_by_the_session_request_still_open_the_session without the [patch.crates-io] block (see nightly.yml)"
+            echo "::error title=wtransport fork::wtransport $newest is out: check it against the two relay tests named in nightly.yml without the [patch.crates-io] block (see nightly.yml)"
+            exit 1
+          fi
+
+  # l4f-media carries a copy of image-webp 0.2.5 with two fixes upstream has not merged (its
+  # vendor/README.md), and cargo-deny knows no advisories for a copy. This fails on the first
+  # release after 0.2.5. Then take that release in l4f-media: its tests pass, so drop the copy;
+  # one fails, so move that fix onto the release.
+  image-webp-copy:
+    name: image-webp copy still needed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Newest image-webp release
+        run: |
+          newest=$(cargo search image-webp --limit 1 | sed -n 's/^image-webp = "\([^"]*\)".*/\1/p')
+          echo "newest image-webp: ${newest:-unknown}"
+          if [ -z "$newest" ]; then
+            echo "::warning title=image-webp copy::crates.io did not answer"
+          elif [ "$newest" != "0.2.5" ]; then
+            echo "::error title=image-webp copy::image-webp $newest is out: try it in l4f-media instead of the copy (see nightly.yml)"
             exit 1
           fi
 

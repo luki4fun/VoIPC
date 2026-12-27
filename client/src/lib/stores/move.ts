@@ -71,9 +71,9 @@ export const moveAccountsPage = scoped<MoveAccountsPage | null>(() => null);
 export const powerPage = scoped<PowerPage | null>(() => null);
 export const excludedPage = scoped<ExcludedPage | null>(() => null);
 /** Outlives a cut for as long as it takes to say so: `wizardCut`. */
-export const moveUndo = scoped<UndoView | null>(() => null, { kept: true });
+export const moveUndo = scoped<UndoView | null>(() => null, { kept: "short" });
 /** The runs an undo stopped short of. A cut closes the panel, and it is still to be said. */
-export const moveUndoLeft = scoped<{ runs: number[]; cut: boolean } | null>(() => null, { kept: true });
+export const moveUndoLeft = scoped<{ runs: number[]; cut: boolean } | null>(() => null, { kept: "short" });
 /** A kept report, opened from a run's row. */
 export const moveReport = scoped<{ run: number; report: string } | null>(() => null);
 
@@ -95,6 +95,8 @@ export type WizardStep =
 export interface Wizard {
   step: WizardStep;
   opening: Opening | null;
+  /** Discord is asked again what the token reaches. */
+  looking: boolean;
   guild: string;
   facts: ImportFacts | null;
   plan: Plan | null;
@@ -124,6 +126,7 @@ function noWizard(): Wizard {
   return {
     step: "idle",
     opening: null,
+    looking: false,
     guild: "",
     facts: null,
     plan: null,
@@ -146,7 +149,7 @@ function noWizard(): Wizard {
 
 /** Outlives a cut: a person's choices over hours of a run, and its end screen, which only
  *  this holds. Dropped when they close the server. */
-export const moveWizard = scoped<Wizard>(noWizard, { kept: true });
+export const moveWizard = scoped<Wizard>(noWizard, { kept: "short" });
 
 const wizardSay = (server: string, patch: Partial<Wizard>) => moveWizard.of(server).update((w) => ({ ...w, ...patch }));
 
@@ -193,6 +196,27 @@ export async function wizardOpen(server: string, token: string): Promise<void> {
     if (still()) wizardSay(server, { step: "pick", opening, guild: opening.guilds[0]?.id ?? "" });
   } catch (e) {
     if (still()) wizardSay(server, { step: "token", error: String(e) });
+  }
+}
+
+/** Asks Discord again with the token held here: the bot was invited, or an intent turned on,
+ *  since. Discord shows a token once, so entering it again would mean making a new one. */
+export async function wizardLook(server: string): Promise<void> {
+  if (get(moveWizard.peek(server)).looking) return;
+  wizardSay(server, { looking: true, error: "" });
+  const asked = openAttempt.get(server);
+  const still = () => openAttempt.get(server) === asked && get(moveWizard.peek(server)).looking;
+  try {
+    const opening = openingOnce(await invoke<Opening>("import_look", { server }));
+    if (!still()) return;
+    const { step, guild } = get(moveWizard.peek(server));
+    const known = opening.guilds.some((g) => g.id === guild);
+    // Read it was pressed meanwhile: that goes on with the server picked for it
+    wizardSay(server, step === "pick" ? { looking: false, opening, guild: known ? guild : (opening.guilds[0]?.id ?? "") } : { looking: false });
+  } catch (e) {
+    if (!still()) return;
+    if (get(moveWizard.peek(server)).step === "pick") wizardFailed(server, { looking: false }, e);
+    else wizardSay(server, { looking: false });
   }
 }
 
@@ -261,7 +285,11 @@ export function wizardStop(server: string): void {
 export function moveStepEnded(server: string): void {
   const w = get(moveWizard.peek(server));
   if (w.step === "beginning") wizardSay(server, { step: "choose", backingUp: false });
-  else if (w.step === "reading") wizardSay(server, { step: "pick" });
+  else if (w.step === "reading") {
+    wizardSay(server, { step: "pick" });
+    // The importer may be reading already, and would refuse the next Read it until it is done
+    invoke("import_stop", { server }).catch(() => {});
+  }
   idsBack(server);
   excludeOut.of(server).set(false);
   powerOut.of(server).set(false);

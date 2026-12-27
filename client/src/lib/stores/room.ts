@@ -17,12 +17,12 @@ export const ROOM_EXTENT = 10;
 
 /**
  * Which view owns the centre column: the chat, the virtual room, or the mixing
- * desk; in the Modern layout also the call's cameras (the Stage shows them on
- * its own tiles). One selector rather than a boolean each, because the centre
+ * desk; in the Modern layout also the call view (the Stage's stage is the call
+ * view already). One selector rather than a boolean each, because the centre
  * column is a single if/else chain — with two booleans whichever branch comes
  * first wins and the other button looks broken.
  */
-export type CentreView = "chat" | "room" | "mixer" | "cameras";
+export type CentreView = "chat" | "room" | "mixer" | "call";
 export const centreView = writable<CentreView>("chat");
 
 /** Are we broadcasting our own position (and accepting the others')? */

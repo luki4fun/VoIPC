@@ -32,6 +32,22 @@ pub async fn import_open(
     }
 }
 
+/// What the token held here reaches now: the bot was invited, or an intent turned on, since
+/// `import_open`. Discord shows a token once, so it is not asked for again.
+#[tauri::command]
+pub async fn import_look(state: State<'_, AppState>, server: String) -> Result<Value, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (state, server);
+        Err(DESKTOP_ONLY.into())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let opening = state.import.look(&server).await?;
+        serde_json::to_value(opening).map_err(|e| e.to_string())
+    }
+}
+
 /// The dry-run: everything `guild` (decimal) holds and what would become of it. Writes
 /// nowhere. It asks the relay itself what the relay can say. What it read stays here for
 /// `import_run`.
@@ -760,6 +776,14 @@ mod desktop {
             let opening = plan::open(&api).await?;
             self.hold(server, api, asked)?;
             Ok(opening)
+        }
+
+        /// The same question again, for the token held here.
+        pub async fn look(self: &Arc<Self>, server: &str) -> Result<Opening, String> {
+            let api = self.api(server)?;
+            let out = plan::open(&api).await;
+            self.keep_for_an_hour(server);
+            out
         }
 
         /// The dry-run. It stays here until the next one, or until the token goes.
@@ -2704,6 +2728,23 @@ mod desktop {
                 newer.upgrade().is_some() && hub.api(SERVER).is_ok(),
                 "the newer token is the one held"
             );
+        }
+
+        /// The bot is invited after its token was given: the held one is asked again, and its
+        /// hour starts over.
+        #[tokio::test(start_paused = true)]
+        async fn a_second_look_needs_no_token() {
+            let hub = Arc::new(ImportHub::<Held>::default());
+            assert_eq!(hub.look(SERVER).await.err().as_deref(), Some(NO_TOKEN));
+            let (api, let_go) = held();
+            let_go.send_replace(true);
+            let first = hub.open(SERVER, api).await.unwrap();
+            tokio::time::sleep(IDLE - Duration::from_secs(1)).await;
+            let again = hub.look(SERVER).await.unwrap();
+            assert_eq!(again.bot_name, first.bot_name);
+            assert_eq!(again.guilds.len(), first.guilds.len());
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(hub.api(SERVER).is_ok(), "used a moment ago");
         }
 
         /// One server's forget says nothing of another's.

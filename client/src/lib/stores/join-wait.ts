@@ -1,4 +1,4 @@
-// What waits for this app to have joined a text channel (`TextJoined`).
+// What waits for this app to have joined a channel (`TextJoined`, or its list of who is in it).
 //
 // A sealed ask for a channel's history can come before its join: on a one-page account the
 // relay answers the page first and then `JoinTextChannels`, so an ask held there always ran

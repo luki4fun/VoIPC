@@ -1,5 +1,6 @@
 // A test build's taps on the sessions: frames heard and said, what the group key told the page,
-// barriers, and cutting a link (test-provider.mjs, test-community.mjs).
+// barriers, cutting a link, and a control message sent as it is (test-provider.mjs,
+// test-community.mjs, test-ui.mjs).
 
 import { wasm } from "./wasm";
 import { sessionFor, sessionOrSigningIn } from "./sessions";
@@ -22,6 +23,7 @@ if (__SELFTEST__) {
     __voipc_told: unknown;
     __voipc_cut: unknown;
     __voipc_barrier: unknown;
+    __voipc_send: unknown;
   };
   // Resolves once the relay answered a Ping sent now: it handled everything this page
   // sent before, and whatever it passed on is in the other side's queue (the lanes' rule 5).
@@ -45,4 +47,8 @@ if (__SELFTEST__) {
   page.__voipc_heard = heard;
   page.__voipc_told = told;
   page.__voipc_cut = (server: string) => sessionFor(server)?.onTransportClosed("a test cut the link");
+  // A control message as an older app sent it, past this app's own rules: a join of the room
+  // one stands in (commands/channels.ts sends none), which a relay before 1.18.0-rc.2 took as
+  // a leave and a join
+  page.__voipc_send = (server: string, msg: unknown) => sessionFor(server)?.sendControl(msg);
 }

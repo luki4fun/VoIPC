@@ -76,6 +76,7 @@ export interface PlanRole {
   members?: number | null;
   power: string[];
   unmapped: string[];
+  /** A bot's own: it does not come. */
   managed: boolean;
 }
 export interface PlanWarning {
@@ -547,14 +548,17 @@ export function movePostText(publicUrl: string, took: Pick<ImportOptions, "messa
   return lines.join("\n");
 }
 
-const CHOOSE_LINE = "Choose *Continue with Discord*";
+/** The page a link opens starts as a guest, and the button is under Account. */
+const CHOOSE_LINE = "Open *Account*, then choose *Continue with Discord*";
+/** As the post said it before 1.18. */
+const CHOOSE_LINE_OLD = "Choose *Continue with Discord*";
 const JOIN_LINE = "New here? ";
 
 /** The post with its line for newcomers, or without: the rest may have been edited, and stays. */
 export function withJoinLine(text: string, joinLink: string | null): string {
   const lines = text.split("\n").filter((l) => !l.startsWith(JOIN_LINE));
   if (joinLink) {
-    const choose = lines.findIndex((l) => l.startsWith(CHOOSE_LINE));
+    const choose = lines.findIndex((l) => l.startsWith(CHOOSE_LINE) || l.startsWith(CHOOSE_LINE_OLD));
     lines.splice(choose < 0 ? lines.length : choose + 1, 0, `${JOIN_LINE}${joinLink}`);
   }
   return lines.join("\n");

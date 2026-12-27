@@ -16,6 +16,7 @@ import { expiryFor, messageRefs } from "../chat-rules.js";
 import type { ChatEvent, ChatMessage, FileConv, FileRef, Forwarded } from "../types.js";
 import { fetchFile } from "../files.js";
 import { addDmMessage, applyDmEvent, attachDm } from "./chat.js";
+import { noteOutgoing } from "./chat-outgoing.js";
 import { channelMessageTtl, dmMessageTtl, notePost, unhurriedOn } from "./channel-ui.js";
 
 /** Where a message goes: a direct conversation (by user id, or by account while they are away) or a channel. */
@@ -42,19 +43,29 @@ export function timeLeft(m: ChatMessage): number | undefined {
   return m.expires_at === undefined ? undefined : Math.floor((m.expires_at - Date.now()) / 1000);
 }
 
+/** The most seconds a copy of `m` may live (undefined: no limit); null, and told, once its timer
+ *  has run out. */
+function timeToCopy(m: ChatMessage): number | undefined | null {
+  const left = timeLeft(m);
+  if (left === undefined || left >= 1) return left;
+  addNotification("That message's timer has run out", "warning");
+  return null;
+}
+
 /** Send to `t`; false (and a notice) where it did not go. `more`: a
  *  forwarded message's label, or the event it is instead of a message;
- *  `ttlCap`, the most seconds it may live, whatever the conversation says; `onSlowPost`,
- *  told the moment slow mode counts the post (the composer's countdown starts then). */
+ *  `ttlCap`, the most seconds it may live, whatever the conversation says; `id`, the one it
+ *  had when it did not go (`sendAgain`); `onSlowPost`, told the moment slow mode counts the
+ *  post (the composer's countdown starts then). */
 export async function sendTo(
   t: Target,
   content: string,
   replyTo: string | null,
   thread: string | null,
   file?: FileRef,
-  more: { fwd?: Forwarded; event?: ChatEvent; ttlCap?: number; onSlowPost?: () => void } = {},
+  more: { fwd?: Forwarded; event?: ChatEvent; ttlCap?: number; id?: string; onSlowPost?: () => void } = {},
 ): Promise<boolean> {
-  const { fwd, event, ttlCap, onSlowPost } = more;
+  const { fwd, event, ttlCap, id: messageId, onSlowPost } = more;
   const capped = (ttl: number) => (ttlCap === undefined ? ttl || null : Math.min(ttl || Infinity, ttlCap));
   const server = t.server;
   // `:name:` of a server emote goes as its token (emote-rules.ts), as long
@@ -74,11 +85,12 @@ export async function sendTo(
       if (t.dm.away) {
         // They are away: the server's copy is the one way it reaches them,
         // and this is our own copy of it.
-        const id = await invoke<string>("send_kept_dm", { server, account: t.dm.away, content, ttlSecs, replyTo, thread, file, fwd, event });
+        const id = await invoke<string>("send_kept_dm", { server, account: t.dm.away, content, ttlSecs, replyTo, thread, file, fwd, event, messageId });
         const own = get(account.peek(server));
         const myId = get(userId.peek(server));
         const now = Date.now();
         const by = { user_id: myId, username: own?.name ?? "", account: own ? accountHex(own.info.id) : undefined };
+        noteOutgoing(server, { dm: t.dm.name, peer: t.dm.peer }, event ? undefined : id, false);
         if (event) {
           applyDmEvent(server, myId, myId, by.username, t.dm.peer, { event, by, at: now, content });
           return true;
@@ -94,7 +106,7 @@ export async function sendTo(
           ...messageRefs({ reply_to: replyTo, thread, file, fwd }),
         });
       } else {
-        await invoke("send_direct_message", { server, targetUserId: t.dm.peer, content, ttlSecs, replyTo, thread, file, fwd, event });
+        await invoke("send_direct_message", { server, targetUserId: t.dm.peer, content, ttlSecs, replyTo, thread, file, fwd, event, messageId });
       }
     } else {
       const channelId = t.channelId;
@@ -115,6 +127,7 @@ export async function sendTo(
         file,
         fwd,
         event,
+        messageId,
       });
     }
   } catch (e) {
@@ -123,6 +136,42 @@ export async function sendTo(
     return false;
   }
   return true;
+}
+
+/**
+ * Our message `m` in `t`, which did not go (`not_sent`), once more and under its own id: whoever
+ * got it after all shows it once. Its new row takes this one's place (chat.ts `dropResent`), and
+ * where it does not go this one stands. It dies no later than it would have, whatever timer the
+ * conversation has now. `from`: where its file, if it has one, is fetched from.
+ */
+export async function sendAgain(t: Target, m: ChatMessage, from: FileConv | null, onSlowPost?: () => void): Promise<boolean> {
+  // Pressed twice: once
+  if (!m.id || goingAgain.has(m.id)) return false;
+  const ttlCap = timeToCopy(m);
+  if (ttlCap === null) return false;
+  goingAgain.add(m.id);
+  try {
+    if (m.file && !(await postFile({ file: m.file, from, server: t.server }, t, "send"))) return false;
+    return await sendTo(t, m.content, m.reply_to ?? null, m.thread ?? null, m.file, { fwd: m.fwd, id: m.id, ttlCap, onSlowPost });
+  } finally {
+    goingAgain.delete(m.id);
+  }
+}
+const goingAgain = new Set<string>();
+
+/** Post a file this device has or can fetch into `t` as it is, the same blob and key; false, and
+ *  told, where that fails. */
+async function postFile(f: { file: FileRef; from: FileConv | null; server: string }, t: Target, verb: "send" | "forward"): Promise<boolean> {
+  try {
+    const to = fileConvOf(t);
+    if (!to) throw new Error("files cannot be sent to them now");
+    if (f.from) await fetchFile(f.server, f.from, f.file);
+    await invoke("forward_file", { server: t.server, conv: to, hash: f.file.hash });
+    return true;
+  } catch (e) {
+    addNotification(`Could not ${verb} the file: ${e}`, "error");
+    return false;
+  }
 }
 
 /**
@@ -140,23 +189,12 @@ export async function copyTo(
   onSlowPost?: () => void,
 ): Promise<boolean> {
   const { m } = f;
-  const left = timeLeft(m);
-  if (left !== undefined && left < 1) {
-    addNotification("That message's timer has run out", "warning");
-    return false;
-  }
+  const ttlCap = timeToCopy(m);
+  if (ttlCap === null) return false;
   let file = m.file;
-  if (file) {
-    try {
-      const to = fileConvOf(t);
-      if (!to) throw new Error("files cannot be sent to them now");
-      if (f.from) await fetchFile(f.server, f.from, file);
-      await invoke("forward_file", { server: t.server, conv: to, hash: file.hash });
-    } catch (e) {
-      addNotification(`Could not forward the file: ${e}`, "error");
-      if (!textAnyway) return false;
-      file = undefined;
-    }
+  if (file && !(await postFile({ file, from: f.from, server: f.server }, t, "forward"))) {
+    if (!textAnyway) return false;
+    file = undefined;
   }
-  return sendTo(t, m.content, null, null, file, { fwd, ttlCap: left, onSlowPost });
+  return sendTo(t, m.content, null, null, file, { fwd, ttlCap, onSlowPost });
 }

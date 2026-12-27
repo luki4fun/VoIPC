@@ -29,7 +29,7 @@ use crate::settings::ServerSettings;
 use crate::state::ServerState;
 
 /// The one voice room.
-const ROOM: ChannelId = 1;
+pub(crate) const ROOM: ChannelId = 1;
 
 /// How long a scenario may take to settle before a test calls it failed.
 const SETTLE_MS: u64 = 30_000;
@@ -42,7 +42,7 @@ fn wall_ms() -> u64 {
 }
 
 /// A relay with the group key `on`, no accounts, and voice room `ROOM`.
-fn room_state(on: bool, anonymous: bool) -> Arc<ServerState> {
+pub(crate) fn room_state(on: bool, anonymous: bool) -> Arc<ServerState> {
     let room = ChannelEntry {
         name: "room".into(),
         anonymous,
@@ -62,14 +62,14 @@ fn room_state(on: bool, anonymous: bool) -> Arc<ServerState> {
 // ── A member's app ───────────────────────────────────────────────────────
 
 /// One app in the room: its connection, its group keying and its media ring.
-struct Device {
-    conn: Conn,
-    sid: UserId,
+pub(crate) struct Device {
+    pub conn: Conn,
+    pub sid: UserId,
     keying: GroupKeying,
     st: SignalStores,
     pins: MemoryPins,
-    ring: MediaKeyRing,
-    group: String,
+    pub ring: MediaKeyRing,
+    pub group: String,
     anonymous: bool,
     /// Every frame the relay sent it, in order.
     log: Vec<ServerMessage>,
@@ -80,7 +80,7 @@ struct Device {
 impl Device {
     /// Connects, signed in to `account` where given (its session as session.rs sets it at
     /// sign-in, its seat keys made), as a `platform` app with "Help hold keys" `help`.
-    async fn open(
+    pub async fn open(
         state: &Arc<ServerState>,
         account: Option<[u8; 16]>,
         platform: Platform,
@@ -94,17 +94,18 @@ impl Device {
         if let Some(a) = account {
             state.sessions.get_mut(&sid).unwrap().account = Some(account_session(a));
         }
+        let now = state.gk.now();
         let mut keying = GroupKeying::default();
         let out = keying.start(GkStart {
             on: conn.on,
             run: conn.run,
-            relay_clock: wall_ms() / 1000,
+            relay_clock: now / 1000,
             platform,
             help_hold_keys: help,
             user_id: sid,
             identity: ik,
             account,
-            seat_keys: account.map(|_| SeatKeys::generate(1, wall_ms() / 1000)),
+            seat_keys: account.map(|_| SeatKeys::generate(1, now / 1000)),
             local: None,
             visible: true,
         });
@@ -122,7 +123,7 @@ impl Device {
             posts: vec![],
             ticked: 0,
         };
-        let send = d.took(out, wall_ms());
+        let send = d.took(out, now);
         d.send_all(send).await;
         d
     }
@@ -157,14 +158,14 @@ impl Device {
         send
     }
 
-    async fn send_all(&mut self, send: Vec<ClientMessage>) {
+    pub async fn send_all(&mut self, send: Vec<ClientMessage>) {
         for m in send {
             self.conn.send(&m).await;
         }
     }
 
     /// The room is confirmed (its roster came): the app tracks the room's group.
-    fn track(&mut self, now: u64) -> Vec<ClientMessage> {
+    pub fn track(&mut self, now: u64) -> Vec<ClientMessage> {
         let out = self.keying.track(
             GkTrack {
                 channel_id: ROOM,
@@ -180,32 +181,59 @@ impl Device {
         self.took(out, now)
     }
 
+    /// The app is out of the room: it tracks the room's group no more.
+    pub fn untrack(&mut self, now: u64) -> Vec<ClientMessage> {
+        let out = self.keying.untrack(ROOM);
+        self.took(out, now)
+    }
+
     /// Takes what the relay sent, ticks, sends what it answers.
     async fn step(&mut self, now: u64) {
         let mut send = vec![];
         for f in self.conn.drain().await {
-            let c = GkCtx {
-                pins: &mut self.pins,
-                now,
-            };
-            let out = self.keying.frame(&mut self.st, &f, c);
-            self.log.push(f);
-            send.extend(self.took(out, now));
+            send.extend(self.frame(f, now));
         }
-        if now >= self.ticked + 200 {
-            self.ticked = now;
-            let c = GkCtx {
-                pins: &mut self.pins,
-                now,
-            };
-            let out = self.keying.tick(&mut self.st, c);
-            send.extend(self.took(out, now));
-        }
+        send.extend(self.tick(now));
         self.send_all(send).await;
     }
 
+    /// Takes one frame of the relay's; what goes now.
+    pub fn frame(&mut self, f: ServerMessage, now: u64) -> Vec<ClientMessage> {
+        let c = GkCtx {
+            pins: &mut self.pins,
+            now,
+        };
+        let out = self.keying.frame(&mut self.st, &f, c);
+        self.log.push(f);
+        self.took(out, now)
+    }
+
+    /// The keying's clock, five times a second; what goes now.
+    pub fn tick(&mut self, now: u64) -> Vec<ClientMessage> {
+        if now < self.ticked + 200 {
+            return vec![];
+        }
+        self.ticked = now;
+        let c = GkCtx {
+            pins: &mut self.pins,
+            now,
+        };
+        let out = self.keying.tick(&mut self.st, c);
+        self.took(out, now)
+    }
+
+    /// Media came that this app holds no key for: what its keying asks (`voice_unreadable`).
+    fn unreadable(&mut self, now: u64) -> Vec<ClientMessage> {
+        let c = GkCtx {
+            pins: &mut self.pins,
+            now,
+        };
+        let out = self.keying.voice_unreadable(ROOM, c);
+        self.took(out, now)
+    }
+
     /// The head epoch this app holds the key of: generation and epoch.
-    fn epoch(&self) -> Option<([u8; 16], u32)> {
+    pub fn epoch(&self) -> Option<([u8; 16], u32)> {
         self.keying
             .current_epoch(&self.group)
             .map(|e| (e.gen, e.epoch))
@@ -233,7 +261,7 @@ impl Device {
                 continue;
             };
             let links = piece.walk.iter().chain(&piece.head).map(|l| &l.header);
-            for h in piece.chain.iter().chain(links) {
+            for h in piece.chain.iter().chain(&piece.kh).chain(links) {
                 if let Ok(sh) = SignedHeader::decode(&h.body, &h.sig, GroupKind::Voice, &self.group)
                 {
                     hs.push(sh.header().clone());
@@ -394,7 +422,19 @@ impl World {
                 && g.seats == who.len() as u32
         });
         let e = self.devices[who[0]].epoch();
-        rest && e.is_some()
+        // The relay counts a promoted keyholder as it commits; the apps hear of it a moment
+        // later, and until then still agree on the epoch before. A Join or an exit's opening
+        // names no keyholders: the newest header that sets them says (not the last one sent, a
+        // joiner's lead back from its head)
+        let told = who.iter().all(|&i| {
+            let newest = self.devices[i].headers().into_iter();
+            newest
+                .filter(|h| h.kind.sets_keyholders() && Some(h.gen) == e.map(|e| e.0))
+                .max_by_key(|h| h.epoch)
+                .is_some_and(|h| h.keyholders.len() == 2)
+        });
+        rest && told
+            && e.is_some()
             && who.iter().all(|&i| self.devices[i].epoch() == e)
             && self.all_hear(who)
     }
@@ -409,7 +449,7 @@ impl World {
     }
 }
 
-fn pair_mut(v: &mut [Device], a: usize, b: usize) -> (&mut Device, &mut Device) {
+pub(crate) fn pair_mut<T>(v: &mut [T], a: usize, b: usize) -> (&mut T, &mut T) {
     assert_ne!(a, b);
     if a < b {
         let (x, y) = v.split_at_mut(b);
@@ -909,4 +949,163 @@ async fn e2e_an_anonymous_rooms_signed_in_members_sit_by_connection_and_hear() {
     w.join(Some([0xa1; 16]), Platform::Desktop, true).await;
     w.join(Some([0xb2; 16]), Platform::Desktop, true).await;
     assert!(w.until(SETTLE_MS, |w| w.settled(&[0, 1, 2])).await);
+}
+
+/// A member asks to join the room it is in (a second click on its row, the app's way back
+/// to a call it held elsewhere): it is told the room's roster again and nothing else moves.
+/// Its seat stays, nobody hears it left or came, and every member still hears every other.
+/// Until 1.18.0-rc.1 the relay left the room first and joined it again: the seat exited, the
+/// room's next opening was sealed without it, and its app, told only a roster of the room it
+/// stood in, never asked for a seat again (ivy, 2026-12-22: no voice, camera or share to or
+/// from that member for the rest of the call).
+async fn a_join_of_its_own_room_changes_nothing(who: usize) {
+    let mut w = World::new(false);
+    for _ in 0..3 {
+        w.join(None, Platform::Desktop, true).await;
+    }
+    assert!(w.until(SETTLE_MS, |w| w.settled(&[0, 1, 2])).await);
+    let sid = w.devices[who].sid;
+    let before = w.devices[who].epoch();
+    let marks: Vec<usize> = w.devices.iter().map(|d| d.log.len()).collect();
+    let again = ClientMessage::JoinChannel {
+        channel_id: ROOM,
+        password: None,
+    };
+    w.devices[who].conn.send(&again).await;
+    let mark = marks[who];
+    assert!(
+        w.until(SETTLE_MS, |w| {
+            w.devices[who].log[mark..].iter().any(
+                |f| matches!(f, ServerMessage::UserList { channel_id, .. } if *channel_id == ROOM),
+            )
+        })
+        .await,
+        "the join is answered with the room's roster"
+    );
+    // An exit's opening comes within 2 s: long enough for one to show
+    w.until(4_000, |_| false).await;
+    for (i, d) in w.devices.iter().enumerate() {
+        let moved = d.log[marks[i]..].iter().any(|f| match f {
+            ServerMessage::UserLeft { user_id, .. } => *user_id == sid,
+            ServerMessage::UserJoined { user } => user.user_id == sid,
+            ServerMessage::VoiceSeats { piece, .. } => piece.gone.contains(&sid),
+            _ => false,
+        });
+        assert!(!moved, "app {i} was told {sid} left or came");
+    }
+    let opened: Vec<_> = w.devices[who]
+        .headers_from(mark)
+        .iter()
+        .map(|h| (h.epoch, h.kind, h.seats, h.keyholders.len()))
+        .collect();
+    assert_eq!(
+        w.devices[who].epoch(),
+        before,
+        "no opening was asked: {opened:?}"
+    );
+    assert!(
+        w.settled(&[0, 1, 2]),
+        "three seats, and every member hears every other"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_member_joining_the_room_it_is_in_keeps_its_seat_and_hears() {
+    a_join_of_its_own_room_changes_nothing(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_keyholder_joining_the_room_it_is_in_keeps_its_seat_and_its_keys() {
+    a_join_of_its_own_room_changes_nothing(0).await;
+}
+
+/// A seat the relay took out while its connection stayed in the room: what a relay before
+/// 1.18.0-rc.2 did at a join of the room one stands in, and what this app must come back
+/// from on such a relay, or after any other loss of its seat. The room moves on to an epoch
+/// the member was not given, and its roster names it no more. Its app, meeting media it holds
+/// no key for, asks the room's head again: the relay answers that it holds no seat keys, the
+/// fetch goes again with the connection's pair, and a Join seats it. Voice must not break
+/// (§5.9); until 1.18.0-rc.2 nothing asked, and the member stayed deaf and unheard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_member_whose_seat_the_relay_took_out_asks_again_and_hears() {
+    let mut w = World::new(false);
+    for _ in 0..3 {
+        w.join(None, Platform::Desktop, true).await;
+    }
+    assert!(w.until(SETTLE_MS, |w| w.settled(&[0, 1, 2])).await);
+    let sid = w.devices[2].sid;
+    w.state
+        .gk
+        .on_room_leave(ROOM, sid, crate::gk::group::cause::LEAVE, false);
+    w.state.gk.on_room_join(ROOM, sid, None, false);
+    let moved_on = |w: &mut World| {
+        let two = w
+            .room()
+            .is_some_and(|g| (g.seats, g.exits_waiting) == (2, 0));
+        let deaf = {
+            let (from, to) = pair_mut(&mut w.devices, 0, 2);
+            !hears(from, to)
+        };
+        two && deaf && w.all_hear(&[0, 1])
+    };
+    assert!(
+        w.until(SETTLE_MS, moved_on).await,
+        "the room went on without the seat, under an epoch its app lacks"
+    );
+    let send = w.devices[2].unreadable(wall_ms());
+    w.devices[2].send_all(send).await;
+    assert!(
+        w.until(SETTLE_MS, |w| w.settled(&[0, 1, 2])).await,
+        "seated again, and every member hears every other"
+    );
+}
+
+/// The other way to media that does not open: a roster out of step. A member whose copy of
+/// the room's roster lost a sender's seat derives no key for that sender (`get_for`), though
+/// both sit and hold the same epoch. Its ask of the room's head (`voice_unreadable`) is
+/// answered with the head it holds and with the whole roster again, so the same ask mends a
+/// roster as it mends a lost seat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_member_whose_roster_lost_a_seat_asks_again_and_hears() {
+    let mut w = World::new(false);
+    for _ in 0..3 {
+        w.join(None, Platform::Desktop, true).await;
+    }
+    assert!(w.until(SETTLE_MS, |w| w.settled(&[0, 1, 2])).await);
+    let lost = w.devices[0].sid;
+    // A roster frame this member alone took: the seat of device 0 gone from its copy
+    let group = w.devices[2].group.clone();
+    let gone = ServerMessage::VoiceSeats {
+        channel_id: ROOM,
+        group,
+        part: 0,
+        last: true,
+        piece: voipc_protocol::gk::VoiceSeatsPiece {
+            gone: vec![lost],
+            ..Default::default()
+        },
+    };
+    let now = wall_ms();
+    let d = &mut w.devices[2];
+    let c = GkCtx {
+        pins: &mut d.pins,
+        now,
+    };
+    let out = d.keying.frame(&mut d.st, &gone, c);
+    let send = d.took(out, now);
+    d.send_all(send).await;
+    let deaf = |w: &mut World| {
+        let (from, to) = pair_mut(&mut w.devices, 0, 2);
+        !hears(from, to)
+    };
+    assert!(deaf(&mut w), "no key for a sender its roster does not seat");
+    // Nothing mends it by itself
+    w.until(3_000, |_| false).await;
+    assert!(deaf(&mut w));
+    let send = w.devices[2].unreadable(wall_ms());
+    w.devices[2].send_all(send).await;
+    assert!(
+        w.until(SETTLE_MS, |w| w.settled(&[0, 1, 2])).await,
+        "the roster came whole again, and every member hears every other"
+    );
 }

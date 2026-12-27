@@ -117,7 +117,7 @@ A working tool for people who are in a call for hours: the window sits beside a 
 
 Every palette, including the user's own edits in Settings → Appearance, is a set of CSS custom properties written by `client/src/lib/theme.ts` and held to WCAG AA in `theme.test.ts`. The values above are **VoIPC night**, the default; **VoIPC day** is its light twin. Navy, Slate dark/light and AMOLED black remain selectable, and a stored choice is never repainted by an upgrade.
 
-Three layouts share every behaviour and differ only in arrangement: **Modern** (rail, channels with people in them, chat, members), **Classic** (channels, chat and members in columns, voice and status bars along the bottom) and **Stage** (the call in the centre). Dialogs, menus, stores and keyboard handling are mounted once, in `App.svelte`; a layout owns rows and bars, never logic.
+Two layouts share every behaviour and differ only in arrangement: **Modern** (rail, channels with people in them, chat, members) and **Stage** (the call in the centre). Dialogs, menus, stores and keyboard handling are mounted once, in `App.svelte`; a layout owns rows and bars, never logic.
 
 ## Colors
 
@@ -165,7 +165,7 @@ Fixed rem scale, 4px spacing grid (`--sp-1` … `--sp-8`). Responsiveness is str
 
 - **Wide** (over 1100px): rail, sidebar, chat, members at their remembered widths.
 - **Medium** (721–1100px): the side panels give way to the chat (sidebar ≤ 26%, members ≤ 22% of the width).
-- **Narrow** (720px and under): Modern becomes three panes on a track — channel drawer, chat, member drawer — dragged with a thumb; Classic becomes one column with a tab bar.
+- **Narrow** (720px and under): Modern becomes three panes on a track — channel drawer, chat, member drawer — dragged with a thumb.
 
 Safe-area insets are respected everywhere (`env(safe-area-inset-*)`), heights use `dvh`, and on Android the content view is padded by the keyboard so the composer is never under it. Layers are one list in `app.css` (`--z-pane` … `--z-toast`): the phone's talk button sits over full-window activities and under every dialog; toasts are over everything.
 

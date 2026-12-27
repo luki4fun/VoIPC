@@ -59,10 +59,10 @@
 <style>
   .perf-invite {
     position: fixed;
-    bottom: calc(env(safe-area-inset-bottom, 0px) + 12px);
+    bottom: calc(var(--safe-bottom) + 12px);
     left: 50%;
     transform: translateX(-50%);
-    max-width: min(640px, calc(100vw - 32px));
+    max-width: min(640px, calc(100% - 32px));
     display: flex;
     flex-wrap: wrap;
     align-items: center;

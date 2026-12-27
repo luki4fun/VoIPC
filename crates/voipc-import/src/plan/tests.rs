@@ -91,7 +91,7 @@ async fn the_fixture_shows_each_of_its_traps() {
     assert!(!vault.see.open && vault.see.roles.is_empty());
     assert!(!vault.messages_on);
     assert!(!vault.left_out);
-    // A gated one lists who passes, and neither the managed role nor the memberless one
+    // A gated one lists who passes, and neither the bot's role nor the memberless one
     let staff = by_name(&plan, "staff");
     assert!(staff.private && !staff.messages_on);
     assert!(!staff.see.open);
@@ -143,6 +143,44 @@ async fn the_fixture_shows_each_of_its_traps() {
     assert!(plan.estimate.messages > 0);
     assert!(plan.estimate.bytes > 0 && plan.estimate.secs_low > 0);
     assert!(plan.estimate.secs_high >= plan.estimate.secs_low);
+}
+
+/// Server Booster, and a streaming service's subscribers: Discord manages those roles as it
+/// does a bot's, and people hold them.
+#[tokio::test(start_paused = true)]
+async fn a_role_discord_hands_out_to_people_comes_and_opens_its_channel() {
+    const BOOSTER: u64 = 1_190_000_000_000_000_999;
+    let mut read = read_fixture().await;
+    let here = fixture::here();
+    read.roles.push(Role {
+        id: BOOSTER,
+        name: "Server Booster".into(),
+        managed: true,
+        ..Role::default()
+    });
+    read.role_counts.as_mut().unwrap().insert(BOOSTER, 3);
+    let vault = read.channels.iter_mut().find(|c| c.id == fixture::VAULT);
+    vault.unwrap().permission_overwrites.push(model::Overwrite {
+        id: BOOSTER,
+        allow: discord::VIEW_CHANNEL,
+        ..model::Overwrite::default()
+    });
+    let vault_for = |read: &Read| by_name(&build(read, &here), "vault").see.roles.clone();
+    let says_bots = |read: &Read| {
+        let says = "@Server Booster: a bot's own role";
+        let plan = build(read, &here);
+        plan.report_preview.iter().any(|n| n.contains(says))
+    };
+    let named = |read: &Read| {
+        let made = layout(read, &here, &default_choices(read, &here));
+        made.names(read, &here).roles.contains_key(&BOOSTER)
+    };
+    assert_eq!(vault_for(&read), [BOOSTER.to_string()]);
+    assert!(!says_bots(&read) && named(&read));
+    // The control: the same role a bot's
+    read.roles.last_mut().unwrap().tags.bot_id = Some(7);
+    assert!(vault_for(&read).is_empty());
+    assert!(says_bots(&read) && !named(&read));
 }
 
 #[tokio::test(start_paused = true)]
@@ -202,7 +240,7 @@ async fn the_names_of_a_run_hold_only_what_comes() {
     assert!(read
         .roles
         .iter()
-        .filter(|r| r.managed)
+        .filter(|r| r.is_bots())
         .all(|r| !names.roles.contains_key(&r.id)));
     assert!(!names.roles.contains_key(&G));
     assert_eq!(names.emotes.len(), 6);

@@ -112,3 +112,12 @@ export function cameraCorePercent(convertMeanMs: number, encodeMeanMs: number, f
 export function webcamFine(fps: number): boolean {
   return fps >= WEBCAM_LEAST_FPS;
 }
+
+/** What the check says of the webcam's rate. The rate is what the camera sent, timed before any
+ *  work of ours, so a low one is the camera's own: most cameras slow down in dim light to expose
+ *  longer (a camera at 15-20 of the 30 fps asked, on the Linux test machine in an evening room). */
+export function webcamWords(fps: number): string {
+  return webcamFine(fps)
+    ? "fine"
+    : "fewer frames than a fluid picture needs. The camera itself sent no more: most cameras slow down in dim light, so more light usually helps";
+}

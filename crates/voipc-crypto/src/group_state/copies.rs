@@ -305,23 +305,23 @@ impl Early {
     /// The relay refused to let us into `channel_id`: its posts are dropped, the refusal told
     /// first (U1: a refused drop has no line of its own).
     pub fn refused(&mut self, channel_id: u32) -> GkOut {
-        let n = self.take(channel_id).len();
+        let posts = self.take(channel_id);
         let mut out = GkOut::default();
-        if n > 0 {
+        if !posts.is_empty() {
             out.events.push(GkEvent::State {
                 channel_id,
                 state: GkState::Refused(JOIN_REFUSED.to_string()),
             });
         }
-        dropped(&mut out, channel_id, Dropped::Refused, n);
+        dropped(&mut out, channel_id, Dropped::Refused, posts);
         out
     }
 
     /// Out of `channel_id` before its group was tracked: its posts are given up.
     pub fn gone(&mut self, channel_id: u32) -> GkOut {
-        let n = self.take(channel_id).len();
+        let posts = self.take(channel_id);
         let mut out = GkOut::default();
-        dropped(&mut out, channel_id, Dropped::Late, n);
+        dropped(&mut out, channel_id, Dropped::Late, posts);
         out
     }
 
@@ -332,8 +332,8 @@ impl Early {
             .into_iter()
             .partition(|(_, since, _)| now >= since.saturating_add(EARLY_WAIT_MS));
         self.posts = rest;
-        for (channel_id, ..) in late {
-            dropped(&mut out, channel_id, Dropped::Late, 1);
+        for (channel_id, _, post) in late {
+            dropped(&mut out, channel_id, Dropped::Late, [post]);
         }
         out
     }
@@ -341,8 +341,8 @@ impl Early {
     /// The connection ended: every post still waiting is given up.
     pub fn end(&mut self) -> GkOut {
         let mut out = GkOut::default();
-        for (channel_id, ..) in std::mem::take(&mut self.posts) {
-            dropped(&mut out, channel_id, Dropped::Late, 1);
+        for (channel_id, _, post) in std::mem::take(&mut self.posts) {
+            dropped(&mut out, channel_id, Dropped::Late, [post]);
         }
         out
     }
@@ -352,10 +352,18 @@ impl Early {
     }
 }
 
-fn dropped(out: &mut GkOut, channel_id: u32, why: Dropped, n: usize) {
-    for _ in 0..n {
-        out.events.push(GkEvent::PostDropped { channel_id, why });
-    }
+fn dropped(
+    out: &mut GkOut,
+    channel_id: u32,
+    why: Dropped,
+    posts: impl IntoIterator<Item = EarlyPost>,
+) {
+    out.events
+        .extend(posts.into_iter().map(|p| GkEvent::PostDropped {
+            channel_id,
+            post_id: p.post_id,
+            why,
+        }));
 }
 
 #[cfg(test)]
@@ -634,6 +642,7 @@ mod tests {
                 },
                 GkEvent::PostDropped {
                     channel_id: 4,
+                    post_id: [2; 16],
                     why: Dropped::Refused
                 }
             ]
@@ -650,6 +659,7 @@ mod tests {
             late,
             [GkEvent::PostDropped {
                 channel_id: 5,
+                post_id: [4; 16],
                 why: Dropped::Late
             }]
         );

@@ -11,10 +11,9 @@
     shareContent,
     shareResolution,
     previewShown,
-    previewStage,
+    setOwnPreview,
   } from "../stores/screenshare.js";
   import { rateLabel } from "../share-stats.js";
-  import { updateUiPrefs } from "../stores/ui-prefs.js";
   import { addNotification } from "../stores/notifications.js";
   import { isWeb } from "../stores/platform.js";
   import { openSharePicker as openPicker, shareControlsShown, stopSharing } from "../stores/share-controls.js";
@@ -49,11 +48,9 @@
     showSourcePicker.set(true);
   }
 
-  /** Our own preview: the floating card, or off (and out of the stream view). */
+  /** Our own preview: on (the floating card, or our share's tile in the call view), or off. */
   function togglePreview() {
-    const show = !$previewShown;
-    if (!show) previewStage.set(false);
-    updateUiPrefs((p) => (p.share_preview = show));
+    setOwnPreview(!$previewShown);
   }
 
   async function toggleAudio() {

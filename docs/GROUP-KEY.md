@@ -748,6 +748,16 @@ gated group's commit and make every member refuse the epoch.
   each joiner with its `IK` and counter, and `names_hash` takes in that list with the header's own
   `time`, `epoch` and `join` (§11.3).
 
+**A seat the group holds is never a joiner** (1.18.0-rc.2). The relay takes a queued joiner whose
+seat sits off the queue before it asks a Join (`drop_seated_joiners`), and a promotion goes by the
+seat the volunteer's offer names, not only by the one its session fetched with. An eager seat
+(above) sits with no session of its account there. When that account's desktop then offered to
+hold the keys before it fetched, the promotion found no seat on its session and queued the
+account's seat again; a commit seating it twice fails rule 10, nothing ever took it off the
+queue, and the keyholder was asked the same Join every 30 s for as long as the relay ran (ivy,
+2026-12-19 to 21). Tests: `a_volunteer_whose_seat_an_eager_join_seated_is_promoted_with_no_join`,
+`a_join_due_never_names_a_seat_the_group_holds`.
+
 **Seats a commit sealed but nobody named.**
 - The keyholder keeps, on the device, every seat it sealed to in a Join commit `J`, until the chain
   it stands on reaches a later epoch from `J`: by signed `parent` links, or, in a gated group, by the
@@ -1456,8 +1466,9 @@ with the 52-byte prefix under the key) and refuses a post that does not fit befo
 row is marked "Not sent: one message holds at most 16 KiB." and nothing reaches anyone. Direct
 messages keep their own limit. Tests: `a_post_past_the_cap_is_refused_before_it_goes_and_told_as_the_relay_tells_it`,
 `a_key_post_past_16_kib_is_refused_as_a_post_with_or_without_a_blob`,
-`a_voice_rooms_post_is_held_to_16_kib_like_a_text_channels`, test-ui "a message past 16 KiB is
-stopped before it goes, and the composer says why".
+`a_voice_rooms_post_is_held_to_16_kib_like_a_text_channels`, test-ui "a message past 2000
+characters is stopped before it goes, and the composer says why" (since 1.18 the composer stops far
+under the cap).
 
 **Taken.** The relay answers each post it takes with `EpochPostTaken{group, post}` to the writer's
 own connection, where `post` is the first 16 bytes of SHA-256 over the post's ciphertext
@@ -1509,6 +1520,30 @@ about accounts, and keyholder entries still name the keyholder's account, as eve
   it began.
 - A leave is an opening commit within 2 s: at most about 5 KB in a room of 62. Today the minter
   sends N keys.
+- **A join of the room a member stands in is no join** (1.18.0-rc.2). The relay answers it with the
+  room's roster and changes nothing: no leave, no exit, nobody told. Until then it left the room
+  first and joined it again, as it does for a move: the member's seat exited, the next opening
+  was sealed without it, and its app, told only a roster of the room it stood in, never fetched
+  again. An app sends no such join either (`seat.rs` `join_moves_nobody`, `types.ts`
+  `joinMovesNobody`). Tests: `e2e_a_member_joining_the_room_it_is_in_keeps_its_seat_and_hears`,
+  `e2e_a_keyholder_joining_the_room_it_is_in_keeps_its_seat_and_its_keys`.
+- **Back in the room before the leave was taken** (1.18.0-rc.3). A member that returns before the
+  Join that seats it landed keeps that Join: the exit its leave had asked for goes. One that returns
+  while its seat's exit waits is seated again after that exit, and until then is shown no head and
+  is no keyholder: its app let go of the room's keys as it went. One that leaves again before its
+  exit was taken is seated by nothing. A member that leaves while a promotion of it is out takes
+  the promotion with it. Tests: `gk_e2e_churn.rs`, which plays seeded random joins, leaves, kicks
+  and reconnects of 3 to 4 people through the relay's real sessions and the apps' key code.
+- **Media that does not open asks again** (1.18.0-rc.2). A member that gets voice, a camera or a
+  share it holds no key for (an epoch it was not given, or a sender its roster does not seat) for
+  3 s asks the room's head again, every 5 s while it lasts (`GroupKeying::voice_unreadable`; the
+  apps' `key_health.rs` and `key-health.ts`, which also tell the person). The relay answers a
+  member that sits with the head and with the whole roster again (`room_roster_again`); one whose
+  seat is gone it tells it holds no seat keys, the fetch goes again with the connection's pair,
+  and a Join seats it. So a seat lost while the member stayed in the room (a relay before
+  1.18.0-rc.2 at a join of its own room) and a roster out of step both mend without a rejoin.
+  Tests: `e2e_a_member_whose_seat_the_relay_took_out_asks_again_and_hears`,
+  `e2e_a_member_whose_roster_lost_a_seat_asks_again_and_hears`.
 - Refresh runs as in §5.5. Voice senders never stop on epoch age; the app only shows the keys as
   late. Voice must not break.
 - **After an exit, voice keeps going too.** Every seated member is told each exit (`EpochExit`), a
@@ -1716,6 +1751,11 @@ pins of writers at their fold, and of keyholders, only where they hold one, and 
   key on, or once the last rotation's old keys go (within 7 days) if they are still kept. The mark is
   held in memory only, so it is lost if the sign-in after the reset fails and the app restarts first;
 - removal of a device;
+- the vault's copy being older than this device saw, or gone: a relay put back from a backup. At that
+  sign-in, before anything is published, and under a counter above every one the lost writes can have
+  used, within the 4 steps below (test
+  `seat_keys_older_than_this_device_saw_rotate_above_what_was_lost`). A copy the device cannot read is
+  left alone;
 - every 30 days. An app signing in with keys older than that rotates before anything else
   (`gk_begin`, the hosts' one way in, rotates before it publishes or hands over any key; test
   `a_rotation_after_a_reset_comes_before_anything_else`), unless the last rotation's old keys are
@@ -3177,6 +3217,9 @@ names an epoch also names its `gen`. The crypto module is `voipc-crypto/src/grou
 | Exit batch | closes `exit_gap(N)` after its first exit (20 ms per seat, ≤ 36 s); voice: 2 s; in gated groups also at 768 exits |
 | Opening commits | at most one per group every 2 s (`EPOCH_MIN_GAP`) |
 | Deadline per keyholder | joins 5 s; exits 4 s (two fit in `CHECK_WAIT_MS`); refresh, promotion, removal, replacement 60 s; Genesis and Regenesis 30 s |
+| Every online keyholder missed | asked again after 30 s, in a voice room after 3 s |
+| A commit the store did not take | asked again after 1 s, doubled each time in a row up to 60 s; at once, the first time, if only its version ids were used |
+| A commit whose COMMIT had no answer | looked for in the database for about 2 s, then after the same waits; nothing is asked on the head before it until that is known |
 | Refresh | every 5 min; every 60 s with a single bucket |
 | No keyholder online | a new Genesis at once on a relay without accounts and in voice rooms; in a stored group a Regenesis at once (at least 2 s after the last opening) when every entry of the set in force is a connection entry and no Regenesis started that set in the last hour, else after 1 h (§5.6) |
 | Removal proposed | 3 missed or declined deadlines in an hour (any entry; a `CANDIDATE` decline, which also covers a gated build's "seated nowhere", does not count), or 7 days away (desktop entries); at disconnect (connection keyholders); at once for a device removed from its account; at once for an entry its account's own device reports swapped by a commit it did not make; 7 days after its account's counter passed the entry's. Never the last entry, and only one another online entry can sign |
@@ -3410,8 +3453,9 @@ and about 0.6 MB of headers at one per exit batch). That is about 90 MB over the
     the 3N voice join (`the_frame_after_authenticated_chooses_the_path_once` in `gk_net.rs`,
     `live-gk.test.ts`, `voice-gk.test.ts`), and the `GK=0` lane of `test-web.sh` runs a relay with
     the switch off.
-  - The nightly old-relays job covers text channels on released relays, 1.12.0 the newest (1.12.1 and
-    1.13.0 were never tagged).
+  - The `old-relays` job (`test.yml`, on every pull request and release) signs in to released relays,
+    joins a channel and gets voice relayed back. 1.12.0 is the newest of them without the group key
+    (1.12.1 and 1.13.0 were never tagged); 1.14.0 and 1.15.0-rc.1 have it on. It sends no text.
   - Golden `v26.json`, re-recorded with the group key in it, and compat rows as usual.
 - **Fuzz:** `fuzz/fuzz_targets/group.rs` covers every opener, the header decoder, the Merkle path check
   and the relay's commit validator.

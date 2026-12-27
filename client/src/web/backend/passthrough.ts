@@ -71,7 +71,13 @@ export const passthrough: Record<string, [event: string, carry: (b: Body) => unk
   })],
   InviteAccepted: ["invite-accepted", (b) => ({ channel_id: b.channel_id, user_id: b.user_id })],
   InviteDeclined: ["invite-declined", (b) => ({ channel_id: b.channel_id, user_id: b.user_id })],
+  ScreenShareStarted: [
+    "screenshare-started",
+    (b) => ({ user_id: b.user_id, username: b.username, resolution: b.resolution }),
+  ],
   ScreenShareStopped: ["screenshare-stopped", (b) => ({ user_id: b.user_id })],
+  // The page ends our share on it (events/share.ts), capture and all
+  ScreenShareError: ["screenshare-error", (b) => ({ reason: b.reason })],
   IdentityKeyChanged: ["identity-key-changed", (b) => ({ user_id: b.user_id, new_identity_key: b.new_identity_key })],
   AdminError: ["admin-error", (b) => ({ reason: b.reason })],
   AdminBans: ["admin-bans", (b) => ({ bans: banRows(b.bans) })],

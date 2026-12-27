@@ -7,20 +7,23 @@
 
 import { TOO_LARGE_REASON } from "./chat-rules.ts";
 
-/** `gk-state`. `why`: for "refused" the server's reason; for "held" the check that stopped the
+/** `gk-state`. `why`: for "refused" the server's reason (`post`: its own rules refused a post of
+ *  ours, too many at once say, and the keys are fine); for "held" the check that stopped the
  *  post ("guest", "pin", or "old_counter" with `name` the account whose old key was listed); for
- *  "late" `WAITING` while a post of ours waits, else "". */
+ *  "late" and "no_keyholder" `WAITING` while a post of ours waits, else "". */
 export interface GkState {
   channel_id: number;
   state: "ok" | "late" | "held" | "no_keyholder" | "refused";
   why: string;
   name?: string;
+  post?: boolean;
 }
 
-/** `gk-post-dropped`: a held post given up at `HOLD_MS`. `why`: "no_keyholder", "late",
+/** `gk-post-dropped`: a post of ours given up, held past `HOLD_MS` mostly, and which. `why`: "no_keyholder", "late",
  *  "unchecked" (its readers did not check out) or "refused" (told by the refusal's own line). */
 export interface GkPostDropped {
   channel_id: number;
+  message_id: string;
   why: string;
 }
 
@@ -58,7 +61,7 @@ export interface GkWarning {
   n: number;
 }
 
-/** `GkState.why` of "late" while a post of ours waits for the keys. */
+/** `GkState.why` of "late" and "no_keyholder" while a post of ours waits for the keys. */
 export const WAITING = "waiting";
 
 /** One channel's keys, as the chat and the member list show them. */
@@ -88,8 +91,25 @@ export function withState(ch: GkChannel, e: GkState): GkChannel {
   return { ...ch, state: ok ? null : e, dropped: over ? null : ch.dropped };
 }
 
+/** Whether a post written now waits for the keys: the state it was told with says so. */
+export function postWaits(ch: GkChannel | undefined): boolean {
+  const s = ch?.state;
+  return !!s && (s.why === WAITING || s.state === "held" || (s.state === "refused" && !s.post));
+}
+
+/** Why a post given up did not go, as its row says it (`notSentLine`). */
+export function droppedReason(ch: GkChannel | undefined, why: string): string {
+  const s = ch?.state;
+  if (why === "refused") return s?.state === "refused" && s.why ? s.why : "the server refused it.";
+  if (why === "no_keyholder") return "nobody who holds the channel's keys was online.";
+  return why === "late" ? "the channel's keys were late." : "its readers could not be checked.";
+}
+
 export function withDropped(ch: GkChannel, e: GkPostDropped): GkChannel {
-  return { ...ch, dropped: e.why };
+  // What the state said of the post that waited is over with it
+  const s = ch.state;
+  const state = s?.state === "held" ? null : s?.why === WAITING ? { ...s, why: "" } : s;
+  return { ...ch, state, dropped: e.why };
 }
 
 export function withReaders(ch: GkChannel, e: GkReaders): GkChannel {
@@ -152,8 +172,10 @@ export interface GkLine {
   wait: boolean;
 }
 
-const DROPPED: Record<string, (place: string) => string> = {
-  no_keyholder: (p) => `Nobody who holds ${p}'s keys is online. Your message was not sent.`,
+const DROPPED: Record<string, (place: string, text: boolean) => string> = {
+  // A text channel starts anew within the hour (docs/GROUP-KEY.md 5.6); a room does at once
+  no_keyholder: (p, text) =>
+    `Nobody who holds ${p}'s keys is online. Your message was not sent.${text ? " It works again when one of them is back, or within the hour." : ""}`,
   late: (p) => `${p}'s keys were late. Your message was not sent.`,
   unchecked: (p) => `Your message to ${p} could not be checked against its readers and was not sent.`,
 };
@@ -189,30 +211,35 @@ export function unlistedLine(w: GkWarning): string | null {
 }
 
 /** What becomes of our posts here, if anything is to be said: one line at most. */
-function postLine(place: string, ch: GkChannel): GkLine | null {
+function postLine(place: string, ch: GkChannel, text: boolean): GkLine | null {
   const s = ch.state;
   // A post past 16 KiB (one that started a kept chain is refused so): the post's, not the keys'
   if (s?.state === "refused" && s.why === TOO_LARGE_REASON) {
     return { key: "state", line: `Your message to ${place} was not sent: one message holds at most 16 KiB.`, wait: false };
   }
+  if (s?.state === "refused" && s.post) {
+    return { key: "state", line: `Your message to ${place} was not sent: ${s.why.replace(/\.$/, "")}.`, wait: false };
+  }
   if (s?.state === "refused") {
     return { key: "state", line: `The server refused ${place}'s keys: ${s.why.replace(/\.$/, "")}.`, wait: false };
   }
   const dropped = ch.dropped === null ? undefined : DROPPED[ch.dropped];
-  if (dropped) return { key: "dropped", line: dropped(place), wait: false };
+  if (dropped) return { key: "dropped", line: dropped(place, text), wait: false };
   const held = s?.state === "held" ? HELD[s.why] : undefined;
   if (held) return { key: "state", line: `Your message to ${place} is waiting: ${held(s?.name ?? "")}`, wait: true };
-  if (s?.state === "late") {
+  if (s?.state === "late" || s?.state === "no_keyholder") {
     const waiting = s.why === WAITING;
-    return { key: "state", line: `${place}'s keys are late.${waiting ? " Your message is waiting." : ""}`, wait: waiting };
+    const why = s.state === "late" ? `${place}'s keys are late.` : `Nobody who holds ${place}'s keys is online yet.`;
+    return { key: "state", line: `${why}${waiting ? " Your message is waiting." : ""}`, wait: waiting };
   }
   return null;
 }
 
-/** The chat's lines for one channel: what becomes of our posts first, then what to know. */
-export function gkLines(place: string, ch: GkChannel): GkLine[] {
+/** The chat's lines for one channel (`text`, or a voice room): what becomes of our posts first,
+ *  then what to know. */
+export function gkLines(place: string, ch: GkChannel, text = true): GkLine[] {
   const out: GkLine[] = [];
-  const post = postLine(place, ch);
+  const post = postLine(place, ch, text);
   if (post) out.push(post);
   const readers = ch.readers && listNames(ch.readers.names, ch.readers.more);
   if (readers) out.push({ key: "readers", line: `New readers in ${place}: ${readers}.`, wait: false });

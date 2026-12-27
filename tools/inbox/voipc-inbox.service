@@ -1,0 +1,26 @@
+[Unit]
+Description=Inbox for VoIPC's problem reports
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/voipc-inbox/inbox.py
+# INBOX_PING holds a token: the file is root's, mode 600
+EnvironmentFile=-/etc/voipc-inbox.env
+DynamicUser=yes
+StateDirectory=voipc-inbox
+StateDirectoryMode=0700
+Restart=on-failure
+MemoryMax=128M
+TasksMax=64
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

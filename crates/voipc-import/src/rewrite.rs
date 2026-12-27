@@ -630,7 +630,7 @@ pub fn ban_row(b: &Ban, names: &Names) -> Option<ImportBan> {
 
 /// A role's row. None for @everyone and for a bot's own role.
 pub fn role_row(r: &Role, guild: u64) -> Option<ImportRole> {
-    if r.id == guild || r.managed {
+    if r.id == guild || r.is_bots() {
         return None;
     }
     Some(ImportRole {

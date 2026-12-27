@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 const { invoked } = await import("./stores/node-stores.mjs");
 const { channelListArrived, connectTo, noteRelayRun, resetServer, startReconnect } = await import("./connect.ts");
 const { rememberChannelPassword } = await import("./stores/connection.ts");
-const { notifications } = await import("./stores/notifications.ts");
+const { notifications, removeNotification } = await import("./stores/notifications.ts");
 const { roomAtDrop } = await import("./rejoin-rules.ts");
 const { get } = await import("svelte/store");
 
@@ -30,7 +30,7 @@ const teamRoom = room({ channel_id: 7, name: "team-room", has_password: true, cr
  * vic stood in `teamRoom` on a relay of run `RUN` when the link dropped; the reconnect's
  * connection says run `runNow` (none: a relay below 26) and pushes `list`. The joins it asked.
  */
-async function reconnect(host: string, runNow: string | null, list: any[]): Promise<any[]> {
+async function reconnect(host: string, runNow: string | null, list: any[], password: string | null = "team-secret"): Promise<any[]> {
   (globalThis as any).__answer = (command: string, args: any) => {
     // GroupKeys comes in while the connection signs in, before `connect` answers
     if (command === "connect" && runNow !== null) noteRelayRun(args.address, runNow);
@@ -39,7 +39,7 @@ async function reconnect(host: string, runNow: string | null, list: any[]): Prom
   const opened = await connectTo({ host, port: 9987, username: "vic#0001", acceptSelfSigned: false });
   assert.ok(opened.ok, JSON.stringify(opened));
   const server = opened.ok ? opened.server : "";
-  rememberChannelPassword(server, "team-room", "team-secret");
+  if (password !== null) rememberChannelPassword(server, "team-room", password);
   noteRelayRun(server, RUN);
   const before = invoked().length;
 
@@ -70,7 +70,7 @@ test("a restart: the room of the old name that somebody else made is not walked 
   const joins = await reconnect("f6-restart.example", NEW_RUN, [room({}), room({ channel_id: 3, name: "team-room", created_by: 1 })]);
   assert.deepEqual(joins, [], "the reconnect joined the room somebody else made under the old name");
   assert.ok(
-    get(notifications).some((n: any) => n.message.includes("Not back in team-room")),
+    get(notifications).some((n: any) => n.message.includes("You are not back in team-room")),
     "and the user is told why the call did not come back",
   );
 });
@@ -91,4 +91,31 @@ test("a run from before the drop does not pass for the new connection's", async 
   // the run the call dropped on
   const joins = await reconnect("f6-norun.example", null, [room({}), teamRoom]);
   assert.deepEqual(joins, []);
+});
+
+/** What is said about a call that did not come back. */
+const notBack = () => get(notifications).filter((n: any) => n.message.includes("You are not back in team-room"));
+
+test("a restart: a room nobody made again is said to be gone, for whoever talks on in a game", async () => {
+  for (const n of get(notifications)) removeNotification(n.id);
+  const joins = await reconnect("f6-gone.example", NEW_RUN, [room({})]);
+  assert.deepEqual(joins, []);
+  const [line] = notBack();
+  assert.match(line.message, /A server restart ends the rooms people make/);
+  assert.equal(line.sticky, true, "seen after the game");
+});
+
+test("a room that turned 18+, or whose password this app does not know, is said too", async () => {
+  for (const n of get(notifications)) removeNotification(n.id);
+  assert.deepEqual(await reconnect("f6-nsfw.example", RUN, [room({}), { ...teamRoom, nsfw: true }]), []);
+  assert.match(notBack()[0].message, /18\+/);
+  for (const n of get(notifications)) removeNotification(n.id);
+  assert.deepEqual(await reconnect("f6-nopw.example", RUN, [room({}), teamRoom], null), []);
+  assert.match(notBack()[0].message, /password/);
+});
+
+test("back in the room, nothing more is said", async () => {
+  for (const n of get(notifications)) removeNotification(n.id);
+  await reconnect("f6-back.example", RUN, [room({}), teamRoom]);
+  assert.equal(notBack().length, 0);
 });

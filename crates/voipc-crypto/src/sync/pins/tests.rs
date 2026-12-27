@@ -785,6 +785,11 @@ fn a_conflict_on_a_page_joins_and_goes_again() {
 fn a_refused_write_goes_again_or_stops() {
     let signed = signed(|_| vec![]);
     let (mut s, _) = sync_on(&signed, LogMemory::default(), 21);
+    // The sign-in's own write is in: a refusal names no item, and would send it again too
+    s.on_reply(&AccountReply::VaultStored {
+        k: crate::sync::ITEM_KEPT.into(),
+        version: 1,
+    });
     s.check_peer(&id(1), &name(1), &key(1));
     assert_eq!(puts(&s.flush_pins()), ["pins.0"]);
     let (_, events) = s

@@ -1,6 +1,6 @@
 //! What a problem report says about this machine that the page cannot see: the system and its
 //! edition, the processor, memory and graphics, the WebView, how this host draws video and
-//! whether it opens a camera. Read only: nothing here opens a device.
+//! whether and how it opens a camera. Read only: nothing here opens a device.
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +30,8 @@ pub(crate) struct Facts {
     pub camera_support: crate::network::camera::Support,
     /// Windows: "ready", or why the camera cannot open; elsewhere none.
     pub media_foundation: Option<String>,
+    /// Linux: where the camera opens, PipeWire's version, the camera nodes; elsewhere none.
+    pub linux_camera: Option<String>,
 }
 
 /// The facts, with the screens the window sees. Blocking (the registry, `/proc`, DXGI, and on
@@ -55,6 +57,7 @@ pub(crate) fn gather(monitors: Vec<String>) -> Facts {
         host_decodes: crate::view_queue::host_decodes(),
         camera_support: crate::network::camera::support(),
         media_foundation: media_foundation(),
+        linux_camera: linux_camera(),
     }
 }
 
@@ -84,6 +87,15 @@ fn media_foundation() -> Option<String> {
 }
 #[cfg(not(target_os = "windows"))]
 fn media_foundation() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_camera() -> Option<String> {
+    Some(crate::camera_capture::survey())
+}
+#[cfg(not(target_os = "linux"))]
+fn linux_camera() -> Option<String> {
     None
 }
 

@@ -5,6 +5,7 @@
 import type { CallStats } from "../../lib/call-stats";
 import type { ShareStats } from "../../lib/share-stats";
 import type { MediaKeys } from "./wasm";
+import type { KeyHealth } from "./key-health";
 import type { ProximityMode } from "../../lib/spatial";
 
 /** Codec of a screen share, as the protocol names it (voipc-protocol types.rs). AV1 is on
@@ -64,6 +65,15 @@ export function seatNeedsAsk(channelId: number, holdsVoice: boolean, standsIn: n
   return channelId !== 0 && (!holdsVoice || channelId !== standsIn);
 }
 
+/**
+ * Whether a join of `channelId` would move nobody: the call stands in that voice room on this
+ * connection (`call.ts` `standsIn`; the desktop app's `seat.rs` `join_moves_nobody`). Never the
+ * lobby: that join is the leave.
+ */
+export function joinMovesNobody(channelId: number, holdsVoice: boolean, standsIn: number): boolean {
+  return channelId !== 0 && holdsVoice && channelId === standsIn;
+}
+
 /** What the media modules may use from the voice session. */
 export interface SessionContext {
   readonly sessionId: number;
@@ -78,6 +88,8 @@ export interface SessionContext {
    * sender's session id and stream id.
    */
   readonly mediaKeys: MediaKeys;
+  /** Media that does not open is reported here (`key-health.ts`). */
+  readonly keyHealth: KeyHealth;
   /** Monotonic per-connection voice sequence (never restarts within a session). */
   nextVoiceSequence(): number;
   /**
@@ -169,6 +181,8 @@ export interface ScreenAudioApi {
   /** Send the desktop audio of a share we host (share.ts); no-op without an audio track. */
   startScreenAudio(stream: MediaStream, clock: import("../../lib/share-clock").ShareClock): void;
   stopScreenAudio(): void;
+  /** Its sound failed (the page was told) and has not been started again since. */
+  readonly failed: boolean;
   /** How many watch our share: its sound is sent only to someone (row 5.5). */
   setViewers(viewers: number): void;
   /** A viewer of our share reported loss (page clock): its sound goes out twice a while (row 5.4). */
@@ -260,6 +274,8 @@ export interface AudioApi {
   getOutputDevices(): Promise<{ name: string; is_default: boolean }[]>;
   setInputDevice(name: string): Promise<void>;
   setOutputDevice(name: string): Promise<void>;
+  /** Have `ac` play on the output chosen in Settings, or the default where that is not to be had. */
+  toChosenOutput(ac: AudioContext): Promise<void>;
   /** Whether this browser can send audio to a device the user picks. */
   canPickOutput(): boolean;
   /** Ask for the microphone, and throw the refusal rather than swallow it. */
@@ -315,12 +331,9 @@ export interface ShareApi {
    * itself waits for the first viewer (startEncoding).
    */
   start(resolution: number, fps: number): Promise<void>;
-  /** stop_screen_share, the browser's own "Stop sharing", or a channel change. */
-  stop(): void;
-  /** ScreenShareStarted for our own user: the server accepted the share. */
-  onStarted(): void;
-  /** ScreenShareError: a refused share must release the capture we already hold. */
-  onServerError(): void;
+  /** stop_screen_share, the browser's own "Stop sharing", or a channel change. `tell` (default
+   *  yes): the relay is told, unless it ended the share itself. */
+  stop(tell?: boolean): void;
   /** start_screen_capture / stop_screen_capture: viewers arrived or all left. */
   startEncoding(resolution: number, fps: number, content?: "text" | "video"): void;
   stopEncoding(): void;

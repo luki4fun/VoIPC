@@ -9,6 +9,10 @@ use crate::video_link::ViewerLink;
 use crate::video_stream::{FrameKey, Stream};
 use tokio::time::Instant;
 
+mod video_in;
+
+pub(super) use self::video_in::pump_video_in;
+
 /// Largest per-frame video stream accepted from a sharer (a 1080p keyframe
 /// is well under 1 MiB).
 pub(crate) const MAX_FRAME_STREAM_BYTES: u64 = 8 * 1024 * 1024;
@@ -49,50 +53,6 @@ pub(super) async fn pump_datagrams_in(
             }
         };
         media::handle_packet(session_id, datagram.payload(), state).await;
-    }
-}
-
-/// A sharer's video: one unidirectional stream per frame, each fragment
-/// prefixed with its u16-BE length. Frames are read one after another so
-/// fragments reach viewers in order, and each fragment is relayed as soon as it
-/// arrives — waiting for the frame's FIN would add its whole transmission time
-/// to the viewers' latency.
-pub(super) async fn pump_video_in(
-    connection: &Connection,
-    session_id: SessionId,
-    state: &ServerState,
-) {
-    // Made at the first frame: most connections never share, and 16 KiB each adds up
-    let mut chunk = Vec::new();
-    loop {
-        let mut stream = match connection.accept_uni().await {
-            Ok(stream) => stream,
-            Err(e) => {
-                debug!("video stream accept ended: {e}");
-                return;
-            }
-        };
-        chunk.resize(16 * 1024, 0);
-        let mut reader = RecordReader::default();
-        let mut total: u64 = 0;
-        loop {
-            // Err = reset by the sharer: the frame is lost, viewers request a
-            // keyframe. Dropping the stream stops the peer for the size cap.
-            let read = match stream.read(&mut chunk).await {
-                Ok(Some(n)) => n,
-                Ok(None) | Err(_) => break,
-            };
-            total += read as u64;
-            if total > MAX_FRAME_STREAM_BYTES {
-                break;
-            }
-            for packet in reader.push(&chunk[..read]) {
-                media::handle_packet(session_id, Bytes::from(packet), state).await;
-            }
-            if reader.is_broken() {
-                break;
-            }
-        }
     }
 }
 
@@ -248,8 +208,11 @@ pub(crate) async fn pump_media_out(
                 let dropping = admission.await_key;
                 let now = Instant::now();
                 let starts = admission.starts_frame(&packet);
-                if let (true, Some(link), DatagramSink::Quic(connection)) = (starts, &link, &sink) {
-                    link.saw_rtt(connection.rtt(), now);
+                if let (true, Some(link)) = (starts, &link) {
+                    link.saw_share(now);
+                    if let DatagramSink::Quic(connection) = &sink {
+                        link.saw_rtt(connection.rtt(), now);
+                    }
                 }
                 let behind = || link.as_ref().is_some_and(|link| link.behind(now));
                 let fits = |bytes| link.as_ref().is_none_or(|link| link.fits(bytes, now));
@@ -360,8 +323,13 @@ struct CameraCx<'a> {
 /// queue, or dropped whole. A camera yields first: its frame goes only while the viewer's path
 /// is not held to its window and nothing of its share waits for room (its admission then
 /// refuses rather than waits, `Why::Yield`), and its deltas are refused while the viewer is
-/// behind, as the share's. A drop asks the camera's sender for the keyframe that ends it, as the
-/// viewer's ask within its gap for that camera, once a keyframe could go; its drops count for
+/// behind, as the share's. With no share over the link lately, and no queue on it that lasted or
+/// was deep (`ViewerLink::cameras_yield`), a round trip 50 ms up (Wi-Fi does that many times a
+/// minute) stops no camera. Nor is the frame then held to the window's bytes: the
+/// rate behind them is the cameras' own, less than the path has. On the TCP tunnel, where nothing
+/// tells of the path, a viewer is behind while the oldest fragment in its cameras' queue is late
+/// (`CameraAdmissions::late`). A drop asks the camera's sender for the keyframe that ends it, as
+/// the viewer's ask within its gap for that camera, once a keyframe could go; its drops count for
 /// that camera alone (`ViewerLink::camera_dropped`). Its frames count in the link's flight
 /// (`admitted`, `complete`), since they are on the viewer's path. A frame is decided against the
 /// queue's room less what the other cameras' frames let in still need (`room_for`), so frames
@@ -377,16 +345,21 @@ fn admit_camera(
     };
     let sender = frame.stream.sender;
     let key = packet[0] == 0x17;
-    let room_beside_share = !cx.share_waits && cx.link.is_none_or(|l| l.window(now).is_none());
+    let room_beside_share = !cx.share_waits
+        && cx
+            .link
+            .is_none_or(|l| !l.cameras_yield(now) || l.window(now).is_none());
     // The other cameras' frames let in and not yet whole keep their room (F7)
-    let room = cameras.room_for(sender, cx.camera_tx.capacity(), now);
+    let free = cx.camera_tx.capacity();
+    let room = cameras.room_for(sender, free, now);
+    let late = cameras.late(cx.camera_tx.max_capacity() - free, now) && cx.rtt.is_none();
     let admission = cameras.of(sender, now);
     let dropping = admission.await_key;
     let starts = admission.starts_frame(&packet);
     if let (true, Some(link), Some(rtt)) = (starts, cx.link, cx.rtt) {
         link.saw_rtt(rtt, now);
     }
-    let behind = || cx.link.is_some_and(|l| l.behind(now));
+    let behind = || late || cx.link.is_some_and(|l| l.behind(now));
     let verdict = admission.decide(&packet, room, now, behind, |_| room_beside_share);
     cx.hook.count_drops(admission);
     if verdict != Admit::Pass {
@@ -395,7 +368,7 @@ fn admit_camera(
             if !dropping || (starts && key) {
                 link.camera_dropped(sender, now);
             }
-            if (!dropping || starts) && room_beside_share {
+            if (!dropping || starts) && room_beside_share && !behind() {
                 link.ask_camera_keyframe(sender, now, || cx.hook.ask_camera(sender));
             }
         }
@@ -405,7 +378,7 @@ fn admit_camera(
         link.admitted(frame, frame_bytes(&packet), key, now);
     }
     let last = is_last(&packet);
-    cameras.queued(sender, &packet, starts);
+    cameras.queued(sender, &packet, starts, now);
     if let Err(mpsc::error::TrySendError::Closed(_)) = cx.camera_tx.try_send(packet) {
         return false;
     }

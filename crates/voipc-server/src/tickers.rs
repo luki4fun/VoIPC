@@ -132,6 +132,20 @@ pub(crate) fn upkeep(state: &Arc<ServerState>) {
     }
 }
 
+/// A certificate near its end, each day until it is renewed.
+pub(crate) fn certificate_end(state: &Arc<ServerState>) {
+    let Some(end) = state.cert_end else { return };
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(24 * 3600));
+        loop {
+            every.tick().await;
+            if let Some(why) = end.warning(bans::now_secs()) {
+                warn!("{why}");
+            }
+        }
+    });
+}
+
 /// Expired sessions, invites, old audit rows and unused device keys.
 pub(crate) fn accounts_sweep(relay: &Arc<accounts::Relay>) {
     let sweeper = relay.clone();

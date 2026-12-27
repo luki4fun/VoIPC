@@ -58,6 +58,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { account as ownAccount, showPrompt } from "../stores/account.js";
   import { addNotification } from "../stores/notifications.js";
+  import { pageBox } from "../ui-scale.js";
 
   /** Both of us have accounts here: the number to compare with them. */
   async function verifyIdentity(userId: number, name: string) {
@@ -98,8 +99,8 @@
   // Nudge the menu back on screen once it has a size
   $effect(() => {
     if (menu && menuEl) {
-      const rect = menuEl.getBoundingClientRect();
-      repositionUserMenu(rect.width, rect.height);
+      const box = pageBox(menuEl);
+      repositionUserMenu(box.width, box.height);
     }
   });
 
@@ -432,7 +433,7 @@
     padding: 4px;
     box-shadow: var(--shadow-menu);
     z-index: var(--z-menu);
-    max-height: calc(100dvh - 16px);
+    max-height: calc(100% - 16px);
     overflow-y: auto;
   }
 
@@ -547,7 +548,7 @@
     width: 300px;
     box-shadow: var(--shadow-menu);
     /* The window can be 640×480: the dialog scrolls, its buttons stay reachable */
-    max-height: calc(100dvh - 32px);
+    max-height: calc(100% - 32px);
     overflow-y: auto;
   }
 

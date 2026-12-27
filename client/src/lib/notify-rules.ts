@@ -6,12 +6,10 @@
 
 export type NotifyLevel = "all" | "mentions" | "nothing";
 
-/** Whether a person can see this page now, so a system notification would tell them nothing.
- *  A WebView behind HOME goes on saying it has focus: only `hidden` tells. Under Android's
- *  pulled-down shade it is neither hidden nor unfocused: only the app's window says it lost
- *  focus (`windowFocused`, from the native window's own event; a browser has none). */
-export function pageInView(page: { hidden: boolean; hasFocus(): boolean }, windowFocused = true): boolean {
-  return !page.hidden && page.hasFocus() && windowFocused;
+/** Whether a page says its person has it in front of them. A WebView behind HOME goes on saying
+ *  it has focus: only `hidden` tells. */
+export function pageInView(page: { hidden: boolean; hasFocus(): boolean }): boolean {
+  return !page.hidden && page.hasFocus();
 }
 
 /** Whether a pointer over a toast holds its clock: a mouse, which also says when it has left.
@@ -36,7 +34,7 @@ export function nextLevel(level: NotifyLevel): NotifyLevel {
 
 export function levelTitle(level: NotifyLevel): string {
   return level === "all"
-    ? "Notifying you of every message here. Click for only what is for you."
+    ? "A sound and a count for every message here, a notification for replies and mentions. Click for only what is for you."
     : level === "mentions"
       ? "Notifying you only of replies and mentions here. Click for nothing."
       : "No notifications from here. Click for every message.";
@@ -62,4 +60,19 @@ export function arrival(
     sound: !m.onScreen && wanted && !m.mine,
     os: m.forMe && !m.mine,
   };
+}
+
+/** The conversation a system notification is about, on the server at `server`. */
+export interface NotePlace {
+  server: string;
+  kind: "channel" | "dm";
+  name: string;
+}
+
+/** The number a conversation's notifications go by: the same each time, so that a later one takes
+ *  the place of the one before on Android, and reading it can take it away. A positive i32. */
+export function noteId(place: NotePlace): number {
+  let hash = 0x811c9dc5;
+  for (const ch of `${place.kind}/${place.server}/${place.name}`) hash = Math.imul(hash ^ ch.codePointAt(0)!, 0x01000193);
+  return (hash & 0x7fffffff) || 1;
 }

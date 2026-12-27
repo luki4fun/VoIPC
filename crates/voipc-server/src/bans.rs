@@ -21,6 +21,7 @@ use voipc_protocol::types::BanInfo;
 
 use crate::state::ServerState;
 
+use crate::accounts::db::bans::next_id;
 pub use crate::accounts::db::bans::{Ban, Key};
 
 /// What gets banned.
@@ -93,6 +94,14 @@ pub fn refused_at_accept(state: &ServerState, ip: IpAddr) -> bool {
     state.accounts.is_none()
         && !state.bans.is_empty()
         && active(state, &Key::Addr(addr_key(state, ip))).is_some()
+}
+
+/// Whether an address ban of someone at `target` would also shut out the admin at `admin`. Without
+/// accounts nobody holds a role that gets past one, so the admin would be dropped at every
+/// connection from then on, with only the server's shell to lift it.
+pub fn shuts_out(state: &ServerState, target: IpAddr, admin: IpAddr) -> bool {
+    use voipc_relay_rate::limit_key;
+    state.accounts.is_none() && limit_key(target) == limit_key(admin)
 }
 
 /// Why a connection may not stay: its account's ban, else its address's,
@@ -174,7 +183,7 @@ pub async fn add_as(
         let _held = state.bans_writer.lock().unwrap_or_else(|p| p.into_inner());
         let mut list = read_file(state)?;
         list.retain(|b| b.addr != ban.addr);
-        ban.id = list.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+        ban.id = next_id(list.iter().map(|b| b.id).max().unwrap_or(0));
         list.push(ban.clone());
         write_file(state, &list)?;
     }
@@ -203,6 +212,35 @@ pub async fn remove(state: &ServerState, id: u64) -> Result<bool> {
         state.bans.remove(&key);
     }
     Ok(found || was_here.is_some())
+}
+
+/// What goes when ban `id` is lifted: an account's takes the address's with it that was made in
+/// the same step (`session::admin::handle_admin_kick`), which would go on keeping them out. Not
+/// the other way round: an address may be other people's too, and letting them in again must not
+/// let in the one who was banned.
+pub fn with_its_half(state: &ServerState, id: u64) -> Vec<(Key, Ban)> {
+    let all = || state.bans.iter().map(|e| (*e.key(), e.value().clone()));
+    let Some((key, ban)) = all().find(|(_, b)| b.id == id) else {
+        return Vec::new();
+    };
+    // The two are written one after the other: a second apart where the database is slow
+    let half = all().find(|(k, b)| {
+        matches!((&key, k), (Key::Account(_), Key::Addr(_)))
+            && (&b.label, &b.alias, &b.by, &b.reason)
+                == (&ban.label, &ban.alias, &ban.by, &ban.reason)
+            && b.expires_at.is_some() == ban.expires_at.is_some()
+            && b.created_at.abs_diff(ban.created_at) <= 5
+    });
+    std::iter::once((key, ban)).chain(half).collect()
+}
+
+/// What these halves of one ban are of, in the moderation log's words.
+pub fn covers(halves: &[(Key, Ban)]) -> &'static str {
+    match halves {
+        [(Key::Account(_), _)] => "account",
+        [(Key::Addr(_), _)] => "address",
+        _ => "address and account",
+    }
 }
 
 /// The active bans, accounts first, newest first within each.

@@ -3,7 +3,7 @@
 import { isAdmin } from "../stores/connection.js";
 import { previewUsers, channelNameById } from "../stores/channels.js";
 import { users } from "../stores/users.js";
-import { addNotification } from "../stores/notifications.js";
+import { addNotification, refused } from "../stores/notifications.js";
 import type { UserInfo } from "../types.js";
 import { fromServer } from "../connect.js";
 import { requestAllRosters } from "../stores/rosters.js";
@@ -32,7 +32,7 @@ export const moderationListeners = {
     previewUsers.of(server).update(mark);
   },
   "admin-error": (server: string, data: { reason: string }) => {
-    addNotification(`${fromServer(server)}Admin: ${data.reason}`, "error");
+    refused(`${fromServer(server)}Admin: ${data.reason}`);
   },
   "kicked": (server: string, data: { channel_id: number; reason: string }) => {
     // From a voice channel the server moves us to its lobby, which is no

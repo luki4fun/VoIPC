@@ -423,12 +423,19 @@ export class DecodeBacklog {
 // Native mirror: client/src-tauri/src/edge_view.rs.
 
 /**
- * How long a viewer on an edge waits for a complete, decrypted frame of the share
- * before it tells the relay the edge failed (`EdgeFailed`). A still screen still
- * sends a frame every HEARTBEAT_MS (an older sharer, a keyframe every 4 s), so this
- * is more than two of them.
+ * How long a viewer on an edge waits for its first complete, decrypted frame of the share
+ * before it tells the relay the edge failed (`EdgeFailed`), and how long until it says so
+ * again while the relay does not answer. The edge asks for a keyframe as it says Ready, so
+ * a first frame is a matter of a round trip and its own transfer.
  */
 export const EDGE_SILENT_MS = 10_000;
+/**
+ * The same once the edge delivered a frame. It works then, and a viewer whose link cannot
+ * carry the share still gets a keyframe and nothing more until the sharer's next one, up to
+ * KEYFRAME_INTERVAL_MS later, which itself takes a while over such a link. An edge that dies
+ * ends the link before that (its QUIC connection times out).
+ */
+export const EDGE_STALLED_MS = 45_000;
 /** voipc_protocol::pool::MAX_CERT_HASHES: an edge's certificate and those it rotates to. */
 export const MAX_EDGE_CERT_HASHES = 4;
 /** voipc_protocol::pool::MAX_TICKET_BYTES: the longest ticket an app passes on. */
@@ -448,20 +455,25 @@ export interface EdgeTarget {
   ticket: Bytes;
 }
 
+/** How long an edge may stay silent; `delivered`: the silence began with a frame of its own. */
+export function edgeSilenceMs(delivered: boolean): number {
+  return delivered ? EDGE_STALLED_MS : EDGE_SILENT_MS;
+}
+
 /**
  * Whether the viewer tells the relay its edge failed, from silence alone: no
- * complete, decrypted frame of the share for EDGE_SILENT_MS since `sinceMediaMs`,
- * the latest of that frame, the edge's Ready and the last `EdgeFailed`. So a
- * relay that does not answer (it ignores a share that itself sends nothing) is
- * told again after another 10 s, and no more often. Records, screen audio and
- * frames that fail to decrypt never move `sinceMediaMs`, which is how an edge
+ * complete, decrypted frame of the share for `edgeSilenceMs(delivered)` since
+ * `sinceMediaMs`, the latest of that frame (`delivered`), the edge's Ready and the
+ * last `EdgeFailed`. So a relay that does not answer (it ignores a share that itself
+ * sends nothing) is told again after another 10 s, and no more often. Records, screen
+ * audio and frames that fail to decrypt never move `sinceMediaMs`, which is how an edge
  * that forwards only those still trips this.
  *
  * `settled`: the link is past its setup, which has bounds of its own and fails
  * at once; false while it connects, or waits its turn to.
  */
-export function edgeFailedDue(nowMs: number, sinceMediaMs: number, settled: boolean): boolean {
-  return settled && nowMs - sinceMediaMs >= EDGE_SILENT_MS;
+export function edgeFailedDue(nowMs: number, sinceMediaMs: number, delivered: boolean, settled: boolean): boolean {
+  return settled && nowMs - sinceMediaMs >= edgeSilenceMs(delivered);
 }
 
 /**

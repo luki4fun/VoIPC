@@ -7,6 +7,7 @@ import { video } from "./video";
 import { share } from "./share";
 import type { Session } from "./session";
 import { gkPageState } from "./page";
+import { joinMovesNobody } from "./types";
 
 /**
  * The session the media modules are attached to, or null when we are in no
@@ -19,6 +20,17 @@ export let voiceOwner: Session | null = null;
 /** The session whose voice channel we are in, or null. */
 export function voiceSession(): Session | null {
   return voiceOwner;
+}
+
+/**
+ * Whether a join of `channelId` would move nobody: `s` stands in that voice room and carries
+ * the call. Such a join is not sent and ends nothing here (what we watch): a relay before
+ * 1.18.0-rc.2 took it as a leave and a join, which exited our seat in the room's keys and left
+ * us deaf and unheard there. Standing in the room while the call is on another server, the
+ * join is our way back and does go out. The desktop app's `seat.rs` `stands_in`.
+ */
+export function standsIn(s: Session, channelId: number): boolean {
+  return joinMovesNobody(channelId, voiceOwner === s, s.channelId);
 }
 
 /** Hand the media modules to `s`, detaching them from the previous owner. */

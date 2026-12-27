@@ -3,7 +3,7 @@
 
 import { connect } from "../connecting";
 import { type AccountArgs } from "../account";
-import { byteLength, fail, optStr, str } from "./args";
+import { fail, optStr, str } from "./args";
 import type { Handler } from "./args";
 
 /** The `account` argument of `connect`: checked here, the trust boundary for a web build. */
@@ -16,7 +16,7 @@ function accountArgs(raw: unknown): AccountArgs | undefined {
     case "register":
       return { kind: "register", password: str(a.password, "password"), invite: a.invite == null ? null : str(a.invite, "invite") };
     case "device":
-      return { kind: "device" };
+      return { kind: "device", auto: a.auto === true };
     case "reset":
       return { kind: "reset", recovery: str(a.recovery, "recovery"), password: str(a.password, "password") };
     case "provider":
@@ -31,10 +31,10 @@ export const connectionCommands: Record<string, Handler> = {
     const addr = str(address, "address");
     const name = str(username, "username");
     if (addr.length === 0 || addr.length > 253) fail("address must be 1-253 characters");
-    // 32 for the name and 5 for its "#0000" tag; the server checks each part
+    // 32 characters for the name and 5 for its "#0000" tag; the server checks each part.
     // A provider's sign-in has no name yet: its answer decides the account.
     const args = accountArgs(account);
-    if ((name.length === 0 && args?.kind !== "provider") || byteLength(name) > 37) fail("username must be 1-32 characters");
+    if ((name.length === 0 && args?.kind !== "provider") || [...name].length > 37) fail("username must be 1-32 characters");
     return connect(addr, name, args);
   },
 };

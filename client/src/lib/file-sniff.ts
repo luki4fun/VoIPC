@@ -57,6 +57,10 @@ export function sniff(b: Uint8Array): Shown | null {
   return null;
 }
 
+/** The type to ask a player about before it is given the file. Chromium answers no to QuickTime's
+ *  own name and plays it all the same, with what it plays an MP4 with. */
+export const askedAs = (mime: string): string => (mime === "video/quicktime" ? "video/mp4" : mime);
+
 /** A HEIF/HEIC picture: a photo no web view draws, so it cannot be cleaned
  *  of its location and camera data here. */
 export function isHeif(b: Uint8Array): boolean {

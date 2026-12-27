@@ -10,6 +10,7 @@
   import { portal } from "../../actions/portal.js";
   import { menu } from "../../actions/menu.js";
   import { fit } from "../../actions/fit.js";
+  import { pageBox } from "../../ui-scale.js";
   import Icon from "../Icons.svelte";
 
   interface Props {
@@ -73,7 +74,7 @@
       info = null;
       return;
     }
-    const r = (ev.currentTarget as HTMLElement).getBoundingClientRect();
+    const r = pageBox(ev.currentTarget as HTMLElement);
     info = { x: r.left, y: r.bottom + 6, up: r.top - 6 };
   }
   $effect(() => {

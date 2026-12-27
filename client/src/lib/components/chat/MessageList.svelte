@@ -12,6 +12,8 @@
     /** Our own messages only. */
     edit?: (m: Message, text: string) => void;
     remove?: (m: Message) => void;
+    /** One of ours marked not sent, once more. */
+    resend?: (m: Message) => void;
     /** For the channel's managers. */
     pin?: (m: Message, on: boolean) => void;
     /** For a holder of `voipc:hide`: on which messages it counts, and whether it
@@ -36,6 +38,7 @@
   import { userId } from "../../stores/connection.js";
   import { account, accountHex } from "../../stores/account.js";
   import { addNotification } from "../../stores/notifications.js";
+  import { isMobile } from "../../stores/platform.js";
   import { menu } from "../../actions/menu.js";
   import { portal } from "../../actions/portal.js";
   import { fit } from "../../actions/fit.js";
@@ -49,7 +52,7 @@
   import { can, myBadges } from "../../stores/powers.js";
   import { blocked, revealedRows, revealRow } from "../../stores/blocks.js";
   import { foldedLine } from "../../block-rules.js";
-  import { hiddenLine, isHidden, notSentLine } from "../../chat-rules.js";
+  import { hiddenLine, isHidden, notSentLine, tooLongToSend, TOO_LARGE_REASON } from "../../chat-rules.js";
   import { ambiguousTarget, findTarget, indexById, isOwn } from "../../thread-rules.js";
   import { reactionChips, rowKey, sameRow } from "../../chat-rules.js";
   import { channelMessages, chatKey } from "../../stores/chat-state.js";
@@ -57,10 +60,12 @@
   import { REPORT_CHECK, reportCheck, reportLine, reportPlace } from "../../report-rules.js";
   import { confirmAction } from "../../stores/confirm.js";
   import { QUICK_REACTIONS } from "../../emoji.js";
+  import { enterSends } from "../../ime.js";
   import { shortName } from "../../username.js";
   import Icon from "../Icons.svelte";
   import MemberName from "../MemberName.svelte";
   import { headerAccount } from "../../profile-rules.js";
+  import { pageBox, pagePoint, pageWindow } from "../../ui-scale.js";
   import Markdown from "./Markdown.svelte";
   import FileCard from "./FileCard.svelte";
   import Lightbox from "./Lightbox.svelte";
@@ -360,13 +365,13 @@
     if (nativeMenuWanted(e.target, globalThis.getSelection?.()?.toString() ?? "", fromTouch)) return;
     e.preventDefault();
     if (fromTouch) globalThis.getSelection?.()?.removeAllRanges();
-    let [x, y] = [e.clientX, e.clientY];
+    let { x, y } = pagePoint(e);
     if (x === 0 && y === 0) {
-      const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      const r = pageBox(e.currentTarget as HTMLElement);
       [x, y] = [r.left + 24, r.top + 8];
     }
     // Kept on screen: narrow, and above the pointer where there is no room below (`fit`)
-    opened = { m, x: Math.min(x, innerWidth - 220), y, up: y };
+    opened = { m, x: Math.min(x, pageWindow().width - 220), y, up: y };
   }
 
   function act(fn: (m: ChatMessage) => void) {
@@ -399,10 +404,10 @@
 
   /** Open the picker under `from` (a tool), or at the menu's place. */
   function openPicker(m: ChatMessage, from: { x: number; y: number; up: number } | Element) {
-    const r = from instanceof Element ? from.getBoundingClientRect() : null;
+    const r = from instanceof Element ? pageBox(from) : null;
     const at = r ? { x: r.right - 300, y: r.bottom + 4, up: r.top - 4 } : (from as { x: number; y: number; up: number });
     // Kept on screen across; the picker is 300 wide (`fit` keeps it in down)
-    picking = { m, x: Math.max(8, Math.min(at.x, innerWidth - 308)), y: at.y, up: at.up };
+    picking = { m, x: Math.max(8, Math.min(at.x, pageWindow().width - 308)), y: at.y, up: at.up };
   }
 
   function pick(emoji: string) {
@@ -418,6 +423,8 @@
   /** The message being edited here, and its new text. */
   let editing = $state.raw<ChatMessage | null>(null);
   let draft = $state("");
+  /** Why the edit cannot be saved as it is, said under its box until it can. */
+  const draftTooLong = $derived(editing ? tooLongToSend(draft.trim()) : null);
   let editBox = $state<HTMLTextAreaElement | null>(null);
 
   function startEdit(m: ChatMessage) {
@@ -453,9 +460,9 @@
       e.preventDefault();
       e.stopPropagation();
       finishEdit(false);
-    } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    } else if (enterSends(e, $isMobile)) {
       e.preventDefault();
-      finishEdit(true);
+      if (!draftTooLong) finishEdit(true);
     }
   }
 
@@ -474,8 +481,8 @@
   /** The menu, opened from the row's own "More" tool. */
   function openMore(e: MouseEvent, m: ChatMessage) {
     e.stopPropagation();
-    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    opened = { m, x: Math.max(8, Math.min(r.right - 220, innerWidth - 228)), y: r.bottom + 4, up: r.top - 4 };
+    const r = pageBox(e.currentTarget as HTMLElement);
+    opened = { m, x: Math.max(8, Math.min(r.right - 220, pageWindow().width - 228)), y: r.bottom + 4, up: r.top - 4 };
   }
 
   function threadLine(answers: ChatMessage[]): string {
@@ -611,23 +618,23 @@
           <span class="attachment-placeholder">[attachment — not shared]</span>
         {:else}
           {#if isEditing}
-            <form class="edit-box" onsubmit={(e) => { e.preventDefault(); finishEdit(true); }}>
+            <form class="edit-box" onsubmit={(e) => { e.preventDefault(); if (!draftTooLong) finishEdit(true); }}>
               <textarea
                 class="edit-input"
                 aria-label="Edit message"
                 bind:this={editBox}
                 bind:value={draft}
                 onkeydown={onEditKeydown}
-                maxlength="2000"
                 rows="2"
               ></textarea>
+              {#if draftTooLong}<div class="too-long" role="alert">{draftTooLong}</div>{/if}
               <div class="edit-actions">
-                <span class="edit-hint">Enter to save · Escape to cancel</span>
+                {#if !$isMobile}<span class="edit-hint">Enter to save · Escape to cancel</span>{/if}
                 <!-- A tap here never takes the focus from the box: on a phone the
                      keyboard would drop, the shell reflow and Save move away before
                      the finger lifts (D3-01, as the Composer's keepField) -->
                 <button class="btn-ghost" type="button" onpointerdown={(e) => e.preventDefault()} onclick={() => finishEdit(false)}>Cancel</button>
-                <button class="btn-secondary" type="submit" onpointerdown={(e) => e.preventDefault()} disabled={!draft.trim()}>Save</button>
+                <button class="btn-secondary" type="submit" onpointerdown={(e) => e.preventDefault()} disabled={!draft.trim() || !!draftTooLong}>Save</button>
               </div>
             </form>
           {:else if msg.content}
@@ -651,6 +658,9 @@
           {/if}
           {#if msg.not_sent}
             <span class="not-sent" role="note">{notSentLine(msg.not_sent)}</span>
+            {#if actions.resend && msg.not_sent !== TOO_LARGE_REASON}
+              <button class="folded-show" type="button" tabindex={tabbable ? 0 : -1} onclick={() => actions.resend?.(msg)}>Send again</button>
+            {/if}
           {/if}
           {#if msg.file}
             <FileCard
@@ -1233,6 +1243,10 @@
     color: var(--danger);
   }
 
+  .not-sent + .folded-show {
+    margin-left: 0;
+  }
+
   .edited,
   .pinned-tag {
     display: inline-flex;
@@ -1270,6 +1284,10 @@
     gap: 6px;
   }
 
+  .too-long {
+    color: var(--danger);
+    font-size: var(--fs-sm);
+  }
   .edit-hint {
     margin-right: auto;
     font-size: var(--fs-micro);
@@ -1328,8 +1346,8 @@
     display: flex;
     flex-direction: column;
     width: 300px;
-    max-width: calc(100vw - 16px);
-    height: min(380px, 60vh);
+    max-width: calc(var(--window-w, 100vw) - 16px);
+    height: min(380px, calc(var(--window-h, 100vh) * 0.6));
     padding: 6px;
     background: var(--bg-secondary);
     border: 1px solid var(--border);

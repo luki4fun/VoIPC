@@ -45,6 +45,32 @@ pub fn converter_source(src: (u32, u32), send: (u32, u32)) -> (u32, u32) {
     }
 }
 
+/// A preview's width is taken in steps of this many pixels: the page's box moves a pixel at a
+/// time as its window does, and each size is a converter built.
+pub const PREVIEW_STEP: u32 = 160;
+/// The narrowest preview drawn: under it a screen's text is mush.
+pub const PREVIEW_LEAST: u32 = 320;
+
+/// The size the sharer's own preview is drawn at: the stream's (`send`), no wider than the box
+/// the page shows it in (`wanted`, in device pixels, taken up to the next [`PREVIEW_STEP`]; 0:
+/// not said, the stream's own size), its shape kept, both sides even. Never larger than the
+/// stream. The floating card is 280 px wide, and a 1920x1080 JPEG ten times a second for it
+/// was most of what the page's IPC carried (1.18.0-rc.2).
+pub fn preview_size(send: (u32, u32), wanted: u32) -> (u32, u32) {
+    if wanted == 0 {
+        return send;
+    }
+    let width = wanted
+        .div_ceil(PREVIEW_STEP)
+        .saturating_mul(PREVIEW_STEP)
+        .max(PREVIEW_LEAST);
+    if width >= send.0 {
+        return send;
+    }
+    let height = (u64::from(send.1) * u64::from(width) / u64::from(send.0.max(1))) as u32;
+    (even(width), even(height))
+}
+
 /// `n` rounded down to even, at least 2.
 fn even(n: u32) -> u32 {
     (n & !1).max(2)

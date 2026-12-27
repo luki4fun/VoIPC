@@ -5,35 +5,35 @@
   // sidebar. Voice and screen sharing are what VoIPC is for, so this one turns
   // that round: the people in your voice channel are the stage — a tile each,
   // the mint ring on whoever talks — and a share, when you watch one, takes the
-  // stage with the people in a strip under it. The chat is a drawer beside it
+  // stage big with the people in a strip under it. The chat is a drawer beside it
   // (a sheet from below on a phone), shut until you want it. Out of a call the
   // stage lists the voice channels to go into.
   //
   // Arrangement only, like the other two shells: every behaviour comes from the
   // shared stores, dialogs and controls — ChatPanel, StreamStage, the room and
   // the mixer, VoiceControls for the dock, the member menu on every tile.
-  // Cameras (1.17): a tile shows its person's camera in place of the avatar;
-  // while a share holds the stage, the people whose camera shows go to a
-  // strip beside it and the rest stay in the row under it.
+  // Cameras (1.17): a tile shows its person's camera in place of the avatar.
+  // The stage is the call view (CallView.svelte, 1.18, in StreamStage for
+  // the chat a big share docks): shares and people as tiles, and a click on a
+  // camera or a share shows it big, the rest in a strip under it.
   //
   // Panel prefs are this layout's own (`ui_prefs.panels.stage`); its second
   // panel is the chat drawer, so `members`/`members_open` hold the chat's width
   // and whether it is open.
 
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { get } from "svelte/store";
   import { resizeHandle } from "../../actions/resizable.js";
   import { defaultPanels } from "../../ui-prefs.js";
   import { activePanels, updateActivePanels } from "../../stores/ui-prefs.js";
-  import { isMobile, showChatRequested } from "../../stores/platform.js";
+  import { chatOnScreen, isMobile, shareCoversWindow, showChatRequested, showShareRequested } from "../../stores/platform.js";
   import { centreView, currentProximity } from "../../stores/room.js";
-  import { previewStage, stopWatching, streamStage } from "../../stores/screenshare.js";
-  import { voice, voiceChannel, viewingVoice } from "../../stores/channels.js";
-  import { latency } from "../../stores/connection.js";
+  import { streamStage, watchingUserId } from "../../stores/screenshare.js";
+  import { backFromWatch, chatDocked } from "../../stores/call-view.js";
+  import { voice, voiceChannel, voiceServer, viewingVoice } from "../../stores/channels.js";
+  import { latency, viaTcp, TCP_HINT } from "../../stores/connection.js";
   import { quality } from "../../stores/connection-quality.js";
   import { callMembers } from "../../stores/roster.js";
-  import { camerasShownNow } from "../../stores/camera.js";
-  import { splitByCamera } from "../../camera-stage-rules.js";
   import { voiceMode } from "../../stores/voice.js";
   import { pushLayer } from "../../stores/back-stack.js";
   import { serverEntries, showConnectDialog } from "../../connect.js";
@@ -51,7 +51,6 @@
   import ServerHeader from "../modern/ServerHeader.svelte";
   import ChannelSidebar from "../modern/ChannelSidebar.svelte";
   import UserPanel from "../modern/UserPanel.svelte";
-  import SpeakerTile from "./SpeakerTile.svelte";
   import ChannelCards from "./ChannelCards.svelte";
 
   interface Props {
@@ -112,6 +111,20 @@
     });
   });
 
+  const voiceTcp = viaTcp.at(voiceServer);
+
+  // A share watched from the channel sheet on a phone shows at once, the next one too, and the
+  // same one or our own asked for again
+  let handledShare = get(showShareRequested);
+  $effect(() => {
+    const again = $showShareRequested !== handledShare;
+    handledShare = $showShareRequested;
+    if (!again && ($streamStage !== "watch" || $watchingUserId === null)) return;
+    untrack(() => {
+      if (isNarrow() && sheet === "channels") sheet = "none";
+    });
+  });
+
   // A sheet over the stage is a layer: Back and Escape put the stage back
   $effect(() => {
     if (sheet === "none") return;
@@ -119,14 +132,14 @@
   });
 
   // Android's Back leaves what is on the stage the way the other layouts do:
-  // a watched share stops (Stop's meaning), our own preview closes, and the
-  // mixer or the room gives the stage back to the people. Escape does none of
-  // this (the back stack is Back only): on a desktop it leaves fullscreen.
-  // A sheet opened over it is pushed later, so Back reaches the sheet first.
+  // a big tile gives the grid back first, then a watched share stops (Stop's
+  // meaning; stores/call-view.ts has the order), and the mixer or the room
+  // gives the stage back to the people. Escape only does the first: on a
+  // desktop it also leaves fullscreen. A sheet opened over it is pushed
+  // later, so Back reaches the sheet first.
   $effect(() => {
-    const stage = $streamStage;
-    if (stage === null) return;
-    return pushLayer(() => (stage === "preview" ? previewStage.set(false) : void stopWatching()));
+    if ($streamStage !== "watch") return;
+    return pushLayer(backFromWatch);
   });
   $effect(() => {
     if (!inCallHere || $centreView === "chat") return;
@@ -141,6 +154,18 @@
   }
 
   const inCallHere = $derived($voice !== null && $viewingVoice);
+  const roomShown = $derived(inCallHere && $centreView === "room" && $currentProximity !== "off");
+  const mixerShown = $derived(inCallHere && $centreView === "mixer");
+
+  // Whether the chat can be read now: in its drawer, or docked beside a share where the stage
+  // shows that. What arrives in the open conversation while it cannot counts (chat-arrival.ts)
+  $effect(() =>
+    chatOnScreen.set(
+      (chatOpen || ($chatDocked && !narrow && !roomShown && !mixerShown)) && !$shareCoversWindow,
+    ),
+  );
+  onDestroy(() => chatOnScreen.set(true));
+
   const callElsewhere = $derived($voice !== null && !$viewingVoice);
   const unread = $derived($serverEntries.find((e) => e.active)?.unread ?? 0);
   const showPtt = $derived($isMobile && $voice !== null);
@@ -154,11 +179,15 @@
   const talkOverSheet = $derived(chatSheet && showPtt && $voiceMode === "ptt");
   let dockHeight = $state(0);
 
-  /** Beside a share: the camera strip and the row of small tiles. */
-  const beside = $derived(splitByCamera($callMembers, $camerasShownNow));
-
-  /** Columns for the grid: as square as the count allows. */
-  const columns = $derived(Math.min(4, Math.max(1, Math.ceil(Math.sqrt($callMembers.length)))));
+  // The toasts keep above the dock (Toast.svelte reads `--dock-room`): at their fixed place at
+  // the bottom right they covered the dock's camera button and volume, and a click there hit
+  // the toast (CI's fonts set the button's middle under one)
+  $effect(() => {
+    if ($voice === null || dockHeight <= 0) return;
+    const root = document.documentElement;
+    root.style.setProperty("--dock-room", `${dockHeight}px`);
+    return () => root.style.removeProperty("--dock-room");
+  });
 </script>
 
 <svelte:window {onkeydown} />
@@ -224,7 +253,11 @@
           <span class="where-name">{$voiceChannel.name}</span>
           <span class="where-count num">{$callMembers.length}</span>
         </span>
-        <span class="quality num quality-{$quality}" title="Round trip to the server">{$latency}&nbsp;ms</span>
+        <span
+          class="quality num quality-{$quality}"
+          title={$voiceTcp ? `${TCP_HINT} Round trip to the server` : "Round trip to the server"}
+          >{$latency}&nbsp;ms{#if $voiceTcp}&nbsp;· TCP{/if}</span
+        >
       {:else}
         <span class="where quiet">Not in a call</span>
       {/if}
@@ -274,38 +307,14 @@
           <p>Your call is on another server.</p>
           <p class="quiet">Pick it in the server rail to see who is talking there.</p>
         </div>
-      {:else if inCallHere && $centreView === "room" && $currentProximity !== "off"}
+      {:else if roomShown}
         <!-- Asked for while watching too: they come first, and Back (or the
              same button) gives the stage back to the share underneath -->
         <RoomView />
-      {:else if inCallHere && $centreView === "mixer"}
+      {:else if mixerShown}
         <MixerView />
-      {:else if $streamStage !== null}
-        <div class="with-share">
-          <div class="share-row">
-            <div class="share"><StreamStage dockChat={!narrow} /></div>
-            {#if beside.cameras.length > 0}
-              <div class="camera-strip" aria-label="Cameras" data-stage-cameras>
-                {#each beside.cameras as user (user.user_id)}
-                  <SpeakerTile {user} />
-                {/each}
-              </div>
-            {/if}
-          </div>
-          {#if beside.rest.length > 0}
-            <div class="filmstrip" aria-label="In the call">
-              {#each beside.rest as user (user.user_id)}
-                <SpeakerTile {user} small />
-              {/each}
-            </div>
-          {/if}
-        </div>
-      {:else if inCallHere}
-        <div class="grid" style="--cols: {columns}" aria-label="In the call" data-stage-grid>
-          {#each $callMembers as user (user.user_id)}
-            <SpeakerTile {user} />
-          {/each}
-        </div>
+      {:else if inCallHere || $streamStage !== null}
+        <StreamStage dockChat={!narrow} />
       {:else}
         <ChannelCards />
       {/if}
@@ -368,14 +377,13 @@
   .stage-shell {
     position: relative;
     display: flex;
-    height: 100vh;
-    height: 100dvh;
+    height: 100%;
+    width: var(--window-w, 100%);
     overflow: hidden;
     background: var(--bg-primary);
     container: stage / inline-size;
     box-sizing: border-box;
-    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
-      env(safe-area-inset-left);
+    padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
   }
 
   .channels {
@@ -534,71 +542,6 @@
     min-width: 0;
   }
 
-  /* As square as the count allows, never wider than four, centred in the room
-     left over; tiles keep a sensible size rather than stretching to fill it */
-  .grid {
-    /* Auto margins centre it and, unlike align-self, never push an overflowing
-       grid above the scroll origin (a landscape phone cut the first row off) */
-    margin-block: auto;
-    display: grid;
-    grid-template-columns: repeat(var(--cols), minmax(160px, 240px));
-    justify-content: center;
-    align-content: center;
-    gap: var(--sp-3);
-    padding: var(--sp-6);
-  }
-
-  .with-share {
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-  }
-
-  .share-row {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-  }
-
-  .share {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-  }
-
-  /* The cameras beside a share: a column of tiles that scrolls on its own */
-  .camera-strip {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-    width: clamp(160px, 22%, 280px);
-    flex-shrink: 0;
-    padding: var(--sp-2);
-    overflow-y: auto;
-    border-left: 1px solid var(--border);
-  }
-
-  .camera-strip > :global(.tile) {
-    flex-shrink: 0;
-    min-height: 0;
-    aspect-ratio: 16 / 9;
-  }
-
-  .share > :global(*) {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .filmstrip {
-    display: flex;
-    gap: var(--sp-2);
-    padding: var(--sp-2) var(--sp-3);
-    overflow-x: auto;
-    border-top: 1px solid var(--border);
-    flex-shrink: 0;
-  }
-
   .elsewhere {
     align-self: center;
     text-align: center;
@@ -638,9 +581,11 @@
     display: none;
   }
 
+  /* As wide as it was dragged, but the stage keeps 320 px beside the channel list: at the
+     window's least width (800 px) the chat took all but 80 px of it, the call a sliver */
   .chat {
     display: flex;
-    width: var(--memberlist-width, 360px);
+    width: min(var(--memberlist-width, 360px), max(280px, 100% - var(--sidebar-width, 240px) - 320px));
     min-width: 0;
     flex-shrink: 0;
     border-left: 1px solid var(--border);
@@ -669,9 +614,9 @@
     position: absolute;
     inset: 0 auto 0 0;
     z-index: 2;
-    width: calc(min(88cqw, 420px) + env(safe-area-inset-left));
+    width: calc(min((100% - var(--safe-left) - var(--safe-right)) * 0.88, 420px) + var(--safe-left));
     box-sizing: border-box;
-    padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom) env(safe-area-inset-left);
+    padding: var(--safe-top) 0 var(--safe-bottom) var(--safe-left);
     background: var(--bg-tertiary);
     box-shadow: var(--shadow-dialog);
   }
@@ -688,7 +633,7 @@
     width: auto;
     height: 75%;
     box-sizing: border-box;
-    padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    padding: 0 var(--safe-right) var(--safe-bottom) var(--safe-left);
     border-left: none;
     border-top: 1px solid var(--border);
     border-radius: var(--r-lg) var(--r-lg) 0 0;
@@ -700,63 +645,37 @@
      already keeps out of the navigation bar */
   .stage-shell.narrow .chat.sheet.above-dock {
     top: 25%;
-    bottom: calc(var(--dock-space) + env(safe-area-inset-bottom));
+    bottom: calc(var(--dock-space) + var(--safe-bottom));
     height: auto;
     padding-bottom: 0;
   }
 
-  /* A phone: the cameras are a row under the share, not a column beside it */
-  .stage-shell.narrow .share-row {
-    flex-direction: column;
-  }
-
-  .stage-shell.narrow .camera-strip {
-    flex-direction: row;
-    width: auto;
-    overflow-x: auto;
-    overflow-y: hidden;
-    border-left: none;
-    border-top: 1px solid var(--border);
-  }
-
-  .stage-shell.narrow .camera-strip > :global(.tile) {
-    width: 160px;
-  }
-
-  .stage-shell.narrow .grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    margin-block: 0 auto;
-    width: 100%;
-    padding: var(--sp-3);
-  }
-
-  /* A phone on its side: under 400 px of height the share needs all of it.
-     The strip of people goes (the share's own header still says who is
-     there), and the dock lays the talk button beside the controls. */
-  @media (max-height: 520px) and (pointer: coarse) {
-    .with-share .filmstrip,
-    .with-share .camera-strip {
-      display: none;
-    }
-
-    .stage-top {
+  /* A phone on its side: under 400 px of height the big tile needs all of it
+     (the call view drops its strip, CallView.svelte), and the dock lays the
+     talk button beside the controls. */
+  @media (pointer: coarse) {
+    :global(html[data-low]) .stage-top {
       min-height: 0;
       padding-block: 0;
     }
 
-    .dock.ptt > :global(.mobile-ptt) {
+    :global(html[data-low]) .dock.ptt > :global(.mobile-ptt) {
       min-height: var(--hit);
       padding-block: 0;
     }
 
-    .dock.ptt {
-      flex-direction: row;
-      justify-content: center;
-      padding: var(--sp-1) var(--sp-3);
-    }
+    /* Beside each other only where the width is there: a scaled upright phone is as low, and
+       there the row pushed Mute and Leave out of the bar */
+    @container stage (min-width: 360px) {
+      :global(html[data-low]) .dock.ptt {
+        flex-direction: row;
+        justify-content: center;
+        padding: var(--sp-1) var(--sp-3);
+      }
 
-    .dock.ptt > :global(.mobile-ptt) {
-      flex: 0 1 220px;
+      :global(html[data-low]) .dock.ptt > :global(.mobile-ptt) {
+        flex: 0 1 220px;
+      }
     }
   }
 </style>

@@ -12,29 +12,28 @@ use voipc_protocol::messages::ClientMessage;
 #[cfg(not(target_os = "android"))]
 use voipc_share::ladder::{self, Content, Plan};
 
-/// Our share and our watching end with a channel move: the flags drop here,
-/// and the capture task is handed back to be waited for once the connections
-/// lock is released.
-pub(crate) fn end_share_for_move(
+/// Our share as it ends on this connection, whoever ended it: the capture stops on its flag by
+/// itself, and its task and session come back for a caller that waits for the one before it lets
+/// go of the other. Dropped at once elsewhere, so the system's "sharing your screen" indicator
+/// does not outlive the call. What we watch goes on. None when we do not share.
+pub(crate) fn end_share(
     connection: &mut crate::app_state::ActiveConnection,
-) -> Option<tokio::task::JoinHandle<()>> {
-    let mut capture = None;
-    if connection.is_screen_sharing {
-        connection.screen.active.store(false, Ordering::Relaxed);
-        capture = connection.screen_capture_task.take();
-        connection.capture_session = None;
-        connection.is_screen_sharing = false;
-        connection.screen.viewers.store(0, Ordering::Relaxed);
+) -> Option<(
+    Option<tokio::task::JoinHandle<()>>,
+    Option<screenshare::CaptureSession>,
+)> {
+    connection.screen.active.store(false, Ordering::Relaxed);
+    if !std::mem::replace(&mut connection.is_screen_sharing, false) {
+        return None;
     }
-    connection.watching_user_id = None;
-    connection
-        .screen
-        .watching_user_id
-        .store(0, Ordering::Relaxed);
-    capture
+    connection.screen.viewers.store(0, Ordering::Relaxed);
+    Some((
+        connection.screen_capture_task.take(),
+        connection.capture_session.take(),
+    ))
 }
 
-pub(crate) async fn wait_for_capture(capture: Option<tokio::task::JoinHandle<()>>) {
+async fn wait_for_capture(capture: Option<tokio::task::JoinHandle<()>>) {
     if let Some(task) = capture {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
     }
@@ -55,7 +54,9 @@ pub fn enumerate_windows() -> Vec<screenshare::WindowInfo> {
 /// Start sharing the screen — opens the capture session for the selected source.
 /// The actual capture task starts lazily when
 /// the frontend receives `viewer-count-changed` with count > 0.
+/// `sound`: whether this computer's sound goes with it (`SHARE_SOUND_DEFAULT` when not said).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn start_screen_share(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
@@ -64,6 +65,7 @@ pub async fn start_screen_share(
     resolution: u16,
     _fps: u32,
     again: Option<bool>,
+    sound: Option<bool>,
 ) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
@@ -75,6 +77,7 @@ pub async fn start_screen_share(
             resolution,
             _fps,
             again,
+            sound,
         );
         return Err("Screen sharing is not available on Android".into());
     }
@@ -106,6 +109,10 @@ pub async fn start_screen_share(
         connection.screen_share_codec = codec;
         // A new share starts unwatched; the server counts its viewers afresh
         connection.screen.viewers.store(0, Ordering::Relaxed);
+        connection.screen.audio_enabled.store(
+            sound.unwrap_or(screenshare::SHARE_SOUND_DEFAULT),
+            Ordering::Relaxed,
+        );
 
         network::send_tcp_message(
             &connection.tcp_tx,
@@ -126,32 +133,28 @@ pub async fn start_screen_share(
     }
 }
 
-/// Stop screen sharing — stops capture, closes portal session, sends TCP stop.
+/// Stop screen sharing: the capture, the portal session, and the relay is told, unless it ended
+/// the share itself (`tell` false).
 #[tauri::command]
-pub async fn stop_screen_share(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn stop_screen_share(
+    state: State<'_, AppState>,
+    tell: Option<bool>,
+) -> Result<(), String> {
     let _gate = state.share_gate.lock().await;
-    let (task, session) = {
+    let ended = {
         let mut conns = state.connections.write().await;
         let connection = voice_mut(&state, &mut conns)?;
-
-        if !connection.is_screen_sharing {
-            return Ok(());
+        let ended = end_share(connection);
+        if ended.is_some() && tell.unwrap_or(true) {
+            network::send_tcp_message(&connection.tcp_tx, &ClientMessage::StopScreenShare).await?;
         }
-
-        // Stop the capture task
-        connection.screen.active.store(false, Ordering::Relaxed);
-        connection.screen.viewers.store(0, Ordering::Relaxed);
-
-        network::send_tcp_message(&connection.tcp_tx, &ClientMessage::StopScreenShare).await?;
-        connection.is_screen_sharing = false;
-        (
-            connection.screen_capture_task.take(),
-            connection.capture_session.take(),
-        )
+        ended
     };
-    wait_for_capture(task).await;
-    // Close the capture session (stops screen capture) once nothing reads it
-    drop(session);
+    if let Some((task, session)) = ended {
+        wait_for_capture(task).await;
+        // Close the capture session (stops screen capture) once nothing reads it
+        drop(session);
+    }
     Ok(())
 }
 
@@ -238,11 +241,16 @@ pub fn forget_share_again(state: State<'_, AppState>) -> Result<(), String> {
 pub async fn toggle_screen_audio(state: State<'_, AppState>) -> Result<bool, String> {
     let conns = state.connections.read().await;
     let connection = voice(&state, &conns)?;
-    let was_enabled = connection
+    let now_enabled = !connection.screen.audio_enabled.load(Ordering::Relaxed);
+    if now_enabled && screenshare::share_sound_gone() {
+        return Err(
+            "This share's sound stopped. Stop the share and start it again to send sound.".into(),
+        );
+    }
+    connection
         .screen
         .audio_enabled
-        .fetch_xor(true, Ordering::Relaxed);
-    let now_enabled = !was_enabled;
+        .store(now_enabled, Ordering::Relaxed);
     tracing::info!(
         "Screen audio toggled: {}",
         if now_enabled { "on" } else { "off" }
@@ -452,7 +460,8 @@ pub async fn stop_screen_capture(state: State<'_, AppState>) -> Result<(), Strin
 
 /// Switch the screen share source without stopping/restarting the share.
 /// Stops the current capture, replaces the session, and restarts capture
-/// if viewers are present. The server is not notified — the stream continues.
+/// if viewers are present. The server is not notified — the stream continues, with its sound
+/// on or off as `sound` says (as it was when it says nothing).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn switch_screen_share_source(
@@ -465,6 +474,7 @@ pub async fn switch_screen_share_source(
     fps: u32,
     again: Option<bool>,
     content: Option<String>,
+    sound: Option<bool>,
 ) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
@@ -478,6 +488,7 @@ pub async fn switch_screen_share_source(
             fps,
             again,
             content,
+            sound,
         );
         return Err("Screen sharing is not available on Android".into());
     }
@@ -497,6 +508,9 @@ pub async fn switch_screen_share_source(
                 return Err("Not currently screen sharing".into());
             }
             connection.screen.active.store(false, Ordering::Relaxed);
+            if let Some(on) = sound {
+                connection.screen.audio_enabled.store(on, Ordering::Relaxed);
+            }
             let task = connection.screen_capture_task.take();
             (task, connection.capture_session.replace(new_session))
         };
@@ -538,12 +552,21 @@ pub async fn set_screen_share_codec(
     Ok(())
 }
 
-/// Whether the sharer's own preview is on screen; the capture task renders to
-/// it only then (`screenshare-preview` events).
+/// Whether the sharer's own preview is on screen, and how wide the page shows it (device
+/// pixels; none: not said); the capture task renders to it only then, and no wider
+/// (`screenshare-preview` events).
 #[tauri::command]
-pub async fn set_share_preview(state: State<'_, AppState>, on: bool) -> Result<(), String> {
+pub async fn set_share_preview(
+    state: State<'_, AppState>,
+    on: bool,
+    width: Option<u32>,
+) -> Result<(), String> {
     let conns = state.connections.read().await;
     let connection = voice(&state, &conns)?;
     connection.screen.preview.store(on, Ordering::Relaxed);
+    connection
+        .screen
+        .preview_width
+        .store(width.unwrap_or(0), Ordering::Relaxed);
     Ok(())
 }

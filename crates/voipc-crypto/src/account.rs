@@ -1274,6 +1274,24 @@ fn relay_value_ok(key: &str, v: &str) -> bool {
     }
 }
 
+/// Ends the version text of a sign-in the app made by itself, in its reconnect: a relay that
+/// knows the mark never takes the account from another device for it (`auto_mark_off`), an
+/// older one only shows the text.
+const AUTO_MARK: &str = "+auto";
+
+/// `Authenticate::app_version` for a sign-in, `auto` where nobody asked for it.
+pub fn sign_in_version(app_version: &str, auto: bool) -> String {
+    format!("{app_version}{}", if auto { AUTO_MARK } else { "" })
+}
+
+/// The relay's end of `sign_in_version`: the version without the mark, and whether it had one.
+pub fn auto_mark_off(app_version: &str) -> (&str, bool) {
+    match app_version.strip_suffix(AUTO_MARK) {
+        Some(version) => (version, true),
+        None => (app_version, false),
+    }
+}
+
 /// What `Authenticate` asks for a provider's sign-in, before there is a
 /// sign-in: which ones there are (`AccountStart::Providers`), or the page to
 /// open (`AccountStart::Provider`). The relay answers, then ends the connection.

@@ -1,6 +1,6 @@
 // The cameras' page state (1.17): what the backend reported of our own camera and of whose camera is
 // on in our voice room, what this host and this device allow (support, the data saver), and the
-// actions behind the camera button and its preview. The backend's events fill it
+// actions behind the camera button and its device menu. The backend's events fill it
 // (events/camera.ts); which tiles ask for a camera is camera-watch.ts; where tiles go,
 // camera-stage-rules.ts; the browser's backend half, web/backend/camera.ts and camera-view.ts.
 
@@ -13,17 +13,22 @@ import { voiceRestriction } from "./restrictions.js";
 import { olderRelay } from "./relay.js";
 import { userId } from "./connection.js";
 import { addNotification } from "./notifications.js";
-import { isWeb } from "./platform.js";
+import { isMobile, isWeb } from "./platform.js";
+import { pageShown } from "./page-shown.js";
 import { setNativeCameraCanvas } from "../native-camera-view.js";
+import { CAMERA_LEVELS, cameraTop } from "../camera-rules.js";
+import { CameraBlocked, CameraRefused, cameraAllowed, openAppSettings } from "../android-camera.js";
 import {
   NO_CAMERA_SUPPORT,
   cameraButton,
   camerasMarked,
+  cameraDeviceGone,
   cameraErrorWords,
   cameraSupportOf,
   camerasShown,
   type CameraButtonState,
   type CameraSupport,
+  type Facing,
 } from "../camera-stage-rules.js";
 
 /** Our own camera as its connection reports it (`camera-own`). */
@@ -37,20 +42,86 @@ export interface OwnCamera {
   level: number;
   /** "Paused: weak link": the link has no room for it now. */
   paused: boolean;
+  /** Which way it looks, where the host knows (a phone's). */
+  facing: Facing | null;
 }
 
-const OFF: OwnCamera = { preview: false, on: false, viewers: 0, level: 0, paused: false };
+const OFF: OwnCamera = { preview: false, on: false, viewers: 0, level: 0, paused: false, facing: null };
+
+/** How many cameras this device has, counted whenever one opens. */
+const cameraCount = writable(0);
 
 /** Our own camera per server (only the one carrying voice has one); gone with its connection. */
 export const ownCameraOf = scoped<OwnCamera>(() => OFF);
+/** When our own camera last went off, per server. */
+const wentOff = new Map<string, number>();
+
+/** What the connection says of our own camera now. */
+export function setOwnCamera(server: string, state: OwnCamera): void {
+  const own = ownCameraOf.of(server);
+  if (get(own).on && !state.on) wentOff.set(server, Date.now());
+  if (state.facing && !get(own).preview) void cameraDevices().then((d) => cameraCount.set(d.length));
+  own.set(state);
+}
+
+/** Our camera is off only while the Android app is on no screen, and comes back with it
+ *  (camera-away.ts). */
+export const cameraHeldAway = writable(false);
+
+/** Whether our camera was on as this connection dropped, for the person: a relay that says goodbye
+ *  has it closed just before the drop is told, and one held off comes back after no cut. */
+export function cameraOnAtDrop(server: string): boolean {
+  return get(ownCameraOf.peek(server)).on || get(cameraHeldAway) || Date.now() - (wentOff.get(server) ?? -Infinity) < 1000;
+}
+
 /** Our own camera, on the server that carries the call. */
 export const ownCamera: Readable<OwnCamera> = ownCameraOf.at(voiceServer);
 
-/** Our camera's own picture on the desktop app, a JPEG data URL (`camera-own-picture`), for the
- *  preview and our tile while the device is open; the browser shows its stream instead and
- *  never sets it. */
+/** Our camera is on and can turn round: a phone's, which has another one (a laptop's built-in
+ *  camera can say which way it looks too). */
+export const cameraFlips: Readable<boolean> = derived(
+  [ownCamera, cameraCount, isMobile],
+  ([$own, $count, $mobile]) => $mobile && $own.on && $own.facing !== null && $count > 1,
+);
+
+/** Our camera's own picture in the app, a JPEG data URL (`camera-own-picture`), for our
+ *  tile while the device is open; the browser shows its stream instead and never sets it. */
 export const ownCameraPictureOf = scoped<string | null>(() => null);
 export const ownCameraPicture: Readable<string | null> = ownCameraPictureOf.at(voiceServer);
+
+/** How many places on the page draw our own picture now (our tile, the camera's settings). */
+const ownPictureDrawn = writable(0);
+/** One of them, on a page that is on a screen: only then does the desktop app make the picture. */
+const ownPictureShown = derived([ownPictureDrawn, pageShown], ([$drawn, $shown]) => $drawn > 0 && $shown);
+/** What the backend was told; it makes the picture until it is told anything. */
+let ownPictureTold: boolean | null = null;
+let ownPictureTelling = false;
+
+/** Told once the page has settled: one place giving way to another says nothing. */
+function tellOwnPicture(): void {
+  if (ownPictureTelling) return;
+  ownPictureTelling = true;
+  queueMicrotask(() => {
+    ownPictureTelling = false;
+    const on = get(ownPictureShown);
+    if (on === ownPictureTold) return;
+    ownPictureTold = on;
+    invoke("set_own_picture_shown", { on }).catch(() => (ownPictureTold = null));
+  });
+}
+
+let ownPictureFollowed = false;
+/** Our own picture is drawn here from now on: the returned function says it is not any more. */
+export function ownPictureOnScreen(): () => void {
+  ownPictureDrawn.update((n) => n + 1);
+  // From the first place that draws it on: a window that never does has nothing to say. The
+  // browser shows its stream, which costs nothing unseen
+  if (!isWeb && !ownPictureFollowed) {
+    ownPictureFollowed = true;
+    ownPictureShown.subscribe(tellOwnPicture);
+  }
+  return () => ownPictureDrawn.update((n) => n - 1);
+}
 
 /** Whose camera is on in our voice room on that server, ours included (`camera-started`). */
 export const camerasOnOf = scoped<ReadonlySet<number>>(() => new Set());
@@ -67,8 +138,7 @@ export const cameraFrames: Readable<ReadonlyMap<number, number>> = cameraFramesO
  *  this connection (a reconnect may find the relay updated). */
 export const noCamerasOf = scoped<boolean>(() => false);
 
-/** What this host can do with a camera (`camera_support`). The desktop app sends and views
- *  cameras; the Android app only views them (no camera button there). */
+/** What this host can do with a camera (`camera_support`): no camera button where none can open. */
 export const cameraSupport = writable<CameraSupport>(NO_CAMERA_SUPPORT);
 if (typeof window !== "undefined") {
   invoke("camera_support")
@@ -136,14 +206,12 @@ export const cameraButtonState: Readable<CameraButtonState> = derived(
 
 // ── Our own camera ─────────────────────────────────────────────────────────
 
-/** The preview dialog is open (CameraPreview.svelte). */
-export const cameraPreviewOpen = writable(false);
-/** Why the preview could not open or the camera not turn on, in plain words; null when fine. */
-export const cameraPreviewError = writable<string | null>(null);
+/** The camera button was clicked and the camera is opening: a click now cancels it. */
+export const cameraOpening = writable(false);
 
 const DEVICE_KEY = "voipc.cameraDevice";
 
-/** The camera this device picked last, or null for the browser's choice. */
+/** The camera this device picked last, or null for the system's choice. */
 export function rememberedCameraDevice(): string | null {
   if (typeof localStorage === "undefined") return null;
   try {
@@ -163,6 +231,22 @@ function rememberCameraDevice(id: string | null): void {
   }
 }
 
+const QUALITY_KEY = "voipc.cameraQuality";
+
+function storedQuality(): number {
+  let kept: string | null = null;
+  try {
+    if (typeof localStorage !== "undefined") kept = localStorage.getItem(QUALITY_KEY);
+  } catch {
+    // None here: the default
+  }
+  return CAMERA_LEVELS[cameraTop(Number(kept))].height;
+}
+
+/** The quality our camera opens at, by its picture's height (camera-rules.ts CAMERA_CHOICES).
+ *  Remembered on this device only. */
+export const cameraQuality = writable<number>(storedQuality());
+
 export interface CameraDevice {
   deviceId: string;
   label: string;
@@ -176,58 +260,190 @@ export async function cameraDevices(): Promise<CameraDevice[]> {
   }
 }
 
-/** The camera button: opens the preview (privacy rule 2: nothing goes out yet). */
-export function openCameraPreview(): void {
-  cameraPreviewError.set(null);
-  cameraPreviewOpen.set(true);
-}
-
-/** Opens `deviceId` (null: the browser's choice) in the preview; the device is chosen here. */
-export async function showCameraDevice(deviceId: string | null): Promise<boolean> {
-  cameraPreviewError.set(null);
+/**
+ * Opens the camera picked on this device, at the quality picked, with `command` (the call's
+ * `open_camera_preview`, or the Settings test's `open_camera_test`); one that is gone gives way to the system's choice, and stays
+ * picked for when it is back. `facing` asks for a camera that looks that way, the picked one if it
+ * does; a phone with none picked starts with its front one, and asks for its permission first.
+ * `stale`: the caller gave up meanwhile (nothing opens then).
+ */
+export async function openPickedCamera(
+  command: string,
+  stale: () => boolean,
+  facing: Facing | null = null,
+): Promise<unknown> {
+  await cameraAllowed();
+  if (stale()) return;
+  const wanted = rememberedCameraDevice();
+  const looks = facing ?? (wanted === null && get(isMobile) ? "user" : null);
+  if (looks) return openCamera(command, { deviceId: wanted, facing: looks });
   try {
-    await invoke("open_camera_preview", { deviceId });
-    rememberCameraDevice(deviceId);
-    return true;
+    return await openCamera(command, { deviceId: wanted });
   } catch (e) {
-    cameraPreviewError.set(cameraErrorWords(e));
-    return false;
+    if (wanted === null || !cameraDeviceGone(e) || stale()) throw e;
+    return openCamera(command, { deviceId: null });
   }
 }
 
-/** "Turn on": the room is told; frames go once someone watches. */
-export async function turnCameraOn(): Promise<boolean> {
-  cameraPreviewError.set(null);
+/** Which camera: this one, or the system's choice, where it is asked for one that looks `facing`. */
+type Which = { deviceId: string | null; facing?: Facing };
+
+/** What the call's camera was opened with last: what is on, while it is on. */
+let opened: (Which & { resolution: number }) | null = null;
+
+/** Opens `which` at the quality picked. */
+async function openCamera(command: string, which: Which): Promise<unknown> {
+  const asked = { ...which, resolution: get(cameraQuality) };
+  const answer = await invoke(command, asked);
+  if (command === "open_camera_preview") opened = asked;
+  return answer;
+}
+
+/** Counts what is done to the camera: an opening overtaken (turned off, cancelled, or the seat
+ *  changed) says nothing. */
+let turn = 0;
+/** The person wants it on. The backend's `on` stays true until a device turned off has closed. */
+let wanted = false;
+
+export const cameraWanted = (): boolean => wanted;
+
+function noLongerWanted(): void {
+  turn++;
+  wanted = false;
+  cameraOpening.set(false);
+}
+
+/** The person turned our camera on: the layout shows our own tile (privacy rule 3). An event, so a
+ *  counter; a camera that comes back by itself moves nothing on the screen. */
+export const showOwnCameraRequested = writable(0);
+
+/**
+ * The camera button, off (as Discord's): the camera this device picked opens and goes on at once,
+ * and our tile shows it. One that is gone gives way to the system's choice, which is not
+ * remembered over it. A refusal is said in a toast and the device closes (privacy rules 1 and 3:
+ * only a click opens it, and it is closed whenever it is not on). `facing`: the one that looks that
+ * way, for a camera that was on a moment ago (camera-away.ts).
+ */
+export async function turnCameraOn(facing: Facing | null = null): Promise<boolean> {
+  if (get(cameraOpening)) return false;
+  const mine = ++turn;
+  wanted = true;
+  cameraOpening.set(true);
   try {
+    await openPickedCamera("open_camera_preview", () => mine !== turn, facing);
+    if (mine !== turn) return false;
     await invoke("start_camera");
-    cameraPreviewOpen.set(false);
-    return true;
+    // Another quality picked while it opened
+    if (mine === turn && opened?.resolution !== get(cameraQuality)) await switchCamera(null);
+    return mine === turn;
   } catch (e) {
-    cameraPreviewError.set(cameraErrorWords(e));
+    if (mine !== turn) return false;
+    wanted = false;
+    invoke("close_camera_preview").catch(() => {});
+    if (e instanceof CameraRefused) {
+      addNotification("Your camera stays off. Press the camera button again to allow it.", "info");
+      return false;
+    }
+    addNotification(
+      `Could not turn the camera on: ${cameraErrorWords(e, isWeb)}`,
+      "error",
+      undefined,
+      e instanceof CameraBlocked ? { label: "Open settings", run: openAppSettings } : undefined,
+    );
     return false;
+  } finally {
+    if (mine === turn) cameraOpening.set(false);
   }
 }
 
-/** The preview closed without turning on: the device closes. A camera already on stays on. */
-export function closeCameraPreview(): void {
-  cameraPreviewOpen.set(false);
-  cameraPreviewError.set(null);
-  if (get(ownCamera).on) return;
-  invoke("close_camera_preview").catch(() => {});
+/** The button clicked again while the camera opens: it does not go on, and its device closes. */
+export function cancelCameraOn(): void {
+  if (!get(cameraOpening)) return;
+  noLongerWanted();
+  invoke("stop_camera").catch(() => {});
+}
+
+/** A camera picked in the device menu (null: the system's choice): remembered on this device,
+ *  and while the camera is on, its picture switches to it at once. */
+export async function pickCameraDevice(deviceId: string | null): Promise<void> {
+  rememberCameraDevice(deviceId);
+  if (get(ownCamera).on) await switchCamera({ deviceId });
+}
+
+/** A quality picked: remembered on this device, and while the camera is on, the same camera opens
+ *  again at it. */
+export async function pickCameraQuality(resolution: number): Promise<void> {
+  rememberCameraQuality(resolution);
+  if (get(ownCamera).on) await switchCamera(null);
+}
+
+function rememberCameraQuality(resolution: number): void {
+  cameraQuality.set(resolution);
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(QUALITY_KEY, String(resolution));
+  } catch {
+    // Only a preference
+  }
+}
+
+/** The switch to make next: the camera to take (null: the one that is on, again), and the turn it
+ *  was asked in. */
+let next: { to: Which | null; turn: number } | null = null;
+let switching = false;
+
+/** Another camera, or the one that is on (null) at another quality, takes its place. One opens at a
+ *  time, then only the last one asked for: two at once are in each other's way (one camera sends
+ *  one size). */
+async function switchCamera(to: Which | null): Promise<void> {
+  next = { to: to ?? next?.to ?? null, turn };
+  if (switching) return;
+  switching = true;
+  for (let now = takeNext(); now; now = takeNext()) {
+    if (now.turn !== turn) continue;
+    try {
+      await openCamera("open_camera_preview", now.to ?? opened ?? { deviceId: rememberedCameraDevice() });
+    } catch (e) {
+      // Turned off, the call left, or yet another one picked while this one opened: nothing went wrong
+      if (now.turn !== turn || next) continue;
+      // The one before goes on, at its quality
+      if (opened) rememberCameraQuality(opened.resolution);
+      addNotification(`Could not switch the camera: ${cameraErrorWords(e, isWeb)}`, "error");
+    }
+  }
+  switching = false;
+}
+
+function takeNext(): typeof next {
+  const now = next;
+  next = null;
+  return now;
+}
+
+let flipping = false;
+
+/** Our camera turned round while it is on: the phone's other one takes its place. Not remembered:
+ *  a camera turned on again starts with the one picked here. */
+export async function flipCamera(): Promise<void> {
+  if (flipping) return;
+  flipping = true;
+  const facing: Facing = get(ownCamera).facing === "environment" ? "user" : "environment";
+  await switchCamera({ deviceId: null, facing });
+  flipping = false;
 }
 
 /** Off: the device closes and the room is told. */
 export async function turnCameraOff(): Promise<void> {
+  noLongerWanted();
   try {
     await invoke("stop_camera");
   } catch (e) {
-    addNotification(`Could not turn the camera off: ${cameraErrorWords(e)}`, "error");
+    addNotification(`Could not turn the camera off: ${cameraErrorWords(e, isWeb)}`, "error");
   }
 }
 
 /**
- * Our camera's own picture, for the preview and our tile: the browser's stream over the bridge
- * the web backend keeps (components never import src/web); the desktop app's is
+ * Our camera's own picture, for our tile: the browser's stream over the bridge
+ * the web backend keeps (components never import src/web); the app's is
  * `ownCameraPicture`. Not reactive: read it again when `ownCamera` changes.
  */
 export function ownCameraStream(): MediaStream | null {
@@ -236,9 +452,26 @@ export function ownCameraStream(): MediaStream | null {
   return bridge?.cameraStream?.() ?? null;
 }
 
-/** Hands a tile's canvas to the backend, which draws that person's camera on it (null: gone):
- *  the browser's over its bridge, the apps' through native-camera-view.ts. */
-export function setCameraCanvas(user: number, canvas: HTMLCanvasElement | null): void {
+/** The canvas each person's camera is drawn on now: the last one a tile handed over. */
+const handed = new Map<number, HTMLCanvasElement>();
+
+/** Hands a tile's canvas to the backend, which draws that person's camera on it: the browser's
+ *  over its bridge, the apps' through native-camera-view.ts. One canvas per person: the last one
+ *  handed over is drawn on. */
+export function setCameraCanvas(user: number, canvas: HTMLCanvasElement): void {
+  handed.set(user, canvas);
+  tellCanvas(user, canvas);
+}
+
+/** A tile's canvas went: the backend stops drawing on it, unless another tile took the person's
+ *  camera since (a tile made before the old one was gone), whose canvas stays. */
+export function dropCameraCanvas(user: number, canvas: HTMLCanvasElement): void {
+  if (handed.get(user) !== canvas) return;
+  handed.delete(user);
+  tellCanvas(user, null);
+}
+
+function tellCanvas(user: number, canvas: HTMLCanvasElement | null): void {
   if (typeof window === "undefined") return;
   if (!isWeb) {
     // Told as the browser's `camera-frame` is, for the call's server
@@ -277,8 +510,8 @@ export function cameraStopped(server: string, user: number): void {
 }
 
 // Another room or no call: every camera we knew was the old room's (the relay tells the new room's
-// again, after the move), and a preview open for the old room goes, its device closed by the
-// backend on the move (cam-a review F10: it stayed open without a picture)
+// again, after the move), and a camera still opening for the old room is dropped without a word,
+// its device closed by the backend on the move (cam-a review F10)
 let seat: string | null = null;
 voice.subscribe((v) => {
   const now = v ? `${v.server}\u0000${v.channelId}` : null;
@@ -286,7 +519,7 @@ voice.subscribe((v) => {
   const was = seat;
   seat = now;
   if (was === null) return;
-  if (get(cameraPreviewOpen)) closeCameraPreview();
+  noLongerWanted();
   // Peeked first: a server already forgotten (closed, cut) gets no entry back
   const server = was.split("\u0000")[0];
   if (get(camerasOnOf.peek(server)).size > 0) camerasOnOf.of(server).set(new Set());

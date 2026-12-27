@@ -132,7 +132,7 @@ impl ServerState {
 
         let channel = channels
             .get_mut(&channel_id)
-            .ok_or_else(|| anyhow::anyhow!("channel {} does not exist", channel_id))?;
+            .ok_or_else(|| anyhow::anyhow!("channel does not exist"))?;
 
         if !channel.info.text {
             anyhow::bail!("channel {} is not a text channel", channel_id);

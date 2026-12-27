@@ -1321,6 +1321,98 @@ async fn reclaim_reopens_an_account_without_a_password_only() {
     assert!(relay.identity(wendy.id).await.unwrap().is_some());
 }
 
+/// DEV-6: a friend's stored DMs went on under the key given to the account before it was
+/// reclaimed. Whoever has it now opened none of them, with nothing to say so.
+#[tokio::test]
+async fn a_reclaimed_account_reads_what_a_friend_writes_from_then_on() {
+    a_friend_writes_after_a_reclaim(true).await;
+}
+
+#[tokio::test]
+async fn a_reclaimed_account_reads_what_a_friend_who_never_left_writes() {
+    a_friend_writes_after_a_reclaim(false).await;
+}
+
+async fn a_friend_writes_after_a_reclaim(comes_back: bool) {
+    use voipc_crypto::sync::{AccountSync, Event, Prefs};
+    let read = |events: &[Event]| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Message { envelope, .. } => {
+                    Some(voipc_crypto::envelope::open_envelope(envelope).text)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let (state, _db, _) = relay(RegistrationMode::Open).await;
+    let sync = |signed: &voipc_crypto::account::SignedIn, id| {
+        let (mut s, first) = AccountSync::start(signed, id, Default::default(), true);
+        s.set_protocol(PROTOCOL_VERSION);
+        (s, first)
+    };
+    let (mut dee, signed, _) = claimed(&state).await;
+    let user = relay_of(&state)
+        .store()
+        .user_by_username("deedee")
+        .await
+        .unwrap()
+        .unwrap();
+    let id = user.id.0;
+    let (mut hers, first) = sync(&signed, id);
+    pump(&mut dee, &mut hers, first).await;
+    drop(dee);
+    let (mut fred, f, fred_signed) = register_with(&state, "fred").await;
+    let (mut his, first) = sync(&fred_signed, f.id);
+    pump(&mut fred, &mut his, first).await;
+    let save = his.set_prefs(Prefs {
+        cloud: true,
+        asked: true,
+    });
+    pump(&mut fred, &mut his, save).await;
+    let dm = |id: &str, text: &str| voipc_crypto::envelope::envelope(id, text, None);
+    let out = his.send_dm(id, dm("m1", "before"), 1_700_000_000_000, None);
+    pump(&mut fred, &mut his, out).await;
+
+    // She lost everything, the server's shell gives the account back, and she opens it anew
+    let relay = relay_of(&state);
+    relay.reclaim(&relay.ctx(LO, "test"), &user).await.unwrap();
+    let (mut dee, signed, recovery) = claimed(&state).await;
+    let (mut hers, first) = sync(&signed, id);
+    pump(&mut dee, &mut hers, first).await;
+    drop(dee);
+
+    // Fred writes: his app knows the key it used last, from the vault if he comes back, or, where
+    // he was here all along, from this connection
+    if comes_back {
+        drop(fred);
+        let (c, _, fred_signed) = sign_in_password(&state, "fred").await;
+        let (sync, first) = sync(&fred_signed, f.id);
+        (fred, his) = (c, sync);
+        assert_eq!(read(&pump(&mut fred, &mut his, first).await), ["before"]);
+    }
+    let out = his.send_dm(id, dm("m2", "after"), 1_700_000_001_000, None);
+    let events = pump(&mut fred, &mut his, out).await;
+    let kept = events.iter().any(|e| matches!(e, Event::Kept { .. }));
+    assert!(kept, "{events:?}");
+    drop(fred);
+
+    let (url, code, ticket) = open_page(&state).await;
+    browser(&state, &url, &code).await;
+    let (mut dee, signed) = sign_in(&state, ticket, Choice::Recovery(recovery))
+        .await
+        .unwrap();
+    let (mut hers, first) = sync(&signed, id);
+    assert_eq!(read(&pump(&mut dee, &mut hers, first).await), ["after"]);
+
+    // He still opens both on a new device
+    let (mut fred, _, fred_signed) = sign_in_password(&state, "fred").await;
+    let (mut his, first) = sync(&fred_signed, f.id);
+    let both = read(&pump(&mut fred, &mut his, first).await);
+    assert_eq!(both, ["before", "after"]);
+}
+
 /// How an account without a password gets one: the recovery key, as anyone
 /// who forgot theirs. It then signs in with it, from any device.
 #[tokio::test]

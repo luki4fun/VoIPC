@@ -8,6 +8,8 @@
   import { can } from "../stores/powers.js";
   import { confirmAction } from "../stores/confirm.js";
   import { groupStyles } from "../stores/channels.js";
+  import { serverAddress } from "../stores/connection.js";
+  import { rebasedGroup, sameGroup } from "../group-form-rules.js";
   import { olderRelay } from "../stores/relay.js";
   import { badgeStyle, colorOf, hexOf, pillStyle } from "../member-sections.js";
   import { community } from "../relay-rules.js";
@@ -33,7 +35,11 @@
    *  and what a code is asked for is the step sent last. */
   let colorToSend: { name: string; color: number | null; section: boolean } | null = null;
 
+  /** The group as this form last took it from the relay: what a save is held against. */
+  let before: GroupInfo | null = null;
+
   function edit(g: GroupInfo) {
+    before = { ...g, scopes: [...g.scopes] };
     editing = { create: false, group: { ...g, scopes: [...g.scopes] } };
     const style = $groupStyles.find((s) => s.badge === g.badge);
     colorBefore = color = style?.color ?? null;
@@ -46,18 +52,41 @@
     editing.group.scopes = toggledScope(editing.group.scopes, scope, on);
   }
 
-  /** A save or a delete is on its way: its answer is the list, back to it. */
-  let saving = $state(false);
+  /** "sent": a save or a delete is on its way, its answer is the list, back to it. "checking": a
+   *  save first asks what the group is now, since it sends all of it. */
+  let saving = $state<false | "checking" | "sent">(false);
 
   function save() {
     if (!editing) return;
-    saving = true;
     // As the relay will keep the name: `Crew` is stored as `crew`
     colorToSend =
       color !== colorBefore || section !== sectionBefore
         ? { name: editing.group.name.trim().toLowerCase(), color, section }
         : null;
+    if (!editing.create) {
+      saving = "checking";
+      void adminOp("Groups");
+    } else sendSave();
+  }
+
+  function sendSave() {
+    if (!editing) return;
+    saving = "sent";
     void adminOp({ GroupSave: { create: editing.create, group: editing.group } });
+  }
+
+  /** The group as it is now, before the save goes: changed by somebody else, the form takes that
+   *  in and the person looks at it first. One that is gone is for the relay to refuse. */
+  function checked(groups: readonly GroupInfo[]) {
+    if (!editing || !before) return;
+    const name = before.name;
+    const now = groups.find((g) => g.name === name);
+    if (!now || sameGroup(before, now)) return sendSave();
+    editing.group = rebasedGroup(before, editing.group, now);
+    before = { ...now, scopes: [...now.scopes] };
+    adminError
+      .of($serverAddress)
+      .set("Someone else changed this group meanwhile. Your own changes are kept: check them and save again.");
   }
 
   /** Out of the form. A save it was waiting on is no longer what the next answer is
@@ -66,11 +95,13 @@
     saving = false;
     colorToSend = null;
     editing = null;
+    before = null;
   }
 
   function startNew() {
     colorBefore = color = null;
     sectionBefore = section = true;
+    before = null;
     editing = { create: true, group: blank() };
   }
 
@@ -94,15 +125,16 @@
       danger: true,
     });
     if (ok) {
-      saving = true;
+      saving = "sent";
       void adminOp({ GroupDelete: { name } });
     }
   }
 
   $effect(() => {
-    void $adminGroups;
+    const groups = $adminGroups;
     untrack(() => {
-      if (saving) {
+      if (saving === "checking") checked(groups ?? []);
+      else if (saving) {
         saving = false;
         editing = null;
         if (colorToSend) void adminOp({ GroupStyle: colorToSend });
@@ -230,7 +262,7 @@
           <button type="button" class="btn btn-danger-outline push-left" onclick={remove}>Delete group</button>
         {/if}
         <button type="button" class="btn btn-secondary" onclick={leave}>Cancel</button>
-        <button type="submit" class="btn btn-primary" disabled={saving || (editing.create && !g.name.trim())}>
+        <button type="submit" class="btn btn-primary" disabled={!!saving || (editing.create && !g.name.trim())}>
           {editing.create ? "Create group" : "Save changes"}
         </button>
       </div>

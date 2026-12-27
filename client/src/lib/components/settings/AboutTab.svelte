@@ -10,6 +10,7 @@
     setCheckUpdates,
     updateBusy,
     updatesSupported,
+    updating,
   } from "../../stores/updates.js";
   import { protocolWarning, updateOffer } from "../../update-rules.js";
   import { saveOpenServers } from "../../connect.js";
@@ -19,7 +20,7 @@
   import { olderRelay } from "../../stores/relay.js";
   import { serverName } from "../../stores/servers.js";
   import { isAndroidApp, isWindowsApp } from "../../stores/platform.js";
-  import ProblemReportDialog from "../ProblemReportDialog.svelte";
+  import { tellDeveloper } from "../../stores/notifications.js";
   import PerfCheckDialog from "./PerfCheckDialog.svelte";
   // Settings, About tab: connecting at start-up, updates, problems and testing, and the third-party licences.
 
@@ -42,8 +43,6 @@
     void saveOpenServers();
   }
 
-  /** The problem report's dialog is open. */
-  let reportOpen = $state(false);
   /** The performance check's dialog is open. */
   let perfOpen = $state(false);
 
@@ -93,6 +92,11 @@
       <span class="toggle-hint">Keeps the list of servers you have open, to reopen them.</span>
     {/if}
   </label>
+  {#if isAndroidApp}
+    <span class="toggle-hint">
+      A call goes on when you leave the app. Outside a call, Android may close the connection then: messages wait until you open VoIPC again.
+    </span>
+  {/if}
 </div>
 
 {#if !isWeb && $updatesSupported}
@@ -121,7 +125,7 @@
         disabled={$updateBusy !== null || $voice !== null}
       >
         {$updateBusy === "installing"
-          ? "Updating…"
+          ? $updating
           : $voice !== null
             ? "Update after the call"
             : updateArmed === version
@@ -132,8 +136,8 @@
       <button
         class="mic-test-btn"
         onclick={async () => {
-          await checkForUpdate();
-          upToDate = $availableUpdate === null;
+          updateError = await checkForUpdate();
+          upToDate = !updateError && $availableUpdate === null;
         }}
         disabled={$updateBusy !== null}
       >
@@ -148,10 +152,10 @@
 <div class="section">
   <h4>Problems and testing</h4>
   <span class="toggle-hint">
-    Something wrong? Make a report on this device, read it, and attach it to a GitHub issue. VoIPC sends nothing by
-    itself.
+    Something wrong, or missing? Say it in your own words. You see all of it first, and nothing leaves this
+    device until you say so.
   </span>
-  <button class="mic-test-btn" onclick={() => (reportOpen = true)}>Report a problem…</button>
+  <button class="mic-test-btn" onclick={() => tellDeveloper.set("")}>Tell the developer…</button>
   {#if !isAndroidApp}
     <span class="toggle-hint">
       {#if isWindowsApp}
@@ -166,7 +170,6 @@
   {/if}
 </div>
 
-{#if reportOpen}<ProblemReportDialog onclose={() => (reportOpen = false)} />{/if}
 {#if perfOpen}<PerfCheckDialog onclose={() => (perfOpen = false)} />{/if}
 
 <div class="section">

@@ -83,12 +83,14 @@ pub fn encode_client_msg(msg: JsValue) -> Result<Vec<u8>, JsError> {
 
 /// Decodes postcard bytes (no length prefix) into a `ServerMessage` object:
 /// struct variants as `{ Variant: {...} }`, unit variants as strings, `u64`
-/// as bigint, `Vec<u8>` as number[], `None` as undefined.
+/// as bigint, `Vec<u8>` as number[], `None` as null, as the desktop app's page gets it
+/// (the reconnect goes back into a room by its `created_by === null`).
 #[wasm_bindgen(js_name = decodeServerMsg)]
 pub fn decode_server_msg(bytes: &[u8]) -> Result<JsValue, JsError> {
     let msg = voipc_protocol::codec::decode_server_msg(bytes)?;
-    let serializer =
-        serde_wasm_bindgen::Serializer::new().serialize_large_number_types_as_bigints(true);
+    let serializer = serde_wasm_bindgen::Serializer::new()
+        .serialize_missing_as_null(true)
+        .serialize_large_number_types_as_bigints(true);
     Ok(msg.serialize(&serializer)?)
 }
 
@@ -666,6 +668,13 @@ impl SignalClient {
         gk_out(self.core.gk_tick())
     }
 
+    /// Media came in voice room `channel_id` that does not open: its keys asked again, as
+    /// `GkOut`.
+    #[wasm_bindgen(js_name = gkVoiceUnreadable)]
+    pub fn gk_voice_unreadable(&mut self, channel_id: u32) -> Result<JsValue, JsError> {
+        gk_out(self.core.gk.voice_unreadable(channel_id))
+    }
+
     /// After the account's own calls: what they said for the group key, as `GkOut`.
     #[wasm_bindgen(js_name = gkNews)]
     pub fn gk_news(&mut self) -> Result<JsValue, JsError> {
@@ -1079,6 +1088,32 @@ pub fn seal_file(plain: &[u8], compress: bool) -> Result<JsValue, JsValue> {
     ]))
 }
 
+/// `{ host, key, reader, through }` of the developer's inbox, or `null` when this build sends no reports.
+#[wasm_bindgen(js_name = feedbackInbox)]
+pub fn feedback_inbox() -> JsValue {
+    voipc_crypto::feedback::INBOX.map_or(JsValue::NULL, |inbox| {
+        js_object(&[
+            ("host", JsValue::from_str(inbox.host)),
+            ("key", JsValue::from_str(inbox.key)),
+            ("reader", JsValue::from_str(inbox.reader)),
+            (
+                "through",
+                inbox.through.map_or(JsValue::NULL, JsValue::from_str),
+            ),
+        ])
+    })
+}
+
+/// `{ bytes, reference }`: a problem report sealed to the inbox's `key`.
+#[wasm_bindgen(js_name = sealFeedback)]
+pub fn seal_feedback(key: &str, text: &str) -> Result<JsValue, JsError> {
+    let sealed = voipc_crypto::feedback::seal(key, text)?;
+    Ok(js_object(&[
+        ("bytes", uint8array(&sealed.bytes)),
+        ("reference", JsValue::from_str(&sealed.reference)),
+    ]))
+}
+
 /// The file out of `blob`, checked against what its message claims. Throws
 /// an Error named after the `FileError`: `NotThisFile` when the blob is not
 /// the one `hash` names, and the others when the sender's file itself will
@@ -1359,6 +1394,13 @@ pub fn build_camera_frame_stream(
         frame,
     )
     .map_err(js_err)
+}
+
+/// Who a voice (0x05) or share sound (0x15) packet says it is from, by its header alone:
+/// for one that did not open. 0: neither.
+#[wasm_bindgen(js_name = mediaSender)]
+pub fn media_sender(data: &[u8]) -> u32 {
+    media::media_sender(data)
 }
 
 /// `{ session_id, sequence, timestamp, opus }` from an encrypted screen-share

@@ -65,6 +65,9 @@ struct Inner {
     tiles: HashMap<UserId, Tile>,
     /// Cameras no decoder here opens for: not asked for again in this room.
     undecodable: HashSet<UserId>,
+    /// Cameras whose frames do not open here (`key_health.rs`): their sender is asked nothing
+    /// meanwhile, since no keyframe of theirs would open either.
+    sealed: HashSet<UserId>,
     /// A change waits to be told until then.
     settle_at: Option<Instant>,
     /// The highest frame id handed to a tile, per sender and stream, until the room is left: a
@@ -116,6 +119,13 @@ impl CameraView {
 
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whose frames do not open here now (`KeyHealth`'s whole list): a tile of theirs asks its
+    /// sender for no keyframe meanwhile. One viewer without the room's keys cost a camera a
+    /// keyframe a second, for everyone who watched it (ivy, 2026-12-22).
+    pub(crate) fn sealed(&self, users: &[UserId]) {
+        self.inner().sealed = users.iter().copied().collect();
     }
 
     /// The cameras on in our room, others' and ours.
@@ -285,11 +295,12 @@ impl CameraView {
             inner.settle_at = None;
             pulls = self.apply(&mut inner, now);
         }
-        for tile in inner.tiles.values_mut() {
+        let Inner { tiles, sealed, .. } = &mut *inner;
+        for tile in tiles.values_mut() {
             if tile.counts.failed.load(Ordering::Relaxed) {
                 failed.push(tile.user);
             } else {
-                tile.tick(now, &self.tcp_tx);
+                tile.tick(now, &self.tcp_tx, !sealed.contains(&tile.user));
             }
         }
         timing::tiles(inner.tiles.len());
@@ -430,6 +441,7 @@ pub(super) fn on_camera_started(
     height: u16,
 ) {
     cx.cameras.started(user_id, codec, width, height);
+    cx.camera.on_cameras_on(cx.cameras.cameras_on().len());
     if user_id == cx.own_user_id {
         cx.camera.on_started();
     }
@@ -438,6 +450,7 @@ pub(super) fn on_camera_started(
 /// `ServerMessage::CameraStopped`: ours too, which the relay ended (`camera.rs`).
 pub(super) fn on_camera_stopped(cx: &ConnCtx, user_id: UserId) {
     cx.cameras.stopped(user_id);
+    cx.camera.on_cameras_on(cx.cameras.cameras_on().len());
     if user_id == cx.own_user_id {
         // The device closes apart from the control reader (`OwnCamera::stop`)
         cx.camera.on_stopped_by_relay();

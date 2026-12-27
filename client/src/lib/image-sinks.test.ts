@@ -81,9 +81,6 @@ test("an <img> draws only a URL made here", () => {
   assert.deepEqual(srcs, [
     "lib/components/AdminServer.svelte: iconUrl",
     "lib/components/AvatarPicture.svelte: url",
-    // Our own camera's preview on the desktop app (1.17): a JPEG the app made of our own camera
-    // (network/camera/run.rs), as the share's preview frame below
-    "lib/components/CameraPreview.svelte: $ownCameraPicture",
     "lib/components/EmoteManager.svelte: r.url",
     // A frame the app's own video decoder drew, not a picture file
     "lib/components/ScreenSharePopout.svelte: displayFrame",
@@ -98,7 +95,10 @@ test("an <img> draws only a URL made here", () => {
     "lib/components/chat/FileCard.svelte: url",
     "lib/components/chat/Lightbox.svelte: url",
     "lib/components/modern/ServerRail.svelte: iconOf(entry)",
-    // Our own tile's camera picture on the desktop app, the same JPEG as the preview's
+    // Our own camera in Settings on the desktop app (1.18): a JPEG the app made of our own
+    // camera (camera_preview.rs), its test's or the call's, as our own tile's below
+    "lib/components/settings/CameraSection.svelte: jpeg",
+    // Our own tile's camera picture on the desktop app (camera_preview.rs)
     "lib/components/stage/SpeakerTile.svelte: ownPicture",
   ]);
   // None with a src in plain text, which no scan above could follow

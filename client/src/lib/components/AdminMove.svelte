@@ -58,9 +58,12 @@
 
   onMount(() => moveRefresh(get(serverAddress)));
 
-  // A code not given: nothing comes back to say so, and what waited on it should not wait on
+  // A code not given: nothing comes back to say so, and what waited on it should not wait on.
+  // One that another tab left standing is about nothing here, and would end a read going on
+  let before = get(adminError);
   $effect(() => {
-    if ($adminError) moveRefused(server);
+    if (!$adminError) before = null;
+    else if ($adminError !== before) moveRefused(server);
   });
 
   function waitingPage(offset: number) {

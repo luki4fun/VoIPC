@@ -25,7 +25,7 @@ pub(crate) const SHARE_SIZE: (u32, u32) = (1920, 1080);
 pub(crate) const SHARE_FPS: u32 = 60;
 /// Four seconds of it: long enough for the encoder to settle, short enough to hold in memory.
 pub(crate) const SHARE_FRAMES: usize = 240;
-/// A camera at the face ladder's top rung, two seconds of it.
+/// A camera at the default quality, two seconds of it.
 pub(crate) const CAMERA_FRAMES: usize = 60;
 /// Pictures fed past the clip's length for a pipelined encoder's late frames, at most.
 const MOST_DELAY: usize = 120;
@@ -80,9 +80,9 @@ pub(crate) fn share_rate() -> u32 {
     level_rate(kbps, SHARE_FPS, 0, Content::Text).0
 }
 
-/// The camera's top rung: its size, rate and frame rate.
+/// The rung a camera goes out at by default: its size, rate and frame rate.
 pub(crate) fn camera_rung() -> camera::Rung {
-    camera::LEVELS[0]
+    camera::LEVELS[camera::DEFAULT_TOP]
 }
 
 /// Opens the share's encoder as a share does: the forced one or the hardware chain, then
@@ -212,7 +212,7 @@ pub(crate) fn camera_clip<E: CameraEncoder>(
     want: usize,
     stopped: &dyn Fn() -> bool,
 ) -> anyhow::Result<(Clip, ClipFigures)> {
-    let dst = camera::size(size, 0);
+    let dst = camera::size(size, camera::DEFAULT_TOP);
     let mut converter =
         CameraConverter::new(CameraPixels::Nv12, false, size, dst, enc.pixel_format())?;
     let mut face = Face::new(size.0, size.1);

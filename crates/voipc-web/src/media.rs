@@ -313,6 +313,18 @@ pub struct ScreenAudioInfo {
     pub opus: Vec<u8>,
 }
 
+/// Who a received voice (0x05) or share sound (0x15) packet says it is from, by its header
+/// alone: for one that did not open (`key-health.ts`). 0: neither, or too short to say.
+pub fn media_sender(bytes: &[u8]) -> u32 {
+    match bytes.first() {
+        Some(&ENCRYPTED_VOICE) => VoicePacket::from_bytes(bytes).map_or(0, |p| p.session_id),
+        Some(&ENCRYPTED_SCREEN_AUDIO) => {
+            ScreenShareAudioPacket::from_bytes(bytes).map_or(0, |p| p.session_id)
+        }
+        _ => 0,
+    }
+}
+
 /// Parses and decrypts an encrypted screen-share audio packet (0x15).
 pub fn parse_screen_audio_packet(
     keys: &mut MediaKeyRing,

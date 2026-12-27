@@ -9,6 +9,9 @@ use std::sync::atomic::Ordering;
 use tauri::State;
 use voipc_protocol::messages::ClientMessage;
 
+#[cfg(test)]
+mod tests;
+
 /// What a failed microphone start says (D1-05): the system's words, except
 /// where the system refuses access, which says where to allow it. Windows
 /// words E_ACCESSDENIED in the user's language, so its code is what counts.
@@ -94,6 +97,21 @@ impl l4f_audio::voice_send::MicControls for MicSettings<'_> {
     fn level(&mut self, db: f32) {
         self.current_audio_level
             .store((db * 100.0) as i32, Ordering::Relaxed);
+    }
+}
+
+/// The meter with nothing to hear (dB x 100)
+const SILENCE: i32 = -9600;
+
+/// An open microphone that brought no whole frame for this long brings nothing
+const STARVED: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// No whole frame since `last_frame`: after a moment the meter reads silence. A microphone can go
+/// away without an error (Linux, the only one unplugged while "System default" is chosen), and its
+/// last loud value kept our own speaking light on.
+fn quiet_when_starved(level: &AtomicI32, last_frame: std::time::Instant, now: std::time::Instant) {
+    if now.duration_since(last_frame) >= STARVED {
+        level.store(SILENCE, Ordering::Relaxed);
     }
 }
 
@@ -221,7 +239,6 @@ pub(super) fn rebuild_due(last: Option<std::time::Instant>, now: std::time::Inst
 /// [`l4f_audio::voice_send::PttGate`] lets out only what was captured
 /// while the key was down; after a release it sends the audio captured
 /// before it, then the end of the transmission, by itself.
-#[allow(unused_assignments)] // capture_stream is a hold-to-keep-alive handle
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_capture_encode_task(
     device_name: Option<String>,
@@ -273,18 +290,19 @@ pub fn spawn_capture_encode_task(
                 })?;
                 Ok((capture, encoder))
             });
-        let ((mut _capture_stream, mut consumer, mut stamps), encoder) = match started {
+        let ((capture_stream, mut consumer, mut stamps), encoder) = match started {
             Ok(started) => {
                 let _ = opened.send(Ok(()));
                 started
             }
-            // Not retried here: the next press (or voice activation) asks
-            // again. Said as an error with nothing on its way.
+            // Not retried here: push-to-talk asks again at the next press, the
+            // page every 5 s in the other modes (VoiceKeys.svelte), unless
+            // the system refused. Said as an error with nothing on its way.
             Err(why) => {
                 transmitting.store(false, Ordering::Relaxed);
                 let _ = app_handle.emit(
                     "audio-device-error",
-                    serde_json::json!({ "error": why, "retrying": false }),
+                    serde_json::json!({ "device": "mic", "error": why, "retrying": false }),
                 );
                 let _ = opened.send(Err(why));
                 return;
@@ -313,10 +331,16 @@ pub fn spawn_capture_encode_task(
             reference
         };
         let mut stream_dead = false;
+        // Held to keep it open; let go of as soon as it is dead: cpal's thread
+        // goes round and round on a sound server that went away, and a device
+        // held by a dead stream can refuse the next one
+        let mut capture_stream = Some(capture_stream);
         // The last rebuild attempt: none yet, so the first is at once
         let mut last_rebuild: Option<std::time::Instant> = None;
         // The next frame's first sample, counted from the stream's start
         let mut frame_index: u64 = 0;
+        // When the microphone last brought a whole frame
+        let mut last_frame = std::time::Instant::now();
         // Whether the UI was told the microphone is gone
         let mut capture_error_said = false;
         // "Waiting for media key" UI warning, emitted once per gap
@@ -350,6 +374,8 @@ pub fn spawn_capture_encode_task(
             let changes = INPUT_DEVICE_CHANGES.load(Ordering::Relaxed);
             if changes != device_change {
                 device_change = changes;
+                // The page forgot the last trouble with this pick (`pickInput`)
+                capture_error_said = false;
                 let chosen = app_handle.state::<AppState>().config().input_device.clone();
                 if chosen != device_name {
                     info!("microphone changed — moving the capture to it");
@@ -366,6 +392,9 @@ pub fn spawn_capture_encode_task(
             // mode switch included, and a reopen a moment later is no news.
             if capture_error.swap(false, Ordering::Relaxed) && !stream_dead {
                 stream_dead = true;
+                capture_stream = None;
+                // Nobody hears us: the last loud value kept our own speaking light on
+                current_audio_level.store(SILENCE, Ordering::Relaxed);
                 warn!("capture device error — attempting recovery");
                 // The reopen keeps to the chosen device, so this can last until
                 // it is plugged back in (dive 6 F8): the phrase ends now, for
@@ -385,7 +414,7 @@ pub fn spawn_capture_encode_task(
                     last_rebuild = Some(now);
                     match open_mic(device_name.as_deref(), &capture_error, &unity_gain) {
                         Ok((stream, cons, times)) => {
-                            _capture_stream = stream;
+                            capture_stream = Some(stream);
                             consumer = cons;
                             stamps = times;
                             stream_dead = false;
@@ -400,7 +429,10 @@ pub fn spawn_capture_encode_task(
                             chain.restart_echo();
                             info!("capture stream restored");
                             if std::mem::take(&mut capture_error_said) {
-                                let _ = app_handle.emit("audio-device-restored", ());
+                                let _ = app_handle.emit(
+                                    "audio-device-restored",
+                                    serde_json::json!({ "device": "mic" }),
+                                );
                             }
                         }
                         Err(e) => {
@@ -409,6 +441,7 @@ pub fn spawn_capture_encode_task(
                                 let _ = app_handle.emit(
                                     "audio-device-error",
                                     serde_json::json!({
+                                        "device": "mic",
                                         "error": mic_error_text(&e.to_string()),
                                         "retrying": true,
                                     }),
@@ -425,10 +458,12 @@ pub fn spawn_capture_encode_task(
 
             // Read into the remaining portion of the frame
             if !frame.fill(&mut consumer) {
+                quiet_when_starved(&current_audio_level, last_frame, std::time::Instant::now());
                 // Not enough samples yet — wait ~5ms for more audio data
                 std::thread::sleep(l4f_audio::voice_send::CAPTURE_POLL);
                 continue;
             }
+            last_frame = std::time::Instant::now();
             let pcm_buf = frame.frame_mut();
             let frame_start = frame_index;
             frame_index += pcm_buf.len() as u64;
@@ -605,6 +640,7 @@ pub fn spawn_capture_encode_task(
                 speaking: false,
             });
         }
+        drop(capture_stream);
         info!("capture+encode task stopped");
     })
 }
@@ -700,7 +736,7 @@ pub(crate) fn mic_plan(state: &AppState) -> MicPlan {
         crate::app_state::VoiceMode::from_u8(state.voice_mode.load(Ordering::Relaxed)),
         state.is_muted.load(Ordering::Relaxed),
         state.is_deafened.load(Ordering::Relaxed),
-        state.mic_test_active.load(Ordering::Relaxed),
+        state.mic_test.on(),
         network::PTT_KEYS.held(),
     )
 }

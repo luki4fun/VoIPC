@@ -109,37 +109,12 @@ pub(super) async fn on_reset2fa(cx: &Cx<'_>, id: [u8; 16]) -> Result<AccountRepl
         crate::session::force_disconnect(
             state,
             sid,
-            "An admin reset your two-factor codes. Sign in with your password.",
+            "An admin reset your two-factor codes. Sign in with your password, or with your recovery key if you have none.",
         )
         .await;
     }
     Ok(user_reply(relay, actor, AccountId(id)).await)
 }
-
-/// What an account's history shows here: what admins and the account did
-/// to its access, not every sign-in.
-pub(super) const AUDIT_EVENTS: &[&str] = &[
-    "account_delete",
-    "devkey_add",
-    "devkey_revoke",
-    "disable",
-    "enable",
-    "invite_create",
-    "invite_revoke",
-    "invite_link_new",
-    "invite_link_revoke",
-    "invite_link_used",
-    "password_change",
-    "profile_reset",
-    "recovery_new",
-    "register",
-    "rename",
-    "role_grant",
-    "role_revoke",
-    "totp_off",
-    "totp_on",
-    "totp_reset",
-];
 
 /// Whether the group hands out privileges (an unknown one is checked by l4f).
 pub(super) async fn holds_power(relay: &Relay, group: &str) -> bool {
@@ -155,18 +130,22 @@ pub(super) async fn user_reply(relay: &Relay, actor: Actor<'_>, id: AccountId) -
     if !crate::accounts::is_star(actor.scopes) && relay.banned_place(id).await.unwrap_or(true) {
         return no(Error::NotFound);
     }
+    // Not `detail.audit`: the newest rows of any kind, which sign-ins fill
+    let rows = match relay.history(id).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("reading an account's history: {e:#}");
+            return refused("Admin", "the account's history could not be read");
+        }
+    };
     let mut names: HashMap<AccountId, Option<String>> = HashMap::new();
     let mut audit = Vec::new();
-    for e in detail
-        .audit
-        .iter()
-        .filter(|e| AUDIT_EVENTS.contains(&e.event.as_str()))
-    {
-        let actor = name_of(relay, &mut names, e.actor_id.filter(|a| *a != id)).await;
+    for e in rows {
+        let actor = name_of(relay, &mut names, e.actor.filter(|a| *a != id)).await;
         audit.push(AuditRow {
-            event: e.event.clone(),
+            event: e.event,
             actor,
-            detail: e.detail.clone(),
+            detail: e.detail,
             at: e.at,
         });
     }

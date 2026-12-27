@@ -610,6 +610,20 @@ impl Gk {
         out
     }
 
+    /// Media came in voice room `channel_id` that this page holds no key for, for longer
+    /// than a join or a switch of epochs takes (`key-health.ts`): the room's head is asked
+    /// again (`GroupKeying::voice_unreadable`).
+    pub fn voice_unreadable(&mut self, channel_id: u32) -> Out {
+        let mut out = Out::default();
+        if !self.started {
+            return out;
+        }
+        let o = self.call(|k, c| k.voice_unreadable(channel_id, c));
+        self.take(o, &mut out);
+        self.settle(&mut out);
+        out
+    }
+
     /// The voice keys handed out since, into the room's ring (V1's gk mode). Whether the
     /// ring took any.
     pub fn voice_into(&mut self, ring: &mut MediaKeyRing, own_channel: u32) -> bool {

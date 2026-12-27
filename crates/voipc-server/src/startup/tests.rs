@@ -18,3 +18,19 @@ fn unequal_ports_are_warned_about_for_the_fallback_too() {
     assert!(port_warning(&config(9443, false), false).is_none());
     assert!(port_warning(&config(9987, true), true).is_none());
 }
+
+/// OP7: channels.json beside the binary is read by itself and server.toml is not.
+#[test]
+fn a_server_toml_that_was_not_named_is_said_to_be_unread() {
+    use clap::Parser;
+    let args = |given: &[&str]| Args::parse_from([&["voipc-server"], given].concat());
+    let dir = std::env::temp_dir().join(format!("voipc-unread-{:08x}", rand::random::<u32>()));
+    fs::create_dir(&dir).unwrap();
+    assert!(unread_config(&args(&[]), &dir).is_none(), "nothing there");
+    fs::write(dir.join("server.toml"), "").unwrap();
+    assert!(unread_config(&args(&[]), &dir).is_some_and(|w| w.contains("--config server.toml")));
+    assert!(unread_config(&args(&["--config", "server.toml"]), &dir).is_none());
+    // Its output may go to a script
+    assert!(unread_config(&args(&["cert", "fingerprint"]), &dir).is_none());
+    fs::remove_dir_all(&dir).unwrap();
+}

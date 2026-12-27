@@ -12,6 +12,9 @@ voipc-protocol = { workspace = true }
 
 # Signal Protocol — official Rust implementation (requires Rust >= 1.88)
 libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.105.4" }
+# Its HPKE, for a problem report sealed to the developer's key (feedback.rs): the crate
+# libsignal-protocol is built on already
+signal-crypto = { git = "https://github.com/signalapp/libsignal", tag = "v0.105.4" }
 
 # Symmetric encryption for media (voice/video) and state persistence
 ring = "0.17"

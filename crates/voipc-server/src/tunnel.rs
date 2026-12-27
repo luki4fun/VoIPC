@@ -396,6 +396,8 @@ async fn read_side<R: AsyncRead + Unpin>(
                             // test-web.sh counts this line: a session the client runs here,
                             // not a race loser it closed unused
                             info!("session established over the TCP fallback");
+                            // On a relay that means to serve UDP, a sign that it is closed
+                            state.limits.count("tcp fallback", "session");
                         }
                         // A write fails once the handler is gone: what the
                         // client still says goes nowhere, but it is read

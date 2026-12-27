@@ -415,6 +415,34 @@ async fn admin_steps_that_hand_out_power_ask_for_a_fresh_code() {
             .any(|e| e.event == "role_grant" && e.actor.as_deref() == Some("ann")),
         "{audit:?}"
     );
+    // A month of sign-ins, each a row of the same table, takes nothing out of it
+    let store = state.accounts.as_ref().unwrap().store();
+    for _ in 0..120 {
+        store
+            .audit(
+                Some(l4f_accounts::model::AccountId(bi.id)),
+                None,
+                "login_ok",
+                "devkey",
+                "",
+            )
+            .await
+            .unwrap();
+    }
+    ann.send(&admin_op(AdminOp::User { id: bi.id }, None)).await;
+    let ServerMessage::Account(AccountReply::Admin(AdminReply::User { audit: later, .. })) =
+        ann.expect("User", admin_answer).await
+    else {
+        panic!("User")
+    };
+    let events = |rows: &[voipc_protocol::types::AuditRow]| {
+        rows.iter().map(|e| e.event.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        events(&later),
+        events(&audit),
+        "the same history, sign-ins or not"
+    );
     ann.send(&admin_op(
         AdminOp::GroupMembers {
             name: "fans".into(),

@@ -17,12 +17,14 @@ WORK="${WORK:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/picture-gate}"
 if [ -n "${FFMPEG_DIR:-}" ] && [ -x "$FFMPEG_DIR/bin/ffmpeg" ]; then export PATH="$FFMPEG_DIR/bin:$PATH"; fi
 command -v ffmpeg >/dev/null || { echo "picture gate: no ffmpeg on PATH" >&2; exit 1; }
 mkdir -p "$WORK"
-# A venv whose install failed half way is made again, not used
-if [ ! -f "$WORK/venv/.installed" ]; then
+# A venv whose install failed half way, or that was made from other pins, is made again, not used:
+# .installed holds the hash of the requirements it was made from
+PINS="$ROOT/tools/share-bench/gate-requirements.txt"
+PINNED="$(sha256sum "$PINS" | cut -d' ' -f1)"
+if [ "$(cat "$WORK/venv/.installed" 2>/dev/null)" != "$PINNED" ]; then
   python3 -m venv --clear "$WORK/venv"
-  "$WORK/venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary :all: \
-    -r "$ROOT/tools/share-bench/gate-requirements.txt"
-  touch "$WORK/venv/.installed"
+  "$WORK/venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary :all: -r "$PINS"
+  echo "$PINNED" > "$WORK/venv/.installed"
 fi
 echo "picture gate: $(ffmpeg -hide_banner -version | head -1), $(nproc) CPUs, bench $BENCH"
 exec "$WORK/venv/bin/python" -I "$ROOT/tools/share-bench/picture_gate.py" check --bench "$BENCH" --work "$WORK" "$@"

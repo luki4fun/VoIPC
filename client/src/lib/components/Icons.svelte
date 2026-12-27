@@ -77,6 +77,13 @@
     <path d="M16 16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h2"/>
     <line x1="2" y1="2" x2="22" y2="22"/>
 
+  {:else if name === "camera-flip"}
+    <path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/>
+    <path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5"/>
+    <circle cx="12" cy="12" r="3"/>
+    <path d="m18 22-3-3 3-3"/>
+    <path d="m6 2 3 3-3 3"/>
+
   {:else if name === "hash"}
     <line x1="4" y1="9" x2="20" y2="9"/>
     <line x1="4" y1="15" x2="20" y2="15"/>

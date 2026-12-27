@@ -1,8 +1,10 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { brotliCompressSync } from "node:zlib";
 
 // Browser build (`vite build --mode web` / `vite --mode web`): the Tauri API
 // packages are swapped for the shims in src/web/shims, which route invoke()
@@ -10,6 +12,22 @@ import { fileURLToPath } from "node:url";
 // (default modes) never touches src/web.
 const shim = (name: string) =>
   fileURLToPath(new URL(`./src/web/shims/${name}.ts`, import.meta.url));
+
+/**
+ * A `.br` beside every script, style and wasm of the browser build. The relay embeds both and
+ * sends the packed one to a browser that takes it (crates/voipc-server/src/web/page.rs).
+ */
+const brotli: Plugin = {
+  name: "voipc-brotli",
+  apply: "build",
+  writeBundle({ dir }, bundle) {
+    for (const name of Object.keys(bundle)) {
+      if (!/\.(js|css|wasm)$/.test(name)) continue;
+      const file = join(dir!, name);
+      writeFileSync(`${file}.br`, brotliCompressSync(readFileSync(file)));
+    }
+  },
+};
 
 const webAliases = [
   { find: /^@tauri-apps\/api\/core$/, replacement: shim("core") },
@@ -72,7 +90,7 @@ export default defineConfig(({ mode }) => {
     readFileSync(new URL("./package.json", import.meta.url), "utf8"),
   );
   return {
-    plugins: [svelte()],
+    plugins: [svelte(), ...(web ? [brotli] : [])],
     clearScreen: false,
     server: {
       port: 1420,

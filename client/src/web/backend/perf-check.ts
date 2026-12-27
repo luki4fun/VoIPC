@@ -5,7 +5,7 @@
 // webcam step. It refuses during a call and stops when one starts; its sinks are never a call's.
 
 import { VideoSink, probeCodec, type ShareCodec, type SinkHost } from "../../lib/video-sink";
-import { CAMERA_LEVELS, cameraSize } from "../../lib/camera-rules";
+import { CAMERA_DEFAULT_TOP, CAMERA_LEVELS, cameraAsked, cameraSize } from "../../lib/camera-rules";
 import type { WebcamResult } from "../../lib/perf-check-report";
 import { voiceSession } from "./call";
 import { cameraClip, figuresOf, shareClip, type Clip } from "./perf-check-clips";
@@ -244,9 +244,7 @@ class Check {
         stream = await navigator.mediaDevices.getUserMedia({
           video: {
             ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-            width: { ideal: CAMERA_LEVELS[0].width },
-            height: { ideal: CAMERA_LEVELS[0].height },
-            frameRate: { ideal: CAMERA_LEVELS[0].fps },
+            ...cameraAsked(CAMERA_DEFAULT_TOP),
           },
         });
       } catch (e) {
@@ -306,7 +304,7 @@ class Check {
             out.full_range = frame.colorSpace?.fullRange === true;
           }
           if (pick && !out.encoder_error) {
-            const [w, h] = cameraSize(frame.displayWidth, frame.displayHeight, 0);
+            const [w, h] = cameraSize(frame.displayWidth, frame.displayHeight, CAMERA_DEFAULT_TOP);
             if (!encoder) {
               encoder = new VideoEncoder({
                 output: (chunk) => {
@@ -317,7 +315,7 @@ class Check {
                   out.encoder_error = String(e);
                 },
               });
-              encoder.configure(cameraEncoderConfig(pick.codec, pick.webCodec, w, h, CAMERA_LEVELS[0]));
+              encoder.configure(cameraEncoderConfig(pick.codec, pick.webCodec, w, h, CAMERA_LEVELS[CAMERA_DEFAULT_TOP]));
             }
             const t0 = performance.now();
             const scaled = drawnAt(frame, w, h);

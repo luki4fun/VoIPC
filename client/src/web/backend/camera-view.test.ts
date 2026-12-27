@@ -23,7 +23,7 @@ registerHooks({
       return {
         format: "module",
         // Records what reached the feed; refuses to open while `__sinks.refuse` (a forged fragment)
-        source: "export class VideoFeed { constructor() {} push(_k, _c, b) { if (globalThis.__sinks.refuse) throw new Error('no'); globalThis.__sinks.fed.push(b); return { is_keyframe: b[0] === 0x17 }; } close() {} }",
+        source: "export class VideoFeed { constructor(_a, whole) { globalThis.__sinks.whole = whole; } push(_k, _c, b) { if (globalThis.__sinks.refuse) throw new Error('no'); globalThis.__sinks.fed.push(b); return { is_keyframe: b[0] === 0x17 }; } close() {} }",
         shortCircuit: true,
       };
     }
@@ -55,22 +55,25 @@ const sinks = (globalThis as any).__sinks as { opened: string[]; closed: number;
 const ALICE = 7;
 
 /** A view on a connection that carries the call; what it sent the relay. */
-function view() {
+function view(told: () => boolean = () => false) {
   const sent: any[] = [];
+  const stalls: [number, boolean][] = [];
   const s = {
     userId: 1,
     channelId: 5,
     ended: false,
     carriesVoice: () => true,
     sendControl: (m: unknown) => void sent.push(m),
-    emit: () => {},
+    emit: (event: string, data: any) => void (event === "camera-stalled" && stalls.push([data.user_id, data.stalled])),
     mediaKeys: { hasChannel: () => true },
+    // Every fragment here opens: nothing is told unreadable (key-health.ts has its own tests)
+    keyHealth: { failed: () => {}, opened: () => {}, isTold: told },
     camera: { onStarted() {}, onStoppedByRelay() {} },
   };
   const v = new CameraView(s as any);
   const watches = () => sent.filter((m) => m.WatchCameras).map((m) => m.WatchCameras.user_ids);
   const keyAsks = () => sent.filter((m) => m.RequestCameraKeyframe).length;
-  return { v, sent, watches, keyAsks };
+  return { v, sent, stalls, watches, keyAsks };
 }
 
 /** The page's clocks, stood in for: its timers and `performance.now`. */
@@ -141,6 +144,28 @@ test("a tile asks no keyframe at its start; a delta while it waits for one does 
   // ... and again while none came, at most one a second
   await settle(2000);
   assert.ok(keyAsks() >= 2 && keyAsks() <= 3, `${keyAsks()} asks in 2 s`);
+  v.close();
+});
+
+// ivy, 2026-12-22: a viewer without the room's keys watched a camera. Its tile got no picture, so
+// it asked the camera for a keyframe every second for the whole call, and that camera sent a
+// keyframe a second to everyone who could see it. A tile whose frames do not open asks none.
+test("a tile whose frames do not open asks its camera for no keyframe", async (t) => {
+  clocks(t);
+  let sealed = true;
+  const { v, keyAsks } = view(() => sealed);
+  sinks.waiting = true;
+  v.watch([ALICE]);
+  v.handleCameraStarted({ user_id: ALICE, codec: "H264", width: 640, height: 360 });
+  await settle();
+  const packet = (type: number) => new Uint8Array([type, 0, 0, 0, ALICE, 0, 0, 0, 1]);
+  v.onPacket(packet(0x16));
+  await settle(3000);
+  assert.equal(keyAsks(), 0, "nothing asked while its frames do not open");
+  // They open again: the tile asks as any tile waiting for its keyframe
+  sealed = false;
+  await settle(2000);
+  assert.ok(keyAsks() >= 1, `${keyAsks()} asks once they open`);
   v.close();
 });
 
@@ -241,5 +266,31 @@ test("a room left forgets what it showed (E2)", async (t) => {
   v.handleCameraStarted({ user_id: ALICE, codec: "H264", width: 640, height: 360 });
   await settle();
   assert.equal(hand(v, STREAM, 1, 10), 10, "a new room starts with no floor");
+  v.close();
+});
+
+test("a camera whose frames stop is said to have, once, until one comes or its tile goes (WEB-8)", async (t) => {
+  clocks(t);
+  const { v, stalls } = view();
+  const frame = () => (globalThis as any).__sinks.whole({ gap_before: false, is_keyframe: false, frame: new Uint8Array(1), timestamp: 1 });
+  v.watch([ALICE]);
+  v.handleCameraStarted({ user_id: ALICE, codec: "H264", width: 640, height: 360 });
+  await settle();
+  frame();
+  await settle(2_500);
+  frame();
+  await settle(2_500);
+  assert.deepEqual(stalls, [], "a slow one is not a stalled one");
+  await settle(3_000);
+  assert.deepEqual(stalls, [[ALICE, true]]);
+  frame();
+  assert.deepEqual(stalls, [[ALICE, true], [ALICE, false]], "at once with the next frame");
+  await settle(5_000);
+  // Off screen: nobody watches it, so its silence says nothing
+  v.watch([]);
+  await settle();
+  assert.deepEqual(stalls.slice(2), [[ALICE, true], [ALICE, false]]);
+  await settle(5_000);
+  assert.equal(stalls.length, 4);
   v.close();
 });

@@ -199,7 +199,8 @@ pub struct MediaConfig {
     /// Cameras on at once in one voice room: one more is refused (1.17).
     pub cameras_per_channel: u32,
     /// Cameras one viewer watches at once, the tiles a screen shows: past it the rest of its
-    /// `WatchCameras` is not carried. Each costs up to 0.7 Mbit/s of `video_egress_mbit`.
+    /// `WatchCameras` is not carried. Each costs 0.7 to 1.25 Mbit/s of `video_egress_mbit`, the
+    /// more the fewer cameras are on in the room.
     pub cameras_watched: u32,
 }
 

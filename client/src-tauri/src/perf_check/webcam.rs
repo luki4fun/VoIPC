@@ -53,7 +53,7 @@ pub(crate) async fn measure(
     in_call: impl Fn() -> bool + Send + 'static,
 ) -> Result<Webcam, String> {
     let slot = PictureSlot::new();
-    let capture = camera_capture::open(device.clone(), slot.clone()).await?;
+    let capture = camera_capture::open(device.clone(), camera::DEFAULT_TOP, slot.clone()).await?;
     let label = label_of(&camera_capture::known_devices(), device.as_deref());
     let watching = slot.clone();
     let taken =
@@ -115,12 +115,12 @@ fn watch(slot: &Arc<PictureSlot>, how_long: Duration, in_call: &dyn Fn() -> bool
             continue;
         }
         let src = (picture.width, picture.height);
-        let dst = camera::size(src, 0);
+        let dst = camera::size(src, camera::DEFAULT_TOP);
         let fits = coder.as_ref().is_some_and(|(enc, conv, size)| {
             *size == dst && conv.fits(&picture, dst, enc.pixel_format())
         });
         if !fits {
-            let rung = camera::LEVELS[0];
+            let rung = camera::LEVELS[camera::DEFAULT_TOP];
             let opened = <Encoder as CameraEncoder>::open_camera(
                 VideoCodec::H264,
                 dst.0,

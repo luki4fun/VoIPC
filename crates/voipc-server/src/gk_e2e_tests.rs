@@ -341,6 +341,7 @@ pub(super) fn account_session(a: [u8; 16]) -> crate::state::AccountSession {
         key_challenge: None,
         key_stepped: None,
         by_secret: false,
+        device: None,
     }
 }
 

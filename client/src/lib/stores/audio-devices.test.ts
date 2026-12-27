@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 await import("./node-stores.mjs");
-const { deviceChoice } = await import("./audio-devices.ts");
+const { deviceChoice, deviceLabel } = await import("./audio-devices.ts");
 
 const list = [
   { name: "Built-in Audio", is_default: true },
@@ -25,6 +25,12 @@ test("a saved microphone that is not connected shows in the picker as such", () 
     value: "Lane Headset Not Here",
     missing: "Lane Headset Not Here",
   });
+});
+
+test("ALSA's default is the system's default in words", () => {
+  assert.equal(deviceLabel({ name: "default", is_default: true }), "System default");
+  assert.equal(deviceLabel({ name: "USB Headset", is_default: true }), "USB Headset (Default)");
+  assert.equal(deviceLabel({ name: "hw:CARD=PCH,DEV=0", is_default: false }), "hw:CARD=PCH,DEV=0");
 });
 
 test("a connected or unsaved device picks as before", () => {
@@ -89,4 +95,44 @@ test("Settings lists a missing device and says it is not connected", () => {
     assert.match(before, new RegExp(`\\{#if ${pick}\\.missing\\}\\s*<span class="toggle-hint device-missing" role="note">“\\{${pick}\\.missing\\}” is not connected`), pick);
   }
   assertLoadedRule(src);
+});
+
+/** A function of a component's script, from its head to the brace that closes it. */
+function body(src: string, head: string): string {
+  const at = src.indexOf(head);
+  assert.ok(at > 0, head);
+  return src.slice(at, src.indexOf("\n  }\n", at));
+}
+
+// NAT-2 (rc.8): the voice went on from the old speakers after another pick, and "We heard you."
+// stood there for a microphone nobody had spoken into yet.
+test("the audio setup's tests follow the device picked", () => {
+  const src = readFileSync(join(import.meta.dirname, "../components/AudioSetup.svelte"), "utf8");
+  assert.match(
+    body(src, "async function pickOutput("),
+    /const again = playing;\s*if \(again\) await stopOutputTest\(\);\s*await saveOutput\([^;]*;\s*if \(again\) await startOutputTest\(\);/,
+  );
+  assert.match(body(src, "async function pickInput("), /await saveInput\([^;]*;[^]*heard = false;\s*clipped = false;/);
+});
+
+// DAY-8 (rc.8): a screen reader read these as "combo box", "-40" and three times "Change".
+test("every choice and slider of the voice settings and the audio setup has a name of its own", () => {
+  for (const file of ["AudioSetup.svelte", "settings/VoiceTab.svelte"]) {
+    const src = readFileSync(join(import.meta.dirname, "../components", file), "utf8");
+    // A tag ends at the first `>` that no arrow function wrote
+    const tags = [...src.matchAll(/<(select|input\s+type="range"|input)\b([^]*?)(?<!=)>/g)].map((m) => m[0]);
+    for (const tag of tags.filter((t) => t.startsWith("<select") || t.includes('type="range"'))) {
+      assert.match(tag, /aria-label(ledby)?=/, `${file}: ${tag}`);
+    }
+    const names = [...src.matchAll(/<button\b([^]*?)(?<!=)>(Change|Clear)<\/button>/g)].map((m) => /aria-label="([^"]+)"/.exec(m[1])?.[1]);
+    assert.ok(names.length > 0 && names.every(Boolean), `${file}: ${names}`);
+    assert.equal(new Set(names).size, names.length, `${file}: ${names}`);
+  }
+});
+
+// DAY-6 (rc.8): another window put a 60 fps or 720p share back to 1080p at 30 fps.
+test("a switch of the shared window keeps the running share's size and frame rate", () => {
+  const src = readFileSync(join(import.meta.dirname, "../components/ScreenShareSourcePicker.svelte"), "utf8");
+  assert.match(src, /let resolution = \$state<number>\(\$pickerSwitchMode \? \$shareResolution : DEFAULT_SHARE_RESOLUTION\);/);
+  assert.match(src, /let fps = \$state<number>\(\$pickerSwitchMode \? \$shareFps : 30\);/);
 });

@@ -2,10 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   dismissed,
+  droppedReason,
   emptyGk,
   gkLines,
   holdersLine,
   listNames,
+  postWaits,
   WAITING,
   withAnew,
   withDropped,
@@ -34,33 +36,88 @@ test("late keys say whether a post of ours waits on them", () => {
 });
 
 test("a dropped post says why it was not sent", () => {
-  const late = withDropped(withState(emptyGk(), state("late")), { channel_id: 7, why: "late" });
+  const late = withDropped(withState(emptyGk(), state("late")), { channel_id: 7, message_id: "ab", why: "late" });
   assert.deepEqual(lines(late), ["#general's keys were late. Your message was not sent."]);
-  const nobody = withDropped(withState(emptyGk(), state("no_keyholder")), { channel_id: 7, why: "no_keyholder" });
-  assert.deepEqual(lines(nobody), ["Nobody who holds #general's keys is online. Your message was not sent."]);
-  const unchecked = withDropped(emptyGk(), { channel_id: 7, why: "unchecked" });
+  const nobody = withDropped(withState(emptyGk(), state("no_keyholder")), { channel_id: 7, message_id: "ab", why: "no_keyholder" });
+  assert.deepEqual(lines(nobody), [
+    "Nobody who holds #general's keys is online. Your message was not sent. It works again when one of them is back, or within the hour.",
+  ]);
+  assert.deepEqual(
+    gkLines("Lounge", nobody, false).map((l) => l.line),
+    ["Nobody who holds Lounge's keys is online. Your message was not sent."],
+    "a voice room starts anew by itself: no hour",
+  );
+  const unchecked = withDropped(emptyGk(), { channel_id: 7, message_id: "ab", why: "unchecked" });
   assert.deepEqual(lines(unchecked), ["Your message to #general could not be checked against its readers and was not sent."]);
 });
 
+test("nobody with the keys says so at once, and that a message waits only when one does", () => {
+  const nobody = gkLines("#general", withState(emptyGk(), state("no_keyholder")));
+  assert.deepEqual(nobody, [{ key: "state", line: "Nobody who holds #general's keys is online yet.", wait: false }]);
+  const waiting = gkLines("#general", withState(emptyGk(), state("no_keyholder", WAITING)));
+  assert.deepEqual(waiting, [
+    { key: "state", line: "Nobody who holds #general's keys is online yet. Your message is waiting.", wait: true },
+  ]);
+});
+
+test("a dropped post is no longer said to wait once its line is waved off", () => {
+  const drop = { channel_id: 7, message_id: "ab", why: "late" };
+  const waved = (s: GkState) => lines(dismissed(withDropped(withState(emptyGk(), s), drop), "dropped"));
+  assert.deepEqual(waved(state("late", WAITING)), ["#general's keys are late."]);
+  assert.deepEqual(waved(state("no_keyholder", WAITING)), ["Nobody who holds #general's keys is online yet."]);
+  assert.deepEqual(waved(state("held", "guest")), []);
+  assert.deepEqual(waved(state("refused", "pin.")), ["The server refused #general's keys: pin."], "a refusal stands");
+});
+
+test("a post written now waits while the state it was told with says so", () => {
+  const waits = (s: GkState) => postWaits(withState(emptyGk(), s));
+  assert.equal(postWaits(undefined), false);
+  assert.equal(waits(state("ok")), false);
+  assert.equal(waits(state("late")), false, "late to read, and nothing of ours waits");
+  assert.equal(waits(state("late", WAITING)), true);
+  assert.equal(waits(state("no_keyholder", WAITING)), true);
+  assert.equal(waits(state("held", "guest")), true);
+  assert.equal(waits(state("refused", "No room.")), true, "held while the server refuses the keys");
+  assert.equal(waits({ ...state("refused", "slow down"), post: true }), false, "that one post was refused");
+});
+
+test("a dropped post's row says why", () => {
+  assert.equal(droppedReason(undefined, "no_keyholder"), "nobody who holds the channel's keys was online.");
+  assert.equal(droppedReason(undefined, "late"), "the channel's keys were late.");
+  assert.equal(droppedReason(undefined, "unchecked"), "its readers could not be checked.");
+  assert.equal(droppedReason(withState(emptyGk(), state("refused", "No room.")), "refused"), "No room.");
+  assert.equal(droppedReason(withState(emptyGk(), state("refused", TOO_LARGE_REASON)), "refused"), TOO_LARGE_REASON);
+  assert.equal(droppedReason(undefined, "refused"), "the server refused it.");
+});
+
+test("a post the server's own rules refuse is not told as the keys' refusal", () => {
+  const e = { ...state("refused", "sending too fast, slow down"), post: true };
+  assert.deepEqual(gkLines("#general", withState(emptyGk(), e)), [
+    { key: "state", line: "Your message to #general was not sent: sending too fast, slow down.", wait: false },
+  ]);
+});
+
 test("a drop stays told until the keys are well or another post waits", () => {
-  const dropped = withDropped(withState(emptyGk(), state("late", WAITING)), { channel_id: 7, why: "late" });
+  const dropped = withDropped(withState(emptyGk(), state("late", WAITING)), { channel_id: 7, message_id: "ab", why: "late" });
   assert.equal(withState(dropped, state("late")).dropped, "late", "the state after the drop keeps it");
   assert.equal(withState(dropped, state("ok")).dropped, null);
   assert.equal(withState(dropped, state("late", WAITING)).dropped, null);
   assert.equal(withState(dropped, state("held", "guest")).dropped, null);
+  assert.equal(withState(dropped, state("no_keyholder", WAITING)).dropped, null, "another one waits");
+  assert.equal(withState(dropped, state("no_keyholder")).dropped, "late", "asked for the keys, nothing more");
   assert.equal(dismissed(dropped, "dropped").dropped, null);
 });
 
 test("a refusal is told with the server's reason, over any drop it caused", () => {
-  const refused = withDropped(withState(emptyGk(), state("refused", "pin.")), { channel_id: 7, why: "refused" });
+  const refused = withDropped(withState(emptyGk(), state("refused", "pin.")), { channel_id: 7, message_id: "ab", why: "refused" });
   assert.deepEqual(gkLines("#general", refused), [{ key: "state", line: "The server refused #general's keys: pin.", wait: false }]);
   // A post past 16 KiB is the post's refusal, not the keys' (owner, 2026-11-19)
-  const tooLarge = withDropped(withState(emptyGk(), state("refused", TOO_LARGE_REASON)), { channel_id: 7, why: "refused" });
+  const tooLarge = withDropped(withState(emptyGk(), state("refused", TOO_LARGE_REASON)), { channel_id: 7, message_id: "ab", why: "refused" });
   assert.deepEqual(gkLines("#general", tooLarge), [
     { key: "state", line: "Your message to #general was not sent: one message holds at most 16 KiB.", wait: false },
   ]);
   // Only that one: other words are the relay's own
-  const other = withDropped(withState(emptyGk(), state("refused", "message too large")), { channel_id: 7, why: "refused" });
+  const other = withDropped(withState(emptyGk(), state("refused", "message too large")), { channel_id: 7, message_id: "ab", why: "refused" });
   assert.deepEqual(gkLines("#general", other), [{ key: "state", line: "The server refused #general's keys: message too large.", wait: false }]);
 });
 

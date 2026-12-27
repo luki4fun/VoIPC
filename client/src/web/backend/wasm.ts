@@ -131,6 +131,8 @@ export interface SignalClient {
   gkPost(channelId: number, messageId: string, envelope: Uint8Array, log: string, ttlSecs?: number | null): GkOut;
   /** Each second. */
   gkTick(): GkOut;
+  /** Media came in voice room `channelId` that does not open: its keys are asked again. */
+  gkVoiceUnreadable(channelId: number): GkOut;
   /** After the account's own calls: what they said for the group key. */
   gkNews(): GkOut;
   /** Keyholder lines a list named a holder in for the first time: told again (A-1). */
@@ -342,7 +344,7 @@ export interface ScreenAudioInfo {
 export type AccountMethod =
   | { kind: "login"; password: string }
   | { kind: "register"; password: string; invite?: string | null }
-  | { kind: "device"; device_id: number[]; device_key: number[]; relay_id: number[]; dek: number[] }
+  | { kind: "device"; auto: boolean; device_id: number[]; device_key: number[]; relay_id: number[]; dek: number[] }
   | { kind: "reset"; recovery: string; password: string }
   | { kind: "provider"; ticket: number[] };
 
@@ -498,6 +500,7 @@ export interface AccountSession {
   passwordChange(oldMaster: Uint8Array, newMaster: Uint8Array, totp?: string | null, recovery?: string | null): AccountActions;
   /** A new recovery key, from the stretched password: the actions, and the
    *  key's text to show once `RecoveryKeyChanged` answers. */
+  totpEnable(sealed: string, code: string, master: Uint8Array | null): AccountActions;
   recoveryKeyNew(master: Uint8Array | null, totp?: string | null, recovery?: string | null): AccountActions & { key: string };
   free(): void;
 }
@@ -562,7 +565,19 @@ export function checkOpenInput(size: number, blob: Uint8Array): void {
   if (blob.length > MAX_FILE_BLOB) throw fileError("Malformed", "the file is malformed");
 }
 
+/** Where problem reports go (`voipc_crypto::feedback::Inbox`). */
+export interface FeedbackInbox {
+  host: string;
+  key: string;
+  reader: string;
+  through: string | null;
+}
+
 export interface WasmApi {
+  /** The developer's inbox, or null when this build sends no reports. */
+  feedbackInbox(): FeedbackInbox | null;
+  /** A problem report sealed to the inbox's key, and its reference. */
+  sealFeedback(key: string, text: string): { bytes: Uint8Array<ArrayBuffer>; reference: string };
   protocolVersion(): number;
   guestMayShare(hasAccounts: boolean): boolean;
   appVersion(): string;
@@ -677,6 +692,9 @@ export interface WasmApi {
   decryptPositionPacket(keys: MediaKeys, channelId: number, bytes: Uint8Array): DecryptedPosition;
   /** Encrypted screen-share audio packet (0x15). Throws on failure. */
   parseScreenAudioPacket(keys: MediaKeys, channelId: number, bytes: Uint8Array): ScreenAudioInfo;
+  /** Who a voice (0x05) or share sound (0x15) packet says it is from, by its header alone:
+   *  for one that did not open. 0: neither. */
+  mediaSender(bytes: Uint8Array): number;
   /** Encrypted screen-share audio packet (0x15) for one Opus frame we captured. */
   buildScreenAudioPacket(
     keys: MediaKeys,
@@ -734,6 +752,8 @@ export async function loadWasm(): Promise<WasmApi> {
   await mod.default({ module_or_path: module });
   compiled = module;
   api = {
+    feedbackInbox: () => mod.feedbackInbox(),
+    sealFeedback: (key, text) => mod.sealFeedback(key, text),
     protocolVersion: () => mod.protocolVersion(),
     guestMayShare: (hasAccounts) => mod.guestMayShare(hasAccounts),
     appVersion: () => mod.appVersion(),
@@ -791,6 +811,7 @@ export async function loadWasm(): Promise<WasmApi> {
     buildPositionPacket: (keys, s, q, x, y, z) => mod.buildPositionPacket(keys, s, q, x, y, z),
     decryptPositionPacket: (keys, c, b) => mod.decryptPositionPacket(keys, c, b),
     parseScreenAudioPacket: (keys, c, b) => mod.parseScreenAudioPacket(keys, c, b),
+    mediaSender: (b) => mod.mediaSender(b),
     buildScreenAudioPacket: (keys, s, q, t, o) => mod.buildScreenAudioPacket(keys, s, q, t, o),
     buildVideoFrameStream: (keys, s, f, t, k, d) => mod.buildVideoFrameStream(keys, s, f, t, k, d),
     buildCameraFrameStream: (keys, s, f, t, k, d) => mod.buildCameraFrameStream(keys, s, f, t, k, d),

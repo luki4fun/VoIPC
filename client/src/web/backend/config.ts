@@ -3,8 +3,21 @@
 // localStorage instead of settings.json.
 
 import { defaultServer, defaultSoundSettings, type AppConfig } from "../../lib/stores/settings";
+import type { StorageTrouble } from "../../lib/stores/storage-trouble";
+import { emit } from "./events";
 
 const STORAGE_KEY = "voipc.settings";
+
+/** As `storage_trouble.rs`: what the page is told when it changes, and asks for at its start.
+ *  A browser keeps no chat history. */
+let trouble: StorageTrouble = { history: null, settings: null, replaced: null };
+export const storageTrouble = (): StorageTrouble => trouble;
+
+function noteSaved(settings: string | null): void {
+  if (trouble.settings === settings) return;
+  trouble = { ...trouble, settings };
+  emit("storage-trouble", trouble);
+}
 
 export function defaultConfig(): AppConfig {
   // Baked-in default if the build set one, else the origin that served the page.
@@ -81,7 +94,10 @@ function load(): AppConfig {
     console.warn("Could not load settings, using defaults (the old ones are kept as voipc.settings.unreadable):", e);
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) localStorage.setItem(`${STORAGE_KEY}.unreadable`, raw);
+      if (raw) {
+        localStorage.setItem(`${STORAGE_KEY}.unreadable`, raw);
+        trouble = { ...trouble, replaced: `${STORAGE_KEY}.unreadable in this browser` };
+      }
     } catch {
       // storage unavailable: nothing to keep
     }
@@ -135,8 +151,11 @@ function save(): void {
     // The base follows this tab's own view, not the merged copy: what this tab never
     // touched stays equal to it, so a stale value can never count as a change.
     base = clone(config);
+    noteSaved(null);
   } catch (e) {
     console.warn("Failed to save config:", e);
+    const full = e instanceof DOMException && e.name === "QuotaExceededError";
+    noteSaved(full ? "this browser's storage for this page is full" : "this browser keeps no data for this page");
   }
 }
 

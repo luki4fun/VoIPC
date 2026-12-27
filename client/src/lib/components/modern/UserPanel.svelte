@@ -8,12 +8,13 @@
     connectionState,
     isDeafened,
     isMuted,
-    isTransmitting,
     userId,
     username,
   } from "../../stores/connection.js";
   import { users } from "../../stores/users.js";
   import { toggleDeafen, toggleMute } from "../../stores/voice.js";
+  import { micFailed } from "../../stores/mic-failed.js";
+  import { selfHeard } from "../../stores/self-heard.js";
   import Icon from "../Icons.svelte";
   import MemberName from "../MemberName.svelte";
   import AvatarPicture from "../AvatarPicture.svelte";
@@ -32,7 +33,7 @@
 
 <div class="user-panel">
   <button class="me" onclick={onopenvoice} title="Voice settings">
-    <span class="avatar" class:speaking={$isTransmitting} style={avatarStyle(displayName)}
+    <span class="avatar" class:speaking={$selfHeard} style={avatarStyle(displayName)}
       >{displayName.charAt(0).toUpperCase() || "?"}<AvatarPicture account={me?.account} /></span
     >
     <span class="who">
@@ -48,9 +49,11 @@
               : "Disconnected"
           : $isMuted
             ? "Muted"
-            : $isTransmitting
-              ? "Talking"
-              : "Connected"}
+            : $micFailed
+              ? "Microphone off"
+              : $selfHeard
+                ? "Talking"
+                : "Connected"}
       </span>
     </span>
   </button>

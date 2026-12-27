@@ -869,7 +869,10 @@ impl l4f_audio::mix_thread::MixHost for VoiceMixer {
         info!("playback stream (re)started at {}Hz", rate);
         if self.error_emitted {
             self.error_emitted = false;
-            let _ = self.app_handle.emit("audio-device-restored", ());
+            let _ = self.app_handle.emit(
+                "audio-device-restored",
+                serde_json::json!({ "device": "speaker" }),
+            );
         }
     }
 
@@ -885,7 +888,11 @@ impl l4f_audio::mix_thread::MixHost for VoiceMixer {
             self.error_emitted = true;
             let _ = self.app_handle.emit(
                 "audio-device-error",
-                serde_json::json!({"error": error.to_string(), "retrying": true}),
+                serde_json::json!({
+                    "device": "speaker",
+                    "error": error.to_string(),
+                    "retrying": true,
+                }),
             );
         }
     }

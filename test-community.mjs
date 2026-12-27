@@ -967,6 +967,9 @@ async function lane() {
     check("the writer's app names who it handed a key", await seen(cat, `${handedLine}.some((m) => m.textContent.includes("deedee"))`), await cat.evaluate(`document.querySelector(".messages")?.innerText.slice(-300) ?? ""`));
   }
   await sleep(2500);
+  // deedee looks at her window: a headless one may have no focus, and there a post in the open
+  // channel is unread, a dot that comes back after the channel was opened
+  await dee.send("Emulation.setFocusEmulationEnabled", { enabled: true });
   await say(cat, "and again");
   await waitFor(dee, lastMessage("and again"), 60_000);
   // Its key check came back before it went out, and she has it: past the barrier whatever she,

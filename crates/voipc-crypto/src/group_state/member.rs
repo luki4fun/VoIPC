@@ -510,9 +510,15 @@ impl Member {
     /// A header was taken: a late or keyholder-less state is over once its key is held, and
     /// not late.
     pub(super) fn fresh(&mut self, now_secs: u64, out: &mut GkOut) {
-        let refused_over = matches!(self.told, Some(GkState::Refused(_))) && self.refused.is_none();
-        let over =
-            refused_over || matches!(self.told, Some(GkState::Late { .. } | GkState::NoKeyholder));
+        let refused_over = matches!(
+            self.told,
+            Some(GkState::Refused(_) | GkState::PostRefused(_))
+        ) && self.refused.is_none();
+        let over = refused_over
+            || matches!(
+                self.told,
+                Some(GkState::Late { .. } | GkState::NoKeyholder { .. })
+            );
         let held = self.current_key().is_some_and(|k| !k.late(now_secs));
         if over && held && self.writer.is_empty() {
             self.tell(GkState::Ok, out);
@@ -583,7 +589,10 @@ impl Member {
         self.fetching = None;
         self.wait = Some(why);
         match why {
-            gk::wait::NO_KEYHOLDER => self.tell(GkState::NoKeyholder, out),
+            gk::wait::NO_KEYHOLDER => {
+                let waiting = !self.writer.is_empty();
+                self.tell(GkState::NoKeyholder { waiting }, out);
+            }
             gk::wait::REFUSED | gk::wait::GUEST_IN_GATED => {
                 let reason = if detail.is_empty() {
                     match why {
@@ -650,10 +659,18 @@ impl Member {
             // stored this time
             (gk::refused_what::POST, gk::refused_why::RATE) => self.writer.resend_after_rate(),
             (gk::refused_what::POST, _) => {
-                self.tell(GkState::Refused(reason), out);
-                if self.writer.drop_refused() {
+                // With words of its own it is the relay's rule for posts, not the keys'
+                self.tell(
+                    match detail.is_empty() {
+                        true => GkState::Refused(reason),
+                        false => GkState::PostRefused(reason),
+                    },
+                    out,
+                );
+                if let Some(post_id) = self.writer.drop_refused() {
                     out.events.push(GkEvent::PostDropped {
                         channel_id: self.t.channel_id,
+                        post_id,
                         why: Dropped::Refused,
                     });
                 }

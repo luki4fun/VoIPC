@@ -53,6 +53,14 @@ function request<T>(r: IDBRequest<T>): Promise<T> {
   });
 }
 
+/** Once a write is on the disk. A full one ends the transaction after its request went through. */
+function kept(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
 async function wrapKey(db: IDBDatabase): Promise<CryptoKey> {
   const existing = await request(db.transaction(KEYS).objectStore(KEYS).get("wrap"));
   if (existing) return existing as CryptoKey;
@@ -108,12 +116,15 @@ export async function findDevice(server: string, name: string): Promise<DeviceRe
   return (await listDevices()).find((d) => d.server === server && d.name === name);
 }
 
+/** Resolves once the record is kept; throws where this browser keeps nothing. */
 export async function saveDevice(rec: DeviceRecord): Promise<void> {
   const db = await open();
   const key = await wrapKey(db);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(rec)));
-  await request(db.transaction(DEVICES, "readwrite").objectStore(DEVICES).put({ iv, ct }, idOf(rec.server, rec.name)));
+  const tx = db.transaction(DEVICES, "readwrite");
+  tx.objectStore(DEVICES).put({ iv, ct }, idOf(rec.server, rec.name));
+  await kept(tx);
 }
 
 /** The record it forgot, if one was kept: what else goes with it is the caller's

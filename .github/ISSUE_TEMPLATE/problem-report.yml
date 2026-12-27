@@ -1,4 +1,4 @@
-# The form VoIPC's "Report a problem…" opens (Settings > About). The app fills in the title,
+# The form VoIPC's "Tell the developer" opens (Settings > About, "Open GitHub issue"). The app fills in the title,
 # `version` and `system` from the address; the report itself is a file the person attaches,
 # never part of the address.
 name: Problem report
@@ -8,8 +8,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thank you for taking the time. In VoIPC, **Settings > About > Report a problem…** makes a
-        report file: save it and drop it below. VoIPC sends nothing on its own.
+        Thank you for taking the time. In VoIPC, **Settings > About > Tell the developer…** makes a
+        report file: save it and drop it below. This page is public; pressing Send there instead is private.
 
         A security problem goes to the [private advisory page](https://github.com/luki4fun/VoIPC/security/advisories/new) instead, never into a public issue.
   - type: textarea

@@ -11,7 +11,7 @@ import { forgetMirror, mirrorKey } from "../gk-mirror";
 import { wasm } from "../wasm";
 import { forgetRelayId, type ProviderAnswer } from "../account";
 import { toHex } from "../../../lib/hex";
-import { bool, fail, need, refs, str, u32 } from "./args";
+import { bool, fail, messageId, need, refs, str, u32 } from "./args";
 import type { Args, Handler } from "./args";
 
 /** An account command's connection and its account (account.rs `signed_in`). */
@@ -81,6 +81,7 @@ export const accountsCommands: Record<string, Handler> = {
   // token to whatever served it. A test build answers from a fixture, so that the wizard's
   // own screens get clicked. In a release the import below is gone with its branch.
   import_open: (a) => importer("import_open", a),
+  import_look: (a) => importer("import_look", a),
   import_plan: (a) => importer("import_plan", a),
   import_run: (a) => importer("import_run", a),
   import_stop: (a) => importer("import_stop", a),
@@ -102,6 +103,10 @@ export const accountsCommands: Record<string, Handler> = {
     } catch {
       return null;
     }
+  },
+  account_totp_enable: ({ server, sealed, code, password }) => {
+    const { s, account } = needAccount(server);
+    return account.totpEnable(s, str(sealed, "sealed"), str(code, "code"), str(password, "password"));
   },
   account_recovery_key_new: ({ server, password, totp, recovery }) => {
     const { s, account } = needAccount(server);
@@ -128,12 +133,13 @@ export const accountsCommands: Record<string, Handler> = {
       if (key) await forgetMirror(key);
     }
   },
-  send_kept_dm: ({ server, account, content, ttlSecs, replyTo, thread, file, fwd, event }) =>
+  send_kept_dm: ({ server, account, content, ttlSecs, replyTo, thread, file, fwd, event, messageId: id }) =>
     need(server).messaging.sendKeptDm(
       str(account, "account"),
       str(content, "content"),
       ttlSecs == null ? undefined : u32(ttlSecs, "ttlSecs"),
       refs(replyTo, thread, file, fwd, event),
+      messageId(id),
     ),
   account_enter: ({ server, conv }) => {
     const { s, account } = needAccount(server);

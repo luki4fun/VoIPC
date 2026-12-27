@@ -30,12 +30,13 @@
     border-radius: 8px;
     padding: 20px;
     width: 420px;
-    max-width: 90vw;
+    /* The window, not %: on a phone the panes it stands in are wider than that */
+    max-width: calc(var(--window-w, 100vw) * 0.9);
     display: flex;
     flex-direction: column;
     gap: 12px;
     /* The window can be 640×480: the dialog scrolls, its buttons stay reachable */
-    max-height: calc(100dvh - 32px);
+    max-height: calc(var(--window-h, 100dvh) - 32px);
     overflow-y: auto;
   }
 
@@ -94,7 +95,7 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    max-height: 50vh;
+    max-height: calc(var(--window-h, 100vh) * 0.5);
     overflow-y: auto;
   }
 

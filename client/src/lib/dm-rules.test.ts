@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ago, archivedPeers, closeMarkKey, dmCountsUnread, lastSaid, listRows, liveIdOf, reach, writeToId } from "./dm-rules.ts";
+import { ago, archivedPeers, awayFileNote, closeMarkKey, dmCountsUnread, lastSaid, listRows, liveIdOf, reach, writeToId } from "./dm-rules.ts";
 import type { ChatMessage, UserInfo } from "./types.ts";
 
 const S = "h.example:9987";
@@ -71,6 +71,15 @@ test("reach: here is live, an away account is kept only with cloud on, a guest i
   assert.equal(reach(-9, undefined, "aa", true), "kept");
   assert.equal(reach(-9, undefined, "aa", false), "readonly");
   assert.equal(reach(-9, undefined, undefined, true), "readonly");
+});
+
+test("a file for somebody away says that the server does not keep it as it keeps the words", () => {
+  assert.equal(
+    awayFileNote("kept"),
+    "They are away. The server keeps files only for a short time. Later they can load it while you are online.",
+  );
+  assert.equal(awayFileNote("live"), null);
+  assert.equal(awayFileNote("readonly"), null);
 });
 
 test("rows go newest first, and a closed one stays out until something newer comes", () => {

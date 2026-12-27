@@ -159,6 +159,11 @@ impl Groups {
                     return self.refuse(sid, &group, refused_what::FETCH, refused_why::NOT_MEMBER);
                 };
                 if answer_seated(&self.shared, &h, sid, have.as_ref()).await {
+                    // A room's member asking again holds media it cannot open
+                    // (`GroupKeying::voice_unreadable`): its roster goes whole again too
+                    if h.kind == GroupKind::Voice {
+                        self.post(&group, Msg::RosterAgain { sid }, SMALL, false);
+                    }
                     return;
                 }
                 let (account, ik) = who(state, sid);

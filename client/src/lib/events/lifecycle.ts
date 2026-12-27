@@ -30,6 +30,10 @@ export const lifecycleAppListeners = {
     await flushUiPrefs();
     await invoke("quit_app");
   },
+  // The window's X in a call, on a desktop with no tray icon to come back by (tray.rs)
+  "close-kept-open": () => {
+    addNotification("You are in a call, so VoIPC stays open. Leave the call first to close it.", "info", 10000);
+  },
   // A newer VoIPC (updater.rs looks once a day): said once, and Settings
   // has the button
   "update-available": (event: Event<UpdateInfo>) => {

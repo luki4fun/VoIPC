@@ -1,19 +1,9 @@
-// Notification cues for the web client. The desktop app plays user-chosen
+// Notification cues for the web client. The desktop app can play user-chosen
 // files; a browser has no file access and ships no assets, so the cues are
 // short synthesised tones: one pitch pattern per event, ~120 ms each note.
 
-import type { SoundSettings } from "../../lib/stores/settings";
-
-/** [frequency Hz, onset ms] per note. */
-const CUES: Record<string, [number, number][]> = {
-  channel_switch: [[660, 0], [880, 90]],
-  user_joined: [[523, 0], [784, 110]],
-  user_left: [[784, 0], [523, 110]],
-  disconnected: [[440, 0], [330, 140], [220, 280]],
-  direct_message: [[880, 0], [1175, 80]],
-  channel_message: [[988, 0]],
-  poke: [[1047, 0], [1047, 140], [1319, 280]],
-};
+import type { Note } from "../../lib/cues";
+import { audio } from "./audio";
 
 let ctx: AudioContext | null = null;
 let gestureArmed = false;
@@ -33,14 +23,8 @@ function armResumeOnGesture(ac: AudioContext): void {
   window.addEventListener("keydown", handler, true);
 }
 
-/**
- * Play the cue for `name`. With `sounds` given, a disabled event stays silent
- * (play_notification_sound); pass null to preview regardless.
- */
-export function playCue(name: string, sounds: SoundSettings | null): void {
-  const cue = CUES[name];
-  if (!cue) throw `Unknown sound event: ${name}`;
-  if (sounds && !sounds[name as keyof SoundSettings]?.enabled) return;
+/** Play a cue, its notes from `lib/cues.ts`, on the output the call plays on. */
+export async function playCue(cue: Note[]): Promise<void> {
   if (typeof AudioContext === "undefined") return;
   try {
     ctx ??= new AudioContext();
@@ -48,6 +32,8 @@ export function playCue(name: string, sounds: SoundSettings | null): void {
       ctx.resume().catch(() => {});
       armResumeOnGesture(ctx);
     }
+    // Each time: the choice changes, and so do the devices that are there
+    await audio.toChosenOutput(ctx);
     const t0 = ctx.currentTime;
     for (const [freq, at] of cue) {
       const osc = ctx.createOscillator();

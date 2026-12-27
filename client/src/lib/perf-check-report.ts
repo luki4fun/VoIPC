@@ -158,7 +158,7 @@ function webcamLines(w: PerfCheckRun["webcam"]): string[] {
   const lines = [
     `Webcam: ${w.width}x${w.height} ${w.pixels}, ${w.full_range ? "full" : "limited"} range, ${w.frames} pictures`,
     `  ${fixed1(w.fps)} fps delivered (interval p95 ${w.interval_ms.p95.toFixed(1)} ms, longest gap ${w.longest_gap_ms.toFixed(1)} ms): ${
-      webcamFine(w.fps) ? "fine" : `under ${WEBCAM_LEAST_FPS} fps`
+      webcamFine(w.fps) ? "fine" : `under ${WEBCAM_LEAST_FPS} fps, as the camera sent them (dim light slows most cameras)`
     }`,
   ];
   if (w.encoder_error) lines.push(`  its encoder failed: ${plain(w.encoder_error)}`);

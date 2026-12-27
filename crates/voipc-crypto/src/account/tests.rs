@@ -1284,3 +1284,12 @@ fn an_invite_goes_along_only_to_a_relay_that_knows_it() {
     ));
     assert!(matches!(start(17), AccountStart::ProviderResume { .. }));
 }
+
+#[test]
+fn the_mark_of_a_reconnect_comes_off_the_version_it_rode_on() {
+    let auto = sign_in_version("1.18.0-rc.8", true);
+    assert_eq!(auto_mark_off(&auto), ("1.18.0-rc.8", true));
+    let by_hand = sign_in_version("1.18.0-rc.8", false);
+    assert_eq!(by_hand, "1.18.0-rc.8", "what every relay has seen so far");
+    assert_eq!(auto_mark_off(&by_hand), ("1.18.0-rc.8", false));
+}

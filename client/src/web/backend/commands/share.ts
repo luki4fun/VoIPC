@@ -26,7 +26,7 @@ export const shareCommands: Record<string, Handler> = {
   // first would leave the share down if the user then cancelled the picker.
   switch_screen_share_source: () =>
     fail("Switching the source is not available in the browser — stop sharing and share again"),
-  stop_screen_share: () => share.stop(),
+  stop_screen_share: ({ tell }) => share.stop(tell !== false),
   // The browser's picker enumerates sources itself
   enumerate_displays: () => [],
   enumerate_windows: () => [],

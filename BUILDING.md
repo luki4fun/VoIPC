@@ -66,6 +66,12 @@ in the desktop app and at the page's own origin in the browser. The release
 workflow takes the same value as the optional `default_server` input when you
 run it by hand from the Actions tab; tag builds never set it.
 
+### Where problem reports go
+
+"Tell the developer" sends to the address in `INBOX` (`crates/voipc-crypto/src/feedback.rs`), sealed to the key beside
+it. If you build VoIPC for others under your own name, put your own inbox there (`tools/inbox/README.md`) or set it to
+`None`. With `None` the dialog offers to save the report instead, and nothing is sent.
+
 ### Debug builds
 
 | Command | Notes |
@@ -222,7 +228,9 @@ day it arrived while CI, on Ubuntu's 6.1, stayed green.
 On Linux the binary finds the libraries through a relative rpath,
 `$ORIGIN/../lib/voipc`: `/usr/lib/voipc` in the .deb, and `target/lib/voipc` (a link
 the build task makes) when `target/release/voipc-client` runs straight from the tree.
-The AppImage carries them in its own `usr/lib`. BtbN's build needs nothing but glibc
+The AppImage carries them in its own `usr/lib`. It leaves ALSA's `libasound` and
+`libpipewire` to the host: both open plugins from their own distribution's folder, so
+Ubuntu's gave no sound, share or camera on Arch or Fedora. BtbN's build needs nothing but glibc
 2.28 and opens the host's libva at runtime, so VAAPI finds the distribution's
 drivers. A plain `cargo build` or `cargo test`, outside the build tasks, still uses
 the system FFmpeg through pkg-config unless `FFMPEG_DIR` is set; this gives it the
@@ -377,7 +385,9 @@ container image and updates the release-candidate updater feed.
    ran a release candidate has applied them.
 6. One green PR run, with no advisory annotation in its cargo-deny job: advisories block only a
    tag.
-7. Tag and push.
+7. Tag and push. The builds run beside the tests, and nothing is signed until the tests pass.
+8. For a release candidate, look at the `Nightly` run its tag started (reproducible build,
+   native Windows build). It holds nothing up, and the schedule sees `main` only.
 
 **Pins and checks.** Every action is pinned by commit, and Dependabot moves the pins.
 Every job first checks the lockfiles against the manifests (`cargo fetch --locked`).
@@ -396,8 +406,9 @@ runner's system libraries of that day.
 | Job | Runner | Produces |
 |---|---|---|
 | `linux` | ubuntu-24.04 | AppImage, `.deb`, static musl server, web bundle |
+| `linux-smoke` | ubuntu-24.04 | starts that AppImage, installs and starts that `.deb`, and fails when one does not stay up |
 | `windows` | ubuntu-24.04 | NSIS `.exe`, cross-built with cargo-xwin |
-| `windows-smoke` | windows-2025 | installs that `.exe` and checks the app starts |
+| `windows-smoke` | windows-2025 | installs that `.exe` and fails when the app does not stay up |
 | `android` | ubuntu-24.04 | the APK, unsigned |
 | `sign` | ubuntu-24.04, `environment: release` | the signed APK, the updater signatures, `latest.json` |
 | `publish` | ubuntu-24.04 | `SHA256SUMS`, build attestations, the draft release |

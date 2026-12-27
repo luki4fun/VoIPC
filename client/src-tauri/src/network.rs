@@ -86,6 +86,7 @@ pub(crate) use self::live::run_live;
 use self::live::{live_task, run_live_frame};
 
 pub(crate) mod capture;
+pub(crate) mod key_health;
 pub(crate) mod mixer;
 mod receive;
 mod seat;
@@ -110,7 +111,7 @@ use self::seat::{
     apply_channel_proximity, claim_voice, clear_voice, leave_voice, on_channel_changed,
     seat_wants_ask, take_voice_ask,
 };
-pub(crate) use self::seat::{ask_voice, leave_voice_now, release_holds, VoiceAsks};
+pub(crate) use self::seat::{ask_voice, leave_voice_now, release_holds, stands_in, VoiceAsks};
 #[cfg(test)]
 use self::seat::{voice_ask_fresh, VOICE_ASK_TTL_MS};
 #[cfg(test)]

@@ -661,7 +661,7 @@ impl Sim {
         crate::gk::store::LOSE_ANSWER
             .lock()
             .unwrap()
-            .insert(self.id.clone());
+            .insert(t.applied.header.header().gen);
         match self.store.commit(&self.g, &t, self.now).await {
             Ok(()) => {
                 let dealt = dealt(&t);
@@ -1287,6 +1287,53 @@ async fn d4_control_after_a_lost_answer_a_restart_loads_the_stored_head() {
     let (asked, failed) = refreshes(&mut s, &k, 6, &mut h, 3).await;
     assert_eq!(failed, None, "asked {asked:?}");
     assert!(!asked.is_empty());
+}
+
+/// The database refuses a commit's write (a full disk) and still answers reads: the due is
+/// asked again after 1 s, then 2 s, up to a minute, never at once, with no miss counted. The
+/// first commit that lands ends it, and the next failure starts from 1 s.
+#[tokio::test]
+async fn d4_a_commit_the_store_refuses_is_asked_again_later_each_time_up_to_a_minute() {
+    let (mut s, k, _vol, mut h, _ann, bob) = desktop_held("c:d4-e3").await;
+    s.turn(|g, now, out| g.leave(bob.sid, cause::KICK, now, out))
+        .await;
+    let mut out = s.tick(2_100).await;
+    let mut waits = vec![];
+    for full in [true, true, true, true, true, true, true, true, false] {
+        let (due, piece) = dues(&out, 1).pop().expect("the exits due");
+        let b = opening(&s.g, &k, &mut h, &piece, s.now);
+        if !full {
+            s.commit(1, due, &b).await.expect("the disk has room again");
+            h.took(b);
+            break;
+        }
+        sql(
+            &s.db,
+            "ALTER TABLE voipc_gk_pending RENAME TO voipc_gk_full",
+        )
+        .await;
+        s.commit(1, due, &b).await.expect_err("the write fails");
+        sql(
+            &s.db,
+            "ALTER TABLE voipc_gk_full RENAME TO voipc_gk_pending",
+        )
+        .await;
+        assert_eq!(
+            stales(&s.sent),
+            [format!("{} ", gk::stale::name(gk::stale::STORE))]
+        );
+        assert!(dues(&s.sent, 1).is_empty(), "asked again at once");
+        let from = s.now;
+        out = vec![];
+        while dues(&out, 1).is_empty() {
+            assert!(s.now < from + 120_000, "asked again some time");
+            out = s.tick(500).await;
+        }
+        waits.push((s.now - from) / 1_000);
+    }
+    assert_eq!(waits, vec![1, 2, 4, 8, 16, 32, 60, 60]);
+    assert_eq!(s.g.missed_total, 0, "no keyholder's fault");
+    assert!(!s.g.seats.contains_key(&bob.seat()));
 }
 
 /// Runs one statement on the scratch database.

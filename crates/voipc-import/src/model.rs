@@ -144,6 +144,14 @@ pub struct RoleColors {
     pub primary_color: u32,
 }
 
+/// Whose a managed role is.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RoleTags {
+    #[serde(deserialize_with = "snowflake_or_none")]
+    pub bot_id: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Role {
@@ -158,7 +166,17 @@ pub struct Role {
     /// A decimal string, as an id is.
     #[serde(deserialize_with = "snowflake")]
     pub permissions: u64,
+    /// Discord made it for a bot, a subscription service or the boosters, and hands it out.
     pub managed: bool,
+    pub tags: RoleTags,
+}
+
+impl Role {
+    /// A bot's own, which nobody else can hold: it does not come. By `bot_id`, since the tag of
+    /// a booster's role is there with a null in it, and `drop_nulls` takes that.
+    pub fn is_bots(&self) -> bool {
+        self.managed && self.tags.bot_id.is_some()
+    }
 }
 
 /// `/roles/member-counts`: role id to members. Leaves out @everyone.

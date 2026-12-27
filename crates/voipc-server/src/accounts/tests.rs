@@ -282,8 +282,8 @@ mod moderator_group {
     /// New databases: a SQLite file, and with `VOIPC_TEST_POSTGRES` also one on
     /// that server (`postgres://user@host:port/postgres`, a throwaway; no CI
     /// job runs one, so this is the only check of that SQL).
-    struct Databases {
-        stores: Vec<Store>,
+    pub(super) struct Databases {
+        pub(super) stores: Vec<Store>,
         file: std::path::PathBuf,
     }
 
@@ -295,7 +295,7 @@ mod moderator_group {
         }
     }
 
-    async fn databases() -> Databases {
+    pub(super) async fn databases() -> Databases {
         let id = rand::random::<u32>();
         let file = std::env::temp_dir().join(format!("voipc-moderator-{id:08x}.db"));
         let url = format!("sqlite://{}?mode=rwc", file.display());
@@ -2231,6 +2231,51 @@ mod moderator_group {
             assert_eq!(count("voipc_import_excluded").await, 1);
             assert_eq!(count("voipc_archive_wishes").await, 1);
             assert_eq!(count("voipc_archive").await, 2);
+        }
+    }
+}
+
+/// An account's history (`db/audit`), on every database a relay can run on.
+mod history {
+    use super::*;
+    use l4f_accounts::model::{AccountId, NewUser};
+
+    #[tokio::test]
+    async fn sign_ins_do_not_push_the_rest_out_of_it() {
+        let dbs = moderator_group::databases().await;
+        for store in &dbs.stores {
+            let cfg = AccountsConfig {
+                mode: AccountsMode::Optional,
+                ..Default::default()
+            };
+            let relay = Relay::open_with(&cfg, store.clone(), &[9u8; 32])
+                .await
+                .unwrap();
+            let [bob, ann] = [AccountId([1; 16]), AccountId([2; 16])];
+            for (id, name) in [(bob, "bob"), (ann, "ann")] {
+                let new = NewUser {
+                    id,
+                    username: name.into(),
+                    display_name: name.into(),
+                    email_pending: None,
+                    password_hash: None,
+                    created_at: 1,
+                };
+                store.create_user(&new, None).await.unwrap();
+            }
+            let by = |event: &'static str, actor| store.audit(Some(bob), actor, event, "x", "");
+            by("register", Some(bob)).await.unwrap();
+            by("role_grant", Some(ann)).await.unwrap();
+            for _ in 0..101 {
+                by("login_ok", None).await.unwrap();
+            }
+            store
+                .audit(Some(ann), None, "register", "", "")
+                .await
+                .unwrap();
+            let rows = relay.history(bob).await.unwrap();
+            let seen: Vec<_> = rows.iter().map(|r| (r.event.as_str(), r.actor)).collect();
+            assert_eq!(seen, [("role_grant", Some(ann)), ("register", Some(bob))]);
         }
     }
 }

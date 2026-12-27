@@ -229,6 +229,11 @@ async fn a_tunnelled_session_authenticates_and_relays_media() {
     })
     .await
     .expect("session removed");
+    // Once, however much it said: the minute line and the Load tab show it
+    assert_eq!(
+        state.limits.take_counts().get(&("tcp fallback", "session")),
+        Some(&1)
+    );
 }
 
 /// The handler's last word must not be lost to a reset: the client reads

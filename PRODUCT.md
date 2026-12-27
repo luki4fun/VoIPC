@@ -46,8 +46,8 @@ TeamSpeak plugins RP servers install today.
 
 ## Capabilities and Constraints
 
-- Three layout presets share all behaviour (stores and dialogs mounted once in `App.svelte`);
-  only arrangement differs per layout. Modern and Classic exist; Stage is being added (2026-10-26).
+- Two layout presets share all behaviour (stores and dialogs mounted once in `App.svelte`);
+  only arrangement differs per layout. They are Modern and Stage.
 - Palettes are token sets in `client/src/lib/theme.ts`, each held to WCAG AA by unit tests; every
   token is user-editable in Settings → Appearance.
 - One live screen-share decode at a time per client; other shares can only be offered, not shown
@@ -66,7 +66,8 @@ TeamSpeak plugins RP servers install today.
   in the product (owner rule, 2026-09-17).
 - Voice: plain, specific and honest — states limits ("not audited", "macOS is not supported"),
   no hype. "Built with Rust, Svelte, and paranoia."
-- No analytics, no telemetry, no cookies — on the site as in the app.
+- No analytics, no telemetry, no cookies — on the site as in the app. A problem report goes out only when somebody
+  presses Send.
 
 ## Evidence on Hand
 

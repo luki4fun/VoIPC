@@ -8,6 +8,8 @@ import { addNotification } from "../stores/notifications.js";
 import { pendingInvites } from "../stores/invites.js";
 import { fromServer } from "../connect.js";
 import { shortName } from "../username.js";
+import { notifyUnfocused } from "../desktop-notify.js";
+import { playPokeSound } from "../sounds.js";
 
 /** What each of this area's server events does, by name (`listenTable`). */
 export const invitesListeners = {
@@ -16,6 +18,7 @@ export const invitesListeners = {
     // Dropped, never declined: a decline would tell them. An invite has
     // only the name to go by.
     if (isBlocked(get(blocked.peek(server)), { username: data.invited_by }, false)) return;
+    const again = get(pendingInvites).some((i) => i.server === server && i.channel_id === data.channel_id);
     pendingInvites.update((inv) => [
       ...inv.filter((i) => !(i.server === server && i.channel_id === data.channel_id)),
       {
@@ -25,6 +28,13 @@ export const invitesListeners = {
         invited_by: data.invited_by,
       },
     ]);
+    if (again) return;
+    playPokeSound();
+    notifyUnfocused(
+      `${fromServer(server)}${shortName(data.invited_by)} invites you`,
+      `#${data.channel_name}`,
+      { server, kind: "channel", name: data.channel_name },
+    );
   },
   "invite-accepted": (server: string, data: { channel_id: number; user_id: number }) => {
     const userName =

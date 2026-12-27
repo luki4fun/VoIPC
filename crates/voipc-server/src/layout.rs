@@ -1,14 +1,16 @@
 //! Channels made in the app and where every channel sits (1.9), on relays with
 //! accounts. A channel from channels.json stays the file's: it can be placed in a
-//! category and its options changed as ever, but only the file renames or removes
-//! it. One made in the app (`Channel::kept`) is a row of `voipc_channels` and is
-//! otherwise the same thing: a persistent channel, with a log and a gate.
+//! category and its options changed as ever, which goes back into the file
+//! (`channels::keep`), but only the file renames or removes it. One made in the
+//! app (`Channel::kept`) is a row of `voipc_channels` and is otherwise the same
+//! thing: a persistent channel, with a log and a gate.
 //!
 //! `ServerMessage::ChannelLayout` carries the order and the categories apart from
 //! `ChannelInfo`, and shows only what a member may see: a category named after a
 //! gated channel would otherwise say what the gate is hiding.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -24,6 +26,7 @@ use crate::accounts::db::import::{KIND_CATEGORY, KIND_CHANNEL};
 use crate::accounts::layout::KeptRows;
 use crate::accounts::placeholder::id_ok;
 use crate::accounts::{Powers, Relay};
+use crate::channels::keep::ChannelsFile;
 use crate::channels::{validate_entries, ChannelEntry, MAX_SLOW_MODE_SECS};
 use crate::state::{Channel, ServerState};
 use voipc_relay_control::send_msg;
@@ -331,21 +334,34 @@ pub async fn send_styles_all(state: &ServerState) {
     }
 }
 
-/// An edit made through `SetChannelOptions` and the like reaches a channel made in
-/// the app's row too: otherwise it would be undone by the next start.
-pub async fn keep_through(state: &ServerState, channel_id: ChannelId) {
-    let Some(relay) = state.accounts.as_ref() else {
-        return;
+/// `path` is the channels.json this start read, which `keep_through` writes to from now on.
+pub async fn keep_in(state: &mut ServerState, path: PathBuf) {
+    let channels = state.channels.read().await;
+    let files = channels.values().filter(|c| c.persistent && !c.kept);
+    let file = ChannelsFile::new(path, files.map(Channel::to_entry));
+    drop(channels);
+    state.channels_file = Some(file);
+}
+
+/// An edit made through `SetChannelOptions` and the like reaches what the next start reads the
+/// channel from, which would undo it otherwise: its row if it was made in the app, else
+/// channels.json. An error: the edit lasts until then.
+pub async fn keep_through(state: &ServerState, channel_id: ChannelId) -> anyhow::Result<()> {
+    let kept = match state.channels.read().await.get(&channel_id) {
+        Some(c) if c.persistent => c.kept,
+        _ => return Ok(()),
     };
-    let entry = {
+    let now = async {
         let channels = state.channels.read().await;
-        match channels.get(&channel_id) {
-            Some(c) if c.kept => c.to_entry(),
-            _ => return,
-        }
+        channels.get(&channel_id).map(Channel::to_entry)
     };
-    if let Err(e) = put(state, relay, &entry).await {
-        warn!(channel = %entry.name, "keeping a channel's change: {e}");
+    match (&state.accounts, &state.channels_file) {
+        (Some(relay), _) if kept => match now.await {
+            Some(entry) => put(state, relay, &entry).await,
+            None => Ok(()),
+        },
+        (_, Some(file)) if !kept => file.keep(now).await,
+        _ => Ok(()),
     }
 }
 
@@ -709,6 +725,7 @@ async fn channel_edit(
         None => Ok(()),
     };
     if let Some(info) = changed {
+        // Its row has all of this already
         crate::session::channel_updated(state, info).await;
     }
     send_all(state).await;

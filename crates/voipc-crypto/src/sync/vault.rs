@@ -65,6 +65,18 @@ impl AccountSync {
         })]
     }
 
+    /// What a "slow down" refused, or could not go for another reason: again now, one write
+    /// an item. Not the index of the pins, which goes behind its pages (`pins_tick`).
+    pub(super) fn vault_again(&mut self) -> Vec<ClientMessage> {
+        let due: Vec<&'static str> = self
+            .dirty
+            .iter()
+            .copied()
+            .filter(|k| !self.saving.contains(k) && (*k != ITEM_PINS || !self.book.paged))
+            .collect();
+        due.into_iter().flat_map(|k| self.save(k)).collect()
+    }
+
     pub(super) fn which(k: &str) -> Option<&'static str> {
         [
             ITEM_PINS,
@@ -200,7 +212,12 @@ impl AccountSync {
 impl AccountSync {
     /// `AccountReply::Error` to a `VaultPut`.
     pub(super) fn on_vault_put_refused(&mut self, reason: &str, events: &mut Vec<Event>) {
-        self.saving.clear();
+        // It names no item: every one out counts as refused, and one that was kept after all is
+        // written once more, or found to be the same. For now: again at the next tick
+        let out = std::mem::take(&mut self.saving);
+        if reason.contains(SLOW_DOWN) {
+            self.dirty.extend(out);
+        }
         self.pin_write_refused(reason);
         self.gk.floors.write_refused(reason);
         // For now is not news when it goes again by itself

@@ -833,7 +833,7 @@
     list-style: none;
     margin: 0;
     padding: 0;
-    max-height: 40vh;
+    max-height: calc(var(--window-h, 100vh) * 0.4);
     overflow-y: auto;
   }
   .em-list ul {

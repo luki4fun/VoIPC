@@ -29,7 +29,7 @@ impl AccountSync {
     }
 
     /// Someone may have a new log key: asked afresh, so the row goes to that one, not the old.
-    pub(in super::super) fn forget_keys(&mut self, accounts: &BTreeSet<Id>) {
+    pub(in super::super::super) fn forget_keys(&mut self, accounts: &BTreeSet<Id>) {
         for a in accounts {
             self.peers.remove(a);
             self.asked_keys.remove(a);

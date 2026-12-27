@@ -160,3 +160,31 @@ test("an unreadable stored copy is replaced by this tab's", async () => {
   });
   assert.equal(saved().volume, 0.3);
 });
+
+test("settings the browser does not keep are said once, and again when it does", async () => {
+  start({ volume: 0.5 });
+  const { updateConfig, storageTrouble } = await load();
+  const { subscribe } = await import("./events.ts");
+  const told: any[] = [];
+  const off = subscribe("storage-trouble", (t: unknown) => told.push(t));
+  const keeps = localStorage.setItem;
+  (localStorage as any).setItem = () => {
+    throw new DOMException("no", "QuotaExceededError");
+  };
+  updateConfig((c: any) => void (c.volume = 0.6));
+  updateConfig((c: any) => void (c.volume = 0.7));
+  assert.deepEqual(told.map((t) => t.settings), ["this browser's storage for this page is full"]);
+  assert.equal(storageTrouble().settings, told[0].settings, "a page that asks later hears it too");
+  (localStorage as any).setItem = keeps;
+  updateConfig((c: any) => void (c.volume = 0.8));
+  assert.deepEqual(told.map((t) => t.settings), [told[0].settings, null]);
+  off();
+});
+
+test("settings that could not be read are kept beside the new ones, and the page can say so", async () => {
+  start(null);
+  stored.set(KEY, "{ no json");
+  const { storageTrouble } = await load();
+  assert.equal(stored.get(`${KEY}.unreadable`), "{ no json");
+  assert.match(storageTrouble().replaced, /^voipc\.settings\.unreadable/);
+});

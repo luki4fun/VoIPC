@@ -10,17 +10,20 @@
   import { backdrop } from "../../actions/dialog.js";
   import { invoke } from "@tauri-apps/api/core";
   import { avatarStyle } from "../../avatar.js";
+  import { failureOf } from "../../failure-rules.js";
   import { serverAddress } from "../../stores/connection.js";
   import { addNotification } from "../../stores/notifications.js";
   import { savedServers, type SavedServer } from "../../stores/settings.js";
   import type { ServerEntry } from "../../stores/servers.js";
   import { forgetEmotes } from "../../stores/emotes.js";
-  import { connectTo, disconnectServer, serverEntries, serverId } from "../../connect.js";
+  import { askAgain, connectTo, disconnectServer, serverEntries, serverId } from "../../connect.js";
+  import { isFinalRefusal } from "../../rejoin-rules.js";
   import { playDisconnectedSound } from "../../sounds.js";
   import { pictureKey, pictures, serverProfile } from "../../stores/profiles.js";
   import { cleanServerName } from "../../profile-rules.js";
   import Icon from "../Icons.svelte";
   import { menu as menuAction } from "../../actions/menu.js";
+  import { pagePoint } from "../../ui-scale.js";
 
   interface Props {
     onadd: () => void;
@@ -47,13 +50,13 @@
     }
     const bookmark = bookmarkOf(entry);
     if (!bookmark) return;
-    const result = await connectTo({
-      host: bookmark.host,
-      port: bookmark.port,
-      username: bookmark.username,
-      acceptSelfSigned: bookmark.accept_self_signed,
-    });
-    if (!result.ok) addNotification(`${entry.name}: ${result.error}`, "error");
+    const { host, port, username, account, accept_self_signed: acceptSelfSigned } = bookmark;
+    const result = await connectTo({ host, port, username, acceptSelfSigned, account: account ? { mode: "device" } : undefined });
+    if (result.ok) return;
+    // What only the person can change is asked for on that server's own form
+    if (isFinalRefusal(result.code, account === true)) {
+      askAgain({ host, port, name: username, account: account === true, acceptSelfSigned, error: result.error });
+    } else addNotification(`${entry.name}: ${failureOf(result.error).text}`, "error");
   }
 
   /** Another server here goes by the same name (two ports of one host): the
@@ -94,17 +97,17 @@
   let menu = $state<{ entry: ServerEntry; x: number; y: number } | null>(null);
   let pressTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function openMenu(entry: ServerEntry, x: number, y: number) {
-    menu = { entry, x, y };
+  function openMenu(entry: ServerEntry, at: { x: number; y: number }) {
+    menu = { entry, ...at };
   }
 
   // A phone has no right click: hold the icon instead.
   function pressStart(entry: ServerEntry, e: PointerEvent) {
     if (e.pointerType !== "touch") return;
-    const { clientX, clientY } = e;
+    const at = pagePoint(e);
     pressTimer = setTimeout(() => {
       pressTimer = null;
-      openMenu(entry, clientX, clientY);
+      openMenu(entry, at);
     }, 500);
   }
 
@@ -148,14 +151,14 @@
       }}
       oncontextmenu={(e) => {
         e.preventDefault();
-        openMenu(entry, e.clientX, e.clientY);
+        openMenu(entry, pagePoint(e));
       }}
       onpointerdown={(e) => pressStart(entry, e)}
       onpointerup={pressEnd}
       onpointerleave={pressEnd}
       onpointercancel={pressEnd}
       title={stateLabel(entry)}
-      aria-label={stateLabel(entry)}
+      aria-label="{stateLabel(entry)}{entry.unread > 0 ? `, ${entry.unread} unread` : ""}"
       aria-current={entry.active ? "true" : undefined}
     >
       <span class="pill" class:show={entry.active || entry.unread > 0}></span>
@@ -193,7 +196,7 @@
     <!-- Kept on screen: a long press near the bottom used to open it below the edge -->
     <div
       class="rail-menu"
-      style="left: min({menu.x}px, calc(100vw - 216px)); top: min({menu.y}px, calc(100dvh - 140px));"
+      style="left: min({menu.x}px, calc(var(--window-w, 100vw) - 216px)); top: min({menu.y}px, calc(var(--window-h, 100dvh) - 140px));"
       use:menuAction={{ onclose: () => (menu = null), label: menu.entry.name }}
     >
       <div class="rail-menu-title">{menu.entry.name}</div>

@@ -828,6 +828,36 @@ async fn sni_selects_the_certificate() {
     connection.close(VarInt::from_u32(0), b"");
 }
 
+/// A bare QUIC client's connection to the relay: HTTP/3 by name, but only what the test
+/// writes. The endpoint has to live as long as the connection.
+async fn bare_client(
+    addr: SocketAddr,
+    transport: wtransport::quinn::TransportConfig,
+) -> (wtransport::quinn::Endpoint, wtransport::quinn::Connection) {
+    use wtransport::quinn;
+
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(Capture(Arc::default())))
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+    ));
+    config.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(config);
+    let connection = tokio::time::timeout(HANG, endpoint.connect(addr, "localhost").unwrap())
+        .await
+        .expect("handshake")
+        .unwrap();
+    (endpoint, connection)
+}
+
 /// A session request whose answer cannot be sent gives its
 /// pre-authentication slot back at the setup deadline, and the connection
 /// goes with it (S-003). The client is a bare QUIC one that grants the
@@ -861,29 +891,11 @@ async fn a_session_whose_answer_never_gets_through_gives_its_slot_back() {
             .generate_frame()
             .write_size();
 
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(Capture(Arc::default())))
-    .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
     let mut transport = quinn::TransportConfig::default();
     transport
         .receive_window(quinn::VarInt::from_u32(relay_first as u32))
         .keep_alive_interval(Some(Duration::from_millis(300)));
-    let mut config = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
-    ));
-    config.transport_config(Arc::new(transport));
-    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    endpoint.set_default_client_config(config);
-    let connection = tokio::time::timeout(HANG, endpoint.connect(addr, "localhost").unwrap())
-        .await
-        .expect("handshake")
-        .unwrap();
+    let (_endpoint, connection) = bare_client(addr, transport).await;
 
     let mut control = Vec::new();
     StreamHeader::new_control().write(&mut control).unwrap();
@@ -924,6 +936,75 @@ async fn a_session_whose_answer_never_gets_through_gives_its_slot_back() {
         .expect("the relay closes the connection");
 }
 
+/// A client that never signs in and sends only the first half of a stream's type is gone at
+/// the setup deadline, its connection with its slot. wtransport 0.7.2 reads a stream's first
+/// bytes in a task nobody owned: that one outlived the driver, its stream kept the QUIC
+/// connection open for as long as the client answered pings, and no limit counted it
+/// (upstream issue #330). The fork ends those tasks with the driver.
+#[tokio::test]
+async fn half_a_stream_type_does_not_outlive_the_setup_deadline() {
+    use std::sync::atomic::Ordering;
+    use wtransport::proto::settings::Settings;
+    use wtransport::proto::stream_header::StreamHeader;
+    use wtransport::quinn;
+
+    let (mut web, state, _) = test_server();
+    web.setup_time = Duration::from_secs(2);
+    let addr = web.local_addr().unwrap();
+    let limits = Arc::new(ConnLimits::from_config(&ServerConfig::default()));
+    tokio::spawn(web.run(state, limits.clone()));
+
+    let mut control = Vec::new();
+    StreamHeader::new_control().write(&mut control).unwrap();
+    Settings::builder()
+        .enable_connect_protocol()
+        .enable_webtransport()
+        .enable_h3_datagrams()
+        .build()
+        .generate_frame()
+        .write(&mut control)
+        .unwrap();
+
+    let half_open = |two_way: bool| {
+        let control = control.clone();
+        async move {
+            let mut transport = quinn::TransportConfig::default();
+            transport.keep_alive_interval(Some(Duration::from_millis(300)));
+            let (endpoint, connection) = bare_client(addr, transport).await;
+            // 0x40 starts a number of two bytes; the second never comes
+            let mut half = if two_way {
+                connection.open_bi().await.unwrap().0
+            } else {
+                connection.open_uni().await.unwrap()
+            };
+            half.write_all(&[0x40]).await.unwrap();
+            let mut uni = connection.open_uni().await.unwrap();
+            uni.write_all(&control).await.unwrap();
+            (endpoint, connection, half, uni)
+        }
+    };
+    let (two_way, one_way) = tokio::join!(half_open(true), half_open(false));
+
+    // Both are in setup, each holding a slot
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(limits.pre_total.load(Ordering::Relaxed), 2);
+    assert!(two_way.1.close_reason().is_none() && one_way.1.close_reason().is_none());
+
+    let closed = |connection: quinn::Connection| async move {
+        tokio::time::timeout(HANG, connection.closed())
+            .await
+            .is_ok()
+    };
+    let (two_way, one_way) = tokio::join!(closed(two_way.1.clone()), closed(one_way.1.clone()));
+    assert_eq!(limits.pre_total.load(Ordering::Relaxed), 0);
+    assert!(
+        two_way && one_way,
+        "still open after the deadline: two-way {}, one-way {}",
+        !two_way,
+        !one_way
+    );
+}
+
 /// A client's SETTINGS that arrive in two parts, with its session request in between,
 /// still open the session. wtransport 0.7.2 reads the control stream inside a select!
 /// that drops the read at every other event, so the half it had read was lost and the
@@ -947,24 +1028,7 @@ async fn settings_split_by_the_session_request_still_open_the_session() {
     let limits = Arc::new(ConnLimits::from_config(&ServerConfig::default()));
     tokio::spawn(web.run(state, limits));
 
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(Capture(Arc::default())))
-    .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    let config = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
-    ));
-    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    endpoint.set_default_client_config(config);
-    let connection = tokio::time::timeout(HANG, endpoint.connect(addr, "localhost").unwrap())
-        .await
-        .expect("handshake")
-        .unwrap();
+    let (_endpoint, connection) = bare_client(addr, quinn::TransportConfig::default()).await;
 
     let mut control = Vec::new();
     StreamHeader::new_control().write(&mut control).unwrap();
@@ -1877,8 +1941,8 @@ async fn a_camera_yields_while_the_path_is_held_and_its_drops_are_its_own() {
     let (share, cameras) = pumped_with_cameras(
         &state,
         vec![
-            camera_fragment(true, 8, 3, 0, 1),
             fragment(true, 5, 0, 1),
+            camera_fragment(true, 8, 3, 0, 1),
             camera_fragment(false, 8, 4, 0, 1),
         ],
         link.clone(),
@@ -1899,4 +1963,244 @@ async fn a_camera_yields_while_the_path_is_held_and_its_drops_are_its_own() {
     );
     link.forget_camera(8);
     assert_eq!(link.cameras_kept(), 0);
+}
+
+/// A viewer whose path showed a queue lately and whose rate is known: what a share's frames are
+/// held to their window by.
+fn queued_link(now: tokio::time::Instant) -> Arc<ViewerLink> {
+    let link = Arc::new(ViewerLink::default());
+    link.track_deliveries();
+    link.saw_rtt(Duration::from_millis(30), now);
+    link.admitted(u32::MAX, 10_000, false, now);
+    link.delivered(u32::MAX, now + Duration::from_millis(10), true);
+    link.saw_rtt(Duration::from_millis(90), now);
+    assert!(link.window(now).is_some());
+    link
+}
+
+/// Wi-Fi raises a healthy link's round trip by 60 ms for a moment, many times a minute. With no
+/// share for them to give way to, a viewer's cameras go on, and stop only for a deep queue.
+/// Beside a share they still yield.
+#[tokio::test(start_paused = true)]
+async fn with_no_share_a_raised_round_trip_stops_no_camera() {
+    let state = Arc::new(crate::state::test_support::make_state());
+    let link = queued_link(tokio::time::Instant::now());
+    let camera = |id| {
+        vec![
+            camera_fragment(true, 8, id, 0, 1),
+            camera_fragment(false, 8, id + 1, 0, 1),
+        ]
+    };
+    let (_, cameras) = pumped_with_cameras(&state, camera(1), link.clone()).await;
+    assert_eq!(cameras, [(8, 1), (8, 2)], "no share: the camera goes on");
+
+    // The round trip 370 ms up: a queue its voice waits in
+    tokio::time::advance(Duration::from_millis(300)).await;
+    link.saw_rtt(Duration::from_millis(400), tokio::time::Instant::now());
+    let (_, cameras) = pumped_with_cameras(&state, camera(3), link.clone()).await;
+    assert!(
+        cameras.is_empty(),
+        "a deep queue stops them, keyframes too: {cameras:?}"
+    );
+
+    let link = queued_link(tokio::time::Instant::now());
+    let mut packets = vec![fragment(true, 5, 0, 1)];
+    packets.extend(camera(1));
+    let (_, cameras) = pumped_with_cameras(&state, packets, link).await;
+    assert!(cameras.is_empty(), "beside a share it yields: {cameras:?}");
+}
+
+/// A share its viewer cannot carry is most of the time in a drop. When it ends in one, the
+/// viewer's cameras come back.
+#[tokio::test(start_paused = true)]
+async fn cameras_come_back_after_a_share_that_ended_in_a_drop() {
+    let state = Arc::new(crate::state::test_support::make_state());
+    let link = queued_link(tokio::time::Instant::now());
+    link.saw_share(tokio::time::Instant::now());
+    link.dropped(tokio::time::Instant::now());
+    let camera = || vec![camera_fragment(true, 8, 1, 0, 1)];
+    let (_, cameras) = pumped_with_cameras(&state, camera(), link.clone()).await;
+    assert!(cameras.is_empty(), "beside the share it yields");
+    tokio::time::advance(crate::video_link::SHARE_LATELY).await;
+    let (_, cameras) = pumped_with_cameras(&state, camera(), link).await;
+    assert_eq!(cameras, [(8, 1)], "the share is over");
+}
+
+/// A sharer whose camera is on sends both over one link, a frame per stream. A share frame that
+/// came whole goes to its viewers at once, though a camera frame's stream opened before it and
+/// says nothing yet (its bytes were lost, or wait behind the share's at a congested sender), and
+/// though one stopped halfway.
+#[tokio::test]
+async fn a_camera_frame_that_is_late_holds_no_share_frame_back() {
+    use crate::state::test_support::{add_user_with_media, make_state, put_in_channel};
+    use voipc_protocol::types::VideoCodec;
+    let state = Arc::new(make_state());
+    let (alice, _, _) = add_user_with_media(&state, "alice");
+    let (bob, _, mut bob_media) = add_user_with_media(&state, "bob");
+    put_in_channel(&state, 5, &[(alice, alice), (bob, bob)]).await;
+    state
+        .start_screen_share(alice, alice, 5, VideoCodec::H264, 1080)
+        .await
+        .unwrap();
+    state.watch_screen_share(bob, bob, alice, 5).await.unwrap();
+    let camera = crate::state::CameraFormat {
+        codec: VideoCodec::H264,
+        width: 640,
+        height: 360,
+        same_clock: false,
+    };
+    state.start_camera(alice, 5, camera).await.unwrap();
+    state.watch_cameras(bob, 5, &[alice], 1).await;
+
+    let (web, _, _) = test_server();
+    let addr = web.local_addr().unwrap();
+    let relay = state.clone();
+    let routes = Routes::new(None).at(SESSION_PATH, move |connection, _peer, _slot| {
+        let state = relay.clone();
+        async move { super::pumps::pump_video_in(&connection, alice, &state).await }
+    });
+    tokio::spawn(web.serve(Arc::new(ConnLimits::new(64, 32)), Arc::new(routes)));
+    let (_endpoint, connection) = connect(addr, NATIVE_SNI, Arc::default()).await;
+
+    let packet = |kind: u8, id: u32| {
+        let mut packet =
+            VideoPacket::encrypted_fragment(true, alice, id, 0, 1, 0, 1, 0x5EED, vec![7; 100])
+                .to_bytes();
+        packet[0] = kind;
+        packet
+    };
+    let open = || async { connection.open_uni().await.unwrap().await.unwrap() };
+    let record = |packet: &[u8]| [&(packet.len() as u16).to_be_bytes()[..], packet].concat();
+    let within = Duration::from_secs(5);
+    let share = async |id: u32| {
+        let mut stream = open().await;
+        stream.write_all(&record(&packet(0x14, id))).await.unwrap();
+        stream.shutdown().await.unwrap();
+    };
+
+    share(1).await;
+    let first = tokio::time::timeout(within, bob_media.recv()).await;
+    assert_eq!(first.unwrap().unwrap()[0], 0x14);
+
+    // One camera frame's stream names nothing yet, the next stopped halfway
+    let mut unnamed = open().await;
+    let mut halfway = open().await;
+    let late = record(&packet(0x17, 8));
+    halfway.write_all(&late[..60]).await.unwrap();
+    // Long enough for the relay to take both streams first
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for id in 2..4 {
+        share(id).await;
+        let came = tokio::time::timeout(within, bob_media.recv())
+            .await
+            .unwrap_or_else(|_| panic!("share frame {id} waits for a camera's"));
+        let came = came.unwrap();
+        assert_eq!((came[0], u32::from(came[8])), (0x14, id));
+    }
+
+    // The camera's own frames still go in their order
+    halfway.write_all(&late[60..]).await.unwrap();
+    halfway.shutdown().await.unwrap();
+    unnamed.write_all(&record(&packet(0x17, 7))).await.unwrap();
+    unnamed.shutdown().await.unwrap();
+    let mut cameras = Vec::new();
+    while cameras.len() < 2 {
+        let came = tokio::time::timeout(within, bob_media.recv()).await;
+        let came = came.expect("the camera's frames").unwrap();
+        cameras.push((came[0], came[8]));
+    }
+    assert_eq!(cameras, [(0x17, 7), (0x17, 8)]);
+}
+
+/// On the TCP fallback nothing says how the viewer's path is but its camera lane, which its
+/// writer empties last: behind a share the path hardly carries it may hold what came in half a
+/// second, not seconds of old picture. What it refused counts for the camera, and once the
+/// writer gets on, the camera's next keyframe starts it again.
+#[tokio::test(start_paused = true)]
+async fn cameras_on_the_tcp_fallback_wait_half_a_second_at_most() {
+    let state = Arc::new(crate::state::test_support::make_state());
+    let link = Arc::new(ViewerLink::default());
+    let (media_tx, media_rx) = mpsc::channel(64);
+    let (video_tx, _video_rx) = mpsc::channel(1024);
+    let (camera_tx, mut camera_rx) = mpsc::channel(crate::web::CAMERA_QUEUE);
+    let (lane_tx, _lane_rx) = crate::tunnel::DatagramLane::channel(16);
+    let pump = tokio::spawn(pump_media_out(
+        DatagramSink::Tunnel(lane_tx),
+        media_rx,
+        video_tx,
+        Some(camera_tx),
+        KeyframeHook::Core(state.clone()),
+        false,
+        Some(link),
+    ));
+    let taken = |rx: &mut mpsc::Receiver<Bytes>| std::iter::from_fn(|| rx.try_recv().ok()).count();
+    // 30 frames a second of one fragment, a keyframe first, and a writer that takes none
+    let every = Duration::from_millis(33);
+    for id in 0..150 {
+        let sent = media_tx.send(camera_fragment(id == 0, 8, id, 0, 1));
+        sent.await.unwrap();
+        tokio::time::sleep(every).await;
+    }
+    let held = taken(&mut camera_rx);
+    assert!((15..=17).contains(&held), "{held} frames held of 5 s");
+    let minute = state.video_drops.take_minute(|_| true);
+    assert!(minute.contains_key(&crate::video_stream::Stream::camera(8)));
+
+    // The writer gets on: a keyframe and what follows it go
+    for id in 200..260 {
+        let sent = media_tx.send(camera_fragment(id == 200, 8, id, 0, 1));
+        sent.await.unwrap();
+        tokio::time::sleep(every).await;
+        assert_eq!(taken(&mut camera_rx), 1, "frame {id}");
+    }
+    drop(media_tx);
+    pump.await.unwrap();
+}
+
+/// A round trip that stays raised is no moment of Wi-Fi: the viewer's path is too small for its
+/// cameras, and its voice waits in the queue they make. They give way then as beside a share,
+/// and for a while at once whenever the queue shows again; later they are tried anew.
+#[tokio::test(start_paused = true)]
+async fn a_queue_that_lasts_stops_cameras_with_no_share_too() {
+    let state = Arc::new(crate::state::test_support::make_state());
+    let link = queued_link(tokio::time::Instant::now());
+    let camera = |id| vec![camera_fragment(true, 8, id, 0, 1)];
+    let raised = Duration::from_millis(90);
+    // Raised for a second and more by the camera's frames, a sample every 100 ms
+    let (_, cameras) = pumped_with_cameras(&state, camera(0), link.clone()).await;
+    assert_eq!(cameras, [(8, 0)]);
+    for _ in 0..11 {
+        link.saw_rtt(raised, tokio::time::Instant::now());
+        tokio::time::advance(Duration::from_millis(100)).await;
+    }
+    link.saw_rtt(raised, tokio::time::Instant::now());
+    let (_, cameras) = pumped_with_cameras(&state, camera(1), link.clone()).await;
+    assert!(cameras.is_empty(), "the queue lasts: {cameras:?}");
+
+    // It drained: the camera goes on, and stops at the first sign of the queue
+    link.saw_rtt(Duration::from_millis(30), tokio::time::Instant::now());
+    tokio::time::advance(crate::video_link::HELD_FOR).await;
+    let (_, cameras) = pumped_with_cameras(&state, camera(2), link.clone()).await;
+    assert_eq!(cameras, [(8, 2)]);
+    link.saw_rtt(raised, tokio::time::Instant::now());
+    let (_, cameras) = pumped_with_cameras(&state, camera(3), link.clone()).await;
+    assert!(cameras.is_empty(), "known to be small: {cameras:?}");
+
+    // Long after, one raised round trip says nothing again
+    link.saw_rtt(Duration::from_millis(30), tokio::time::Instant::now());
+    tokio::time::advance(crate::video_link::SMALL_FIRST).await;
+    link.saw_rtt(Duration::from_millis(30), tokio::time::Instant::now());
+    link.saw_rtt(raised, tokio::time::Instant::now());
+    let (_, cameras) = pumped_with_cameras(&state, camera(4), link).await;
+    assert_eq!(cameras, [(8, 4)]);
+}
+
+/// REL-2: a socket that dropped nothing counts 0. `None` is a count that cannot be read, which
+/// the log and the Load tab say.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_port_without_drops_counts_none_of_them() {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_eq!(udp_drops(socket.local_addr().unwrap().port()), Some(0));
+    assert_eq!(udp_drops(1), Some(0), "nothing is bound there");
 }

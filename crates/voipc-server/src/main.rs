@@ -26,6 +26,8 @@ mod gk_d4_tests;
 #[cfg(test)]
 mod gk_e2e_c3c;
 #[cfg(test)]
+mod gk_e2e_churn;
+#[cfg(test)]
 mod gk_e2e_d1;
 #[cfg(test)]
 mod gk_e2e_d2;

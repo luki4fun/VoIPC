@@ -233,3 +233,54 @@ async fn an_ordinary_channel_names_its_members_to_everyone_outside() {
     assert_eq!(user.user_id, 1, "the count has to be attributable");
     assert_eq!(user.username, "alice");
 }
+
+/// REL-6: whoever loses the race for a room's last seat has left the old one already. They
+/// stand in General then: told why, and there for the others too.
+#[tokio::test]
+async fn a_join_lost_after_the_leaving_says_so_and_shows_them_in_general() {
+    let state = admin_state();
+    let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut ann = connect(&state, "ann", lo).await; // user 1
+    let mut bob = connect(&state, "bob", lo).await; // user 2
+    ann.send(&ClientMessage::WatchLobby { on: true }).await;
+    settled(&mut ann).await;
+    settled(&mut bob).await;
+    assert!(state.leave_current_channel(2, 2).await.is_some());
+    let tx = state.sessions.get(&2).unwrap().control_tx.clone();
+    super::super::membership::back_in_general(&state, 2, 2, "channel is full", &tx).await;
+    let ServerMessage::ChannelError { reason } = bob
+        .expect("why", |m| matches!(m, ServerMessage::ChannelError { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(reason, "channel is full");
+    assert_eq!(state.sessions.get(&2).unwrap().channel_id, 0);
+    ann.expect(
+        "bob in General",
+        |m| matches!(m, ServerMessage::UserJoined { user } if user.user_id == 2 && user.channel_id == 0),
+    )
+    .await;
+}
+
+/// MISS-4: the app has its own words for this text, and never showed them for a voice join,
+/// whose answer named the channel by its number.
+#[tokio::test]
+async fn a_channel_that_is_gone_is_said_the_same_way_everywhere() {
+    let state = admin_state();
+    let mut ann = connect(&state, "ann", IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
+    ann.send(&ClientMessage::JoinChannel {
+        channel_id: 12,
+        password: None,
+    })
+    .await;
+    let ServerMessage::ChannelError { reason } = ann
+        .expect("refused", |m| {
+            matches!(m, ServerMessage::ChannelError { .. })
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(reason, "channel does not exist");
+}

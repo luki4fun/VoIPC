@@ -59,7 +59,9 @@ impl AccountSync {
         let now = crate::time::now_millis() / 1000;
         let mut out = match self.gk.keys.as_ref() {
             None => {
-                self.gk.keys = Some(SeatKeys::generate(1, now));
+                // Above the ones a relay put back from a backup lost
+                let n = self.gk.behind.map_or(1, |b| b.saturating_add(1));
+                self.gk.keys = Some(SeatKeys::generate(n, now));
                 self.gk.unsettled = true;
                 self.save(ITEM_SEAT_KEM)
             }

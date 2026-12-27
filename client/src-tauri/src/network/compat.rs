@@ -138,7 +138,11 @@ pub(super) async fn guest_sign_in<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
                     return Err(crate::account::ACCOUNT_REQUIRED.into());
                 }
                 other => {
-                    warn!("unexpected message during auth: {:?}", other);
+                    // Its kind only: the message itself can name channels and people, and this
+                    // log goes into problem reports
+                    let said = format!("{other:?}");
+                    let kind = said.split([' ', '(', '{']).next().unwrap_or_default();
+                    warn!("unexpected message during auth: {kind}");
                 }
             }
         }

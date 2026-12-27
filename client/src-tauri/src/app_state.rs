@@ -31,7 +31,7 @@ impl Default for PttBinding {
             ctrl: false,
             alt: false,
             shift: false,
-            code: "Space".into(),
+            code: crate::config::DEFAULT_PTT_KEY.into(),
         }
     }
 }
@@ -130,10 +130,10 @@ pub struct AppState {
     pub deafen_binding: Arc<std::sync::RwLock<Option<PttBinding>>>,
     /// Persistent user configuration (std Mutex — config saves are fast sync ops).
     pub config: std::sync::Mutex<crate::config::AppConfig>,
-    /// Set while the settings-panel mic test runs; cleared to stop it.
-    pub mic_test_active: Arc<AtomicBool>,
-    /// The output test is playing (first-run setup, or Settings).
-    pub output_test_active: Arc<AtomicBool>,
+    /// The settings-panel mic test.
+    pub mic_test: crate::device_tests::TestRun,
+    /// The output test (first-run setup).
+    pub output_test: crate::device_tests::TestRun,
     /// Capture-side mic gain as f32 bits (1.0 = unity), applied in the
     /// audio callback of both the voice capture and the mic test.
     pub input_gain: Arc<AtomicU32>,
@@ -269,8 +269,8 @@ impl AppState {
             mute_binding: Arc::new(std::sync::RwLock::new(None)),
             deafen_binding: Arc::new(std::sync::RwLock::new(None)),
             config: std::sync::Mutex::new(crate::config::AppConfig::default()),
-            mic_test_active: Arc::new(AtomicBool::new(false)),
-            output_test_active: Arc::new(AtomicBool::new(false)),
+            mic_test: Default::default(),
+            output_test: Default::default(),
             input_gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             sender_lane: Arc::new(AtomicU32::new(0)),
             ptt_user: Arc::new(AtomicBool::new(false)),
@@ -332,14 +332,6 @@ impl AppState {
 /// The connection to one server, for a command that names it.
 pub fn conn<'a>(map: &'a Connections, server: &str) -> Result<&'a ActiveConnection, String> {
     map.get(server)
-        .ok_or_else(|| format!("Not connected to {server}"))
-}
-
-pub fn conn_mut<'a>(
-    map: &'a mut Connections,
-    server: &str,
-) -> Result<&'a mut ActiveConnection, String> {
-    map.get_mut(server)
         .ok_or_else(|| format!("Not connected to {server}"))
 }
 
@@ -680,8 +672,6 @@ pub struct ActiveConnection {
     pub screen_share_codec: VideoCodec,
     /// Handle to the screen capture task (when sharing).
     pub screen_capture_task: Option<tokio::task::JoinHandle<()>>,
-    /// The user_id of the screenshare we're currently watching (if any).
-    pub watching_user_id: Option<UserId>,
     /// Active capture session (keeps screen capture alive while sharing).
     pub capture_session: Option<crate::screenshare::CaptureSession>,
     /// The screen share's handles every task of this connection shares (`ShareHandles`).
@@ -1055,6 +1045,9 @@ pub struct ShareHandles {
     pub viewers: Arc<AtomicU32>,
     /// The sharer's own preview is on screen: the capture task renders to it.
     pub preview: Arc<AtomicBool>,
+    /// How wide the page shows that preview, in device pixels (0: not said): it is drawn no
+    /// wider (`voipc_share::size::preview_size`).
+    pub preview_width: Arc<AtomicU32>,
     /// Whether screen share audio is enabled (toggle for the sharer).
     pub audio_enabled: Arc<AtomicBool>,
     /// Counter of screen audio packets sent (for activity indicator).
@@ -1073,8 +1066,14 @@ pub struct ShareHandles {
     /// The level, size and frame rate our last frame went out at (the sharer's stats, row 6.1).
     pub video_going_out: Arc<voipc_share::stats::GoingOut>,
     // ── The share we watch ──
-    /// Whose share we watch, for cross-task access (0 = not watching).
+    /// Whose share we watch, as the relay confirmed it (0 = none).
     pub watching_user_id: Arc<AtomicU32>,
+    /// We asked for a watch and did not stop since: one the relay confirms without it is
+    /// stopped (`network/share.rs`).
+    pub watch_wanted: Arc<AtomicBool>,
+    /// How many of our watches ended: the video receiver starts over at each
+    /// (`network/receive.rs`).
+    pub watches_ended: Arc<AtomicU32>,
     /// Codec of the share we are watching (VideoCodec as u8), set from
     /// WatchingScreenShare before its first frame arrives.
     pub watching_codec: Arc<AtomicU8>,
@@ -1108,7 +1107,8 @@ impl ShareHandles {
             video_in_flight: Arc::default(),
             viewers: Arc::new(AtomicU32::new(0)),
             preview: Arc::new(AtomicBool::new(false)),
-            audio_enabled: Arc::new(AtomicBool::new(true)),
+            preview_width: Arc::new(AtomicU32::new(0)),
+            audio_enabled: Arc::new(AtomicBool::new(crate::screenshare::SHARE_SOUND_DEFAULT)),
             audio_send_count: Arc::new(AtomicU32::new(0)),
             sound_loss_ms: Arc::new(AtomicU64::new(0)),
             sound_channels: 1,
@@ -1116,6 +1116,8 @@ impl ShareHandles {
             video_bytes_sent: Arc::new(AtomicU64::new(0)),
             video_going_out: Arc::default(),
             watching_user_id: Arc::new(AtomicU32::new(0)),
+            watch_wanted: Arc::new(AtomicBool::new(false)),
+            watches_ended: Arc::new(AtomicU32::new(0)),
             watching_codec: Arc::new(AtomicU8::new(VideoCodec::H264 as u8)),
             needs_keyframe: Arc::new(AtomicBool::new(false)),
             audio_recv_count: Arc::new(AtomicU32::new(0)),

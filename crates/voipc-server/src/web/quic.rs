@@ -19,14 +19,17 @@ pub(super) const UDP_BUFFER: usize = 64 * 1024 * 1024;
 pub(super) const UDP_BUFFER_ENOUGH: usize = 8 * 1024 * 1024;
 
 /// Datagrams the kernel dropped on the relay's UDP socket because its buffer was full
-/// (`drops`, the last column of /proc/net/udp and udp6, for sockets bound to `port`). The
-/// relay logs nothing about them otherwise. `None` off Linux.
+/// (`drops`, the last column of the kernel's udp and udp6 tables, for sockets bound to `port`).
+/// The relay logs nothing about them otherwise. `None` where neither table can be read, said
+/// once in the log on Linux.
 pub fn udp_drops(port: u16) -> Option<u64> {
     let mut found = None;
-    for table in ["/proc/net/udp", "/proc/net/udp6"] {
+    // Not /proc/net: a unit with ProcSubset=pid, as OPERATING.md 3 has it, hides that link
+    for table in ["/proc/self/net/udp", "/proc/self/net/udp6"] {
         let Ok(text) = std::fs::read_to_string(table) else {
             continue;
         };
+        let sum = found.get_or_insert(0);
         for row in text.lines().skip(1) {
             let cols: Vec<&str> = row.split_whitespace().collect();
             let bound = cols
@@ -35,9 +38,15 @@ pub fn udp_drops(port: u16) -> Option<u64> {
                 .and_then(|p| u16::from_str_radix(p, 16).ok());
             if bound == Some(port) {
                 let drops: u64 = cols.last().and_then(|d| d.parse().ok()).unwrap_or(0);
-                *found.get_or_insert(0) += drops;
+                *sum += drops;
             }
         }
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if found.is_none() && cfg!(target_os = "linux") {
+        SAID.call_once(|| {
+            warn!("the kernel's count of dropped UDP datagrams cannot be read (/proc/self/net/udp): the log and the Load tab show none")
+        });
     }
     found
 }

@@ -209,9 +209,10 @@ impl Tile {
     /// Once in a while: ask again while waiting for a keyframe, and the loss window. Not in the
     /// tile's first second: a first viewer's camera starts on a key, and one already running
     /// sends deltas, the first of which asks (`add`); asked at once too, a first viewer cost its
-    /// camera a second key (cam-a review F8).
-    pub(super) fn tick(&mut self, now: Instant, tcp: &ControlTx) {
-        if self.waiting() && now.saturating_duration_since(self.opened) >= KEYFRAME_REASK {
+    /// camera a second key (cam-a review F8). `asks`: its frames open here; while they do
+    /// not, no keyframe is asked, since that one would not open either.
+    pub(super) fn tick(&mut self, now: Instant, tcp: &ControlTx, asks: bool) {
+        if asks && self.waiting() && now.saturating_duration_since(self.opened) >= KEYFRAME_REASK {
             self.request_keyframe(now, tcp);
         }
         if now.saturating_duration_since(self.window_started) >= LOSS_WINDOW {

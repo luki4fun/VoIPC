@@ -35,3 +35,28 @@ fn the_copies_kept_for_an_older_voipc_go_with_the_history() {
     delete_history_files(&path).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// CONN-11: a disk that takes nothing is told to whoever asked, and what was not written goes
+/// with the next try.
+#[tokio::test]
+async fn a_history_that_cannot_be_written_says_so_and_is_written_once_it_can_be() {
+    let dir = std::env::temp_dir().join(format!("voipc-conn11-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state = AppState::new();
+    {
+        let mut chat = state.chat.write().await;
+        chat.salt = [7; 32];
+        chat.sealing_key = Some(crypto::derive_key("a password", &chat.salt));
+        chat.file_path = dir.join("chat_history.bin");
+        chat.dirty = true;
+    }
+    let why = flush_chat_to_disk(&state).await.unwrap_err();
+    assert!(why.starts_with("that folder is not there ("), "{why}");
+    assert!(flush_chat_to_disk(&state).await.is_err(), "still");
+
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(flush_chat_to_disk(&state).await, Ok(()));
+    assert!(dir.join("chat_history.bin").exists());
+    assert!(!state.chat.read().await.dirty);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

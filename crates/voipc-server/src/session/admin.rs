@@ -227,6 +227,15 @@ pub(super) async fn handle_admin_kick(
         admin_error(tx, "user not found").await;
         return;
     };
+    let admin_ip = state.sessions.get(&admin_user_id).map(|s| s.peer_ip);
+    if admin_ip.is_some_and(|admin| crate::bans::shuts_out(state, ip, admin)) {
+        admin_error(
+            tx,
+            "They connect from the same address as you, so a ban would lock you out too. Kick them instead.",
+        )
+        .await;
+        return;
+    }
     // The name this banner may see: the ban list must not tie a pseudonym to
     // the person it hides for whoever reads the list next.
     let (real, alias) = state.names_of(target_sid).await;
@@ -378,28 +387,24 @@ pub(super) async fn handle_admin_unban(
     id: u64,
     tx: &ControlTx,
 ) {
-    let ban = state.bans.iter().find(|e| e.value().id == id).map(|e| {
-        let covers = match e.key() {
-            crate::bans::Key::Account(_) => "account",
-            crate::bans::Key::Addr(_) => "address",
-        };
-        (e.value().log_name().to_string(), covers)
-    });
-    if let Some((name, covers)) = ban {
+    let halves = crate::bans::with_its_half(state, id);
+    if let Some((_, ban)) = halves.first() {
         let row = crate::accounts::db::modlog::Entry {
             action: "unban",
-            target_name: &name,
-            detail: covers,
+            target_name: ban.log_name(),
+            detail: crate::bans::covers(&halves),
             ..Default::default()
         };
         if let Err(e) = modlog::put(state, session_id, row).await {
             warn!("keeping an unban: {e:#}");
             return admin_error(tx, "the unban could not be kept").await;
         }
-        match crate::bans::remove(state, id).await {
-            Ok(true) => info!(session_id, id, "admin unban"),
-            Ok(false) => {}
-            Err(e) => warn!("lifting a ban: {e:#}"),
+        for (_, half) in &halves {
+            match crate::bans::remove(state, half.id).await {
+                Ok(true) => info!(session_id, id = half.id, "admin unban"),
+                Ok(false) => {}
+                Err(e) => warn!("lifting a ban: {e:#}"),
+            }
         }
     }
     let admin = state.is_admin(session_id);

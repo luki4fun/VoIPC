@@ -20,6 +20,7 @@ use std::task::{Context, Poll, Waker};
 use libsignal_protocol::IdentityKeyPair;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use voipc_protocol::conv::hex;
 use voipc_protocol::gk;
 use voipc_protocol::messages::{ClientMessage, ServerMessage};
 use zeroize::Zeroizing;
@@ -519,9 +520,15 @@ pub enum GkState {
     },
     /// A fold held our posts.
     Held(HeldWhy),
-    NoKeyholder,
+    /// Nobody who holds the keys is online; `waiting`: posts of ours wait on them.
+    NoKeyholder {
+        waiting: bool,
+    },
     /// The relay refused: its reason.
     Refused(String),
+    /// The relay's own rules refused a post of ours (too many at once, slow mode, a
+    /// restriction): its words. The keys are fine.
+    PostRefused(String),
 }
 
 /// Why a fold held our posts.
@@ -581,8 +588,10 @@ pub enum GkEvent {
         channel_id: u32,
         state: GkState,
     },
+    /// A post of ours given up; `post_id` is its message id, so its row can say so.
     PostDropped {
         channel_id: u32,
+        post_id: [u8; 16],
         why: Dropped,
     },
     /// New readers a fold showed; `unchecked`: listed with no name to show.
@@ -630,29 +639,37 @@ impl GkEvent {
     /// The front end's event (U1's contract), name and payload, as both backends emit it.
     pub fn to_wire(&self, names: &dyn GkNames) -> (&'static str, Value) {
         let name = |m: &Option<MemberId>| m.as_ref().and_then(|m| names.name(m));
+        let waits = |waiting: bool| if waiting { "waiting" } else { "" }.to_string();
         match self {
             GkEvent::State { channel_id, state } => {
+                let post = matches!(state, GkState::PostRefused(_));
                 let (s, why, who) = match state {
                     GkState::Ok => ("ok", String::new(), None),
-                    GkState::Late { waiting } => {
-                        let why = if *waiting { "waiting" } else { "" };
-                        ("late", why.to_string(), None)
-                    }
+                    GkState::Late { waiting } => ("late", waits(*waiting), None),
                     GkState::Held(HeldWhy::Guest) => ("held", "guest".into(), None),
                     GkState::Held(HeldWhy::Pin) => ("held", "pin".into(), None),
                     GkState::Held(HeldWhy::OldCounter(m)) => {
                         ("held", "old_counter".into(), name(m))
                     }
-                    GkState::NoKeyholder => ("no_keyholder", String::new(), None),
-                    GkState::Refused(reason) => ("refused", reason.clone(), None),
+                    GkState::NoKeyholder { waiting } => ("no_keyholder", waits(*waiting), None),
+                    GkState::Refused(reason) | GkState::PostRefused(reason) => {
+                        ("refused", reason.clone(), None)
+                    }
                 };
                 let mut v = json!({ "channel_id": channel_id, "state": s, "why": why });
                 if let Some(n) = who {
                     v["name"] = n.into();
                 }
+                if post {
+                    v["post"] = true.into();
+                }
                 ("gk-state", v)
             }
-            GkEvent::PostDropped { channel_id, why } => {
+            GkEvent::PostDropped {
+                channel_id,
+                post_id,
+                why,
+            } => {
                 let why = match why {
                     Dropped::NoKeyholder => "no_keyholder",
                     Dropped::Late => "late",
@@ -661,7 +678,11 @@ impl GkEvent {
                 };
                 (
                     "gk-post-dropped",
-                    json!({ "channel_id": channel_id, "why": why }),
+                    json!({
+                        "channel_id": channel_id,
+                        "message_id": hex(post_id),
+                        "why": why,
+                    }),
                 )
             }
             GkEvent::Readers {
@@ -986,6 +1007,7 @@ impl GroupKeying {
                 | GkEvent::PostDropped {
                     channel_id,
                     why: Dropped::Late,
+                    ..
                 } => Some(*channel_id),
                 _ => None,
             })
@@ -1163,6 +1185,27 @@ impl GroupKeying {
         };
         m.writer.hold(post_id, envelope.to_vec(), c.now);
         writer::flush(m, who, st, &mut c, &mut out);
+        out
+    }
+
+    /// Media came in voice room `channel_id` that this device holds no key for (an epoch it
+    /// was not given, or a sender its roster does not seat) for longer than a join or a switch
+    /// of epochs takes: the room's head is asked again, at the pace of any fetch. A seat the
+    /// relay took out while this connection stayed in the room comes back so (a relay before
+    /// 1.18.0-rc.2 did that at a join of the room one stands in): the relay answers that it
+    /// holds no seat keys, the fetch goes again with the connection's pair, and a Join seats
+    /// it. Seated all along, the answer is the head it holds. Voice must not break (§5.9).
+    pub fn voice_unreadable(&mut self, channel_id: u32, c: GkCtx) -> GkOut {
+        let mut out = GkOut::default();
+        let Some(group) = self.channels.get(&channel_id) else {
+            return out;
+        };
+        let (Some(who), Some(m)) = (self.who.as_mut(), self.groups.get_mut(group)) else {
+            return out;
+        };
+        if m.t.kind == GroupKind::Voice {
+            m.fetch(who, c.now, &mut out);
+        }
         out
     }
 

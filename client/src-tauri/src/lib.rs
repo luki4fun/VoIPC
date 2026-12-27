@@ -17,8 +17,9 @@ const _: () = {
 mod account;
 mod app_log;
 mod app_state;
-#[cfg(not(target_os = "android"))]
 mod camera_capture;
+mod camera_preview;
+mod camera_test;
 mod chat_history;
 mod commands;
 mod config;
@@ -31,6 +32,7 @@ mod files;
 mod gk_local;
 mod gk_net;
 mod global_keys;
+mod http1;
 mod import;
 #[cfg(not(target_os = "android"))]
 mod main_window;
@@ -43,7 +45,11 @@ mod problem_report;
 mod screenshare;
 #[cfg(not(target_os = "android"))]
 mod sdk;
+mod storage_trouble;
+mod tones;
 mod transport;
+#[cfg(not(target_os = "android"))]
+mod tray;
 mod updater;
 #[cfg(test)]
 mod upgrade_fixtures;
@@ -52,11 +58,6 @@ mod view_timing;
 
 use app_state::AppState;
 use tauri::Manager;
-
-/// Whether the system tray was created. When it wasn't (e.g. libappindicator
-/// missing on Linux), close-to-tray is disabled so closing the window quits.
-#[cfg(not(target_os = "android"))]
-static TRAY_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether a window of ours may go to `url`: never a file on this device.
 fn page_may_open(url: &tauri::Url) -> bool {
@@ -102,7 +103,11 @@ pub fn run() {
          `npm run build` — otherwise the window will say \"Connection refused\"."
     );
 
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // The first plugin: a second start ends here, before it opens anything of ours
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.plugin(one_instance());
+    let builder = builder
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         // A file dropped where the page does not take it would have the
@@ -126,6 +131,7 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     builder
         .manage(AppState::new())
+        .manage(camera_test::CameraTest::default())
         .setup(|app| {
             // On Android, dirs::config_dir() returns None (no $HOME env var).
             // Use Tauri's app_data_dir() which resolves to the app's private files dir.
@@ -223,13 +229,14 @@ pub fn run() {
                 loop {
                     interval.tick().await;
                     let state = handle.state::<AppState>();
-                    chat_history::flush_chat_to_disk(&state).await;
+                    let history = chat_history::flush_chat_to_disk(&state).await;
+                    storage_trouble::look(&handle, history);
                 }
             });
 
             // Spawn global key listener for PTT that works even when unfocused.
-            // Linux: evdev (reads /dev/input directly — works on X11 + Wayland)
-            // Other: rdev (OS-level keyboard hook)
+            // Linux: evdev (reads /dev/input directly — works on X11 + Wayland), else X11
+            // Windows: our own keyboard hook
             // Keys are NOT consumed — they still propagate to all other applications.
             global_keys::spawn_listener(
                 app.handle().clone(),
@@ -264,14 +271,15 @@ pub fn run() {
                     if let Some(window) = app.get_webview_window("main") {
                         if window.is_visible().unwrap_or(false) {
                             let _ = window.hide();
-                            // Gone to the tray: our camera goes off (privacy rule 3)
+                            // Gone to the tray: our camera goes off (privacy rule 3), and a
+                            // camera test ends
                             network::camera::main_window_hidden(app);
+                            camera_test::window_hidden(app);
+                            // Its page watches cameras only while it is on screen
+                            main_window::changed(app);
                         } else {
-                            let _ = window.show();
-                            let _ = window.set_focus();
+                            main_window::raise(app);
                         }
-                        // Its page watches cameras only while it is on screen
-                        main_window::changed(app);
                     }
                 }
 
@@ -327,7 +335,7 @@ pub fn run() {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_tray));
                 std::panic::set_hook(prev_hook);
                 match result {
-                    Ok(Ok(())) => TRAY_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed),
+                    Ok(Ok(())) => tray::built(),
                     Ok(Err(e)) => {
                         tracing::warn!("System tray unavailable ({e}) — running without tray; closing the window will quit")
                     }
@@ -340,22 +348,14 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Close-to-tray: intercept only the main window's close, and only
-            // when a tray actually exists to bring the window back
+            // Close-to-tray: only the main window's close, and only where a tray icon
+            // brings the window back (tray.rs)
             #[cfg(not(target_os = "android"))]
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main"
-                    && TRAY_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
-                {
+                if window.label() == "main" {
                     api.prevent_close();
-                    let _ = window.hide();
-                    // Closed to the tray: our camera goes off, the call keeps running
-                    network::camera::main_window_hidden(window.app_handle());
-                    main_window::changed(window.app_handle());
-                } else if window.label() == "main" {
-                    // Closing the window is quitting: let the chat save first
-                    api.prevent_close();
-                    request_quit(window.app_handle());
+                    let window = window.clone();
+                    tauri::async_runtime::spawn(async move { close_main_window(&window).await });
                 }
             }
             // Minimized or restored (Windows: a resize to 0x0 and back; Linux: tao reports an
@@ -378,6 +378,15 @@ pub fn run() {
                     global_keys::window_lost_focus(window.app_handle());
                 }
             }
+            // The keyboard hook hears no key while one of our windows is in front
+            #[cfg(target_os = "windows")]
+            if let tauri::WindowEvent::Focused(true) = event {
+                if window.label() == "main" {
+                    global_keys::window_got_focus();
+                } else {
+                    global_keys::popout_got_focus(window.app_handle());
+                }
+            }
             #[cfg(target_os = "android")]
             let _ = (window, event);
         })
@@ -394,6 +403,7 @@ pub fn run() {
             account::account_provider_unlink,
             account::account_password_change,
             account::account_recovery_key_new,
+            account::account_totp_enable,
             account::account_leave,
             account::account_purge,
             account::account_delete,
@@ -452,6 +462,7 @@ pub fn run() {
             emotes::emote_cache_clear,
             emote_sources::fetch_emote_source,
             import::import_open,
+            import::import_look,
             import::import_plan,
             import::import_run,
             import::import_stop,
@@ -496,6 +507,9 @@ pub fn run() {
             global_keys::set_deafen_key,
             chat_history::set_chat_history_disabled,
             commands::set_ui_prefs,
+            #[cfg(not(target_os = "android"))]
+            main_window::raise_main_window,
+            storage_trouble::storage_trouble,
             // Chat history (encrypted file)
             chat_history::get_chat_history_status,
             chat_history::unlock_chat_history,
@@ -520,6 +534,11 @@ pub fn run() {
             network::camera::camera_devices,
             network::camera::open_camera_preview,
             network::camera::close_camera_preview,
+            camera_preview::set_own_picture_shown,
+            #[cfg(target_os = "android")]
+            camera_capture::set_screen_turn,
+            camera_test::open_camera_test,
+            camera_test::close_camera_test,
             network::camera::start_camera,
             network::camera::stop_camera,
             network::camera::get_camera_stats,
@@ -543,6 +562,7 @@ pub fn run() {
             // Global PTT key binding
             global_keys::set_ptt_key,
             global_keys::set_ptt_hold_mode,
+            global_keys::global_keys_problem,
             // Voice activation
             network::capture::set_voice_mode,
             network::capture::set_vad_threshold,
@@ -603,18 +623,23 @@ pub fn run() {
             commands::browse_sound_file,
             commands::set_sound_settings,
             commands::preview_sound,
+            commands::preview_tone,
             commands::quit_app,
             network::share::open_share_popout,
             updater::updates_supported,
             updater::pending_update,
             updater::check_for_update,
+            updater::open_download_page,
             updater::third_party_notices,
             updater::install_update,
             updater::set_check_updates,
             // The problem report (1.17): facts, the kept log, its issue page
             problem_report::problem_report_facts,
             problem_report::problem_report_log,
+            problem_report::problem_report_crash,
             problem_report::problem_report_open_issue,
+            problem_report::send::problem_report_inbox,
+            problem_report::send::problem_report_send,
         ])
         .build(tauri::generate_context!())
         .map(|app| {
@@ -623,14 +648,27 @@ pub fn run() {
                 // not written yet, or the last seconds of chat are lost (H4-09)
                 if let tauri::RunEvent::Exit = event {
                     let state = app.state::<AppState>();
-                    tauri::async_runtime::block_on(crate::chat_history::flush_chat_to_disk(&state));
+                    let flush = crate::chat_history::flush_chat_to_disk(&state);
+                    if let Err(e) = tauri::async_runtime::block_on(flush) {
+                        tracing::error!("the chat history was not written at the end: {e}");
+                    }
                 }
             })
         })
         .unwrap_or_else(|e| {
             tracing::error!("Tauri runtime failed: {e}");
+            // A Windows app has no console: without a window of its own it just never appears
             #[cfg(not(target_os = "android"))]
-            eprintln!("Tauri runtime failed: {e}");
+            {
+                eprintln!("Tauri runtime failed: {e}");
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("VoIPC could not start")
+                    .set_description(format!(
+                        "{e}\n\nPlease report this: https://github.com/luki4fun/voipc/issues"
+                    ))
+                    .show();
+            }
         });
 }
 
@@ -649,8 +687,74 @@ fn request_quit(app: &tauri::AppHandle) {
     });
 }
 
+/// The main window's X was pressed.
+#[cfg(not(target_os = "android"))]
+async fn close_main_window(window: &tauri::Window) {
+    let app = window.app_handle();
+    let in_call = app.state::<AppState>().voice_id().is_some();
+    match tray::on_close(in_call).await {
+        tray::OnClose::ToTray => {
+            let _ = window.hide();
+            // Our camera goes off, the call keeps running; a camera test ends
+            network::camera::main_window_hidden(app);
+            camera_test::window_hidden(app);
+        }
+        tray::OnClose::Minimize => {
+            let _ = window.minimize();
+            // A desktop without a taskbar (sway) leaves the window as it is: not without a word
+            let _ = tauri::Emitter::emit(app, "close-kept-open", ());
+        }
+        // Closing the window is quitting: let the chat save first
+        tray::OnClose::Quit => return request_quit(app),
+    }
+    main_window::changed(app);
+}
+
+/// One VoIPC per data folder: a second start raises the first one's window and ends. Two of them
+/// overwrote each other's settings and history. (Windows has one data folder per user, and the
+/// plugin's lock is per sign-in there.)
+#[cfg(not(target_os = "android"))]
+fn one_instance() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri_plugin_single_instance::Builder::new()
+        .callback(|app, _, _| main_window::raise(app))
+        .dbus_id(bus_name(&config::data_dir()))
+        .build()
+}
+
+/// The name a VoIPC on this data folder holds on the session bus.
+#[cfg(not(target_os = "android"))]
+fn bus_name(data_dir: &std::path::Path) -> String {
+    use std::fmt::Write;
+    let digest = ring::digest::digest(
+        &ring::digest::SHA256,
+        data_dir.as_os_str().as_encoded_bytes(),
+    );
+    let mut name = "com.voipc.app.d".to_string();
+    for byte in &digest.as_ref()[..8] {
+        let _ = write!(name, "{byte:02x}");
+    }
+    name
+}
+
 #[cfg(test)]
 mod tests {
+    /// Two data folders are two VoIPCs (the test rigs run several on one session bus), and the name
+    /// is one the bus takes.
+    #[test]
+    fn a_running_voipc_is_known_by_its_data_folder() {
+        let name = |dir: &str| super::bus_name(std::path::Path::new(dir));
+        assert_eq!(
+            name("/home/me/.config/VoIPC"),
+            name("/home/me/.config/VoIPC")
+        );
+        assert_ne!(name("/home/me/.config/VoIPC"), name("/tmp/rig/VoIPC"));
+        let name = name("/home/me/.config/VoIPC");
+        let last = name
+            .strip_prefix("com.voipc.app.d")
+            .expect("our own prefix");
+        assert!(last.len() == 16 && last.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
     /// R3-07: a dropped file is never opened in place of the app; the app's
     /// own pages (and the dev server's) are.
     #[test]

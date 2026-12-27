@@ -3046,9 +3046,8 @@ dependencies = [
 
 [[package]]
 name = "image-webp"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+version = "0.2.5"
+source = "git+https://github.com/luki4fun/l4f-media.git?tag=v0.1.1#b41f662cad14184f27322b22686dda50313b0620"
 dependencies = [
  "byteorder-lite",
  "quick-error",
@@ -3429,8 +3428,8 @@ dependencies = [
 
 [[package]]
 name = "l4f-audio"
-version = "0.1.0"
-source = "git+https://github.com/luki4fun/l4f-audio.git?tag=v0.1.1#3559b88d7f7b1526d263b228f9c77e45047ac6a2"
+version = "0.1.3"
+source = "git+https://github.com/luki4fun/l4f-audio.git?tag=v0.1.3#0ff2a38d2faadeabd39c685038d36d5bbd9c0ee1"
 dependencies = [
  "anyhow",
  "audiopus",
@@ -3447,8 +3446,8 @@ dependencies = [
 
 [[package]]
 name = "l4f-media"
-version = "0.1.0"
-source = "git+https://github.com/luki4fun/l4f-media.git?tag=v0.1.0#1a187690fa585e83f0cf9d259a22676aa6558abf"
+version = "0.1.1"
+source = "git+https://github.com/luki4fun/l4f-media.git?tag=v0.1.1#b41f662cad14184f27322b22686dda50313b0620"
 dependencies = [
  "gif",
  "image-webp",
@@ -3460,8 +3459,8 @@ dependencies = [
 
 [[package]]
 name = "l4f-video"
-version = "0.1.0"
-source = "git+https://github.com/luki4fun/l4f-video.git?tag=v0.1.1#9fb30c6e03caf10abd1b3bbef5a6ef772f27f8fc"
+version = "0.1.2"
+source = "git+https://github.com/luki4fun/l4f-video.git?tag=v0.1.2#a30617fdc674d87c57c21c0ab60108f5fa5708a3"
 dependencies = [
  "anyhow",
  "ffmpeg-next",
@@ -7123,6 +7122,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tauri-plugin-single-instance"
+version = "2.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "726b6da0dd5bd1344f84f4108a622c07d01923baacb5c803a605189672c5352f"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "tauri-plugin-updater"
 version = "2.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7912,7 +7927,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voipc-client"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -7945,6 +7960,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-notification",
  "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tokio",
  "tokio-rustls",
@@ -7965,7 +7981,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-crypto"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7980,6 +7996,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "signal-crypto",
  "thiserror 2.0.21",
  "tracing",
  "uuid",
@@ -7989,7 +8006,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-game"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "anyhow",
  "l4f-audio",
@@ -8001,7 +8018,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-import"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "postcard",
  "serde",
@@ -8012,7 +8029,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-protocol"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "bytes",
  "postcard",
@@ -8025,7 +8042,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-accounts"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -8052,7 +8069,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-control"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -8063,7 +8080,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-files"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "bytes",
  "rand 0.10.4",
@@ -8079,7 +8096,7 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-gk"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -8097,11 +8114,11 @@ dependencies = [
 
 [[package]]
 name = "voipc-relay-rate"
-version = "1.17.0"
+version = "1.18.0"
 
 [[package]]
 name = "voipc-server"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -8143,12 +8160,13 @@ dependencies = [
  "voipc-relay-rate",
  "webpki-roots",
  "wtransport",
+ "x509-parser",
  "zeroize",
 ]
 
 [[package]]
 name = "voipc-share"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "anyhow",
  "ffmpeg-next",
@@ -8910,7 +8928,7 @@ dependencies = [
 [[package]]
 name = "wtransport"
 version = "0.7.2"
-source = "git+https://github.com/luki4fun/wtransport.git?tag=0.7.2-voipc.1#3a749b0349d4fb0fcdc23afcbe2a6af439c25b1c"
+source = "git+https://github.com/luki4fun/wtransport.git?tag=0.7.2-voipc.2#5e251996fca61593b4dbac9ebba92510bbb1fa27"
 dependencies = [
  "bytes",
  "pem 3.0.6",
@@ -8933,7 +8951,7 @@ dependencies = [
 [[package]]
 name = "wtransport-proto"
 version = "0.7.2"
-source = "git+https://github.com/luki4fun/wtransport.git?tag=0.7.2-voipc.1#3a749b0349d4fb0fcdc23afcbe2a6af439c25b1c"
+source = "git+https://github.com/luki4fun/wtransport.git?tag=0.7.2-voipc.2#5e251996fca61593b4dbac9ebba92510bbb1fa27"
 dependencies = [
  "httlib-huffman",
  "octets",
@@ -9288,15 +9306,15 @@ dependencies = [
 
 [[package]]
 name = "zune-core"
-version = "0.5.3"
+version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b"
+checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
 
 [[package]]
 name = "zune-jpeg"
-version = "0.5.15"
+version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+checksum = "6eb1cee40a2340f6da285a47e41ff72a40a3a62b23ded56a1612683014489165"
 dependencies = [
  "zune-core",
 ]

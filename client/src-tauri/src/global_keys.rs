@@ -3,7 +3,9 @@
 //!
 //! - **Linux**: Tries `evdev` first (reads `/dev/input/event*` directly — works on X11 + Wayland,
 //!   requires user in `input` group). Falls back to `rdev` (X11 XRecord — no special permissions).
-//! - **Other platforms**: Uses `rdev` which hooks into OS-level keyboard events.
+//! - **Windows**: a keyboard hook of our own (`windows_hook`), by the key's place on the keyboard
+//!   (`scan_codes`). It hears nothing while one of our windows is in front (tao's raw input
+//!   silences it): there the page hears the keys itself (VoiceKeys.svelte).
 //! - **Android**: No-op. PTT is handled via on-screen button and volume key interception.
 
 // Android has no global keyboard hooks — PTT uses touch UI + volume keys instead.
@@ -17,6 +19,11 @@ pub fn spawn_listener(
 ) {
     tracing::info!("Global PTT: not available on Android (using touch UI + volume keys)");
 }
+
+#[cfg(any(target_os = "windows", test))]
+mod scan_codes;
+#[cfg(target_os = "windows")]
+mod windows_hook;
 
 #[cfg(not(target_os = "android"))]
 use std::collections::HashSet;
@@ -42,6 +49,27 @@ use crate::app_state::{PttBinding, VoiceMode};
 const LINUX_KEYS_REASON: &str = "VoIPC cannot read the keyboard while it is in the background. \
      On Wayland that needs read access to the input devices: \
      `sudo usermod -aG input $USER`, then log out and back in.";
+
+/// Why the keys do not work outside the window, once that is known: the listener finds out
+/// seconds before the page can hear an event, so the page asks (`global_keys_problem`).
+static KEYS_PROBLEM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Kept for a page that asks later, and said to one that listens already.
+#[cfg(not(target_os = "android"))]
+fn keys_unavailable(handle: &tauri::AppHandle, reason: &str) {
+    let reason = KEYS_PROBLEM.get_or_init(|| reason.to_owned());
+    let _ = handle.emit(
+        "global-keys-unavailable",
+        serde_json::json!({ "reason": reason }),
+    );
+}
+
+/// Why the talk key and the mute and deafen keys do nothing while the window is in the
+/// background; None while they work.
+#[tauri::command]
+pub fn global_keys_problem() -> Option<String> {
+    KEYS_PROBLEM.get().cloned()
+}
 
 #[cfg(not(target_os = "android"))]
 /// Spawn a background thread that monitors global keyboard events and triggers
@@ -82,14 +110,11 @@ pub fn spawn_listener(
             // toast below never fires — yet it hears keys only while an X11
             // window has focus, which on a Wayland desktop is almost never (H4-13).
             if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                let _ = handle.emit(
-                    "global-keys-unavailable",
-                    serde_json::json!({ "reason": LINUX_KEYS_REASON }),
-                );
+                keys_unavailable(&handle, LINUX_KEYS_REASON);
             }
         }
 
-        run_rdev_loop(
+        run_hook_loop(
             handle,
             ptt_binding,
             ptt_hold_mode,
@@ -118,84 +143,90 @@ fn check_toggle_hotkey(
 }
 
 // ===========================================================================
-// rdev-based listener (all platforms — X11 on Linux, native hooks on Windows)
+// The system-wide hook: our own on Windows, rdev elsewhere (X11 on Linux)
 // ===========================================================================
 
+/// The Ctrl that Windows sends along with AltGr, which is no key of its own (`scan_codes`). It is
+/// the Ctrl of a binding made with AltGr, which the page writes as Ctrl+Alt, and of no other.
 #[cfg(not(target_os = "android"))]
-fn js_code_to_rdev_key(code: &str) -> Option<rdev::Key> {
+const ALT_GR: &str = "AltGrControl";
+
+/// The page's name of a key (`KeyboardEvent.code`), for each a binding can name.
+#[cfg(not(any(target_os = "android", target_os = "windows")))]
+fn code_of(key: rdev::Key) -> Option<&'static str> {
     use rdev::Key;
-    match code {
-        "Space" => Some(Key::Space),
-        "KeyA" => Some(Key::KeyA),
-        "KeyB" => Some(Key::KeyB),
-        "KeyC" => Some(Key::KeyC),
-        "KeyD" => Some(Key::KeyD),
-        "KeyE" => Some(Key::KeyE),
-        "KeyF" => Some(Key::KeyF),
-        "KeyG" => Some(Key::KeyG),
-        "KeyH" => Some(Key::KeyH),
-        "KeyI" => Some(Key::KeyI),
-        "KeyJ" => Some(Key::KeyJ),
-        "KeyK" => Some(Key::KeyK),
-        "KeyL" => Some(Key::KeyL),
-        "KeyM" => Some(Key::KeyM),
-        "KeyN" => Some(Key::KeyN),
-        "KeyO" => Some(Key::KeyO),
-        "KeyP" => Some(Key::KeyP),
-        "KeyQ" => Some(Key::KeyQ),
-        "KeyR" => Some(Key::KeyR),
-        "KeyS" => Some(Key::KeyS),
-        "KeyT" => Some(Key::KeyT),
-        "KeyU" => Some(Key::KeyU),
-        "KeyV" => Some(Key::KeyV),
-        "KeyW" => Some(Key::KeyW),
-        "KeyX" => Some(Key::KeyX),
-        "KeyY" => Some(Key::KeyY),
-        "KeyZ" => Some(Key::KeyZ),
-        "Digit0" => Some(Key::Num0),
-        "Digit1" => Some(Key::Num1),
-        "Digit2" => Some(Key::Num2),
-        "Digit3" => Some(Key::Num3),
-        "Digit4" => Some(Key::Num4),
-        "Digit5" => Some(Key::Num5),
-        "Digit6" => Some(Key::Num6),
-        "Digit7" => Some(Key::Num7),
-        "Digit8" => Some(Key::Num8),
-        "Digit9" => Some(Key::Num9),
-        "F1" => Some(Key::F1),
-        "F2" => Some(Key::F2),
-        "F3" => Some(Key::F3),
-        "F4" => Some(Key::F4),
-        "F5" => Some(Key::F5),
-        "F6" => Some(Key::F6),
-        "F7" => Some(Key::F7),
-        "F8" => Some(Key::F8),
-        "F9" => Some(Key::F9),
-        "F10" => Some(Key::F10),
-        "F11" => Some(Key::F11),
-        "F12" => Some(Key::F12),
-        "ShiftLeft" => Some(Key::ShiftLeft),
-        "ShiftRight" => Some(Key::ShiftRight),
-        "ControlLeft" => Some(Key::ControlLeft),
-        "ControlRight" => Some(Key::ControlRight),
-        "AltLeft" => Some(Key::Alt),
-        "AltRight" => Some(Key::AltGr),
-        "CapsLock" => Some(Key::CapsLock),
-        "Tab" => Some(Key::Tab),
-        "Backquote" => Some(Key::BackQuote),
-        "Minus" => Some(Key::Minus),
-        "Equal" => Some(Key::Equal),
-        "BracketLeft" => Some(Key::LeftBracket),
-        "BracketRight" => Some(Key::RightBracket),
-        "Backslash" => Some(Key::BackSlash),
-        "Semicolon" => Some(Key::SemiColon),
-        "Quote" => Some(Key::Quote),
-        "Comma" => Some(Key::Comma),
-        "Period" => Some(Key::Dot),
-        "Slash" => Some(Key::Slash),
-        "Escape" => Some(Key::Escape),
-        _ => None,
-    }
+    Some(match key {
+        Key::Space => "Space",
+        Key::KeyA => "KeyA",
+        Key::KeyB => "KeyB",
+        Key::KeyC => "KeyC",
+        Key::KeyD => "KeyD",
+        Key::KeyE => "KeyE",
+        Key::KeyF => "KeyF",
+        Key::KeyG => "KeyG",
+        Key::KeyH => "KeyH",
+        Key::KeyI => "KeyI",
+        Key::KeyJ => "KeyJ",
+        Key::KeyK => "KeyK",
+        Key::KeyL => "KeyL",
+        Key::KeyM => "KeyM",
+        Key::KeyN => "KeyN",
+        Key::KeyO => "KeyO",
+        Key::KeyP => "KeyP",
+        Key::KeyQ => "KeyQ",
+        Key::KeyR => "KeyR",
+        Key::KeyS => "KeyS",
+        Key::KeyT => "KeyT",
+        Key::KeyU => "KeyU",
+        Key::KeyV => "KeyV",
+        Key::KeyW => "KeyW",
+        Key::KeyX => "KeyX",
+        Key::KeyY => "KeyY",
+        Key::KeyZ => "KeyZ",
+        Key::Num0 => "Digit0",
+        Key::Num1 => "Digit1",
+        Key::Num2 => "Digit2",
+        Key::Num3 => "Digit3",
+        Key::Num4 => "Digit4",
+        Key::Num5 => "Digit5",
+        Key::Num6 => "Digit6",
+        Key::Num7 => "Digit7",
+        Key::Num8 => "Digit8",
+        Key::Num9 => "Digit9",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        Key::ShiftLeft => "ShiftLeft",
+        Key::ShiftRight => "ShiftRight",
+        Key::ControlLeft => "ControlLeft",
+        Key::ControlRight => "ControlRight",
+        Key::Alt => "AltLeft",
+        Key::AltGr => "AltRight",
+        Key::CapsLock => "CapsLock",
+        Key::Tab => "Tab",
+        Key::BackQuote => "Backquote",
+        Key::Minus => "Minus",
+        Key::Equal => "Equal",
+        Key::LeftBracket => "BracketLeft",
+        Key::RightBracket => "BracketRight",
+        Key::BackSlash => "Backslash",
+        Key::SemiColon => "Semicolon",
+        Key::Quote => "Quote",
+        Key::Comma => "Comma",
+        Key::Dot => "Period",
+        Key::Slash => "Slash",
+        Key::Escape => "Escape",
+        _ => return None,
+    })
 }
 
 /// Opens and closes the microphone in the order the key moved.
@@ -327,6 +358,15 @@ impl HookGate {
         new
     }
 
+    /// The binding's key went up though the hook never saw it go down: it was pressed in our
+    /// window, where the Windows hook hears nothing, and carried out of it. That hold is over,
+    /// and the next press is a new one.
+    fn let_go_unheard(&mut self, now: Instant) {
+        if self.carried.is_some() {
+            self.released = Some(now);
+        }
+    }
+
     /// The window lost focus: whether it lets go of the user's hold
     /// (`focus_loss_releases`). In push-to-talk a hold is carried from here: the
     /// user's, one the hook still sees, or one the hook saw go up a hand-over
@@ -377,9 +417,14 @@ fn hook_edge(ptt: &tokio::sync::mpsc::UnboundedSender<bool>, pressed: bool) {
 #[cfg(not(target_os = "android"))]
 pub fn window_lost_focus(handle: &tauri::AppHandle) {
     let state = handle.state::<AppState>();
-    if !focus_lost_lets_go(&state.voice_mode, &state.ptt_user) {
-        return;
+    if focus_lost_lets_go(&state.voice_mode, &state.ptt_user) {
+        let_go(handle);
     }
+}
+
+/// Ends the user's push-to-talk, as letting go of the key does.
+#[cfg(not(target_os = "android"))]
+fn let_go(handle: &tauri::AppHandle) {
     let handle = handle.clone();
     tauri::async_runtime::spawn(async move {
         let state = handle.state::<AppState>();
@@ -411,113 +456,169 @@ fn focus_loss_releases(mode: VoiceMode, user_holds: bool) -> bool {
     mode == VoiceMode::Ptt && user_holds
 }
 
+/// Are the modifiers a binding names down?
 #[cfg(not(target_os = "android"))]
-fn rdev_binding_matches(held: &HashSet<rdev::Key>, binding: &PttBinding) -> bool {
-    use rdev::Key;
-    if binding.ctrl && !held.contains(&Key::ControlLeft) && !held.contains(&Key::ControlRight) {
-        return false;
-    }
-    if binding.alt && !held.contains(&Key::Alt) && !held.contains(&Key::AltGr) {
-        return false;
-    }
-    if binding.shift && !held.contains(&Key::ShiftLeft) && !held.contains(&Key::ShiftRight) {
-        return false;
-    }
-    if let Some(target) = js_code_to_rdev_key(&binding.code) {
-        held.contains(&target)
-    } else {
-        false
-    }
+fn modifiers_held(held: &HashSet<&'static str>, binding: &PttBinding) -> bool {
+    let down = |code: &str| held.contains(code);
+    let ctrl = down("ControlLeft") || down("ControlRight") || (binding.alt && down(ALT_GR));
+    (!binding.ctrl || ctrl)
+        && (!binding.alt || down("AltLeft") || down("AltRight"))
+        && (!binding.shift || down("ShiftLeft") || down("ShiftRight"))
 }
 
 #[cfg(not(target_os = "android"))]
-fn rdev_binding_held(held: &HashSet<rdev::Key>, binding: &PttBinding) -> bool {
-    use rdev::Key;
+fn binding_matches(held: &HashSet<&'static str>, binding: &PttBinding) -> bool {
+    modifiers_held(held, binding) && held.contains(binding.code.as_str())
+}
+
+#[cfg(not(target_os = "android"))]
+fn binding_held(held: &HashSet<&'static str>, binding: &PttBinding) -> bool {
     if !binding.ctrl && !binding.alt && !binding.shift {
-        return rdev_binding_matches(held, binding);
-    }
-    if binding.ctrl && !held.contains(&Key::ControlLeft) && !held.contains(&Key::ControlRight) {
-        return false;
-    }
-    if binding.alt && !held.contains(&Key::Alt) && !held.contains(&Key::AltGr) {
-        return false;
-    }
-    if binding.shift && !held.contains(&Key::ShiftLeft) && !held.contains(&Key::ShiftRight) {
-        return false;
+        return binding_matches(held, binding);
     }
     // Hold mode: the modifiers alone keep it open once the trigger started
     // it, as the window's own keys do (VoiceKeys.svelte `shouldStopPtt`)
-    true
+    modifiers_held(held, binding)
+}
+
+/// The keys the hook heard go down and not up yet, and which bindings they hold.
+#[cfg(not(target_os = "android"))]
+#[derive(Default)]
+struct Heard {
+    keys: HashSet<&'static str>,
+    ptt: bool,
+    mute: bool,
+    deafen: bool,
 }
 
 #[cfg(not(target_os = "android"))]
-fn run_rdev_loop(
+impl Heard {
+    /// One key went down or up: the talk key's edge, if it is one.
+    fn key(
+        &mut self,
+        code: &'static str,
+        down: bool,
+        ptt: &PttBinding,
+        hold: bool,
+    ) -> Option<bool> {
+        let held = if down {
+            self.keys.insert(code);
+            self.ptt || binding_matches(&self.keys, ptt)
+        } else {
+            self.keys.remove(code);
+            let still = if hold { binding_held } else { binding_matches };
+            self.ptt && still(&self.keys, ptt)
+        };
+        (std::mem::replace(&mut self.ptt, held) != held).then_some(held)
+    }
+}
+
+/// The hook starts from no key held at the next one it hears (`window_got_focus`).
+#[cfg(any(target_os = "windows", test))]
+static HOOK_FORGETS: AtomicBool = AtomicBool::new(false);
+
+/// One of our windows got the keyboard (lib.rs). The hook hears nothing from here until another
+/// program has it, so a key let go in our window never went up for it: the next press outside was
+/// no new one, and nobody heard it (rc.8, MISS-1). So it forgets what it holds, and a carried hold
+/// too, whose release it would wait for. What the person holds in the window is the page's to know.
+#[cfg(any(target_os = "windows", test))]
+pub fn window_got_focus() {
+    HOOK_FORGETS.store(true, Ordering::Relaxed);
+    let mut gate = hook_gate();
+    gate.holds = false;
+    gate.carried = None;
+}
+
+/// The share's pop-out got the keyboard (lib.rs). It has no talk key, so nobody hears one let go
+/// over it, and the hook has forgotten that it was down: the microphone would stay open. The hold
+/// ends here. Still down in the next program, a key that repeats opens it again.
+#[cfg(target_os = "windows")]
+pub fn popout_got_focus(handle: &tauri::AppHandle) {
+    let state = handle.state::<AppState>();
+    if popout_ends_hold(&state.voice_mode, &state.ptt_user) {
+        let_go(handle);
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn popout_ends_hold(voice_mode: &std::sync::atomic::AtomicU8, ptt_user: &AtomicBool) -> bool {
+    window_got_focus();
+    let mode = VoiceMode::from_u8(voice_mode.load(Ordering::Relaxed));
+    focus_loss_releases(mode, ptt_user.load(Ordering::Relaxed))
+}
+
+/// What the hook does with each key that goes down or up, by the page's name of it.
+#[cfg(not(target_os = "android"))]
+fn on_key(
+    handle: tauri::AppHandle,
+    ptt_binding: Arc<std::sync::RwLock<PttBinding>>,
+    ptt_hold_mode: Arc<AtomicBool>,
+    mute_binding: Arc<std::sync::RwLock<Option<PttBinding>>>,
+    deafen_binding: Arc<std::sync::RwLock<Option<PttBinding>>>,
+) -> impl FnMut(&'static str, bool) {
+    let mut heard = Heard::default();
+    let ptt = spawn_ptt_worker(handle.clone());
+    move |code, down| {
+        #[cfg(target_os = "windows")]
+        if HOOK_FORGETS.swap(false, Ordering::Relaxed) {
+            heard = Heard::default();
+        }
+        let (edge, trigger) = {
+            let b = ptt_binding.read().unwrap_or_else(|p| p.into_inner());
+            let hold = ptt_hold_mode.load(Ordering::Relaxed);
+            (heard.key(code, down, &b, hold), b.code == code)
+        };
+        // Mute/deafen toggle hotkeys — checked on every key transition
+        let matches = |binding: &std::sync::RwLock<Option<PttBinding>>, keys: &HashSet<_>| {
+            let b = binding.read().unwrap_or_else(|p| p.into_inner());
+            b.as_ref().is_some_and(|b| binding_matches(keys, b))
+        };
+        let mute = matches(&mute_binding, &heard.keys);
+        check_toggle_hotkey(&handle, mute, &mut heard.mute, "toggle-mute-request");
+        let deafen = matches(&deafen_binding, &heard.keys);
+        check_toggle_hotkey(&handle, deafen, &mut heard.deafen, "toggle-deafen-request");
+
+        match edge {
+            Some(pressed) => hook_edge(&ptt, pressed),
+            None if trigger && !down => hook_gate().let_go_unheard(Instant::now()),
+            None => {}
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn run_hook_loop(
     handle: tauri::AppHandle,
     ptt_binding: Arc<std::sync::RwLock<PttBinding>>,
     ptt_hold_mode: Arc<AtomicBool>,
     mute_binding: Arc<std::sync::RwLock<Option<PttBinding>>>,
     deafen_binding: Arc<std::sync::RwLock<Option<PttBinding>>>,
 ) {
-    let mut held_keys = HashSet::new();
-    let mut ptt_active = false;
-    let mut mute_active = false;
-    let mut deafen_active = false;
-    let ptt = spawn_ptt_worker(handle.clone());
-    // The callback takes the handle; this copy is for the failure below.
+    // The listener takes the handle; this copy is for the failure below.
     let on_failure = handle.clone();
-
-    let callback = move |event: rdev::Event| {
-        // Mute/deafen toggle hotkeys — checked on every key transition
-        let update_toggles = |held: &HashSet<rdev::Key>,
-                              mute_active: &mut bool,
-                              deafen_active: &mut bool,
-                              handle: &tauri::AppHandle| {
-            let m = mute_binding.read().unwrap_or_else(|p| p.into_inner());
-            let m_match = m.as_ref().is_some_and(|b| rdev_binding_matches(held, b));
-            drop(m);
-            check_toggle_hotkey(handle, m_match, mute_active, "toggle-mute-request");
-            let d = deafen_binding.read().unwrap_or_else(|p| p.into_inner());
-            let d_match = d.as_ref().is_some_and(|b| rdev_binding_matches(held, b));
-            drop(d);
-            check_toggle_hotkey(handle, d_match, deafen_active, "toggle-deafen-request");
+    let mut on_key = on_key(
+        handle,
+        ptt_binding,
+        ptt_hold_mode,
+        mute_binding,
+        deafen_binding,
+    );
+    #[cfg(target_os = "windows")]
+    let ended = windows_hook::listen(&mut on_key);
+    #[cfg(not(target_os = "windows"))]
+    let ended = rdev::listen(move |event| {
+        let (key, down) = match event.event_type {
+            rdev::EventType::KeyPress(key) => (key, true),
+            rdev::EventType::KeyRelease(key) => (key, false),
+            _ => return, // Mouse events
         };
-
-        match event.event_type {
-            rdev::EventType::KeyPress(key) => {
-                held_keys.insert(key);
-                update_toggles(&held_keys, &mut mute_active, &mut deafen_active, &handle);
-                let b = ptt_binding.read().unwrap_or_else(|p| p.into_inner());
-                let matches = rdev_binding_matches(&held_keys, &b);
-                drop(b);
-
-                if matches && !ptt_active {
-                    ptt_active = true;
-                    hook_edge(&ptt, true);
-                }
-            }
-            rdev::EventType::KeyRelease(key) => {
-                held_keys.remove(&key);
-                update_toggles(&held_keys, &mut mute_active, &mut deafen_active, &handle);
-                let b = ptt_binding.read().unwrap_or_else(|p| p.into_inner());
-                let hold = ptt_hold_mode.load(Ordering::Relaxed);
-                let still = if hold {
-                    rdev_binding_held(&held_keys, &b)
-                } else {
-                    rdev_binding_matches(&held_keys, &b)
-                };
-                drop(b);
-
-                if !still && ptt_active {
-                    ptt_active = false;
-                    hook_edge(&ptt, false);
-                }
-            }
-            _ => {} // Ignore mouse events, etc.
+        if let Some(code) = code_of(key) {
+            on_key(code, down);
         }
-    };
+    });
 
-    if let Err(e) = rdev::listen(callback) {
-        tracing::error!("Global key listener (rdev) failed: {e:?}");
+    if let Err(e) = ended {
+        tracing::error!("Global key listener failed: {e:?}");
         tracing::warn!(
             "Global PTT will not work. \
              Window-level PTT still available when app is focused."
@@ -527,15 +628,13 @@ fn run_rdev_loop(
         // the one call where it mattered. On Wayland it is the ordinary case —
         // evdev found no keyboard it may read (the `input` group) and the X11
         // fallback has no display to record.
-        let _ = on_failure.emit(
-            "global-keys-unavailable",
-            serde_json::json!({
-                "reason": if cfg!(target_os = "linux") {
-                    LINUX_KEYS_REASON
-                } else {
-                    "VoIPC cannot read the keyboard while it is in the background."
-                },
-            }),
+        keys_unavailable(
+            &on_failure,
+            if cfg!(target_os = "linux") {
+                LINUX_KEYS_REASON
+            } else {
+                "VoIPC cannot read the keyboard while it is in the background."
+            },
         );
     }
 }
@@ -680,6 +779,30 @@ fn find_evdev_keyboards() -> Vec<evdev::Device> {
         .collect()
 }
 
+/// How often the input folder is looked at for a keyboard that came or went.
+#[cfg(target_os = "linux")]
+const FOLDER_LOOK: Duration = Duration::from_secs(1);
+
+/// How long after a new device's file its rights are set, at the latest.
+#[cfg(target_os = "linux")]
+const RIGHTS_AFTER: Duration = Duration::from_secs(1);
+
+/// When a device last came into or went from the input folder.
+#[cfg(target_os = "linux")]
+fn input_folder_time() -> Option<std::time::SystemTime> {
+    std::fs::metadata("/dev/input").ok()?.modified().ok()
+}
+
+/// Whether to look for keyboards again, the last look being at `last`: when the input folder
+/// changed (seen at `changed`), and once more a moment later, because the rights on a new device
+/// are set after its file is there, which does not change the folder. Every 30 s besides.
+#[cfg(target_os = "linux")]
+fn rescan_due(now: Instant, last: Instant, changed: Option<Instant>) -> bool {
+    let not_since = |at: Instant| now >= at && last < at;
+    now.duration_since(last) > Duration::from_secs(30)
+        || changed.is_some_and(|at| not_since(at) || not_since(at + RIGHTS_AFTER))
+}
+
 #[cfg(target_os = "linux")]
 fn run_evdev_loop(
     mut devices: Vec<evdev::Device>,
@@ -725,8 +848,11 @@ fn run_evdev_loop(
     let mut held_keys: HashSet<Key> = HashSet::new();
     let mut ptt_active = false;
     let ptt = spawn_ptt_worker(handle.clone());
-    let mut last_enum = std::time::Instant::now();
+    let mut last_enum = Instant::now();
     let mut needs_reenumerate = false;
+    // The input folder as last looked at, and when it was last seen to have changed
+    let mut folder = (Instant::now(), input_folder_time());
+    let mut folder_changed = None;
     // fds that returned ENODEV this iteration (device unplugged)
     let mut dead_fds: Vec<std::os::fd::RawFd> = Vec::new();
 
@@ -810,8 +936,15 @@ fn run_evdev_loop(
             dead_fds.clear();
         }
 
-        // Re-enumerate keyboards on device removal or every 30s (handles hotplug)
-        if needs_reenumerate || last_enum.elapsed() > std::time::Duration::from_secs(30) {
+        let now = Instant::now();
+        if now.duration_since(folder.0) >= FOLDER_LOOK {
+            let time = input_folder_time();
+            if time != folder.1 {
+                folder_changed = Some(now);
+            }
+            folder = (now, time);
+        }
+        if needs_reenumerate || rescan_due(now, last_enum, folder_changed) {
             let new_devs = find_evdev_keyboards();
             if !new_devs.is_empty() {
                 devices = new_devs;
@@ -824,7 +957,7 @@ fn run_evdev_loop(
                 devices_changed = true;
             }
             needs_reenumerate = false;
-            last_enum = std::time::Instant::now();
+            last_enum = now;
         }
 
         // A release can go missing with a device: a second keyboard unplugged
@@ -864,45 +997,116 @@ mod tests {
     // ── Hold mode: the modifiers keep it open, only the full combo opens it ──
 
     #[test]
-    fn rdev_hold_mode_keeps_ptt_while_the_modifier_is_held() {
-        use rdev::Key;
+    fn hold_mode_keeps_ptt_while_the_modifier_is_held() {
         // Binding: Ctrl+Space
         let b = binding("Space", true, false, false);
 
         // Space released, Ctrl still down: still talking ("Hold modifier to
         // talk" in the settings) — but Ctrl alone never starts it, because
         // the press path asks `matches`, not `held`
-        let held: HashSet<Key> = [Key::ControlLeft].into();
-        assert!(rdev_binding_held(&held, &b));
-        assert!(!rdev_binding_matches(&held, &b));
+        let held: HashSet<&str> = ["ControlLeft"].into();
+        assert!(binding_held(&held, &b));
+        assert!(!binding_matches(&held, &b));
 
         // Ctrl released: stop
-        let held: HashSet<Key> = [Key::Space].into();
-        assert!(!rdev_binding_held(&held, &b));
+        let held: HashSet<&str> = ["Space"].into();
+        assert!(!binding_held(&held, &b));
     }
 
     #[test]
-    fn rdev_held_no_modifiers_delegates_to_matches() {
-        use rdev::Key;
+    fn held_no_modifiers_delegates_to_matches() {
         // Binding: just Space (no modifiers)
         let b = binding("Space", false, false, false);
 
-        let held: HashSet<Key> = [Key::Space].into();
-        assert!(rdev_binding_held(&held, &b));
+        let held: HashSet<&str> = ["Space"].into();
+        assert!(binding_held(&held, &b));
 
-        let held: HashSet<Key> = [Key::ControlLeft].into();
-        assert!(!rdev_binding_held(&held, &b));
+        let held: HashSet<&str> = ["ControlLeft"].into();
+        assert!(!binding_held(&held, &b));
     }
 
     #[test]
-    fn rdev_held_missing_modifier_returns_false() {
-        use rdev::Key;
+    fn held_missing_modifier_returns_false() {
         // Binding: Ctrl+Alt+Space
         let b = binding("Space", true, true, false);
 
         // Only Ctrl + Space (missing Alt) → false
-        let held: HashSet<Key> = [Key::ControlLeft, Key::Space].into();
-        assert!(!rdev_binding_held(&held, &b));
+        let held: HashSet<&str> = ["ControlLeft", "Space"].into();
+        assert!(!binding_held(&held, &b));
+    }
+
+    /// A binding made with AltGr is written as Ctrl+Alt by the page; Windows sends a Ctrl of its
+    /// own along. That one is the Ctrl of no other binding: € is AltGr+E on a German keyboard.
+    #[test]
+    fn the_ctrl_of_altgr_counts_with_alt_only() {
+        let held: HashSet<&str> = [ALT_GR, "AltRight", "KeyE"].into();
+        assert!(binding_matches(&held, &binding("KeyE", true, true, false)));
+        assert!(!binding_matches(
+            &held,
+            &binding("KeyE", true, false, false)
+        ));
+        assert!(!binding_matches(
+            &held,
+            &binding("ControlLeft", false, false, false)
+        ));
+        assert!(binding_matches(
+            &held,
+            &binding("AltRight", false, false, false)
+        ));
+    }
+
+    /// The X11 hook's keys have the page's names.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn the_x11_hook_names_the_keys_as_the_page_does() {
+        for (key, code) in [
+            (rdev::Key::BackQuote, "Backquote"),
+            (rdev::Key::AltGr, "AltRight"),
+            (rdev::Key::Alt, "AltLeft"),
+            (rdev::Key::Num0, "Digit0"),
+            (rdev::Key::Dot, "Period"),
+            (rdev::Key::ControlRight, "ControlRight"),
+        ] {
+            assert_eq!(code_of(key), Some(code));
+            assert!(is_valid_key_code(code));
+        }
+        assert_eq!(code_of(rdev::Key::UpArrow), None);
+    }
+
+    // ── What the hook heard ──
+
+    #[test]
+    fn the_talk_key_has_one_edge_down_and_one_up() {
+        let talk = binding("Space", true, false, false);
+        let mut heard = Heard::default();
+        assert_eq!(heard.key("Space", true, &talk, false), None);
+        assert_eq!(heard.key("Space", false, &talk, false), None);
+        assert_eq!(heard.key("ControlLeft", true, &talk, false), None);
+        assert_eq!(heard.key("Space", true, &talk, false), Some(true));
+        // The keyboard repeats a held key
+        assert_eq!(heard.key("Space", true, &talk, false), None);
+        assert_eq!(heard.key("Space", false, &talk, false), Some(false));
+        assert_eq!(heard.key("Space", false, &talk, false), None);
+        // Hold mode: the modifier alone keeps it
+        assert_eq!(heard.key("Space", true, &talk, true), Some(true));
+        assert_eq!(heard.key("Space", false, &talk, true), None);
+        assert_eq!(heard.key("ControlLeft", false, &talk, true), Some(false));
+    }
+
+    /// The talk key pressed in our window and let go in another program (Windows): the hook hears
+    /// only the release. The press after it was taken for the same hold, and nobody heard it.
+    #[test]
+    fn a_window_hold_let_go_outside_leaves_the_next_press_alone() {
+        let t0 = Instant::now();
+        let mut gate = HookGate::new();
+        assert!(gate.focus_lost(VoiceMode::Ptt, true, t0));
+        gate.let_go_unheard(at(t0, 700));
+        assert!(gate.edge(true, at(t0, 2000)), "a new press was refused");
+        // Control: with nothing carried, a release the hook cannot place says nothing
+        let mut gate = HookGate::new();
+        gate.let_go_unheard(t0);
+        assert!(!gate.focus_lost(VoiceMode::Ptt, false, at(t0, 10)));
+        assert!(gate.edge(true, at(t0, 20)));
     }
 
     // ── The worker's edges (dive 6 F3) ──
@@ -1139,6 +1343,40 @@ mod tests {
             rx.try_recv().is_err(),
             "the hand-over's press reached the worker"
         );
+        // MISS-1 (rc.8): held in a game, let go in our window, which the Windows hook does not
+        // hear. The window losing the keyboard then carried a hold nobody had any more
+        *hook_gate() = HookGate::new();
+        user.store(false, Ordering::Relaxed);
+        hook_edge(&tx, true);
+        assert_eq!(rx.try_recv(), Ok(true));
+        window_got_focus();
+        assert!(!focus_lost_lets_go(&mode, &user));
+        assert!(
+            HOOK_FORGETS.swap(false, Ordering::Relaxed),
+            "the hook keeps the key as held"
+        );
+        hook_edge(&tx, true);
+        assert_eq!(rx.try_recv(), Ok(true), "the next press was refused");
+        // The same with the share's pop-out, where no page hears the key: the hold ends, and
+        // nothing is carried that only a release over the pop-out could answer
+        *hook_gate() = HookGate::new();
+        hook_edge(&tx, true);
+        assert_eq!(rx.try_recv(), Ok(true));
+        user.store(true, Ordering::Relaxed);
+        assert!(popout_ends_hold(&mode, &user), "the microphone stays open");
+        assert!(HOOK_FORGETS.swap(false, Ordering::Relaxed));
+        user.store(false, Ordering::Relaxed);
+        hook_edge(&tx, true);
+        assert_eq!(rx.try_recv(), Ok(true), "the next press was refused");
+        // Pressed in the window and let go over the pop-out
+        *hook_gate() = HookGate::new();
+        user.store(true, Ordering::Relaxed);
+        assert!(focus_lost_lets_go(&mode, &user));
+        popout_ends_hold(&mode, &user);
+        assert!(HOOK_FORGETS.swap(false, Ordering::Relaxed));
+        user.store(false, Ordering::Relaxed);
+        hook_edge(&tx, true);
+        assert_eq!(rx.try_recv(), Ok(true), "the next press was refused");
         *hook_gate() = HookGate::new();
 
         let src = include_str!("global_keys.rs");
@@ -1148,16 +1386,34 @@ mod tests {
         let body = &src[at..];
         let body = &body[..body.find("\n}\n").expect("its end")];
         let ask = body
-            .find("if !focus_lost_lets_go(")
+            .find("if focus_lost_lets_go(")
             .expect("the gate is not asked");
         assert!(
-            ask < body.find("spawn(").expect("the release"),
+            ask < body.find("let_go(handle)").expect("the release"),
             "the window lets go before the gate hears of it"
         );
         assert!(
             !body.contains("focus_loss_releases("),
             "the gate is bypassed"
         );
+    }
+
+    /// NAT-6 (rc.8): a keyboard that came back (a KVM switch, a sleeping Bluetooth one) was found
+    /// at the next 30 s look only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_device_is_looked_for_at_once_and_a_moment_later() {
+        let t0 = Instant::now();
+        assert!(!rescan_due(at(t0, 5000), t0, None));
+        // The folder changed at 5 s: now, then once its rights are set, then no more
+        let changed = Some(at(t0, 5000));
+        assert!(rescan_due(at(t0, 5000), t0, changed));
+        assert!(!rescan_due(at(t0, 5100), at(t0, 5000), changed));
+        assert!(rescan_due(at(t0, 6000), at(t0, 5000), changed));
+        assert!(!rescan_due(at(t0, 6100), at(t0, 6000), changed));
+        assert!(!rescan_due(at(t0, 30_000), at(t0, 6000), changed));
+        // The net
+        assert!(rescan_due(at(t0, 36_001), at(t0, 6000), changed));
     }
 
     // ── evdev_binding_held (Linux only) ──

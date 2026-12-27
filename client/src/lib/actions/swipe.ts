@@ -9,6 +9,8 @@
 // The decision of where to settle is a pure function, exported and tested,
 // because it is the part with arithmetic in it and none of it needs a browser.
 
+import { pagePoint, pageWindow } from "../ui-scale.ts";
+
 /** 0 = the channel drawer, 1 = chat, 2 = the member drawer. */
 export type Pane = 0 | 1 | 2;
 
@@ -77,8 +79,8 @@ export function swipeable(node: HTMLElement, options: SwipeOptions) {
     // vertical range inputs inside a pane, and the room's avatars take pointer
     // capture of their own.
     if ((e.target as HTMLElement).closest("[data-no-swipe]")) return;
-    startX = lastX = e.clientX;
-    startY = e.clientY;
+    ({ x: startX, y: startY } = pagePoint(e));
+    lastX = startX;
     lastAt = e.timeStamp;
     velocity = 0;
     deciding = true;
@@ -87,8 +89,9 @@ export function swipeable(node: HTMLElement, options: SwipeOptions) {
 
   function onPointerMove(e: PointerEvent) {
     if (!deciding && !dragging) return;
-    const dx = e.clientX - startX;
-    const dy = e.clientY - startY;
+    const at = pagePoint(e);
+    const dx = at.x - startX;
+    const dy = at.y - startY;
 
     if (deciding) {
       if (Math.abs(dx) < SLOP_PX && Math.abs(dy) < SLOP_PX) return;
@@ -101,8 +104,8 @@ export function swipeable(node: HTMLElement, options: SwipeOptions) {
     }
 
     const dt = e.timeStamp - lastAt;
-    velocity = sampleVelocity(velocity, e.clientX - lastX, dt);
-    lastX = e.clientX;
+    velocity = sampleVelocity(velocity, at.x - lastX, dt);
+    lastX = at.x;
     lastAt = e.timeStamp;
     opts.onmove(dx);
   }
@@ -121,8 +124,8 @@ export function swipeable(node: HTMLElement, options: SwipeOptions) {
       opts.onsettle(opts.pane());
       return;
     }
-    const dx = e.clientX - startX;
-    opts.onsettle(settle(opts.pane(), dx, velocity, node.clientWidth || window.innerWidth));
+    const dx = pagePoint(e).x - startX;
+    opts.onsettle(settle(opts.pane(), dx, velocity, pageWindow().width));
   }
 
   node.addEventListener("pointerdown", onPointerDown, { passive: true });

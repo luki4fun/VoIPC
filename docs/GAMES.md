@@ -13,7 +13,7 @@ player is can place them all, and VoIPC culls to what it lists. A mod that knows
 only where *its own* player is uses **beacon mode**: VoIPC broadcasts that one
 position to the channel, encrypted with the channel key like voice, and everyone
 else's client does the same, so the mix assembles itself. Beacon mode needs the
-player's consent (Settings → Game Integration) because it is the only thing here
+player's consent (Settings → Games) because it is the only thing here
 that puts anything on the wire.
 
 ## Tier 1 — loopback, with everyone's positions
@@ -75,7 +75,7 @@ layers keyed to a person.
 
 | Game | How | Effort |
 |---|---|---|
-| **Guild Wars 2** | **MumbleLink**, which ArenaNet writes natively at ~25 Hz and documents. No addon, no injection, no grey area — VoIPC reads the shared memory itself (Settings → Game Integration → *Follow MumbleLink*) | **Done**, no mod needed |
+| **Guild Wars 2** | **MumbleLink**, which ArenaNet writes natively at ~25 Hz and documents. No addon, no injection, no grey area — VoIPC reads the shared memory itself (Settings → Games → *Follow MumbleLink*) | **Done**, no mod needed |
 | **ETS2 / ATS + TruckersMP** | The telemetry SDK plugin already publishes the truck's position in shared memory | Small: another reader beside `mumblelink.rs` |
 | **Arma 3** | A `callExtension` DLL in `sdk/arma3/`, which is exactly the shape TFAR and ACRE2 already ship, so the audience expects it | Medium, and a binary to build per platform |
 
@@ -135,7 +135,7 @@ does not belong next to this project's privacy claims.
 2. Does it send an `Origin`? A browser-like view does; a native plugin does not,
    and VoIPC allows a missing one. If the origin is a shape not in
    `DEFAULT_ORIGIN_PREFIXES` / `DEFAULT_ORIGIN_HOSTS` (`client/src-tauri/src/sdk.rs`),
-   the player can add it in Settings → Game Integration, and it is worth a pull
+   the player can add it in Settings → Games, and it is worth a pull
    request so the next person does not have to.
 3. Can it see the other players? Yes → `players` with a full `update` each tick.
    No → beacon mode.

@@ -538,6 +538,9 @@ pub struct AccountSync {
     dirty: HashSet<&'static str>,
     /// Items the relay's copy of which we cannot use: never saved over.
     read_only: HashSet<&'static str>,
+    /// Those of them that are only older than this device saw, and are the person's own
+    /// choice: told of that, they may change it, and the change goes over the older copy.
+    older: HashSet<&'static str>,
     /// `LogMemory::vault_gens`, and the generation each write in flight carries.
     gens: HashMap<String, u64>,
     writing_gen: HashMap<&'static str, u64>,
@@ -581,7 +584,7 @@ pub struct AccountSync {
     wraps_known: HashSet<String>,
     outbox: Vec<Outgoing>,
     /// Appends the relay has not answered yet, in order: the log, the epoch
-    /// it went under, and (for a channel) the message, to send again on a rekey.
+    /// it went under, and the message, to send again on a rekey.
     in_flight: VecDeque<(String, u32, Option<Outgoing>)>,
     /// `tick`s since one of those last got an answer.
     append_idle: u32,
@@ -760,7 +763,12 @@ impl AccountSync {
         let blobs = &signed.blobs;
         let version = |k: &str| blobs.iter().find(|b| b.k == k).map_or(0, |b| b.version);
         let mut out = Vec::new();
-        let mut gens = memory.vault_gens;
+        // A vault this sign-in made has no past: what is remembered is of another one, of an
+        // account that had the name before
+        let mut gens = match signed.recovery {
+            Some(_) => HashMap::new(),
+            None => memory.vault_gens,
+        };
         let mut read_only = HashSet::new();
         let mut problems = Vec::new();
         // An item this device cannot use as the relay holds it is told about
@@ -834,6 +842,27 @@ impl AccountSync {
             None if read_only.contains(ITEM_KEPT) => (None, false),
             None => (Some(KeptKeys::generate()), true),
         };
+        // How the vault's copy of an item fell behind, if it did: a relay put back from a backup
+        let behind = |k: &str| {
+            problems.iter().find_map(|p| match p {
+                Event::VaultProblem { item, problem } if *item == k => Some(*problem),
+                _ => None,
+            })
+        };
+        // Seat keys left as they came back would never be written again, and this device would
+        // have no seat for good. They rotate past every counter the lost writes can have used,
+        // within the 4 steps the relay takes at once (`seat_keys_above`)
+        let seat_above = matches!(behind(ITEM_SEAT_KEM), Some("older" | "missing")).then(|| {
+            read_only.remove(ITEM_SEAT_KEM);
+            let at = signed.vault.open_item(blobs, ITEM_SEAT_KEM);
+            let lost = gens.get(ITEM_SEAT_KEM).copied().unwrap_or(0) - at.map_or(0, |i| i.gen);
+            let n = seat.as_ref().map_or(0, |k| k.n);
+            n.saturating_add(lost.min(3) as u32)
+        });
+        let older = [ITEM_BLOCKS, ITEM_PREFS]
+            .into_iter()
+            .filter(|k| behind(k) == Some("older"))
+            .collect();
         let floors = gk_floors::GkFloors::start(&signed.vault, blobs, &mut gens);
         let mut s = AccountSync {
             me,
@@ -850,6 +879,7 @@ impl AccountSync {
             saving: HashSet::new(),
             dirty: HashSet::new(),
             read_only,
+            older,
             gens,
             writing_gen: HashMap::new(),
             memory_changed: true,
@@ -953,8 +983,9 @@ impl AccountSync {
                 rotate_due: false,
                 relay_offset: 0,
                 publish_due: false,
-                behind: None,
-                told: None,
+                // Told of the item already
+                behind: seat_above,
+                told: seat_above,
                 rows: VecDeque::new(),
                 rows_out: false,
                 rows_sent: Vec::new(),
@@ -1022,8 +1053,16 @@ impl AccountSync {
     }
 
     pub fn set_prefs(&mut self, prefs: Prefs) -> Vec<ClientMessage> {
+        self.over_older(ITEM_PREFS);
         self.prefs = prefs;
         self.save(ITEM_PREFS)
+    }
+
+    /// The person changes an item whose copy came back older, and was told: theirs counts now.
+    fn over_older(&mut self, k: &'static str) {
+        if self.older.remove(k) {
+            self.read_only.remove(k);
+        }
     }
 
     /// Who is blocked, as the front end keys them (`Blocks::entries`).
@@ -1042,6 +1081,7 @@ impl AccountSync {
         label: &str,
         on: bool,
     ) -> Result<Vec<ClientMessage>, String> {
+        self.over_older(ITEM_BLOCKS);
         if self.read_only.contains(ITEM_BLOCKS) {
             return Err(
                 "Your blocked list could not be read here, so it cannot be changed now.".into(),
@@ -1126,10 +1166,12 @@ impl AccountSync {
     pub fn tick(&mut self) -> (Vec<ClientMessage>, Vec<Event>) {
         self.held = false;
         self.kem_later = false;
+        let again = self.vault_again();
         let kem = self.publish_kem();
         // What it would go on with waits for the pages, and is no answer lost
         if !self.pins_in() {
             let mut out = self.pins_wait_tick();
+            out.extend(again);
             out.extend(kem);
             return (out, std::mem::take(&mut self.later));
         }
@@ -1152,7 +1194,8 @@ impl AccountSync {
             }
             self.index_due |= std::mem::take(&mut self.index_asked);
         }
-        let mut out: Vec<ClientMessage> = kem.into_iter().collect();
+        let mut out = again;
+        out.extend(kem);
         if std::mem::take(&mut self.index_due) {
             self.index_asked = true;
             out.push(ask(AccountRequest::LogIndex));

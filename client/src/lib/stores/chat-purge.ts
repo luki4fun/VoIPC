@@ -16,6 +16,7 @@ import {
   dmKey,
 } from "./chat-state.js";
 import { scheduleSave } from "./chat-save.js";
+import { dropAllDrafts, dropDrafts } from "./chat-drafts.js";
 import { forgetMark } from "./chat-unread.js";
 import { purgeMarkKey, namedMark } from "./chat-purged.js";
 
@@ -35,6 +36,7 @@ export function clearChannelChat(server: string, channelName: string) {
     map.delete(key);
     return new Map(map);
   });
+  dropDrafts(server, "channel", channelName);
   scheduleSave();
 }
 
@@ -106,6 +108,7 @@ export function clearDmChat(server: string, peerId: number, peerUsername: string
   dmConversations.of(server).update((convos) =>
     convos.filter((c) => c.user_id !== peerId),
   );
+  dropDrafts(server, "dm", peerUsername);
   // If we're viewing this DM, close it
   if (get(activeDmUserId.peek(server)) === peerId) {
     closeDm(server);
@@ -139,6 +142,7 @@ export async function clearAllHistory(): Promise<string | null> {
   }
   channelMessages.set(new Map());
   dmMessages.set(new Map());
+  dropAllDrafts();
   for (const server of get(dmConversations.all()).keys()) dmConversations.of(server).set([]);
   // The watermarks the backend kept are rewritten from what we just cleared
   scheduleSave();

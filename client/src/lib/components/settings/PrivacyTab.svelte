@@ -35,7 +35,7 @@
     serverAddress,
     serverKey,
   } from "../../stores/connection.js";
-  import { joinedTextChannelIds } from "../../stores/chat-state.js";
+  import { chatUnlocked, joinedTextChannelIds } from "../../stores/chat-state.js";
   import { clearAllHistory } from "../../stores/chat-purge.js";
   import { setQuietMode, setWholeHere } from "../../stores/quiet.js";
   import { marksChannel, type QuietMode } from "../../follow-rules.js";
@@ -131,7 +131,6 @@
     if (!ok) return;
     try {
       await invoke("reset_config");
-      pttKey.set("Space");
       pttHoldMode.set(true);
       volume.set(1.0);
       inputGain.set(1.0);
@@ -141,15 +140,17 @@
       inputDevice.set("");
       outputDevice.set("");
       voiceMode.set("ptt");
-      // The default differs by host (desktop -50, browser -40): take what the reset wrote
-      vadThreshold.set((await invoke<AppConfig>("load_config")).vad_threshold_db);
+      // These defaults differ by host: take what the reset wrote
+      const fresh = await invoke<AppConfig>("load_config");
+      vadThreshold.set(fresh.vad_threshold_db);
+      pttKey.set(fresh.ptt_key);
+      rememberConnection.set(fresh.remember_connection);
       noiseSuppression.set(true);
       // The backend closed the microphone (the default mode is push-to-talk)
       // and told every server about the mute and deafen: our own rows follow.
       isTransmitting.set(false);
       setSelfMuted(false);
       setSelfDeafened(false);
-      rememberConnection.set(false);
       lastHost.set("localhost");
       lastPort.set(9987);
       lastUsername.set("");
@@ -236,7 +237,13 @@
     {#if remembered.length > 1}
       <button class="danger-btn btn btn-danger-outline" onclick={() => forgetRemembered(remembered)}>Forget all</button>
     {/if}
-    <span class="toggle-hint">Forgotten, an account needs its password again on this {isWeb ? "browser" : "device"}.</span>
+    <span class="toggle-hint">Forgotten, an account needs its password again on this {isWeb ? "browser" : "device"}, or its recovery key if it has no password.</span>
+  {/if}
+  {#if !isWeb && !$chatUnlocked}
+    <span class="toggle-hint">
+      Accounts are remembered in the saved chat history. It is not open now, so what this device remembers from now on
+      is gone when VoIPC closes.
+    </span>
   {/if}
 </div>
 

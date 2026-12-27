@@ -5,8 +5,10 @@ use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tracing::info;
+use tracing::{info, warn};
 use voipc_protocol::types::ProximityMode;
+
+pub mod keep;
 
 const SHA256_PREFIX: &str = "sha256:";
 const ARGON2_PREFIX: &str = "$argon2id$";
@@ -225,6 +227,14 @@ pub fn load_and_prepare_channels(path: &Path) -> anyhow::Result<Vec<ChannelEntry
     let mut entries: Vec<ChannelEntry> = serde_json::from_str(&content)
         .with_context(|| format!("invalid JSON in channels file: {}", path.display()))?;
 
+    // The key only: next to a mistyped "password" stands the password
+    for (channel, key) in unknown_keys(&entries) {
+        warn!(
+            "{}: channel {channel:?}: no setting is called {key:?}, so it does nothing: a typo, or one of a newer version's",
+            path.display()
+        );
+    }
+
     validate_entries(&entries)?;
 
     let needs_rewrite = hash_plaintext_passwords(&mut entries)?;
@@ -236,6 +246,16 @@ pub fn load_and_prepare_channels(path: &Path) -> anyhow::Result<Vec<ChannelEntry
     }
 
     Ok(entries)
+}
+
+/// The keys no channel setting goes by, each with its channel's name. Warned, not refused, as in
+/// server_settings.json (`settings::unknown_keys`): `"pasword"` left a channel open to everybody
+/// with nothing to say so.
+fn unknown_keys(entries: &[ChannelEntry]) -> Vec<(&str, &str)> {
+    entries
+        .iter()
+        .flat_map(|e| e.extra.keys().map(|k| (e.name.as_str(), k.as_str())))
+        .collect()
 }
 
 pub(crate) fn validate_entries(entries: &[ChannelEntry]) -> anyhow::Result<()> {

@@ -92,6 +92,7 @@ export const rosterListeners = {
         const name = channelNameById(server, newChannelId);
         if (name) clearChannelUnread(server, name);
       }
+      joinedNow(server, [newChannelId]);
       return;
     }
 
@@ -173,6 +174,7 @@ export const rosterListeners = {
     // Clear preview when we actually join a channel
     previewChannelId.of(server).set(null);
     previewUsers.of(server).set([]);
+    if (newChannelId !== 0) joinedNow(server, [newChannelId]);
   },
   // Badges or the channel-manager mark changed (1.7): in place, no count
   "user-updated": (server: string, u: UserInfo) => {

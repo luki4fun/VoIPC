@@ -56,6 +56,8 @@ const everyScoped = new Set<Scoped<unknown>>();
  * no channel or user id, which a restarted relay would hand out again.
  */
 const everyKept = new Set<Scoped<unknown>>();
+/** Those of them made with `{ kept: "short" }`: only a short cut leaves them. */
+const shortKept = new Set<Scoped<unknown>>();
 
 /** A store that re-subscribes to whichever store `pick` currently names. */
 function follow<T>(pick: Readable<Readable<T>>): Readable<T> {
@@ -75,7 +77,7 @@ function follow<T>(pick: Readable<Readable<T>>): Readable<T> {
   });
 }
 
-export function scoped<T>(init: () => T, { kept = false }: { kept?: boolean } = {}): Scoped<T> {
+export function scoped<T>(init: () => T, { kept = false }: { kept?: boolean | "short" } = {}): Scoped<T> {
   // The servers' stores. A plain Map, written the moment `of` needs a store:
   // `of` is also how a helper *reads* one server's value, and that read may
   // happen inside a component's `$derived` or markup, where writing a store
@@ -142,12 +144,18 @@ export function scoped<T>(init: () => T, { kept = false }: { kept?: boolean } = 
   const view = at(serverAddress);
   const store: Scoped<T> = { subscribe: view.subscribe, of, peek, at, all, drop };
   (kept ? everyKept : everyScoped).add(store as Scoped<unknown>);
+  if (kept === "short") shortKept.add(store as Scoped<unknown>);
   return store;
 }
 
 /** Forget one server in every scoped store. */
 export function dropServer(server: string): void {
   for (const store of everyScoped) store.drop(server);
+}
+
+/** An outage grew long: what was to outlive a short one only. */
+export function dropShortKept(server: string): void {
+  for (const store of shortKept) store.drop(server);
 }
 
 /** A server closed: what outlived its connection goes too. */

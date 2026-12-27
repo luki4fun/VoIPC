@@ -9,12 +9,19 @@
 // page and what it drew, for its `camera view:` line, and what it drew of each tile it decodes,
 // for that tile's stats.
 
+import { markTall } from "./picture-shape.js";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { get } from "svelte/store";
 import { probeCodec, VideoSink, type ShareCodec, type SinkHost } from "./video-sink.js";
 import { GAP, HIDE, KEY, records, tileSections } from "./frame-records.js";
+import { cameraStalled } from "./camera-stage-rules.js";
 import { gapHoldsForKey } from "./share-rules.js";
+import { setCameraStalled } from "./stores/camera-stall.js";
+import { pageShown } from "./stores/page-shown.js";
 
+/** How often each tile is looked at for a camera that stopped sending. */
+const STALL_LOOK_MS = 1_000;
 /** How often the page tells the app what it drew. */
 const REPORT_MS = 2_000;
 /** Pulls that failed in a row before the app's decoder takes every tile back: one scheme carries
@@ -31,6 +38,8 @@ interface Tile {
   /** A picture is being decoded for it; `next` waits behind it (only the newest). */
   busy: boolean;
   next: string | null;
+  /** When its camera's latest picture came, drawn or not; before the first, when the canvas did. */
+  last: number;
 }
 
 const tiles = new Map<number, Tile>();
@@ -56,13 +65,15 @@ export function setNativeCameraCanvas(
   drew: () => void,
 ): void {
   if (!canvas) {
+    const gone = tiles.get(user);
+    if (gone) tellStalled(gone, user, false);
     tiles.delete(user);
     pulls.get(user)?.sink?.setCanvas(null);
     return;
   }
   const t = tiles.get(user);
   if (t?.canvas === canvas && t.server === server) return;
-  tiles.set(user, { server, canvas, drew, shown: false, busy: false, next: null });
+  tiles.set(user, { server, canvas, drew, shown: false, busy: false, next: null, last: performance.now() });
   pulls.get(user)?.sink?.setCanvas(canvas);
   listenOnce();
 }
@@ -84,6 +95,29 @@ function listenOnce(): void {
     picture(e.payload.server, e.payload.user_id, e.payload.url),
   );
   setInterval(report, REPORT_MS);
+  setInterval(lookForStalled, STALL_LOOK_MS);
+  // On no screen no camera is watched: each clock starts over when the page is back
+  pageShown.subscribe(() => {
+    for (const user of tiles.keys()) pictureCame(user);
+  });
+}
+
+function lookForStalled(): void {
+  if (!get(pageShown)) return;
+  const now = performance.now();
+  for (const [user, t] of tiles) tellStalled(t, user, cameraStalled(t.last, now));
+}
+
+/** A picture of `user`'s camera reached the page. */
+function pictureCame(user: number): void {
+  const t = tiles.get(user);
+  if (!t) return;
+  t.last = performance.now();
+  tellStalled(t, user, false);
+}
+
+function tellStalled(t: Tile, user: number, stalled: boolean): void {
+  if (t.server !== null) setCameraStalled(t.server, user, stalled);
 }
 
 /** The first picture on a tile's canvas: the tile shows it from then on. */
@@ -100,6 +134,7 @@ function picture(server: string, user: number, url: string): void {
   // User ids are per server: a late picture of the call's last server is not this person's (EB E5)
   if (!t || t.server !== server) return;
   came++;
+  pictureCame(user);
   if (t.busy) {
     // The picture still decoding is older: only the newest waits behind it
     t.next = url;
@@ -122,6 +157,7 @@ async function draw(user: number, t: Tile, url: string): Promise<void> {
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
+      markTall(canvas, w, h);
     }
     canvas.getContext("2d")?.drawImage(img, 0, 0, w, h);
     drawn++;
@@ -239,6 +275,7 @@ class Pull implements SinkHost {
       // A keyframe needs nothing before it (as the browser's tiles)
       if (f.flags & GAP && gapHoldsForKey(key)) this.sink.lost();
       came++;
+      pictureCame(this.user);
       // The sender's stamp (not authenticated) is only the playout clock's hint; a frame the app
       // marks HIDE is decoded and not drawn: the tile gives way to a share drawn behind
       this.sink.push(f.data, key, f.seq, f.captured, (f.flags & HIDE) === 0);
