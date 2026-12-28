@@ -928,3 +928,32 @@ async fn an_unmasked_frame_is_refused() {
         "an unmasked frame was accepted"
     );
 }
+
+/// A game that stops reading holds its socket's task no longer than `WRITE_TIMEOUT`: the end of a
+/// held push-to-talk, the idle limit and the word of a move all wait for that task.
+#[tokio::test(start_paused = true)]
+async fn a_game_that_reads_nothing_does_not_hold_its_socket_open() {
+    let (mut ours, theirs) = tokio::io::duplex(64);
+    let started = tokio::time::Instant::now();
+    let long = tokio::time::timeout(
+        WRITE_TIMEOUT * 4,
+        write_frame(&mut ours, ws::OP_TEXT, &[b'x'; 4096]),
+    );
+    assert!(long.await.expect("it ends by itself").is_err());
+    assert_eq!(started.elapsed(), WRITE_TIMEOUT);
+    // One that reads gets its frame
+    let (mut ours, mut reads) = tokio::io::duplex(64);
+    let reader = tokio::spawn(async move {
+        let mut all = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reads, &mut all)
+            .await
+            .unwrap();
+        all.len()
+    });
+    write_frame(&mut ours, ws::OP_TEXT, &[b'x'; 4096])
+        .await
+        .unwrap();
+    drop(ours);
+    assert!(reader.await.unwrap() > 4096);
+    drop(theirs);
+}

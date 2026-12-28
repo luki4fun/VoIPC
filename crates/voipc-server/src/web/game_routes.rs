@@ -2,6 +2,7 @@
 //! its buses into routes.
 
 use super::*;
+use crate::state::TokenDoor;
 
 pub(super) const GAME_ROUTES_PATH: &str = "/game/v1/routes";
 
@@ -46,23 +47,31 @@ pub(super) fn default_ttl_ms() -> u64 {
     3_000
 }
 
-pub(super) async fn game_routes(
-    req: Request<Incoming>,
+/// The answer to a request that may not set routes; None for one with the right token.
+fn token_refusal(
     state: &ServerState,
+    headers: &hyper::HeaderMap,
     peer_ip: std::net::IpAddr,
-) -> Response<Full<Bytes>> {
+) -> Option<Response<Full<Bytes>>> {
     let Some(expected) = state.settings.game_token.as_deref() else {
-        return plain(StatusCode::NOT_FOUND, "not found");
+        return Some(plain(StatusCode::NOT_FOUND, "not found"));
     };
-    if !state.token_guess_allowed(peer_ip) {
-        return plain(StatusCode::TOO_MANY_REQUESTS, "too many wrong tokens");
-    }
-    let presented = req
-        .headers()
+    // No token is no guess. A page on any site can send such a POST from its visitor's
+    // address, and ten of them would shut the game server there out; one with the header it
+    // cannot send without asking first, and this route never says yes to that.
+    let Some(presented) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
+    else {
+        return Some(plain(StatusCode::UNAUTHORIZED, "bad token"));
+    };
+    if !state.token_guess_allowed(TokenDoor::Game, peer_ip) {
+        return Some(plain(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many wrong tokens",
+        ));
+    }
     // Constant time, exactly as the admin token is compared: a timing oracle
     // on this one would hand somebody the ability to silence a channel.
     let ok: bool = {
@@ -70,8 +79,19 @@ pub(super) async fn game_routes(
         presented.as_bytes().ct_eq(expected.as_bytes()).into()
     };
     if !ok {
-        state.token_guess_failed(peer_ip);
-        return plain(StatusCode::UNAUTHORIZED, "bad token");
+        state.token_guess_failed(TokenDoor::Game, peer_ip);
+        return Some(plain(StatusCode::UNAUTHORIZED, "bad token"));
+    }
+    None
+}
+
+pub(super) async fn game_routes(
+    req: Request<Incoming>,
+    state: &ServerState,
+    peer_ip: std::net::IpAddr,
+) -> Response<Full<Bytes>> {
+    if let Some(refused) = token_refusal(state, req.headers(), peer_ip) {
+        return refused;
     }
 
     let body = match http_body_util::Limited::new(req.into_body(), MAX_ROUTES_BODY)
@@ -183,5 +203,50 @@ pub(super) fn resolve(body: RoutesBody) -> crate::routing::Routes {
         boot: body.boot,
         ttl: std::time::Duration::from_millis(body.ttl_ms),
         hear,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Requests without a token cost the address nothing, and wrong game tokens leave the
+    /// admin's door open.
+    #[test]
+    fn only_a_wrong_token_counts_as_a_guess_and_only_at_its_own_door() {
+        let settings = crate::settings::ServerSettings {
+            game_token: Some("a-game-token-of-mine".into()),
+            ..Default::default()
+        };
+        let state = ServerState::new(
+            &crate::config::ServerConfig::default(),
+            settings,
+            Vec::new(),
+            "test-admin-token".into(),
+        );
+        let ip = std::net::IpAddr::from([10, 0, 0, 7]);
+        let ask = |token: Option<&str>| {
+            let mut headers = hyper::HeaderMap::new();
+            if let Some(t) = token {
+                headers.insert(
+                    header::AUTHORIZATION,
+                    format!("Bearer {t}").parse().unwrap(),
+                );
+            }
+            token_refusal(&state, &headers, ip).map(|r| r.status())
+        };
+        for _ in 0..20 {
+            assert_eq!(ask(None), Some(StatusCode::UNAUTHORIZED));
+        }
+        assert_eq!(ask(Some("a-game-token-of-mine")), None, "still let in");
+        for _ in 0..10 {
+            assert_eq!(ask(Some("wrong")), Some(StatusCode::UNAUTHORIZED));
+        }
+        assert_eq!(
+            ask(Some("a-game-token-of-mine")),
+            Some(StatusCode::TOO_MANY_REQUESTS),
+            "guessing is still bounded"
+        );
+        assert!(state.token_guess_allowed(TokenDoor::Admin, ip));
     }
 }

@@ -5,7 +5,7 @@
 import { get } from "svelte/store";
 import { channelNameById, channels } from "./channels.js";
 import { channelReleased, postGivenUp } from "./chat-outgoing.js";
-import { addNotification } from "./notifications.js";
+import { addAsWritten } from "./notifications.js";
 import { scoped } from "./scoped.js";
 import {
   dismissed,
@@ -52,7 +52,7 @@ export const gkListeners = {
     // A channel no longer listed shows its lines in no chat: said on its own, until closed
     const listed = get(channels.of(server)).some((c) => c.channel_id === e.channel_id);
     const alone = listed ? null : unlistedLine(e);
-    if (alone) addNotification(alone, "warning", 0);
+    if (alone) addAsWritten(alone, "warning", 0);
     else apply(server, e.channel_id, (ch) => withWarning(ch, e));
   },
 };

@@ -523,7 +523,7 @@ async fn an_anonymous_room_refuses_the_join_many_and_its_page_keeps_its_pseudony
         c.info.anonymous = true;
         c.pseudonyms.insert(ann_id, "Quiet Otter".into());
     }
-    let (mut bob, _) = follower(&state, "bob", &[]).await;
+    let (mut bob, bob_id) = follower(&state, "bob", &[]).await;
     bob.send(&ClientMessage::JoinTextChannels {
         channels: vec![room],
         quiet: vec![],
@@ -540,14 +540,33 @@ async fn an_anonymous_room_refuses_the_join_many_and_its_page_keeps_its_pseudony
         after: 0,
     })
     .await;
+    let seen = drained(&mut bob).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|m| matches!(m, ServerMessage::ChannelPage { .. })),
+        "from outside: {seen:?}"
+    );
+    // In the room the names stay hidden, his own row beside hers
+    {
+        let mut channels = state.channels.write().await;
+        let c = channels.get_mut(&room).unwrap();
+        c.members.insert(bob_id);
+        c.pseudonyms.insert(bob_id, "Loud Heron".into());
+    }
+    bob.send(&ClientMessage::RequestChannelPage {
+        channel_id: room,
+        after: 0,
+    })
+    .await;
     let page = bob
         .expect("ChannelPage", |m| {
             matches!(m, ServerMessage::ChannelPage { .. })
         })
         .await;
     assert!(
-        matches!(&page, ServerMessage::ChannelPage { ids, rows, total: 1, next: 0, .. }
-            if ids.is_empty() && rows.len() == 1 && rows[0].username == "Quiet Otter" && rows[0].account.is_none()),
+        matches!(&page, ServerMessage::ChannelPage { ids, rows, total: 2, next: 0, .. }
+            if ids.is_empty() && rows.iter().any(|r| r.user_id == ann_id && r.username == "Quiet Otter" && r.account.is_none())),
         "{page:?}"
     );
 }

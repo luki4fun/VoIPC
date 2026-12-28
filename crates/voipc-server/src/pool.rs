@@ -772,6 +772,35 @@ impl Pool {
         }
     }
 
+    /// The viewers `placements` name take `more` kbit/s each from now on, if every edge that
+    /// serves any has room for its own. Whether they do; else nothing changes.
+    pub(crate) fn raise<'a>(
+        &self,
+        placements: impl Iterator<Item = &'a Placement>,
+        more: u32,
+    ) -> bool {
+        let mut reg = self.lock();
+        let mut by_edge: HashMap<&str, u64> = HashMap::new();
+        for p in placements {
+            if reg.links.get(&p.edge).is_some_and(|e| e.link_id == p.link) {
+                *by_edge.entry(&p.edge).or_default() += more as u64;
+            }
+        }
+        let fits = by_edge.iter().all(|(name, extra)| {
+            reg.links
+                .get(*name)
+                .is_some_and(|e| e.assigned_kbps + extra <= e.budget_kbps())
+        });
+        if fits {
+            for (name, extra) in by_edge {
+                if let Some(edge) = reg.links.get_mut(name) {
+                    edge.assigned_kbps += extra;
+                }
+            }
+        }
+        fits
+    }
+
     /// `share` ended: what its `placements` took is given back, every edge that carries it
     /// is told `ShareEnded`, and its feeds end.
     pub(crate) fn end_share<'a>(

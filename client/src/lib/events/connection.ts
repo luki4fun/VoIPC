@@ -3,7 +3,7 @@
 import { get } from "svelte/store";
 import { connectionState, latency, viaTcp } from "../stores/connection.js";
 import { channels, voice, channelNameById } from "../stores/channels.js";
-import { addNotification, refused } from "../stores/notifications.js";
+import { addAsWritten, refused } from "../stores/notifications.js";
 import { activeDmUserId, activeDmUsername, activeTextChannelId, joinedTextChannelIds } from "../stores/chat-state.js";
 import { cameraOnAtDrop } from "../stores/camera.js";
 import { isSharingScreen } from "../stores/screenshare.js";
@@ -66,7 +66,7 @@ export const connectionListeners = {
   "relay-version": (server: string, d: { protocol: number; version: string | null }) => {
     olderRelay.of(server).set(d.version === null ? null : { protocol: d.protocol, version: d.version });
     if (relayWentBack(server, d.protocol)) {
-      addNotification(
+      addAsWritten(
         `${fromServer(server)}this server spoke a newer protocol before. On the older one your app does not check its gates and hand-offs as it did. If nobody said it would go back, someone may be between you and it.`,
         "warning",
         0,
@@ -75,7 +75,7 @@ export const connectionListeners = {
   },
   // First meeting with a self-signed server: what was pinned, to compare
   "tofu-pinned": (server: string, d: { fingerprint: string }) =>
-    addNotification(
+    addAsWritten(
       `${serverName(server, get(savedServers))} uses its own certificate, and this app now trusts it. ` +
         `Its fingerprint is ${d.fingerprint}. Compare it with the one the server's operator gives you ` +
         `(voipc-server cert fingerprint). If it differs, disconnect, use "Forget pinned certificate", and do not use this server.`,

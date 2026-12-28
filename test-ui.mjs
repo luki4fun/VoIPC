@@ -2468,8 +2468,7 @@ check(
     localStorage.setItem("voipc.settings", JSON.stringify({ ...s, audio_setup_version: ${v} })); return s.audio_setup_version; })()`);
   // Connected through the dialog of a page opened on the link. `firstRun`: as on a new device,
   // whose own dialogs the link's question waits for (1.18)
-  const byInvite = async (name, channel, firstRun = false) => {
-    const tab = await newTab();
+  const connectBy = async (tab, name, channel, firstRun) => {
     await tab.send("Page.navigate", { url: `${URL}#channel=${encodeURIComponent(channel)}` });
     await waitFor(tab, `document.querySelector(".skip-link") || document.querySelector(".connect-btn")`);
     if (await tab.evaluate(`!!document.querySelector(".skip-link")`)) {
@@ -2480,9 +2479,26 @@ check(
     await tab.evaluate(setInput('input[placeholder="9987"]', PORT));
     await tab.evaluate(setInput('input[placeholder="Your name"]', name));
     await tab.evaluate(click(".connect-btn"));
-    await waitFor(tab, `!document.querySelector(".connect-btn")`);
+    const inside = `${firstRun ? `document.querySelector(".audio-setup") && ` : ""}(${channelNames}).includes(${JSON.stringify(channel)})`;
+    const deadline = Date.now() + HANG_MS;
+    while (!tab.net.reloaded && !(await probe(tab, inside, 500))) {
+      if (Date.now() > deadline) throw new Error(`${name} did not get in by the invite link\n${await diagnose(tab)}`);
+    }
+  };
+  // The app takes the link out of the address as it reads it, so a tab that had to load again
+  // (Chrome lost a file of the page, test-cdp.mjs) came back without one: opened once more, in a
+  // new tab (soak 52189007788)
+  const byInvite = async (name, channel, firstRun = false) => {
+    let tab = await newTab();
+    await connectBy(tab, name, channel, firstRun).catch((e) => {
+      if (!tab.net.reloaded) throw e;
+    });
+    if (tab.net.reloaded) {
+      await tab.send("Page.close").catch(() => {});
+      tab = await newTab();
+      await connectBy(tab, name, channel, firstRun);
+    }
     if (!firstRun) return tab;
-    await waitFor(tab, `document.querySelector(".audio-setup") && (${channelNames}).includes(${JSON.stringify(channel)})`);
     check("an invite link asks nothing on top of the audio setup", !(await tab.evaluate(`!!document.querySelector(".confirm")`)));
     await answerFirstRun(tab, name);
     return tab;

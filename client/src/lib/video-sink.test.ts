@@ -5,7 +5,11 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { CAMERA_VIEW_PIXELS_MAX } from "./camera-rules.ts";
 import { VideoSink } from "./video-sink.ts";
+
+/** The size of each picture that comes out. */
+let picture: [number, number] = [64, 36];
 
 /** Each chunk decoded waits here until the test lets its picture out, in decode order. */
 const outputs: (() => void)[] = [];
@@ -28,10 +32,10 @@ class FakeDecoder {
     outputs.push(() =>
       this.init.output({
         timestamp: chunk.timestamp,
-        displayWidth: 64,
-        displayHeight: 36,
-        codedWidth: 64,
-        codedHeight: 36,
+        displayWidth: picture[0],
+        displayHeight: picture[1],
+        codedWidth: picture[0],
+        codedHeight: picture[1],
         close() {},
       }),
     );
@@ -144,4 +148,27 @@ test("a frame its feeder says not to draw is decoded and its picture passed over
   }
   s.close();
   assert.deepEqual(drawn, [0, 4]);
+});
+
+test("a picture past the sink's own cap closes it: a camera's is lower than a share's", () => {
+  const shownAt = (size: [number, number], most?: number) => {
+    outputs.length = 0;
+    animationFrames = [];
+    const said: string[] = [];
+    const s = new VideoSink(
+      { requestKeyframe() {}, failed: (why) => void said.push(why), drawn: (_t: number, w: number, h: number) => void said.push(`${w}x${h}`) },
+      "vp8",
+      most,
+    );
+    s.setCanvas(canvas as unknown as HTMLCanvasElement);
+    picture = size;
+    s.push(data, true, 1_000);
+    nextPicture();
+    picture = [64, 36];
+    s.close();
+    return said;
+  };
+  assert.deepEqual(shownAt([2048, 2048]), ["2048x2048"], "a share's");
+  assert.deepEqual(shownAt([2048, 2048], CAMERA_VIEW_PIXELS_MAX), ["too-large"]);
+  assert.deepEqual(shownAt([720, 1280], CAMERA_VIEW_PIXELS_MAX), ["720x1280"]);
 });

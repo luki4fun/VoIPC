@@ -1141,3 +1141,36 @@ fn ranges() {
     assert_eq!(byte_range(Some("items=0-1"), 10), None);
     assert_eq!(byte_range(None, 0), None);
 }
+
+/// Readers that take nothing hold their own address's part of what is read and not yet sent,
+/// not everybody's.
+#[tokio::test]
+async fn one_address_cannot_hold_up_every_download() {
+    let (store, _dir) = store(|c| c.download_mb_per_hour = 1024);
+    let now = Instant::now();
+    let (bytes, hash) = blob(MAX_CHUNK, 91);
+    upload_all(&store, hash, &bytes, CH, (A, IP_A), now).await;
+    let read = |session: SessionId, ip: IpAddr| {
+        let (ticket, _) = read_ticket(&store.fetch(hash, CH, (session, ip), now), session);
+        let store = store.clone();
+        async move { store.get(hash, &ticket, None, now).await }
+    };
+    let soon = Duration::from_millis(200);
+    let mut held = Vec::new();
+    for session in 100..108 {
+        held.push(read(session, IP_B).await);
+    }
+    assert!(held.iter().all(|g| matches!(g, Get::Bytes { .. })));
+    let ninth = read(108, IP_B);
+    tokio::pin!(ninth);
+    let waits = tokio::time::timeout(soon, &mut ninth).await;
+    assert!(waits.is_err(), "past its part, it waits");
+    let other = tokio::time::timeout(Duration::from_secs(5), read(200, IP_C)).await;
+    assert!(matches!(other, Ok(Get::Bytes { .. })), "the others do not");
+    held.pop();
+    let ninth = tokio::time::timeout(Duration::from_secs(5), ninth).await;
+    assert!(
+        matches!(ninth, Ok(Get::Bytes { .. })),
+        "one sent makes room"
+    );
+}

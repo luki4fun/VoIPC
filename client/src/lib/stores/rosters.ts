@@ -9,9 +9,9 @@
 //
 // `RequestChannelUsers` is that question, and it is the one the server already
 // answers carefully: `is_channel_public_or_member` refuses a channel that hides
-// its members or has a password to anyone not in it, and `users_in_channel_for`
-// substitutes the channel's pseudonyms when it is anonymous and the asker is
-// not an admin. Every rule about who may see whom therefore stays on the
+// its members, has a password or is anonymous to anyone not in it, and
+// `users_in_channel_for` substitutes an anonymous channel's pseudonyms unless the
+// asker is an admin. Every rule about who may see whom therefore stays on the
 // server, where it was. This file only decides *when* to ask.
 
 import { get } from "svelte/store";
@@ -162,8 +162,7 @@ export function requestAllRosters(server: string): void {
  * A roster arrived: a `channel-users` reply, or the `user-list` push for the
  * channel we stand in. The same map for both, so the sidebar has one source per
  * row and our own row is never a stale copy of a roster we asked for before we
- * joined it — those differ, because an anonymous channel answers an outsider
- * with pseudonyms and a member with names.
+ * joined it: the channel can have changed in between.
  *
  * It also settles the row's member count. That count is otherwise arithmetic —
  * the channel list is sent once, at login, and every join and leave after it is

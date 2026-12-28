@@ -755,6 +755,9 @@ pub(super) async fn on_request_channel_page(
     let allowed = channel_id != 0
         && (state.is_channel_public_or_member(channel_id, user_id).await
             || state.is_admin(session_id));
+    if !allowed && unnamed_from_outside(state, session_id, channel_id).await {
+        return Ok(());
+    }
     let (ids, rows, next, total) = if allowed {
         state.channel_page(channel_id, session_id, after).await
     } else {
@@ -771,6 +774,17 @@ pub(super) async fn on_request_channel_page(
         },
     );
     Ok(())
+}
+
+/// Whether an outsider's question who is in `channel_id` gets no answer at all: an anonymous
+/// room they see in their list. Apps up to 1.18.0 ask about one and take an empty list to say
+/// that nobody is there. A room they may not know of is answered as one that does not exist.
+async fn unnamed_from_outside(
+    state: &ServerState,
+    session_id: SessionId,
+    channel_id: ChannelId,
+) -> bool {
+    state.is_anonymous_channel(channel_id).await && state.may_reach(session_id, channel_id).await
 }
 
 /// `ClientMessage::RequestChannelList`.
@@ -802,6 +816,9 @@ pub(super) async fn on_request_channel_users(cx: &Cx<'_>, channel_id: ChannelId)
     let allowed = channel_id != 0
         && (state.is_channel_public_or_member(channel_id, user_id).await
             || state.is_admin(session_id));
+    if !allowed && unnamed_from_outside(state, session_id, channel_id).await {
+        return Ok(());
+    }
     let users = if allowed {
         state.users_in_channel_for(channel_id, session_id).await
     } else {

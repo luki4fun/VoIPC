@@ -775,6 +775,34 @@ pub(crate) async fn settle_ptt_mic(state: &AppState, app_handle: tauri::AppHandl
     }
 }
 
+/// The player moved on from the channel a game drove: its hold on their push-to-talk ends here
+/// and not only once its socket's task comes to it (`SdkEvent::Detached`). The player's own key
+/// stays as it is.
+pub(crate) fn end_sdk_hold(app_handle: &tauri::AppHandle) {
+    if !take_sdk_hold(&app_handle.state::<AppState>()) {
+        return;
+    }
+    let _ = app_handle.emit("sdk-transmit", serde_json::json!({ "held": false }));
+    let app = app_handle.clone();
+    tokio::spawn(async move {
+        let state = app.state::<AppState>();
+        // Neither key went down meanwhile
+        if !state.ptt_user.load(Ordering::Relaxed) && !state.ptt_sdk.load(Ordering::Relaxed) {
+            let _ = release_capture(&state).await;
+        }
+    });
+}
+
+/// Takes a game's hold back, and the key with it unless the player holds it too. Whether there
+/// was one.
+pub(super) fn take_sdk_hold(state: &AppState) -> bool {
+    let held = state.ptt_sdk.swap(false, Ordering::Relaxed);
+    if held && !state.ptt_user.load(Ordering::Relaxed) {
+        network::PTT_KEYS.set(false);
+    }
+    held
+}
+
 /// A game pressing (or releasing) push-to-talk for the user, because they
 /// pressed their in-game radio key.
 ///

@@ -371,10 +371,7 @@ pub async fn enforce(state: &Arc<ServerState>, skip: Option<u32>) {
         .filter(|e| Some(*e.key()) != skip)
         .filter_map(|e| {
             let s = e.value();
-            let account = s
-                .account
-                .as_ref()
-                .map(|a| (a.user.id.0, crate::accounts::holds_power(&a.scopes)));
+            let account = s.account.as_ref().map(|a| (a.user.id.0, s.holds_role()));
             refusal(state, s.peer_ip, account).map(|why| (*e.key(), why))
         })
         .collect();

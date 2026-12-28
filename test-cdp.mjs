@@ -206,7 +206,8 @@ export async function openTab(cdpPort, opts = {}) {
   const errors = [];
   // In a plain object, so a lane's wrapper ({ ...tab }) still sees the live state
   // `said`: the page's last console warnings and errors, counted or not, for a report
-  const net = { open: new Map(), failed: [], navigation: null, said: [] };
+  // `reloaded`: the tab loaded again below, so what a step had done in it so far is gone
+  const net = { open: new Map(), failed: [], navigation: null, said: [], reloaded: false };
   // Chrome changes its certificate verifier once, soon after it starts, and a load still being
   // verified then fails with net::ERR_CERT_VERIFIER_CHANGED: no script or style, a blank page.
   // CI runs 43121449320, 43247162522 and 43582560287 failed so, each on a browser's first load,
@@ -221,7 +222,6 @@ export async function openTab(cdpPort, opts = {}) {
   // under that chunk's name. `doc` counts the tab's documents (a navigation clears every
   // context); entries already in `errors` stay, as lanes count from an index into it.
   const verifierFailed = new Set();
-  let reloaded = false;
   let ownCause = false;
   let doc = 0;
   let brokenDoc = -1;
@@ -274,8 +274,8 @@ export async function openTab(cdpPort, opts = {}) {
       net.open.delete(p.requestId);
       if (lostFile(p, url)) {
         verifierFailed.add(url);
-        if (!reloaded) {
-          reloaded = true;
+        if (!net.reloaded) {
+          net.reloaded = true;
           brokenDoc = doc;
           console.log(`NOTE chrome lost a file of the page (${p.errorText} ${url}): the tab loads again`);
           send("Page.reload", { ignoreCache: true }).catch(() => {});

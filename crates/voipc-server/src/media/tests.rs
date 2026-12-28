@@ -734,3 +734,69 @@ async fn the_video_the_relay_drops_is_counted_a_frame_once_by_why_and_share() {
         .unwrap();
     assert_eq!(state.video_drops.ended(alice_sid), None, "told at the end");
 }
+
+/// A share counted at a small picture's rate sends about that, not what the largest may: past
+/// it, it is counted at the next rate while the relay has room, and held to its own when not.
+#[tokio::test]
+async fn a_share_sends_no_more_than_it_is_counted_at() {
+    for (mbit, counted) in [(1000, 7500), (3, 2000)] {
+        let mut state = make_state();
+        let (alice_sid, mut bob_media) = alice_shares_to_bob(&state).await;
+        state.media.video_egress_mbit = mbit;
+        let ceiling = || async {
+            let channels = state.channels.read().await;
+            channels[&5].screen_shares[&alice_sid].ceiling_kbps
+        };
+        // As a share that announced 480 lines starts
+        let set = |kbps| {
+            state.sessions.get_mut(&alice_sid).unwrap().share_budget = ShareBudget::of(kbps);
+        };
+        state
+            .channels
+            .write()
+            .await
+            .get_mut(&5)
+            .unwrap()
+            .screen_shares
+            .get_mut(&alice_sid)
+            .unwrap()
+            .ceiling_kbps = 2000;
+        set(2000);
+        // Two seconds of full fragments, far more than either budget lets through
+        let start = std::time::Instant::now();
+        let (mut got, mut id) = (0, 0u32);
+        while start.elapsed() < std::time::Duration::from_secs(2) {
+            for _ in 0..40 {
+                id += 1;
+                let part = VideoPacket::encrypted_fragment(
+                    false,
+                    alice_sid,
+                    id,
+                    0,
+                    1,
+                    0,
+                    1,
+                    1,
+                    vec![7; 1250],
+                );
+                handle_packet(alice_sid, Bytes::from(part.to_bytes()), &state).await;
+                while let Ok(p) = bob_media.try_recv() {
+                    got += p.len();
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let secs = start.elapsed().as_secs_f64();
+        assert_eq!(ceiling().await, counted, "{mbit} Mbit/s");
+        // 1.6 times what it is counted at, after a burst of 640 KiB. What the largest share
+        // may send in fragments alone is 1.5 MB a second
+        let most = 640.0 * 1024.0 + secs * counted as f64 * 125.0 * 1.6;
+        if counted == 2000 {
+            assert!(
+                got as f64 <= most * 1.05,
+                "{got} bytes went out in {secs} s"
+            );
+        }
+        assert!(got > 600_000, "it goes on sending: {got}");
+    }
+}

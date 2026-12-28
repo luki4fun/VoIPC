@@ -177,7 +177,7 @@ async fn only_tickets_that_match_nothing_are_guesses() {
     let (good, _) = read_ticket(&store.fetch(hash, CH, (C, IP_C), now), C);
     assert_eq!(get(good).await, 206);
     // The admin token's budget is untouched
-    assert!(state.token_guess_allowed(ip));
+    assert!(state.token_guess_allowed(crate::state::TokenDoor::Admin, ip));
 }
 
 // P9-02: a body that stops arriving ends the request after `BODY_IDLE`,

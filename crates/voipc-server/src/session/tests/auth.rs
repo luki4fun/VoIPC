@@ -125,3 +125,135 @@ async fn a_tag_lets_two_people_share_a_name() {
     let _long = connect(&state, &format!("{}#1234", "Ж".repeat(32)), lo).await;
     assert!(refusal(&state, &"Ж".repeat(33)).await.contains("1-32"));
 }
+
+/// A relay full of guests still lets accounts in, and one full of accounts whoever has
+/// privileges and whoever comes back to their own seat.
+#[tokio::test]
+async fn guests_cannot_take_the_last_seats_and_a_full_relay_lets_a_moderator_in() {
+    let (state, _db) = relay_state_then(AccountsMode::Optional, RegistrationMode::Open, |s| {
+        s.max_users = 4;
+    })
+    .await;
+    let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    group(&state, "mods", None, &["voipc:kick"]).await;
+    let (mod_client, mi) = register(&state, "mia").await;
+    give(&state, mi.id, "mods", true).await;
+    drop(mod_client);
+    let gone = |left: usize| {
+        let state = state.clone();
+        async move {
+            tokio::time::timeout(HANG, async {
+                while state.user_count() > left {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
+    gone(0).await;
+
+    let mut guests = Vec::new();
+    for n in 1..=3 {
+        guests.push(connect(&state, &format!("g{n}#000{n}"), lo).await);
+    }
+    assert_eq!(refusal(&state, "g4#0004").await, "server is full");
+    let (_ann, _) = register(&state, "ann").await;
+    assert_eq!(state.user_count(), 4);
+
+    // Full: an account like any other is refused, ann's second device is not
+    let mut ann = login(&state, "ann", &IDENTITY, false).await;
+    ann.expect("ann again", |m| {
+        matches!(m, ServerMessage::Authenticated { .. })
+    })
+    .await;
+    gone(4).await;
+    let mut bob = open_account(&state, "bob", AccountStart::Register { invite: None }).await;
+    let Some(ServerMessage::AuthStep(AuthStep::Salt { pow: Some(pow), .. })) = bob.next().await
+    else {
+        panic!("a proof of work")
+    };
+    bob.send(&ClientMessage::AuthContinue(AuthContinue::RegisterKey {
+        login_key: test_key().public_key().to_vec(),
+        altcha: solve(&pow.altcha),
+        ts: pow.ts,
+        vault: vec![reset_slot()],
+    }))
+    .await;
+    bob.send(&keys(&IDENTITY, false)).await;
+    let m = bob
+        .expect("refused", |m| matches!(m, ServerMessage::AuthError { .. }))
+        .await;
+    assert!(
+        matches!(&m, ServerMessage::AuthError { reason } if reason == "server is full"),
+        "{m:?}"
+    );
+    // The moderator, whose privileges wait for codes, gets in over the limit
+    let mut mia = login(&state, "mia", &IDENTITY, false).await;
+    mia.expect("mia", |m| matches!(m, ServerMessage::Authenticated { .. }))
+        .await;
+    assert_eq!(state.user_count(), 5);
+}
+
+/// A sign-in that waits at its last step while the account changes comes in as the account
+/// is by then: without a group taken away, and not at all once its sessions were ended.
+#[tokio::test]
+async fn a_change_during_the_last_sign_in_step_counts() {
+    let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    let relay = state.accounts.clone().unwrap();
+    let ctx = relay.ctx(IpAddr::V4(Ipv4Addr::LOCALHOST), "test");
+    let (first, info) = register(&state, "vic").await;
+    group(&state, "fans", Some("fan"), &[]).await;
+    give(&state, info.id, "fans", true).await;
+    let waiting = |state: Arc<ServerState>| async move {
+        let mut c = open_account(&state, "vic", AccountStart::Login).await;
+        password_answer(&mut c, &state, "vic").await;
+        c.expect("Vault", |m| {
+            matches!(m, ServerMessage::AuthStep(AuthStep::Vault { .. }))
+        })
+        .await;
+        c
+    };
+
+    // A group without privileges ends no session: its badge is gone all the same
+    let mut held = waiting(state.clone()).await;
+    relay
+        .accounts
+        .revoke_role_as_host(&ctx, AccountId(info.id), "fans")
+        .await
+        .unwrap();
+    held.send(&keys(&IDENTITY, false)).await;
+    held.expect("Authenticated", |m| {
+        matches!(m, ServerMessage::Authenticated { .. })
+    })
+    .await;
+    settled(&mut held).await;
+    let sid = *state.account_sessions.get(&info.id).unwrap();
+    let badges = |sid| {
+        let s = state.sessions.get(&sid).unwrap();
+        s.account.as_ref().unwrap().standing.badges.clone()
+    };
+    assert!(badges(sid).is_empty(), "{:?}", badges(sid));
+    drop(first);
+
+    // One with privileges ends them all, the waiting one's too
+    group(&state, "mods", None, &["voipc:kick"]).await;
+    give(&state, info.id, "mods", true).await;
+    let mut late = waiting(state.clone()).await;
+    relay
+        .accounts
+        .revoke_role_as_host(&ctx, AccountId(info.id), "mods")
+        .await
+        .unwrap();
+    late.send(&keys(&IDENTITY, false)).await;
+    let m = late
+        .expect("told to go", |m| {
+            matches!(
+                m,
+                ServerMessage::Disconnected { .. } | ServerMessage::Pong { .. }
+            )
+        })
+        .await;
+    assert!(matches!(m, ServerMessage::Disconnected { .. }), "{m:?}");
+    late.assert_closed().await;
+}

@@ -277,3 +277,36 @@ fn the_connect_table_is_swept_on_a_timer_not_on_every_connect() {
     assert!(*limits.last_sweep.lock().unwrap() > before);
     assert!(limits.connect_rate.len() > ConnLimits::MAX_RATE_ENTRIES);
 }
+
+/// One IPv6 site has 65 536 /64s, each an address of its own: signed in, they share a cap too.
+#[test]
+fn a_site_cannot_take_every_signed_in_slot_through_its_64s() {
+    let config = ServerConfig {
+        max_users: 2000,
+        ..ServerConfig::default()
+    };
+    let limits = ConnLimits::from_config(&config);
+    let site =
+        |s: u16, n: u16| IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, s, n, 0, 0, 0, 1));
+    let cap = limits.max_per_site as u16;
+    assert_eq!(cap, 502, "a quarter of max_users");
+    for n in 0..cap {
+        limits.acquire(site(7, n)).unwrap();
+        limits.promote(site(7, n)).unwrap();
+    }
+    limits.acquire(site(7, cap)).unwrap();
+    assert_eq!(
+        limits.promote(site(7, cap)),
+        Err("too many connections from your network")
+    );
+    assert!(
+        limits.per_ip.get(&limit_key(site(7, cap))).is_none(),
+        "a refused one leaves no count"
+    );
+    assert_eq!(limits.total.load(Ordering::Relaxed), u32::from(cap));
+    // Another site is not held back, and a slot given back is one to take
+    limits.acquire(site(8, 0)).unwrap();
+    limits.promote(site(8, 0)).unwrap();
+    limits.demote(site(7, 0));
+    limits.promote(site(7, cap)).unwrap();
+}

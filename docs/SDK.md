@@ -70,7 +70,7 @@ VoIPC answers with a `state` message:
 ```json
 {"type":"state","state":"ingame","user_id":42,"username":"Luki#0420",
  "channel":"Ingame","proximity":"3d","muted":false,"deafened":false,
- "version":"1.18.0","sdk":1,
+ "version":"1.18.2","sdk":1,
  "capabilities":["spatial","direct","volume","muffle","talk","reverb","underwater",
                  "layers","pan","delay","beacon","transmit",
                  "phone","radio","cb","walkie","aviation","police","landline",
@@ -463,7 +463,8 @@ change anything, at the price named above.
 
 - Loopback only, and off until the user turns it on. A handshake must finish
   within 5 seconds, a socket that sends nothing at all for 30 seconds is closed
-  (send `ping` if your mod is otherwise idle), at most 8 sockets are served at
+  (send `ping` if your mod is otherwise idle), and so is one that reads nothing for
+  5 seconds while VoIPC has something for it (since 1.18.2), at most 8 sockets are served at
   once, and **at most 2 of them may come from one origin** — the third gets
   `503`. Two is a resource restarting while its old socket dies; more than that
   is a page hoarding the slots the game needs, which any `cfx-nui-*` script on

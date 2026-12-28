@@ -28,13 +28,14 @@ where
         account,
     } = hello(stream, buf).await?;
 
-    // Before an account's sign-in, which costs a hash and database work.
-    if state.user_count() >= state.max_users as usize {
+    let relay = state.accounts.clone();
+    // An account is asked once we know whose it is: a full relay lets in who can put
+    // somebody out, and who only comes back to the seat they have
+    if (account.is_none() || relay.is_none()) && !seat_for(state, &Seat::Guest) {
         refuse(stream, "server is full").await?;
         anyhow::bail!("server full");
     }
 
-    let relay = state.accounts.clone();
     let signed_in = match (&relay, account) {
         (None, Some(_)) => {
             refuse(stream, "this server has no accounts").await?;
@@ -114,7 +115,12 @@ where
     };
     let username_lower = username.to_lowercase();
     let account_id = signed_in.as_ref().map(|s| s.user.id.0);
-    take_name(stream, state, &signed_in, &username_lower, session_id).await?;
+    let returns = take_name(stream, state, &signed_in, &username_lower, session_id).await?;
+    let seat = match &signed_in {
+        None => Seat::Guest,
+        Some(s) if returns || holds_role(s) => Seat::Kept,
+        Some(_) => Seat::Account,
+    };
 
     // Create a placeholder sender (will be replaced after split)
     let placeholder_tx = ControlTx::placeholder();
@@ -185,7 +191,7 @@ where
         Some("session id already in use, please reconnect")
     } else if wait_unread {
         Some("Something went wrong. Please try again.")
-    } else if state.user_count() >= state.max_users as usize {
+    } else if !seat_for(state, &seat) {
         Some("server is full")
     } else {
         // Out of the pre-authentication pool, which page loads and handshakes
@@ -227,6 +233,34 @@ where
         session_id,
         account,
     })
+}
+
+/// Who asks for a seat (`seat_for`).
+enum Seat {
+    Guest,
+    Account,
+    /// Someone with privileges, who must get in to put others out, or an account that takes
+    /// the place of its own older session. `ConnLimits` still bounds them.
+    Kept,
+}
+
+/// Whether there is a seat. A relay with accounts keeps a sixteenth of `max_users` for them
+/// (at least one, at most 100): guests cost nothing to make, and from two addresses they took
+/// every seat of a default relay.
+fn seat_for(state: &ServerState, who: &Seat) -> bool {
+    let max = state.max_users as usize;
+    let room = match who {
+        Seat::Kept => return true,
+        Seat::Guest if state.accounts.is_some() => max - (max / 16).clamp(1, 100).min(max / 2),
+        Seat::Guest | Seat::Account => max,
+    };
+    state.user_count() < room
+}
+
+/// Whether the account signing in holds a group with privileges, also one whose privileges
+/// wait for two-factor codes.
+fn holds_role(s: &crate::accounts::SignedIn) -> bool {
+    s.account.needs_2fa || crate::accounts::holds_power(&s.scopes)
 }
 
 /// What the first frame says: an `Authenticate` in our protocol.
@@ -387,9 +421,7 @@ where
     if let Some(why) = crate::bans::refusal(
         state,
         peer_ip,
-        signed_in
-            .as_ref()
-            .map(|s| (s.user.id.0, crate::accounts::holds_power(&s.scopes))),
+        signed_in.as_ref().map(|s| (s.user.id.0, holds_role(s))),
     ) {
         end_unused_sign_in(state, signed_in.as_ref().map(|s| s.token.as_str())).await;
         refuse(stream, &why).await?;
@@ -405,17 +437,19 @@ where
 }
 
 /// The name this session takes: an account signing in again takes it over from its older
-/// session; a guest's is reserved, or refused when taken.
+/// session; a guest's is reserved, or refused when taken. True when it took the place of a
+/// session that was still there.
 async fn take_name<S>(
     stream: &mut S,
     state: &Arc<ServerState>,
     signed_in: &Option<crate::accounts::SignedIn>,
     username_lower: &str,
     session_id: SessionId,
-) -> Result<()>
+) -> Result<bool>
 where
     S: AsyncWrite + Unpin,
 {
+    let mut returns = false;
     match &signed_in {
         // An account signing in again takes over: the name and the account
         // move to this connection, and the old one is told why it closes.
@@ -442,6 +476,7 @@ where
             // Not again where it was free: whoever took it over since then has it
             if !free {
                 if let Some(old) = state.account_sessions.insert(id, session_id) {
+                    returns = state.sessions.contains_key(&old);
                     force_disconnect(state, old, "signed in on another device").await;
                 }
             }
@@ -458,7 +493,7 @@ where
             }
         },
     }
-    Ok(())
+    Ok(returns)
 }
 
 /// What may have changed while this sign-in was under way, once its session is listed: a second
@@ -484,11 +519,10 @@ async fn settle(
     }
     // A ban that landed while this sign-in was under way found no session to
     // end (`bans::enforce`): look again now that this one is listed (S-019)
-    let held = state.sessions.get(&session_id).and_then(|s| {
-        s.account
-            .as_ref()
-            .map(|a| (a.user.id.0, crate::accounts::holds_power(&a.scopes)))
-    });
+    let held = state
+        .sessions
+        .get(&session_id)
+        .and_then(|s| s.account.as_ref().map(|a| (a.user.id.0, s.holds_role())));
     if let Some(why) = crate::bans::refusal(state, peer_ip, held) {
         force_disconnect(state, session_id, &why).await;
     }

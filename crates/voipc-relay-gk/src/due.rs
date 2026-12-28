@@ -325,6 +325,30 @@ impl Joins {
         }
     }
 
+    /// Session `sid` waits for `seat` and no other: a seat it asked for before and nobody else
+    /// waits for goes, as with `leave`. A session has one seat, whatever pairs it names.
+    pub fn only(&mut self, sid: UserId, seat: &SeatRef, keep_accounts: bool) {
+        for i in self.of.get(&sid).cloned().unwrap_or_default() {
+            let Some(w) = self.queue.get_mut(&i).filter(|w| w.joiner.seat != *seat) else {
+                continue;
+            };
+            w.sids.retain(|s| *s != sid);
+            let (alone, account) = (w.sids.is_empty(), w.account);
+            if let Some(v) = self.of.get_mut(&sid) {
+                v.retain(|x| *x != i);
+            }
+            if alone {
+                self.idle(account).insert(i);
+                if account.is_none() || !keep_accounts {
+                    self.remove(i);
+                }
+            }
+        }
+        if self.of.get(&sid).is_some_and(|v| v.is_empty()) {
+            self.of.remove(&sid);
+        }
+    }
+
     /// Session `sid` is gone: it waits for nothing, and every joiner no session waits for
     /// goes but, with `keep_accounts` (a stored group), an account's eager seat. Costs the
     /// joiners it touches, not the queue.

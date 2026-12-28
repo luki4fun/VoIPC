@@ -19,6 +19,14 @@ pub(super) async fn handle_gk(
         debug!(session_id, "a group key message with the key off, dropped");
         return;
     }
+    // Before anything is kept of it, or a refusal carries it back
+    if group_named(&msg).is_some_and(|g| voipc_protocol::gk::check_group(g).is_err()) {
+        debug!(
+            session_id,
+            "a group key message for no group's name, dropped"
+        );
+        return;
+    }
     let budget = state
         .sessions
         .get_mut(&session_id)
@@ -37,6 +45,23 @@ pub(super) async fn handle_gk(
             );
         }
         Err(None) => debug!(session_id, "a group key message over its budget, dropped"),
+    }
+}
+
+/// The group a group key message names, if it names one.
+fn group_named(msg: &ClientMessage) -> Option<&str> {
+    match msg {
+        ClientMessage::EpochFetch { group, .. }
+        | ClientMessage::EpochCommit { group, .. }
+        | ClientMessage::EpochDecline { group, .. }
+        | ClientMessage::EpochListsWanted { group, .. }
+        | ClientMessage::KeyringWanted { group, .. }
+        | ClientMessage::EpochBlobWanted { group, .. }
+        | ClientMessage::EpochNames { group, .. }
+        | ClientMessage::EpochFloorAhead { group, .. }
+        | ClientMessage::EpochWelcomes { group, .. }
+        | ClientMessage::KeyholdResign { group, .. } => Some(group),
+        _ => None,
     }
 }
 
@@ -143,6 +168,10 @@ pub(super) async fn handle_epoch_post(
     tx: &ControlTx,
 ) {
     use voipc_protocol::gk::refused_why;
+    if voipc_protocol::gk::check_group(&post.group).is_err() {
+        debug!(session_id, "a post for no group's name, dropped");
+        return;
+    }
     if !state.gk.on {
         return epoch_refused(tx, &post, refused_why::OFF, "");
     }

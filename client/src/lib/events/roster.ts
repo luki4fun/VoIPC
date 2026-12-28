@@ -12,7 +12,7 @@ import {
   inVoice,
 } from "../stores/channels.js";
 import { patchUser, users, speakingUsers } from "../stores/users.js";
-import { addNotification } from "../stores/notifications.js";
+import { addAsWritten, addNotification } from "../stores/notifications.js";
 import { openTextChannel } from "../stores/chat.js";
 import { activeTextChannelId, joinedTextChannelIds } from "../stores/chat-state.js";
 import { noteNeverOpened, clearChannelUnread } from "../stores/chat-unread.js";
@@ -203,7 +203,8 @@ export const rosterListeners = {
     onRestrictions(server, d.list);
     const after = get(restrictions.peek(server)).get(me) ?? null;
     const notice = heldNotice(before, after, Date.now());
-    if (notice) addNotification(`${fromServer(server)}${notice}`, after ? "warning" : "info");
+    if (notice && after) addAsWritten(`${fromServer(server)}${notice}`, "warning");
+    else if (notice) addNotification(`${fromServer(server)}${notice}`, "info");
     // Not through the mute, which goes across every server, is kept and is
     // announced: this is one server's. A lift re-arms voice activation (VoiceKeys)
     if (after?.voice && !before?.voice && inVoice(server)) void stopTransmit();
@@ -345,7 +346,7 @@ export const rosterListeners = {
       const channel = list.find((c) => c.channel_id === row.channel_id);
       if (!channel) continue;
       if (gateNoted(server, channel, row.gated)) {
-        addNotification(`${fromServer(server)}#${channel.name} no longer has a gate.`, "warning");
+        addAsWritten(`${fromServer(server)}#${channel.name} no longer has a gate.`, "warning");
       }
       noteLastPost(server, row.channel_id, row.last_post_ms);
       ringBack(server, channel);

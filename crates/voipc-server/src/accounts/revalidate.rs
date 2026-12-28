@@ -95,6 +95,56 @@ pub async fn revalidate(state: &Arc<ServerState>) {
     }
 }
 
+/// A sign-in read the account before its last step, which a client may take its time over, and
+/// a demotion, a reset or a changed password meanwhile found no session to end. Asked once the
+/// session is listed: whoever changes the account after this read finds it. A database that
+/// does not answer ends it, as it would have refused the sign-in.
+pub async fn recheck(state: &Arc<ServerState>, session_id: u32) {
+    let Some(relay) = state.accounts.clone() else {
+        return;
+    };
+    let Some((token, scopes, needs_2fa, standing)) =
+        state.sessions.get(&session_id).and_then(|s| {
+            s.account.as_ref().map(|a| {
+                (
+                    a.token.clone(),
+                    a.scopes.clone(),
+                    a.needs_2fa,
+                    a.standing.clone(),
+                )
+            })
+        })
+    else {
+        return;
+    };
+    let read = scope_read(state, session_id);
+    let now = async {
+        let Some((user, _, now)) = relay
+            .accounts
+            .session_from_token(&token, util::now())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let changed = now != scopes
+            || relay.accounts.needs_2fa(&user).await? != needs_2fa
+            || relay.standing(&user, &now).await? != standing;
+        if changed {
+            apply_scopes(state, &relay, session_id, user, now, read).await?;
+        }
+        anyhow::Ok(Some(()))
+    };
+    let why = match now.await {
+        Ok(Some(())) => return,
+        Ok(None) => "Your account changed while you signed in. Sign in again.",
+        Err(e) => {
+            warn!("looking at an account again after its sign-in: {e:#}");
+            "Something went wrong. Please try again."
+        }
+    };
+    crate::session::eject(state, session_id, why).await;
+}
+
 /// Sessions `revalidate` checks at once.
 pub(super) const REVALIDATE_AT_ONCE: usize = 8;
 

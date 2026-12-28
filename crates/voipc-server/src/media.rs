@@ -18,7 +18,7 @@ use crate::state::ServerState;
 
 mod budget;
 use self::budget::Spent;
-pub use self::budget::{FrameBudget, ShareBudget};
+pub use self::budget::{FrameBudget, ShareBudget, SHARE_TOP_KBPS};
 
 /// Largest media packet accepted (video fragments are at most 1280 bytes).
 pub const MAX_PACKET_SIZE: usize = 1500;
@@ -214,10 +214,17 @@ pub(crate) fn hears(
 /// viewer's ask, within its own gap too (`video_link`).
 async fn handle_video_packet(session_id: SessionId, data: Bytes, state: &ServerState) {
     let video = data[0] != VideoPacketType::EncryptedScreenShareAudio as u8;
-    let spent = state
-        .sessions
-        .get_mut(&session_id)
-        .map_or(Spent::Rest, |mut s| s.share_budget.spend(&data));
+    let spend = || {
+        state
+            .sessions
+            .get_mut(&session_id)
+            .map_or(Spent::Rest, |mut s| s.share_budget.spend(&data))
+    };
+    let mut spent = spend();
+    // More than the picture it announced takes: counted as a larger one, if there is room
+    if spent == Spent::Refused && state.raise_share(session_id).await {
+        spent = spend();
+    }
     match spent {
         Spent::Pass => {}
         Spent::Refused => {

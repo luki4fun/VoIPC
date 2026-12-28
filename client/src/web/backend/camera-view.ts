@@ -5,7 +5,7 @@
 // (`ShownFloors`). Our own camera is camera.ts.
 
 import { probeCodec, VideoSink, type SinkHost } from "../../lib/video-sink";
-import { camerasToWatch, ShownFloors, type TileFloor } from "../../lib/camera-rules";
+import { CAMERA_VIEW_PIXELS_MAX, CameraFrameBudget, camerasToWatch, ShownFloors, type TileFloor } from "../../lib/camera-rules";
 import { cameraStalled } from "../../lib/camera-stage-rules";
 import { gapHoldsForKey } from "../../lib/share-rules";
 import { VideoFeed } from "./video-feed";
@@ -57,6 +57,7 @@ class Tile implements SinkHost {
   private windowDropped = 0;
   private windowReceived = 0;
   private lastKeyAsk = -Infinity;
+  private readonly budget = new CameraFrameBudget(performance.now());
   /** When its latest whole frame came, drawn or not; before the first, when the tile was made. */
   private lastFrame = performance.now();
   /** Said to the page (`camera-stalled`). */
@@ -73,7 +74,7 @@ class Tile implements SinkHost {
      *  replay, dropped (cam-e2e-review E2). */
     private readonly floor: TileFloor,
   ) {
-    this.sink = new VideoSink(this, decoderCodec);
+    this.sink = new VideoSink(this, decoderCodec, CAMERA_VIEW_PIXELS_MAX);
     this.sink.setCanvas(canvases.get(userId) ?? null);
     this.feed = new VideoFeed(wasm().newCameraAssembler(), (f) => this.onFrame(f));
     // No key asked at once: a first viewer's camera starts on one, and a camera already running
@@ -120,6 +121,13 @@ class Tile implements SinkHost {
     this.windowReceived++;
     this.lastFrame = performance.now();
     this.tellStalled(false);
+    // Past what any camera sends: lost like on the wire
+    if (!this.budget.take(this.lastFrame)) {
+      this.framesDropped++;
+      this.windowDropped++;
+      this.sink.lost();
+      return;
+    }
     // The sender's stamp (not authenticated) is only the playout clock's hint
     this.sink.push(f.frame, f.is_keyframe, f.timestamp * 1000, f.timestamp);
   }

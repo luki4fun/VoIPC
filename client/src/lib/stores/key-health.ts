@@ -5,7 +5,7 @@ import { get, type Readable } from "svelte/store";
 import { scoped } from "./scoped.js";
 import { voiceServer } from "./channels.js";
 import { users } from "./users.js";
-import { addNotification, removeNotification } from "./notifications.js";
+import { addAsWritten, removeNotification } from "./notifications.js";
 import { shortName } from "../username.js";
 import { unreadableLine } from "../key-health-rules.js";
 
@@ -35,7 +35,7 @@ export function setUnreadable(server: string, ids: readonly number[]): void {
   const text = unreadableLine(names, ids.length - names.length);
   if (text === line?.text) return;
   dropLine();
-  if (text !== null) line = { server, id: addNotification(text, "error", 0), text };
+  if (text !== null) line = { server, id: addAsWritten(text, "error"), text };
 }
 
 /** `server`'s connection ended, or its call did: nothing of it is unreadable any more. */

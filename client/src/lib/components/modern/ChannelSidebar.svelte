@@ -8,8 +8,8 @@
   // between an anonymous channel and an ordinary one cannot hand outsiders both
   // names for the same person. stores/rosters.ts does the asking, through the
   // one query the server already answers carefully: a channel that hides its
-  // members or carries a password is refused to anyone not in it, and an
-  // anonymous one answers with its pseudonyms unless the asker is an admin.
+  // members, carries a password or is anonymous tells nobody outside it who is
+  // there, unless the asker is an admin.
   //
   // So a row shows what this client is *allowed* to know, which for most rows is
   // everybody and for some is nobody. That decision stays on the server.

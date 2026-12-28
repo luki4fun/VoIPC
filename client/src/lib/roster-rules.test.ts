@@ -90,10 +90,12 @@ test("a text channel we joined is asked about even when it would refuse an outsi
   assert.equal(worthAsking(channel({ channel_id: 6, has_password: true }), 0, false, joined), false);
 });
 
-test("an anonymous channel is asked about like any other", () => {
-  // The pseudonyms are the server's job — it substitutes them in the answer.
-  // Refusing to ask would hide a roster the server is willing to give.
-  assert.equal(worthAsking(channel({ anonymous: true }), 0, false), true);
+test("an anonymous channel is asked about by its members and admins only", () => {
+  // A row carries the user id beside the pseudonym, so the server tells nobody outside (1.18.1)
+  assert.equal(worthAsking(channel({ anonymous: true }), 0, false), false);
+  assert.equal(worthAsking(channel({ anonymous: true }), 0, true), true);
+  // An empty answer from an older server's habit does not zero its count
+  assert.equal(trustRosterCount([], channel({ anonymous: true }), 0, false), false);
 });
 
 test("our own channel is drawn from the push, not from a stale answer", () => {

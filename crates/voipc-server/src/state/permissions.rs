@@ -73,7 +73,8 @@ impl ServerState {
             .is_some_and(|ch| ch.members.contains(&user_id))
     }
 
-    /// Check if a user is a member of a channel or the channel is public (no password).
+    /// Whether a user may read who is in a channel: its members, and anyone where it is public
+    /// (no password, no hidden members, not anonymous).
     pub async fn is_channel_public_or_member(
         &self,
         channel_id: ChannelId,
@@ -87,14 +88,20 @@ impl ServerState {
                     return false;
                 }
                 // A channel that hides its members shows them to nobody who is
-                // not in it, password or not
-                if channel.info.hide_members && !channel.members.contains(&user_id) {
-                    return false;
-                }
-                channel.password.is_none() || channel.members.contains(&user_id)
+                // not in it, password or not; an anonymous one neither, since a row
+                // carries the user id beside the pseudonym
+                channel.members.contains(&user_id)
+                    || !(channel.info.hide_members
+                        || channel.info.anonymous
+                        || channel.password.is_some())
             }
             None => false,
         }
+    }
+
+    /// Whether `session_id` was told to go (or is gone): nothing more is done for it.
+    pub fn is_closing(&self, session_id: SessionId) -> bool {
+        self.sessions.get(&session_id).is_none_or(|s| s.closing)
     }
 
     /// The scopes of the account signed in on `session_id`: none for a guest, or a session gone.

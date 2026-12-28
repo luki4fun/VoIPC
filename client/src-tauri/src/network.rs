@@ -84,6 +84,7 @@ use self::lifecycle::{all_within, lost_unless, QUIT_GOODBYE};
 pub(crate) use self::lifecycle::{quit_all, teardown};
 pub(crate) use self::live::run_live;
 use self::live::{live_task, run_live_frame};
+pub(crate) use self::roster::is_text_channel;
 
 pub(crate) mod capture;
 pub(crate) mod key_health;
@@ -111,7 +112,9 @@ use self::seat::{
     apply_channel_proximity, claim_voice, clear_voice, leave_voice, on_channel_changed,
     seat_wants_ask, take_voice_ask,
 };
-pub(crate) use self::seat::{ask_voice, leave_voice_now, release_holds, stands_in, VoiceAsks};
+pub(crate) use self::seat::{
+    ask_voice, leave_voice_now, person_moves, release_holds, stands_in, VoiceAsks,
+};
 #[cfg(test)]
 use self::seat::{voice_ask_fresh, VOICE_ASK_TTL_MS};
 #[cfg(test)]

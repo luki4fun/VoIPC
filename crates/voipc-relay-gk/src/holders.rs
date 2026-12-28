@@ -83,6 +83,11 @@ impl Volunteer {
     }
 }
 
+/// How many dues in a row every online entry may let pass before somebody else may start anew
+/// (`Holders::all_missed`). In a voice room that takes some 24 s; a stored group's new start
+/// waits on top, as it does with no keyholder online (`GroupState::ask`).
+const SILENT_ROUNDS: u32 = 3;
+
 /// One entry's record: misses and declines in the last hour, when it was last asked,
 /// since when it is away.
 #[derive(Clone, Debug, Default)]
@@ -133,6 +138,11 @@ pub struct Holders {
     /// seat limit: `CLOCK`, `PLATFORM`): not online for any due, a promotion or a new
     /// start, until the session ends (dive 2 F2).
     pub unable: HashSet<UserId>,
+    /// How many times in a row this session let a due pass and no other entry took it, and
+    /// since when, unix ms (`all_missed`). A commit that lands ends every row.
+    silent: HashMap<UserId, (u32, u64)>,
+    /// Sessions that are `unable` for their silence alone (`give_up`).
+    given_up: HashSet<UserId>,
     /// By raw KX: a voice room's entries whose member left it. Its app let go of the room's
     /// keys as it went, so one back before its removal landed is no keyholder online, and the
     /// removal goes on: asked, it could build nothing, and a due waited out its deadline.
@@ -267,6 +277,60 @@ impl Holders {
 
     pub fn declined(&mut self, kx: &[u8; 32], now: u64) {
         self.stats.entry(*kx).or_default().declined.push_back(now);
+    }
+
+    /// Nobody took a due: `passed` were asked. Since when (unix ms) no online entry has
+    /// answered, once each let `SILENT_ROUNDS` in a row pass and somebody else here can start
+    /// anew: an app that offers to hold keys and then answers nothing would else keep
+    /// everybody who comes without them for as long as it stays (`give_up`).
+    pub fn all_missed(
+        &mut self,
+        kind: GroupKind,
+        vols: &HashMap<UserId, Volunteer>,
+        gated: bool,
+        passed: &[UserId],
+        now: u64,
+    ) -> Option<u64> {
+        let on: Vec<UserId> = self.online(vols).iter().map(|v| v.sid).collect();
+        for sid in on.iter().filter(|s| passed.contains(s)) {
+            self.silent.entry(*sid).or_insert((0, now)).0 += 1;
+        }
+        let mut since = None;
+        for sid in &on {
+            let (_, t) = self.silent.get(sid).filter(|(n, _)| *n >= SILENT_ROUNDS)?;
+            since = since.max(Some(*t));
+        }
+        let without = self.unable.iter().chain(&on).copied().collect();
+        starter(kind, vols, gated, &without)?;
+        since
+    }
+
+    /// The online entries are `unable` from now on, for their silence.
+    pub fn give_up(&mut self, vols: &HashMap<UserId, Volunteer>) {
+        let on: Vec<UserId> = self.online(vols).iter().map(|v| v.sid).collect();
+        self.unable.extend(&on);
+        self.given_up.extend(on);
+    }
+
+    /// With nobody else left to start anew, the silent ones are asked again: they may only
+    /// have had a bad link for a while.
+    pub fn forgive_silent(&mut self) {
+        for sid in std::mem::take(&mut self.given_up) {
+            self.unable.remove(&sid);
+            self.silent.remove(&sid);
+        }
+    }
+
+    /// A commit landed: somebody answers.
+    pub fn answered(&mut self) {
+        self.silent.clear();
+    }
+
+    /// `sid`'s session ended.
+    pub fn gone(&mut self, sid: UserId) {
+        self.unable.remove(&sid);
+        self.silent.remove(&sid);
+        self.given_up.remove(&sid);
     }
 
     /// Marks who is away from now on (or back).

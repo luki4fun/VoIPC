@@ -33,6 +33,8 @@ pub struct UserSession {
     /// Put out by a moderator or the server, not gone by itself: their disconnect is an
     /// exit, and whoever keyed them starts a new chain (`session::eject`).
     pub ejected: bool,
+    /// Told to go (`session::force_disconnect`): its connection's loop handles nothing more.
+    pub closing: bool,
     /// Writers who asked this follower to open a session (`OpenSessions`) and have had no
     /// hello: a `SessionHello` goes only to one of these, once.
     pub session_asked: HashSet<UserId>,
@@ -140,6 +142,8 @@ pub struct UserSession {
     /// the map is bounded by the people this user actually shares a channel
     /// with. Limiters that have refilled are pruned as it grows (`may_relay_key_to`):
     /// they say nothing a new one would not, and a departed user's refills too.
+    /// What each address may still send this session, in bytes (`takes_from`).
+    received: HashMap<IpAddr, RateLimiter>,
     pub key_relay_rate: HashMap<UserId, RateLimiter>,
     /// The size at which `key_relay_rate` is next pruned: doubled each time, so a map of
     /// live limiters is not walked again at every new target.
@@ -310,6 +314,33 @@ impl UserSession {
         }
     }
 
+    /// Whether a moderator's kick or ban spares them: someone with privileges, also one whose
+    /// privileges wait for two-factor codes (`is_moderator` is false until then).
+    pub fn is_spared(&self) -> bool {
+        self.is_admin || self.is_moderator || self.holds_role()
+    }
+
+    /// Whether their account holds a group with privileges, codes or not: an address ban
+    /// lets them past.
+    pub fn holds_role(&self) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|a| a.needs_2fa || crate::accounts::holds_power(&a.scopes))
+    }
+
+    /// Put out: nothing they still have under way may use a privilege, and no read of the
+    /// database that is late gives one back.
+    pub fn strip_powers(&mut self) {
+        self.is_admin = false;
+        self.is_moderator = false;
+        self.powers = Default::default();
+        self.scope_written = u64::MAX;
+        if let Some(a) = self.account.as_mut() {
+            a.scopes.clear();
+            a.step_up_at = None;
+        }
+    }
+
     /// A session with every budget at full, as a client that has just
     /// authenticated gets it.
     ///
@@ -343,6 +374,7 @@ impl UserSession {
             scope_written: 0,
             account: None,
             ejected: false,
+            closing: false,
             session_asked: HashSet::new(),
             shares_history: false,
             admin_login_failures: 0,
@@ -406,6 +438,7 @@ impl UserSession {
             // point — a second wave of askers costs the same person another
             // ~48 KiB of encrypting each.
             history_serve_rate: RateLimiter::new(6.0, 0.5),
+            received: HashMap::new(),
             key_relay_rate: HashMap::new(),
             key_relay_prune_at: KEY_RELAY_PRUNE_AT,
             key_relay_burst: channel_budget as f64 + 8.0,
@@ -475,6 +508,18 @@ impl UserSession {
         }
     }
 
+    /// Whether `bytes` from `ip` may go to this session (`RECEIVED_BURST`).
+    pub fn takes_from(&mut self, ip: IpAddr, bytes: usize) -> bool {
+        let key = voipc_relay_rate::limit_key(ip);
+        if self.received.len() >= RECEIVED_PRUNE_AT && !self.received.contains_key(&key) {
+            self.received.retain(|_, budget| !budget.is_full());
+        }
+        self.received
+            .entry(key)
+            .or_insert_with(|| RateLimiter::new(RECEIVED_BURST, RECEIVED_REFILL))
+            .try_consume_n(bytes as f64)
+    }
+
     /// Spend one of this session's key-relay tokens for `target`.
     ///
     /// Call it only once the pair has passed the membership check: that is
@@ -493,6 +538,21 @@ impl UserSession {
             .try_consume()
     }
 }
+
+/// What the sessions of one address may send one person in direct messages, histories and
+/// keys, in bytes: this much at once…
+///
+/// Each of those budgets counts messages, of up to 60 KiB, and each sender has its own. Many
+/// guests of one address together filled somebody's link that way, and past what their queue
+/// holds ended their connection. A burst takes the chat of every channel from a few members
+/// behind one address, or some hundred keys.
+const RECEIVED_BURST: f64 = 2.0 * 1024.0 * 1024.0;
+
+/// …and this much a second after it.
+const RECEIVED_REFILL: f64 = 64.0 * 1024.0;
+
+/// Below this many addresses `received` is never pruned.
+const RECEIVED_PRUNE_AT: usize = 256;
 
 /// How many key distributions one member may aim at one other member a second.
 ///

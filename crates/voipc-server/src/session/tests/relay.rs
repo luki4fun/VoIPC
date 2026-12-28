@@ -402,3 +402,51 @@ async fn a_history_request_stops_at_a_member_who_does_not_share() {
             if c == channel_id
     ));
 }
+
+/// What the guests of one address send one person is held together, in bytes: past it the
+/// sender hears so and the person's queue stays short. Another address goes on, and so does
+/// the same one to somebody else.
+#[tokio::test]
+async fn one_address_cannot_fill_somebodys_link_with_direct_messages() {
+    let state = admin_state();
+    let far = IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1));
+    let _target = connect(&state, "target", IpAddr::V4(Ipv4Addr::LOCALHOST)).await; // user 1
+    let _other = connect(&state, "other", IpAddr::V4(Ipv4Addr::LOCALHOST)).await; // user 2
+    let mut one = connect(&state, "one", far).await; // user 3
+    let mut two = connect(&state, "two", far).await; // user 4
+    let mut third = connect(&state, "third", IpAddr::V4(Ipv4Addr::new(10, 9, 0, 2))).await;
+    let big = |to| ClientMessage::SendEncryptedDirectMessage {
+        target_user_id: to,
+        ciphertext: vec![7; 60 * 1024],
+        message_type: 2,
+    };
+    let refused = |m: &ServerMessage| matches!(m, ServerMessage::ChannelError { reason } if reason.contains("too fast"));
+    for sid in [3, 4, 5] {
+        state.sessions.get_mut(&sid).unwrap().chat_rate =
+            voipc_relay_rate::RateLimiter::new(1000.0, 1.0);
+    }
+    // 34 of them are the 2 MiB
+    for _ in 0..17 {
+        one.send(&big(1)).await;
+        two.send(&big(1)).await;
+    }
+    for _ in 0..4 {
+        two.send(&big(1)).await;
+    }
+    two.expect("refused", refused).await;
+    // Small enough to be echoed, so its echo says it went
+    let small = |to| ClientMessage::SendEncryptedDirectMessage {
+        target_user_id: to,
+        ciphertext: vec![7; 600],
+        message_type: 2,
+    };
+    let went = |m: &ServerMessage| matches!(m, ServerMessage::EncryptedDirectChatMessage { .. });
+    two.send(&small(2)).await;
+    two.expect("to somebody else", went).await;
+    third.send(&big(1)).await;
+    third.send(&small(1)).await;
+    let got = third
+        .expect("from elsewhere", |m| went(m) || refused(m))
+        .await;
+    assert!(went(&got));
+}

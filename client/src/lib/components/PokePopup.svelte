@@ -70,6 +70,11 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    /* Two hundred line breaks still leave the OK button on the screen */
+    max-height: 10em;
+    overflow-y: auto;
   }
 
   .poke-text {

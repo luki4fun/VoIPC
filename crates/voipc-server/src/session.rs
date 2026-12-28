@@ -21,7 +21,7 @@ use voipc_protocol::types::*;
 use crate::accounts::modlog;
 use crate::accounts::Powers;
 use crate::state::ServerState;
-use voipc_relay_control::{control_queue, send_msg, ControlTx};
+use voipc_relay_control::{control_queue_in, send_msg, ControlTx};
 
 /// Shared with the desktop importer (`voipc_protocol::names`).
 pub(crate) use voipc_protocol::names::bad_name_char;
@@ -146,9 +146,9 @@ pub async fn handle_connection<S>(
     };
 
     // Writer task: receives serialized messages from a channel and writes them to the stream
-    let (tx, mut rx) = control_queue(close.clone());
+    let (tx, mut rx) = control_queue_in(&state.control_room, close.clone());
 
-    let mut writer_handle = tokio::spawn(async move {
+    let writer_handle = tokio::spawn(async move {
         while let Some(data) = rx.recv().await {
             if let Err(e) = write_half.write_all(&data).await {
                 error!("control write error: {}", e);
@@ -185,6 +185,17 @@ pub async fn handle_connection<S>(
     // Where its groups send it what they push, before it can follow any
     if state.gk.on {
         state.gk.on_connect(session_id, tx.clone());
+    }
+
+    // What the account may do was read before its last sign-in step, which can take a while:
+    // looked at again now that a change made since finds this session
+    Box::pin(crate::accounts::recheck(&state, session_id)).await;
+    if state.is_closing(session_id) {
+        cleanup.state = None;
+        Box::pin(cleanup_session(&state, user_id, session_id)).await;
+        drop(tx);
+        flush_writer(writer_handle).await;
+        return;
     }
 
     // Send channel list
@@ -287,6 +298,10 @@ pub async fn handle_connection<S>(
             }
             match try_decode_frame(&mut buf) {
                 Ok(Some(payload)) => {
+                    // Told to go: what was still in the buffer is not done any more
+                    if state.is_closing(session_id) {
+                        break 'conn;
+                    }
                     msgs_this_read += 1;
                     // The global per-session budget is spent on the frame, not
                     // on what the frame turns out to contain. Charging only
@@ -338,11 +353,16 @@ pub async fn handle_connection<S>(
     // cleanup_session dropped the session's control_tx clone, ours goes here, so
     // the writer sees the channel close once the queue is empty.
     drop(tx);
-    if tokio::time::timeout(Duration::from_secs(2), &mut writer_handle)
+    flush_writer(writer_handle).await;
+}
+
+/// Lets a connection's writer send what is queued, for two seconds at most.
+async fn flush_writer(mut writer: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer)
         .await
         .is_err()
     {
-        writer_handle.abort();
+        writer.abort();
     }
 }
 

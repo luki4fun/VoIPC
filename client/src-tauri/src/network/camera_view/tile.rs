@@ -50,8 +50,10 @@ pub(super) struct Counts {
     pub(super) resolution: AtomicU32,
     /// The decoder's chain is broken: nothing is shown until a keyframe mends it.
     pub(super) waiting: AtomicBool,
-    /// No decoder opens for this camera's codec here.
+    /// No decoder opens for this camera's codec here, or its picture is `too_large`.
     pub(super) failed: AtomicBool,
+    /// Its picture is larger than a camera's may be (`camera::VIEW_PIXELS_MAX`).
+    pub(super) too_large: AtomicBool,
     /// The tile closed: its decoder thread hands the page nothing more.
     closed: Mutex<bool>,
 }
@@ -68,6 +70,13 @@ impl Counts {
         }
         show();
         true
+    }
+
+    /// Its picture is past what a camera may send: nothing more of it is decoded, and the view
+    /// says so and drops the tile.
+    fn is_too_large(&self) {
+        self.too_large.store(true, Ordering::Relaxed);
+        self.failed.store(true, Ordering::Relaxed);
     }
 
     /// The tile closed (its drop).
@@ -137,7 +146,7 @@ impl Tile {
             user,
             codec,
             assembly: Assembly::default(),
-            budget: FrameBudget::new(now),
+            budget: FrameBudget::camera(now),
             out,
             picture,
             counts,
@@ -248,6 +257,13 @@ impl Tile {
 
     /// One whole frame, in frame id order, to the decoder thread.
     fn frame(&mut self, frame: AssembledFrame, now: Instant, tcp: &ControlTx) {
+        // Every frame, not only one marked a keyframe: the mark is its sender's word
+        if voipc_share::camera::frame_too_large(self.codec, &frame.data) {
+            self.counts.is_too_large();
+        }
+        if self.counts.failed.load(Ordering::Relaxed) {
+            return;
+        }
         if frame.gap_before {
             self.lost();
             // A keyframe needs nothing before it (share-rules.ts gapHoldsForKey)

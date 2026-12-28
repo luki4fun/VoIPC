@@ -200,6 +200,8 @@ async fn an_account_goes_only_where_the_name_goes() {
     let (mut out, _) = register(&state, "outsider").await;
     let (mut inside, i) = register(&state, "insider").await;
     let (_joiner, j) = register(&state, "joiner").await;
+    // Past the auto-join, which would take the insider back out of the channel
+    settled(&mut inside).await;
     let sid = |a: &[u8; 16]| *state.account_sessions.get(a).unwrap();
     let uid = |s: u32| state.sessions.get(&s).unwrap().user_id;
     let (si, sj) = (sid(&i.id), sid(&j.id));
@@ -547,6 +549,55 @@ async fn a_ban_by_name_spares_those_with_privileges() {
         matches!(&r, ServerMessage::AdminBansPaged { bans, .. } if bans.iter().any(|b| b.label == "vic")),
         "{r:?}"
     );
+}
+
+/// A kick and a ban by id spare them too while their privileges wait for two-factor codes, and
+/// so does a ban of the address they share.
+#[tokio::test]
+async fn a_ban_by_id_spares_those_whose_privileges_wait_for_codes() {
+    let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    group(&state, "mods", None, &["voipc:kick"]).await;
+    let (mut molly, mi) = register(&state, "molly").await;
+    let (_vic, vi) = register(&state, "vic").await;
+    let (_ivy, ii) = register(&state, "ivy").await;
+    give(&state, vi.id, "mods", true).await;
+    let sid = |id: &[u8; 16]| *state.account_sessions.get(id).unwrap();
+    let (molly_sid, vic, ivy) = (sid(&mi.id), sid(&vi.id), sid(&ii.id));
+    assert!(!state.sessions.get(&vic).unwrap().is_moderator, "no codes");
+    grant(&state, molly_sid, &["voipc:kick", "voipc:ban"]);
+    // Elsewhere, or banning an address here would shut molly out as well
+    state.sessions.get_mut(&molly_sid).unwrap().peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7));
+    let ban = |user_id| ClientMessage::AdminBan {
+        user_id,
+        reason: String::new(),
+        duration_secs: 0,
+        account: true,
+    };
+    for ask in [
+        ban(vic),
+        ClientMessage::AdminKick {
+            user_id: vic,
+            reason: String::new(),
+        },
+    ] {
+        molly.send(&ask).await;
+        molly
+            .expect("refused", |m| matches!(m, ServerMessage::AdminError { .. }))
+            .await;
+    }
+    assert!(crate::bans::list(&state).is_empty());
+
+    // The control: someone without is banned, and that address's ban leaves vic alone
+    molly.send(&ban(ivy)).await;
+    tokio::time::timeout(HANG, async {
+        while state.sessions.contains_key(&ivy) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ivy is put out");
+    settled(&mut molly).await;
+    assert!(!state.is_closing(vic), "shut out by the shared address");
 }
 
 /// What a moderator's ban keeps is the name they may see: whoever reads the ban

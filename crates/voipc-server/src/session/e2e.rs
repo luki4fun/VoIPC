@@ -383,6 +383,9 @@ pub(super) async fn handle_distribute_sender_keys(
         (keys, session.account_id())
     };
     for (target, message_type, ciphertext) in keys {
+        if !state.may_send_to(session_id, target, ciphertext.len()) {
+            continue;
+        }
         if let Some(session) = state.sessions.get(&target) {
             let _ = send_msg(
                 &session.control_tx,
@@ -645,6 +648,7 @@ pub(super) async fn on_distribute_sender_key(
     if !room_refused(state, session_id, channel_id, tx).await
         && relayable(&distribution_message, tx).await
         && may_relay_key(state, session_id, user_id, channel_id, target_user_id).await
+        && state.may_send_to(session_id, target_user_id, distribution_message.len())
     {
         handle_distribute_sender_key(
             state,
@@ -677,6 +681,7 @@ pub(super) async fn on_distribute_media_key(
     if !room_refused(state, session_id, channel_id, tx).await
         && relayable(&encrypted_media_key, tx).await
         && may_relay_key(state, session_id, user_id, channel_id, target_user_id).await
+        && state.may_send_to(session_id, target_user_id, encrypted_media_key.len())
     {
         handle_distribute_media_key(
             state,

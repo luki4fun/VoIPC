@@ -3,7 +3,7 @@
 import { isAdmin } from "../stores/connection.js";
 import { previewUsers, channelNameById } from "../stores/channels.js";
 import { users } from "../stores/users.js";
-import { addNotification, refused } from "../stores/notifications.js";
+import { addAsWritten, addNotification, refused } from "../stores/notifications.js";
 import type { UserInfo } from "../types.js";
 import { fromServer } from "../connect.js";
 import { requestAllRosters } from "../stores/rosters.js";
@@ -41,7 +41,7 @@ export const moderationListeners = {
     const name = channelNameById(server, data.channel_id);
     const from =
       name && isTextChannel(server, data.channel_id) ? `#${name}` : "the voice channel";
-    addNotification(
+    addAsWritten(
       `${fromServer(server)}You were removed from ${from}: ${data.reason}`,
       "warning",
     );
@@ -50,7 +50,7 @@ export const moderationListeners = {
   // Out of a channel we may not enter any more: no mark, we follow it again if we may
   "evicted": (server: string, data: { channel_id: number; reason: string }) => {
     const name = channelNameById(server, data.channel_id);
-    if (name) addNotification(`${fromServer(server)}You were removed from #${name}: ${data.reason}`, "warning");
+    if (name) addAsWritten(`${fromServer(server)}You were removed from #${name}: ${data.reason}`, "warning");
   },
   // What the relay carries now, for the admin's Load tab (protocol 25)
   "admin-load": (server: string, report: LoadReport) => adminLoad.of(server).set(report),

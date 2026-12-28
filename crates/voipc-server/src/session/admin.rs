@@ -2,6 +2,7 @@
 //! their replies.
 
 use super::*;
+use crate::state::TokenDoor;
 use voipc_protocol::types::UserId;
 
 pub(crate) async fn admin_error(tx: &ControlTx, reason: &str) {
@@ -32,7 +33,7 @@ pub(super) async fn handle_admin_login(
         admin_error(tx, "sign in with an account: on this server the admin token makes an account its first admin").await;
         return;
     }
-    if peer_ip.is_some_and(|ip| !state.token_guess_allowed(ip)) {
+    if peer_ip.is_some_and(|ip| !state.token_guess_allowed(TokenDoor::Admin, ip)) {
         admin_error(
             tx,
             "too many wrong admin tokens from your address; try again later",
@@ -104,7 +105,7 @@ pub(super) async fn handle_admin_login(
         })
         .unwrap_or(0);
     if let Some(ip) = peer_ip {
-        state.token_guess_failed(ip);
+        state.token_guess_failed(TokenDoor::Admin, ip);
     }
     warn!(user_id, failures, "admin login failed");
     admin_error(tx, "wrong admin token").await;
@@ -117,9 +118,10 @@ pub(super) async fn handle_admin_login(
 /// exits and runs the normal cleanup.
 pub(crate) async fn force_disconnect(state: &ServerState, session_id: SessionId, reason: &str) {
     let close = {
-        let Some(session) = state.sessions.get(&session_id) else {
+        let Some(mut session) = state.sessions.get_mut(&session_id) else {
             return;
         };
+        session.closing = true;
         let _ = send_msg(
             &session.control_tx,
             &ServerMessage::Disconnected {
@@ -132,10 +134,12 @@ pub(crate) async fn force_disconnect(state: &ServerState, session_id: SessionId,
 }
 
 /// `force_disconnect` for someone put out, not someone who simply goes: whoever keyed them
-/// starts a new chain. (A device's changed password or another sign-in tells nobody.)
+/// starts a new chain. (A device's changed password or another sign-in tells nobody.) Their
+/// privileges end here, not when their connection's loop comes round to it.
 pub(crate) async fn eject(state: &ServerState, session_id: SessionId, reason: &str) {
     if let Some(mut session) = state.sessions.get_mut(&session_id) {
         session.ejected = true;
+        session.strip_powers();
     }
     force_disconnect(state, session_id, reason).await;
 }
@@ -184,7 +188,7 @@ pub(super) async fn handle_admin_kick(
         && state
             .sessions
             .get(&target_sid)
-            .is_some_and(|s| s.is_admin || s.is_moderator)
+            .is_some_and(|s| s.is_spared())
     {
         admin_error(
             tx,

@@ -34,6 +34,7 @@ mod share;
 mod text;
 mod user_session;
 mod voice;
+pub(crate) use self::camera::CAMERA_TOP_KBPS;
 pub(crate) use self::camera::{
     CameraFormat, CameraNews, CAMERAS_SWITCHED_OFF, CAMERA_NOW_HELD, CAMERA_NOW_LISTEN_ONLY,
 };
@@ -59,17 +60,25 @@ pub(crate) use self::user_session::{AccountSession, UserSession, MAX_ASKED};
 
 /// The shared server state, designed for concurrent access.
 /// Wrong admin or game tokens an address may present: 10, then one per 90 s.
-/// One budget for both doors, per address (IPv4) or /64 (IPv6): a session
+/// One budget per door (`TokenDoor`) and address (IPv4) or /64 (IPv6): a session
 /// count reset by reconnecting, or none at all on the HTTP door, let a weak
 /// token be guessed at line rate (1.0 audit H1-09).
 pub const TOKEN_GUESSES: f64 = 10.0;
+/// Where a token is presented. Wrong ones at one door do not shut the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TokenDoor {
+    Admin,
+    Game,
+}
 pub const TOKEN_GUESS_REFILL: f64 = 1.0 / 90.0;
 /// The shortest admin or game token a server starts with.
 pub const MIN_TOKEN_LEN: usize = 16;
 
 pub struct ServerState {
     /// Wrong-token budgets (`TOKEN_GUESSES`), by `ConnLimits` key.
-    pub token_failures: DashMap<IpAddr, RateLimiter>,
+    pub token_failures: DashMap<(TokenDoor, IpAddr), RateLimiter>,
+    /// What waits in all connections' control queues together.
+    pub control_room: Arc<voipc_relay_control::Room>,
     /// The connection slots (`ConnLimits`): authentication moves a session
     /// into the main pool, its cleanup back.
     pub limits: Arc<crate::ConnLimits>,
@@ -202,22 +211,33 @@ impl ServerState {
             .is_some_and(|mut s| limiter(&mut s).try_consume())
     }
 
+    /// Whether `from` may send `target` these `bytes` (`UserSession::takes_from`). Somebody
+    /// who is not here takes them: the message's own path says so.
+    pub fn may_send_to(&self, from: SessionId, target: SessionId, bytes: usize) -> bool {
+        let Some(ip) = self.sessions.get(&from).map(|s| s.peer_ip) else {
+            return false;
+        };
+        self.sessions
+            .get_mut(&target)
+            .is_none_or(|mut s| s.takes_from(ip, bytes))
+    }
+
     /// Whether `ip` may present a token at all: it has wrong guesses left.
-    pub fn token_guess_allowed(&self, ip: IpAddr) -> bool {
+    pub fn token_guess_allowed(&self, door: TokenDoor, ip: IpAddr) -> bool {
         self.token_failures
-            .get_mut(&voipc_relay_rate::limit_key(ip))
+            .get_mut(&(door, voipc_relay_rate::limit_key(ip)))
             .is_none_or(|mut b| b.has_token())
     }
 
     /// One wrong token from `ip`.
-    pub fn token_guess_failed(&self, ip: IpAddr) {
+    pub fn token_guess_failed(&self, door: TokenDoor, ip: IpAddr) {
         // Bounded like the connect-rate table: addresses whose budget is
         // whole again say nothing a new entry would not
         if self.token_failures.len() > 4096 {
             self.token_failures.retain(|_, b| !b.is_full());
         }
         self.token_failures
-            .entry(voipc_relay_rate::limit_key(ip))
+            .entry((door, voipc_relay_rate::limit_key(ip)))
             .or_insert_with(|| RateLimiter::new(TOKEN_GUESSES, TOKEN_GUESS_REFILL))
             .try_consume();
     }
@@ -282,6 +302,7 @@ impl ServerState {
             channels: RwLock::new(channels),
             layout: RwLock::default(),
             limits: Arc::new(crate::ConnLimits::from_config(config)),
+            control_room: voipc_relay_control::Room::for_users(config.max_users),
             token_failures: DashMap::new(),
             max_users: config.max_users,
             channel_budget: AtomicU32::new(
