@@ -135,6 +135,15 @@ impl<'a> Server<'a> {
     }
 }
 
+/// Who could read a channel's history here and not on Discord, though the channel is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryOff {
+    /// Those who could see it there without reading its history.
+    SeenUnread,
+    /// Someone a rule of their own kept out, which does not come over.
+    ShutOut,
+}
+
 /// A channel's two lists, and what could not be carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelGates {
@@ -144,8 +153,8 @@ pub struct ChannelGates {
     pub private: bool,
     /// Why, for the tick screen. "" when it is not private.
     pub private_why: String,
-    /// Someone here could read what they could not on Discord: its messages start off.
-    pub history_off: bool,
+    /// Someone here could read what they could not on Discord, and how: its messages start off.
+    pub history_off: Option<HistoryOff>,
     pub screen_share: bool,
     pub notes: Vec<Note>,
 }
@@ -292,6 +301,19 @@ pub fn gates_of(server: &Server, ch: &Channel) -> ChannelGates {
         ));
     }
 
+    // One person kept out by name: the rule does not come, so what was said there is not theirs to
+    // read without the operator's word. Only what kept them from reading it counts
+    let reads = VIEW_CHANNEL | READ_MESSAGE_HISTORY | if voice { CONNECT } else { 0 };
+    let shut_out = ch
+        .permission_overwrites
+        .iter()
+        .any(|o| o.kind == 1 && o.deny & reads != 0);
+    let history_off = if no_history {
+        Some(HistoryOff::SeenUnread)
+    } else {
+        shut_out.then_some(HistoryOff::ShutOut)
+    };
+
     // A voice channel either takes a screen share or not. One a list could do on Discord stays on
     let screen_share = !voice
         || everyone & STREAM != 0
@@ -343,7 +365,7 @@ pub fn gates_of(server: &Server, ch: &Channel) -> ChannelGates {
         speak,
         private,
         private_why,
-        history_off: no_history,
+        history_off,
         screen_share,
         notes,
     }
@@ -543,7 +565,7 @@ mod tests {
         assert_eq!(got.see, ImportGate::Open);
         assert_eq!(got.speak, ImportGate::Open);
         assert!(!got.private);
-        assert!(!got.history_off);
+        assert_eq!(got.history_off, None);
     }
 
     #[test]
@@ -783,7 +805,7 @@ mod tests {
     fn view_without_history_starts_messages_off() {
         let roles = [everyone(BASICS), role(1, "A", 0)];
         let got = gates(&roles, &channel(0, vec![deny(GUILD, READ_MESSAGE_HISTORY)]));
-        assert!(got.history_off);
+        assert_eq!(got.history_off, Some(HistoryOff::SeenUnread));
         assert!(got.notes.iter().any(|n| n.kind == "no_history"));
         // One listed role without it is enough
         let got = gates(
@@ -801,7 +823,7 @@ mod tests {
                 ],
             ),
         );
-        assert!(got.history_off);
+        assert_eq!(got.history_off, Some(HistoryOff::SeenUnread));
         // A role that cannot see at all, with no history either, changes nothing
         let got = gates(
             &roles,
@@ -813,7 +835,7 @@ mod tests {
                 ],
             ),
         );
-        assert!(!got.history_off);
+        assert_eq!(got.history_off, None);
     }
 
     #[test]
@@ -860,6 +882,34 @@ mod tests {
         assert!(note.text.contains("777"));
         // It names someone, so it never goes to the relay
         assert!(!note.keep);
+    }
+
+    #[test]
+    fn one_person_shut_out_by_name_starts_the_messages_off() {
+        let roles = [everyone(BASICS), role(1, "A", 0)];
+        let own = |kind_of_channel: u8, allow: u64, deny: u64| {
+            let rule = Overwrite {
+                id: 777,
+                kind: 1,
+                allow,
+                deny,
+            };
+            gates(&roles, &channel(kind_of_channel, vec![rule]))
+        };
+        for deny in [VIEW_CHANNEL, READ_MESSAGE_HISTORY] {
+            let got = own(0, 0, deny);
+            assert_eq!(got.history_off, Some(HistoryOff::ShutOut));
+            // The channel itself is as open as it was
+            assert_eq!((got.see, got.private), (ImportGate::Open, false));
+        }
+        assert_eq!(
+            own(VOICE, 0, CONNECT).history_off,
+            Some(HistoryOff::ShutOut)
+        );
+        // What kept nobody from reading changes nothing
+        assert_eq!(own(0, 0, SEND_MESSAGES).history_off, None);
+        assert_eq!(own(0, 0, CONNECT).history_off, None);
+        assert_eq!(own(0, VIEW_CHANNEL, 0).history_off, None);
     }
 
     #[test]

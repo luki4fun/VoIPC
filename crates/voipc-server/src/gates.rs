@@ -87,6 +87,9 @@ pub async fn set(
     if channel_id == 0 {
         return Err("The General channel is open to everyone.".into());
     }
+    // One at a time, from the read to the last one told: whoever is second is asked of the
+    // gate the first one left, not of one that is gone
+    let _turn = state.gate_turn.lock().await;
     let (old, key) = {
         let channels = state.channels.read().await;
         let Some(c) = channels.get(&channel_id) else {

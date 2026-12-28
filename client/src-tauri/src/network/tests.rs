@@ -1346,7 +1346,7 @@ async fn only_a_frame_that_decrypts_feeds_the_edge_watchdog() {
         Arc::default(),
         bytes.clone(),
         ControlTx::new(tx.clone(), PROTOCOL_VERSION),
-        watching,
+        super::share::WatchedIds::only(watching),
         Arc::default(),
         Arc::default(),
         no_cameras(tx),
@@ -1378,6 +1378,77 @@ async fn only_a_frame_that_decrypts_feeds_the_edge_watchdog() {
         2,
         "frames 1 and 4: the older link's 3 never came in"
     );
+}
+
+/// A member's share the viewer did not ask for opens under the room's key as well, and a relay
+/// that sent it drew it under the name of the one watched, and broke that one's frames up.
+#[tokio::test]
+async fn only_the_share_watched_or_asked_for_reaches_the_decoder() {
+    const CHANNEL: u32 = 3;
+    let (sharer, next, other): (u32, u32, u32) = (7, 9, 8);
+    let key = MediaKey::new(CHANNEL, 1, sharer, [5; 32]);
+    let part = |sender: u32, frame_id: u32, index: u8, count: u8| {
+        let aad = voipc_crypto::build_aad(CHANNEL, 0x14, sender);
+        let stream = 11 + sender;
+        let sealed =
+            voipc_crypto::media_encrypt(&key, stream, frame_id, index.into(), &aad, b"a keyframe")
+                .unwrap();
+        let packet = VideoPacket::encrypted_fragment(
+            true, sender, frame_id, index, count, 0, 1, stream, sealed,
+        );
+        packet.to_bytes()
+    };
+    let mut ring = MediaKeyRing::default();
+    assert!(ring.install(key.clone(), CHANNEL));
+    let screen = crate::app_state::ShareHandles::new();
+    screen.watching_user_id.store(sharer, Ordering::SeqCst);
+    let pipes = edge_view::Pipes::new(screen.watching_user_id.clone());
+    let (core, core_rx) = mpsc::channel(32);
+    let (decode_tx, mut decode_rx) = mpsc::channel(32);
+    let (tx, _control) = mpsc::unbounded_channel();
+    tokio::spawn(video_stream_receiver_task(
+        VideoIn::Tunnel(core_rx),
+        pipes.video_in,
+        Arc::default(),
+        decode_tx,
+        Arc::new(std::sync::Mutex::new(ring)),
+        Arc::new(AtomicU32::new(CHANNEL)),
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+        ControlTx::new(tx.clone(), PROTOCOL_VERSION),
+        super::share::WatchedIds::of(&screen),
+        Arc::default(),
+        Arc::default(),
+        no_cameras(tx),
+        super::key_health::KeyHealth::quiet(),
+    ));
+    let mut shown = async || {
+        tokio::time::timeout(std::time::Duration::from_secs(5), decode_rx.recv())
+            .await
+            .expect("a frame within 5 s")
+            .unwrap()
+            .sharer
+    };
+    // The other's whole frame, and one between the halves of the watched one's
+    for packet in [
+        part(other, 1, 0, 1),
+        part(sharer, 1, 0, 2),
+        part(other, 2, 0, 1),
+        part(sharer, 1, 1, 2),
+    ] {
+        core.send(packet).await.unwrap();
+    }
+    assert_eq!(shown().await, sharer, "whole, and first");
+    // Asked for: its first keyframe may come before the relay's word
+    screen.watch_asked.store(next, Ordering::SeqCst);
+    core.send(part(next, 1, 0, 1)).await.unwrap();
+    assert_eq!(shown().await, next);
+    // Refused: no more of it
+    super::share::ask_over(&screen, next);
+    core.send(part(next, 2, 0, 1)).await.unwrap();
+    core.send(part(sharer, 2, 0, 1)).await.unwrap();
+    assert_eq!(shown().await, sharer);
 }
 
 /// R10: a keyframe that comes after a lost frame counts the loss but asks for no other key: it
@@ -1419,7 +1490,7 @@ async fn a_keyframe_after_a_gap_counts_the_loss_and_asks_for_no_other_key() {
         dropped.clone(),
         Arc::default(),
         ControlTx::new(tx.clone(), PROTOCOL_VERSION),
-        watching,
+        super::share::WatchedIds::only(watching),
         ended.clone(),
         Arc::default(),
         no_cameras(tx),
@@ -1494,7 +1565,7 @@ async fn a_viewer_waiting_for_a_keyframe_asks_again_each_second_without_packets(
         Arc::default(),
         Arc::default(),
         ControlTx::new(tx.clone(), PROTOCOL_VERSION),
-        watching,
+        super::share::WatchedIds::only(watching),
         Arc::default(),
         Arc::default(),
         no_cameras(tx),
@@ -1791,8 +1862,9 @@ async fn under_the_group_key_a_share_is_watched_under_its_sharers_own_key() {
         )
         .to_bytes()
     };
-    let watching = Arc::new(AtomicU32::new(sharer.sid));
-    let pipes = edge_view::Pipes::new(watching.clone());
+    let screen = crate::app_state::ShareHandles::new();
+    screen.watching_user_id.store(sharer.sid, Ordering::Relaxed);
+    let pipes = edge_view::Pipes::new(screen.watching_user_id.clone());
     let received = Arc::new(AtomicU32::new(0));
     let bytes = Arc::new(AtomicU64::new(0));
     let (core, core_rx) = mpsc::channel(8);
@@ -1809,7 +1881,7 @@ async fn under_the_group_key_a_share_is_watched_under_its_sharers_own_key() {
         Arc::default(),
         bytes.clone(),
         ControlTx::new(tx.clone(), PROTOCOL_VERSION),
-        watching,
+        super::share::WatchedIds::of(&screen),
         Arc::default(),
         Arc::default(),
         no_cameras(tx),
@@ -1821,6 +1893,8 @@ async fn under_the_group_key_a_share_is_watched_under_its_sharers_own_key() {
         received.load(Ordering::Relaxed) == 1
     })
     .await;
+    // Asked for, so its frames are looked at: it is the key that is not there
+    screen.watch_asked.store(outsider.sid, Ordering::Relaxed);
     let before = bytes.load(Ordering::Relaxed);
     core.send(keyframe(&outsider, 2)).await.unwrap();
     until("the outsider's frame read", || {
@@ -2136,7 +2210,7 @@ async fn a_cameras_fragments_go_to_its_tile_and_never_count_as_the_shares() {
         Arc::default(),
         bytes.clone(),
         ControlTx::new(tx, PROTOCOL_VERSION),
-        watching,
+        super::share::WatchedIds::only(watching),
         Arc::default(),
         Arc::default(),
         cameras.clone(),

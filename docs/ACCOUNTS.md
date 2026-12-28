@@ -43,7 +43,8 @@ public_url = ""                   # https://host:port, for sign-in with a provid
   its letters from other scripts are read as the Latin ones they look like (a
   Cyrillic `а` for `a`): the server answers "that name looks like an account's on
   this server". A name with a letter that looks like no Latin one (`ü`) passes,
-  and so do look-alikes made of Latin letters and digits (`a1ice`). `required` refuses guests.
+  and so do look-alikes made of Latin letters and digits (`a1ice`). Names that speak for the
+  server (`admin`, `mod`, `support` and the like) are nobody's. `required` refuses guests.
 - **`database`**: SQLite suits a small server and needs nothing else. Use Postgres for
   a big one. Both are built into the same binary.
 - **`key_file`**: seals the two-factor secrets. It is made on first start with
@@ -81,7 +82,7 @@ token.
 people in with one link, for a post or a website: with a limit of people, an expiry
 if you want one, and optionally a group they start in. A link is public by nature,
 so each sign-up still solves the proof of work and counts against the sign-up limits,
-and it is shown once and revocable. Its starting group must hold no privileges, Share history aside, then
+and it is shown once and revocable. Its starting group must hold no privileges, Share history aside, and none you lack, then
 and at each use: give that group power later and the link stops handing it out. On
 `closed` there are none. A link works for sign-up with a password or through a provider,
 and an invite code from an admin works through a provider too, also where sign-up is
@@ -576,8 +577,8 @@ What is done in the app counts at once.
 
 In the account panel you can set a display name and a picture. People see
 `Robert Example @bobby`: the chosen name beside the account's, never instead of it.
-A display name cannot hold an `@`, end in a `#tag`, or be (or look like) another
-account's name. In an anonymous channel, or one hiding its members, people see
+A display name cannot hold an `@`, end in a `#tag`, be (or look like) another
+account's name, or one that speaks for the server (`admin`, `support`). In an anonymous channel, or one hiding its members, people see
 neither. Holders of `voipc:profiles` who hold no less than you can clear them, also while you are
 away, and everyone connected is told. You can pick others.
 
@@ -675,7 +676,7 @@ link Discord before the import, or their Discord lands on the new account and li
 through the provider, and your password or recovery key still unlocks a new device. *Unlink* refuses the last way in.
 
 **Without a password**, what would ask for one asks for your two-factor code, or, without codes, for the
-provider again (*Confirm it's you* in the account panel, good for a few minutes). To add a password, use *Forgot
+provider again (*Confirm it's you* in the account panel, good for 15 minutes). To add a password, use *Forgot
 your password?* with the recovery key.
 
 **Lost every device and the recovery key?** `voipc-server admin reclaim <name>` wipes the vault and identity so

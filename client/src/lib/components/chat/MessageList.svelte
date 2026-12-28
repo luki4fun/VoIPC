@@ -57,7 +57,8 @@
   import { reactionChips, rowKey, sameRow } from "../../chat-rules.js";
   import { channelMessages, chatKey } from "../../stores/chat-state.js";
   import { receivedNow } from "../../stores/chat-hides.js";
-  import { REPORT_CHECK, reportCheck, reportLine, reportPlace } from "../../report-rules.js";
+  import SharedTag from "./SharedTag.svelte";
+  import { REPORT_CHECK, reportCheck, reportCopyAt, reportLine, reportPlace } from "../../report-rules.js";
   import { confirmAction } from "../../stores/confirm.js";
   import { QUICK_REACTIONS } from "../../emoji.js";
   import { enterSends } from "../../ime.js";
@@ -178,8 +179,13 @@
     const channel = report.channel ? $channels.find((c) => c.name === report.channel) : undefined;
     const mine = isMine(m);
     const copies = report.channel ? ($channelMessages.get(chatKey(server, report.channel)) ?? []) : [];
+    const stated = fullTime(m.fwd!.at);
+    const at = mine ? undefined : reportCopyAt(m, copies, !!channel?.anonymous);
+    const own = at === undefined ? stated : fullTime(at);
     return {
-      line: reportLine(m.fwd!, m.username, mine, reportPlace(report.channel, !!channel && !channel.text), fullTime(m.fwd!.at)),
+      line: reportLine(m.fwd!, m.username, mine, reportPlace(report.channel, !!channel && !channel.text), stated),
+      /** The time our own copy has, where the report names another. */
+      ownTime: own === stated ? null : own,
       check: mine ? null : reportCheck(m, copies, !!channel?.anonymous),
     };
   }
@@ -568,7 +574,7 @@
             title="Go to the message this answers"
           >
             <Icon name="reply" size={12} />
-            {#if !folded(target)}<span class="quote-name">{shortName(target.username)}</span>{/if}
+            {#if !folded(target)}<span class="quote-name">{shortName(target.username)}</span>{#if target.kind === "shared"}<SharedTag />{/if}{/if}
             <span class="quote-text">{snippet(target)}</span>
           </button>
         {:else if ambiguousTarget(index, msg.reply_to, msg.timestamp)}
@@ -587,12 +593,7 @@
           <time class="msg-time" datetime={new Date(msg.timestamp).toISOString()} title={fullTime(msg.timestamp)}
             >{formatTime(msg.timestamp)}</time
           >
-          {#if msg.kind === "shared"}
-            <span
-              class="shared-tag"
-              title="From a member's copy of this channel's past. Who wrote it and when is their word for it — nothing signs a message, so there is nothing to check it against."
-            >shared</span>
-          {/if}
+          {#if msg.kind === "shared"}<SharedTag />{/if}
         </div>
       {/if}
       {#if msg.fwd?.report}
@@ -600,7 +601,7 @@
         <div class="report-label">
           <span class="report-line"><Icon name="shield" size={12} /> {shown.line}</span>
           {#if shown.check}
-            <span class="report-check" data-check={shown.check}>{REPORT_CHECK[shown.check]}</span>
+            <span class="report-check" data-check={shown.check}>{REPORT_CHECK[shown.check]}{#if shown.ownTime}, which is from {shown.ownTime}{/if}</span>
           {/if}
           {#if msg.fwd.report.why}
             <span class="report-reason">{msg.fwd.report.why}</span>
@@ -888,19 +889,6 @@
 
   .folded-show:hover {
     color: var(--text-primary);
-  }
-
-  /* Second-hand: a member's copy of what was said before we arrived. Drawn in
-     the divider's own language — the divider is what introduces it — so it
-     reads as a quieter kind of message rather than a broken one. */
-  .shared-tag {
-    font-size: var(--fs-micro);
-    color: var(--text-secondary);
-    border: 1px solid var(--border);
-    padding: 1px 5px;
-    border-radius: 3px;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
   }
 
   .day-divider {

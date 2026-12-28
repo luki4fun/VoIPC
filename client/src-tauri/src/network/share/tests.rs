@@ -107,6 +107,39 @@ async fn a_stop_while_the_ask_is_out_stops_that_watch_once_the_relay_confirms_it
     assert_eq!(r.watched(), BEN);
 }
 
+/// Whose frames are taken follows the ask at once, and ends with a refusal, a stop or the share.
+#[tokio::test]
+async fn what_is_taken_is_the_share_watched_and_the_one_asked_for() {
+    let r = rig();
+    let ids = WatchedIds::of(&r.screen);
+    let taken = || (ids.takes(ANN), ids.takes(BEN));
+    assert_eq!(taken(), (false, false));
+    assert!(!ids.takes(0), "nobody's id");
+    r.ask(ANN).await;
+    assert_eq!(taken(), (true, false), "before the relay's word");
+    assert!(r.confirmed(ANN).await);
+    r.ask(BEN).await;
+    assert_eq!(taken(), (true, true));
+    ask_over(&r.screen, BEN);
+    assert_eq!(taken(), (true, false), "refused");
+    // Ann's share ends while we ask for Ben's: his ask stays
+    r.ask(BEN).await;
+    watch_ended(&r.screen);
+    assert_eq!(taken(), (false, true));
+    assert!(r.confirmed(BEN).await);
+    r.stop().await;
+    assert_eq!(taken(), (false, false));
+    // Stopped while the ask was still out
+    r.ask(BEN).await;
+    r.stop().await;
+    assert_eq!(taken(), (false, false));
+    // One that ended by itself is not taken any more either
+    r.ask(ANN).await;
+    assert!(r.confirmed(ANN).await);
+    watch_ended(&r.screen);
+    assert_eq!(taken(), (false, false));
+}
+
 /// The pop-out closes itself when its share ends, and a move to another room stops the watch: a
 /// stop of what had ended came back as an error, and ended our own share.
 #[tokio::test]

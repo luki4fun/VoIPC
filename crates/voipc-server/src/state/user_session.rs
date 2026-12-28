@@ -94,6 +94,9 @@ pub struct UserSession {
     pub camera_key_rate: RateLimiter,
     /// This user's `CameraLossReport`s as a viewer: one per watched camera every 2 s.
     pub camera_loss_rate: RateLimiter,
+    /// This user's `WatchScreenShare`: each takes the `channels` write lock, and may start the
+    /// sharer's encoder. A stop spends nothing and is never refused.
+    pub share_watch_rate: RateLimiter,
     /// This user's `WatchCameras`: each refans the cameras it changes. An app sends one as
     /// its tiles come on and off screen.
     pub camera_watch_rate: RateLimiter,
@@ -143,7 +146,7 @@ pub struct UserSession {
     /// with. Limiters that have refilled are pruned as it grows (`may_relay_key_to`):
     /// they say nothing a new one would not, and a departed user's refills too.
     /// What each address may still send this session, in bytes (`takes_from`).
-    received: HashMap<IpAddr, RateLimiter>,
+    received: HashMap<(IpAddr, Budget), RateLimiter>,
     pub key_relay_rate: HashMap<UserId, RateLimiter>,
     /// The size at which `key_relay_rate` is next pruned: doubled each time, so a map of
     /// live limiters is not walked again at every new target.
@@ -202,6 +205,9 @@ pub struct UserSession {
     pub gk_fetch_rate: RateLimiter,
     pub gk_blob_rate: RateLimiter,
     pub gk_names_rate: RateLimiter,
+    /// `EpochListsWanted` and `KeyringWanted`, a keyholder's: 20/s after a burst of 100. One
+    /// that takes a large group over asks its lists 64 at a time, all at once.
+    pub gk_keyholder_rate: RateLimiter,
     /// `EpochPost`s: `chat_rate`'s 5 a second, but 32 at once, since an app sends everything
     /// of the last `HOLD_MS` at once after `OLD_EPOCH` or `RATE`, and every post it held
     /// while it waited for its key (writer.rs `flush`); a post refused here is lost to it.
@@ -255,10 +261,11 @@ pub struct AccountSession {
     /// When a code last passed an admin step-up (`AdminReply::StepUp`).
     pub step_up_at: Option<std::time::Instant>,
     /// A provider's sign-in, and this connection's device then opened the vault
-    /// (or made it): as good as a recent password for remembering this device or
-    /// turning codes on, and for nothing else. A provider alone never sets this,
-    /// nor does a remembered device, so one stolen device stays what it was.
-    pub vault_proven: bool,
+    /// (or made it), and when: as good as a password given then for remembering
+    /// this device or turning codes on, and for nothing else. A provider alone
+    /// never sets this, nor does a remembered device, so one stolen device stays
+    /// what it was.
+    pub vault_proven: Option<std::time::Instant>,
     /// This connection's TLS exporter (`voipc_crypto::bind`): what its proofs are bound to.
     pub binding: Option<[u8; voipc_crypto::bind::BIND_LEN]>,
     /// A login-key challenge waiting for `KeyStepUp`, and its nonce (kept here, never sent).
@@ -415,6 +422,8 @@ impl UserSession {
             camera_key_rate: RateLimiter::new(2.0, 1.0),
             // Nine cameras each every 2 s, with room to spare
             camera_loss_rate: RateLimiter::new(9.0, 6.0),
+            // Faster than anyone clicks from one share to the next
+            share_watch_rate: RateLimiter::new(10.0, 2.0),
             camera_watch_rate: RateLimiter::new(10.0, 4.0),
             // Everything a client says about itself — muted, deafened, sharing
             // history, its audio filter, its channel's options — is cheap to
@@ -470,6 +479,7 @@ impl UserSession {
             gk_fetch_rate: RateLimiter::new(50.0, 10.0),
             gk_blob_rate: RateLimiter::new(20.0, 20.0),
             gk_names_rate: RateLimiter::new(4.0, 1.0),
+            gk_keyholder_rate: RateLimiter::new(100.0, 20.0),
             gk_post_rate: RateLimiter::new(32.0, 5.0),
             gk_volunteer_rate: RateLimiter::new(4.0, 1.0 / 60.0),
             gk_volunteer_held: None,
@@ -508,15 +518,25 @@ impl UserSession {
         }
     }
 
-    /// Whether `bytes` from `ip` may go to this session (`RECEIVED_BURST`).
-    pub fn takes_from(&mut self, ip: IpAddr, bytes: usize) -> bool {
-        let key = voipc_relay_rate::limit_key(ip);
-        if self.received.len() >= RECEIVED_PRUNE_AT && !self.received.contains_key(&key) {
+    /// Whether `bytes` from `sender` at `ip` may go to this session (`RECEIVED_BURST`), a
+    /// `key` or talk.
+    pub fn takes_from(&mut self, ip: IpAddr, sender: SessionId, key: bool, bytes: usize) -> bool {
+        if key && bytes <= SMALL_KEY {
+            return self.spend_received(ip, Budget::Keys, 1.0, bytes);
+        }
+        self.spend_received(ip, Budget::One(sender), ONE_SENDER, bytes)
+            && self.spend_received(ip, Budget::Talk, 1.0, bytes)
+    }
+
+    /// `bytes` off a budget of `share` of the whole.
+    fn spend_received(&mut self, ip: IpAddr, budget: Budget, share: f64, bytes: usize) -> bool {
+        let of = (voipc_relay_rate::limit_key(ip), budget);
+        if self.received.len() >= RECEIVED_PRUNE_AT && !self.received.contains_key(&of) {
             self.received.retain(|_, budget| !budget.is_full());
         }
         self.received
-            .entry(key)
-            .or_insert_with(|| RateLimiter::new(RECEIVED_BURST, RECEIVED_REFILL))
+            .entry(of)
+            .or_insert_with(|| RateLimiter::new(share * RECEIVED_BURST, share * RECEIVED_REFILL))
             .try_consume_n(bytes as f64)
     }
 
@@ -551,8 +571,24 @@ const RECEIVED_BURST: f64 = 2.0 * 1024.0 * 1024.0;
 /// …and this much a second after it.
 const RECEIVED_REFILL: f64 = 64.0 * 1024.0;
 
-/// Below this many addresses `received` is never pruned.
+/// Below this many budgets `received` is never pruned.
 const RECEIVED_PRUNE_AT: usize = 256;
+
+/// The most of its address's talk one sender may use up, so its neighbours still get through.
+const ONE_SENDER: f64 = 0.75;
+
+/// A key up to this size has a budget apart from talk: one that does not arrive is not sent
+/// again, and its receiver cannot read or hear the sender. The largest real one, in a first
+/// message with its Kyber part, is well under it; a larger "key" counts as talk.
+const SMALL_KEY: usize = 4 * 1024;
+
+/// What one address's bytes to a session are counted under.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Budget {
+    Talk,
+    Keys,
+    One(SessionId),
+}
 
 /// How many key distributions one member may aim at one other member a second.
 ///

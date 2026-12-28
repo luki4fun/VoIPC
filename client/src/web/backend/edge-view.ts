@@ -80,6 +80,13 @@ interface Current {
   host: string;
 }
 
+/** Who a media packet says it is from: bytes 1 to 4, the sender's session id, which the relay makes
+ *  the user id. 0, nobody's id, for one too short to say. */
+export function packetSender(bytes: Uint8Array): number {
+  if (bytes.length < 5) return 0;
+  return ((bytes[1] << 24) | (bytes[2] << 16) | (bytes[3] << 8) | bytes[4]) >>> 0;
+}
+
 export class EdgeView {
   private gen = 0;
   private phase: Phase = "idle";
@@ -189,9 +196,7 @@ export class EdgeView {
   /** Only the watched sharer's records (0x13/0x14) and screen audio (0x15). */
   private ofShare(bytes: Uint8Array, lo: number, hi: number): boolean {
     if (bytes.length < 5 || bytes[0] < lo || bytes[0] > hi) return false;
-    // Bytes 1..5: the sender's session id, which the relay makes the user id
-    const sender = ((bytes[1] << 24) | (bytes[2] << 16) | (bytes[3] << 8) | bytes[4]) >>> 0;
-    return sender === this.current?.sharer;
+    return packetSender(bytes) === this.current?.sharer;
   }
 
   /** The edge ended the link itself: the relay usually moves us first, else we ask it to. */

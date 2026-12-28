@@ -20,6 +20,40 @@ use voipc_protocol::types::VideoCodec;
 #[cfg(test)]
 mod tests;
 
+/// Whose share's frames and sound are taken: the one we watch, as the relay confirmed it, and the
+/// one asked for, whose first keyframe can come before that. Anyone else's in the room opens here
+/// just as well, and showed under the name of the one watched. The browser's share-watch.ts and
+/// the edge's `sent_by` go by the same.
+#[derive(Clone)]
+pub(crate) struct WatchedIds {
+    pub(super) watching: Arc<AtomicU32>,
+    asked: Arc<AtomicU32>,
+}
+
+impl WatchedIds {
+    pub(super) fn of(screen: &ShareHandles) -> Self {
+        Self {
+            watching: screen.watching_user_id.clone(),
+            asked: screen.watch_asked.clone(),
+        }
+    }
+
+    pub(super) fn takes(&self, sender: UserId) -> bool {
+        sender != 0
+            && (sender == self.watching.load(Ordering::Relaxed)
+                || sender == self.asked.load(Ordering::Relaxed))
+    }
+
+    /// The one watched and nobody asked for, for a receive task run with no connection around it.
+    #[cfg(test)]
+    pub(super) fn only(watching: Arc<AtomicU32>) -> Self {
+        Self {
+            watching,
+            asked: Arc::default(),
+        }
+    }
+}
+
 /// Ask the relay for a share.
 async fn ask_watch(
     tcp_tx: &ControlTx,
@@ -27,6 +61,7 @@ async fn ask_watch(
     sharer_user_id: UserId,
 ) -> Result<(), String> {
     screen.watch_wanted.store(true, Ordering::SeqCst);
+    screen.watch_asked.store(sharer_user_id, Ordering::SeqCst);
     send_tcp_message(
         tcp_tx,
         // Nothing said of our decoders: no sharer picks AV1 yet, and l4f-video has none
@@ -70,6 +105,7 @@ async fn watch_confirmed(
 /// Whether there was one.
 pub(super) async fn stop_watch(tcp_tx: &ControlTx, screen: &ShareHandles) -> bool {
     screen.watch_wanted.store(false, Ordering::SeqCst);
+    screen.watch_asked.store(0, Ordering::SeqCst);
     let was = watch_ended(screen);
     if was {
         let _ = send_tcp_message(tcp_tx, &ClientMessage::StopWatchingScreenShare).await;
@@ -79,12 +115,24 @@ pub(super) async fn stop_watch(tcp_tx: &ControlTx, screen: &ShareHandles) -> boo
 
 /// The watch is over here, whoever ended it. Whether there was one.
 pub(super) fn watch_ended(screen: &ShareHandles) -> bool {
-    let was = screen.watching_user_id.swap(0, Ordering::SeqCst) != 0;
+    let watched = screen.watching_user_id.swap(0, Ordering::SeqCst);
+    let was = watched != 0;
     if was {
+        // An ask still out for another share stays
+        ask_over(screen, watched);
         screen.watches_ended.fetch_add(1, Ordering::SeqCst);
         crate::view_queue::native();
     }
     was
+}
+
+/// `ServerMessage::WatchRefused`: nothing more is taken of the share asked for. The one watched
+/// before stays watched, and the page is told by `passthrough`.
+pub(super) fn ask_over(screen: &ShareHandles, sharer_user_id: UserId) {
+    let _ =
+        screen
+            .watch_asked
+            .compare_exchange(sharer_user_id, 0, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 /// Our share and what we watch end with the room they belonged to: a move the relay confirmed,

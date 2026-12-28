@@ -57,7 +57,7 @@ pub struct SignedIn {
     pub identity_key: Vec<u8>,
     pub prekey_bundle: PreKeyBundleData,
     /// This connection's device opened the vault (`AccountSession::vault_proven`).
-    pub vault_proven: bool,
+    pub vault_proven: Option<std::time::Instant>,
     /// This connection signed in with the password's secret, or proved it again since
     /// (`confirm_again`): it may move the password to its login key
     /// (`AccountRequest::LoginKeySet` without a slot), once.
@@ -308,14 +308,17 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     let answers = &mut *cx.answers;
     let by_secret = &mut *cx.by_secret;
     let work = || work_slot(relay, ip);
-    // An account whose password is its login key (22) proves it over this
-    // connection; any other name, and an account that has not moved yet, as before
+    // An account whose password is its login key (22) proves it over this connection, and
+    // one that has not moved yet sends its secret, as before. A name nobody has, or whose
+    // account nobody has opened, is answered like the first: the answer does not say so
     let keyed = {
         let _work = work().await?;
         match scope::normalize_username(name, &[]) {
             Ok(clean) => match relay.store().user_by_username(&clean).await {
-                Ok(Some(u)) => relay.accounts.hostkey(u.id).await.ok().flatten().is_some(),
-                _ => false,
+                Ok(Some(u)) if u.has_password => {
+                    relay.accounts.hostkey(u.id).await.ok().flatten().is_some()
+                }
+                _ => true,
             },
             Err(_) => false,
         }
@@ -651,7 +654,7 @@ pub(super) async fn reset<S: AsyncRead + AsyncWrite + Unpin>(
         .cloned()
         .collect();
     if !blobs.iter().any(|b| b.k == "slot.recovery") {
-        return Err("This account has no recovery key.".into());
+        return decoy_reset(relay, stream, buf, user.id, answers).await;
     }
     let challenge: [u8; 32] = rand::random();
     let second_factor = l4f_accounts::service::has_second_factor(&user);
@@ -683,6 +686,20 @@ pub(super) async fn reset<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(NOT_THIS_CONNECTION.into());
     };
     let login_key: [u8; 32] = login_key.try_into().map_err(|_| unexpected())?;
+    let _work = relay
+        .pending_slot(ip)
+        .await
+        .ok_or_else(|| BUSY.to_string())?;
+    // The answer may have taken two minutes: a recovery key replaced and codes turned on
+    // since then count
+    let user = relay
+        .store()
+        .user_by_id(user.id)
+        .await
+        .map_err(|_| gone())?
+        .ok_or_else(gone)?;
+    let vault = relay.vault(user.id).await.map_err(|_| gone())?;
+    let second_factor = l4f_accounts::service::has_second_factor(&user);
     // An account with a reset key proves the recovery key itself; one made
     // before 1.3 has only its identity, which the vault's DEK opens too
     let proved = match vault.iter().find(|b| b.k == SLOT_RESET) {
@@ -711,10 +728,6 @@ pub(super) async fn reset<S: AsyncRead + AsyncWrite + Unpin>(
     if pass_slot.len() != SLOT_LEN {
         return Err(unexpected());
     }
-    let _work = relay
-        .pending_slot(ip)
-        .await
-        .ok_or_else(|| BUSY.to_string())?;
     if second_factor {
         let factor = match (&totp, &recovery_code) {
             (Some(code), _) => l4f_accounts::service::SecondFactor::Totp(code),
@@ -758,7 +771,7 @@ pub(super) async fn decoy_reset<S: AsyncRead + AsyncWrite + Unpin>(
             relay_id: relay.relay_id,
             challenge: challenge.to_vec(),
             blobs: relay.decoy_blobs(user),
-            second_factor: false,
+            second_factor: relay.decoy_codes(user),
         },
     )
     .await?;
@@ -769,9 +782,9 @@ pub(super) async fn decoy_reset<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// `slot.pass` and the password change together: the slot first
-/// (compare-and-set), then `change`; the old slot goes back if `change`
-/// fails, so the vault keeps opening with whichever password signs in. (A
-/// crash between the two is left to the recovery key.)
+/// (compare-and-set), then `change`; the old slot goes back if the password
+/// stayed as it was, so the vault keeps opening with whichever password signs
+/// in. (A crash between the two is left to the recovery key.)
 pub(crate) async fn replace_pass_slot<F, Fut>(
     relay: &Relay,
     user: AccountId,
@@ -785,6 +798,8 @@ where
 {
     let gone = || "Something went wrong. Please try again.".to_string();
     let old = vault.iter().find(|b| b.k == "slot.pass");
+    let password = || relay.store().password_hash_of(user);
+    let before = password().await.map_err(|_| gone())?;
     let written = match relay
         .store()
         .put_blob(
@@ -801,6 +816,26 @@ where
         _ => return Err(gone()),
     };
     if let Err(e) = change().await {
+        // l4f writes the password first, then ends the devices and sessions that knew the
+        // old one: an error there leaves the new password in place, and the new slot is its.
+        // `NotFound` says it wrote nothing, since somebody else had changed the hash meanwhile
+        // (a sign-in that made the old password's hash anew)
+        let wrote = !matches!(e, l4f_accounts::service::Error::NotFound);
+        if wrote && password().await.is_ok_and(|now| now != before) {
+            let ended = async {
+                let store = relay.store();
+                store.delete_credentials_of(user, DEVKEY_KIND).await?;
+                store.delete_sessions_of(user, None).await
+            };
+            return match ended.await {
+                Ok(_) => Ok(()),
+                Err(_) => Err(
+                    "Your password was changed, but your other devices may still \
+                     be signed in. Change it once more."
+                        .into(),
+                ),
+            };
+        }
         if let Some(old) = old {
             let _ = relay
                 .store()
@@ -944,7 +979,7 @@ pub(super) async fn finish<S: AsyncRead + AsyncWrite + Unpin>(
         account,
         identity_key,
         prekey_bundle,
-        vault_proven: false,
+        vault_proven: None,
         by_secret: false,
         device: None,
         auto: false,

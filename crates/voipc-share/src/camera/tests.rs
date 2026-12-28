@@ -348,7 +348,7 @@ fn leaving_the_room_forgets_every_floor_and_too_many_start_over() {
     shown.handed(7, 0xAB, 50);
     shown.forget();
     assert_eq!(shown.floor_of(7), TileFloor::default());
-    // Past the cap a new stream starts the floors over; a known one only moves
+    // Past the cap a new stream starts its sender's floors over; a known one only moves
     for stream in 0..SHOWN_FLOORS_MAX as u32 {
         shown.handed(9, stream, 10);
     }
@@ -360,6 +360,22 @@ fn leaving_the_room_forgets_every_floor_and_too_many_start_over() {
     shown.handed(9, u32::MAX, 1);
     assert!(!shown.floor_of(9).replayed(1, 10), "started over");
     assert!(shown.floor_of(9).replayed(u32::MAX, 1));
+}
+
+/// A sender's stream ids are its own to make up: with enough of them it wiped everybody's floors.
+#[test]
+fn a_sender_of_many_streams_starts_only_its_own_floors_over() {
+    let mut shown = ShownFloors::default();
+    shown.handed(7, 0xAB, 50);
+    for stream in 0..3 * SHOWN_FLOORS_MAX as u32 {
+        shown.handed(9, stream, 10);
+    }
+    // Nor does the next one to come pay for it
+    shown.handed(8, 0xCD, 60);
+    assert!(shown.floor_of(7).replayed(0xAB, 50));
+    assert!(shown.floor_of(8).replayed(0xCD, 60));
+    let kept: usize = shown.highest.values().map(HashMap::len).sum();
+    assert!(kept <= SHOWN_FLOORS_MAX, "{kept}");
 }
 
 /// The start of a VP8 keyframe of this size.
@@ -386,4 +402,12 @@ fn every_rung_and_twice_the_best_fits_a_viewer_and_a_shares_picture_does_not() {
     assert!(frame_too_large(Vp8, &vp8_key(16_000, 200)));
     // A delta says no size
     assert!(!frame_too_large(Vp8, &[0x11; 40]));
+    // Unless it names one, as a VP9 delta may (`picture_size`): the camera's own cap holds there
+    use voipc_protocol::types::VideoCodec::Vp9;
+    let delta = |size: [u8; 5]| [&[0x86, 0x00, 0x40, 0x00][..], &size].concat();
+    assert!(!frame_too_large(
+        Vp9,
+        &delta([0x03, 0xBF, 0x82, 0x1F, 0x80])
+    ));
+    assert!(frame_too_large(Vp9, &delta([0x03, 0xFF, 0x82, 0x1F, 0x80])));
 }

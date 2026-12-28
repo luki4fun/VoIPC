@@ -17,8 +17,10 @@ pub const ASKED_TOO_OFTEN: &str = "you asked who takes reports too often: try ag
 /// those away, for an account (a guest cannot keep anything for them) that is not
 /// behind a pseudonym itself (the relay refuses that copy).
 ///
-/// Someone under a pseudonym is not named: this answer pairs a user id with a real
-/// name, and an anonymous channel's roster shows that id under the pseudonym.
+/// Someone under a pseudonym is not named to an asker who is under one too: this answer
+/// pairs a user id with a real name, and the roster of an anonymous channel they share shows
+/// that id under the pseudonym. Anyone else is told of their account as `lobby::lookup`
+/// tells it: left out, neither here nor away, would say that they are in such a channel.
 pub async fn takers_for(
     state: &ServerState,
     session_id: SessionId,
@@ -37,10 +39,12 @@ pub async fn takers_for(
         })
         .map(|s| (s.user_id, s.account.as_ref().map(|a| a.user.id.0)))
         .collect();
+    let asker_masked = state.names_of(asker).await.1.is_some();
     let mut takers = Vec::with_capacity(holders.len());
     for (user_id, account) in holders {
         let (name, alias) = state.names_of(user_id).await;
-        if alias.is_none() && !name.is_empty() {
+        let told = alias.is_none() || (account.is_some() && !asker_masked);
+        if told && !name.is_empty() {
             takers.push(ReportTaker {
                 user_id: Some(user_id),
                 account,
@@ -63,7 +67,7 @@ pub async fn takers_for(
     else {
         return takers;
     };
-    if state.names_of(asker).await.1.is_some() {
+    if asker_masked {
         return takers;
     }
     match takers_away(state, relay, room).await {

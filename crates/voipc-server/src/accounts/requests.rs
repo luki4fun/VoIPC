@@ -32,7 +32,33 @@ impl AccountCx<'_> {
     pub(super) fn reply(&self, r: AccountReply) -> ServerMessage {
         ServerMessage::Account(asked(self.ask, r))
     }
+
+    /// Why this connection may not write what outlives it: its sign-in was ended in the
+    /// database, by the server's shell, and `revalidate` has yet to find it here. A device
+    /// key or codes added in those minutes would let whoever was put out back in, or keep
+    /// the owner out.
+    pub(super) async fn signed_out(&self) -> Result<Option<&'static str>> {
+        let token = self
+            .state
+            .sessions
+            .get(&self.session_id)
+            .and_then(|s| s.account.as_ref().map(|a| a.token.clone()));
+        let lives = match token {
+            Some(token) => self
+                .relay
+                .accounts
+                .session_from_token(&token, self.now)
+                .await?
+                .is_some(),
+            None => false,
+        };
+        Ok((!lives).then_some("You were signed out of this server. Sign in again."))
+    }
 }
+
+/// How long opening the vault counts as a recent password (`AccountSession::vault_proven`):
+/// what a password sign-in has.
+pub(super) const VAULT_PROVEN: Duration = Duration::from_secs(15 * 60);
 
 /// One `AccountRequest` from a signed-in connection.
 pub async fn handle_request(
@@ -64,7 +90,7 @@ pub async fn handle_request(
                     a.user.clone(),
                     a.info.clone(),
                     s.peer_ip,
-                    a.vault_proven,
+                    a.vault_proven.is_some_and(|at| at.elapsed() < VAULT_PROVEN),
                     a.binding,
                 )
             })

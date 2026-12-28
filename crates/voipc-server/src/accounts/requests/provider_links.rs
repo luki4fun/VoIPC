@@ -25,7 +25,9 @@ pub(super) async fn on_provider_start(
     } = *cx;
     Ok({
         // A proof with a provider is the provider's page itself
-        let proved = if link {
+        let proved = if let (true, Some(why)) = (link, cx.signed_out().await?) {
+            Err(why.to_string())
+        } else if link {
             prove_recent(
                 state,
                 relay,

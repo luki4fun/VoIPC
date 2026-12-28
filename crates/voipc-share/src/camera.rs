@@ -75,12 +75,11 @@ pub const VIEW_FPS_MAX: u64 = 45;
 /// later version's better camera still shows.
 pub const VIEW_PIXELS_MAX: u64 = 2_088_960;
 
-/// Whether a frame says it holds a larger picture than a camera may have. One that says nothing
-/// (any delta) passes: what comes out of the decoder is measured too ([`picture_too_large`]).
+/// Whether a frame names a larger picture than a camera may have (`picture_size`). One that names
+/// none passes: what comes out of the decoder is measured too ([`picture_too_large`]).
 pub fn frame_too_large(codec: voipc_protocol::types::VideoCodec, data: &[u8]) -> bool {
     crate::codec::codec_of(codec)
-        .and_then(|c| l4f_video::frame_size::keyframe_size(c, data))
-        .is_some_and(|(w, h)| picture_too_large(w, h))
+        .is_some_and(|c| crate::picture_size::any(c, data, picture_too_large))
 }
 
 /// Whether a decoded picture is larger than a camera's may be.
@@ -243,8 +242,9 @@ pub fn cameras_to_watch(on_screen: &[u32], cameras_on: impl Fn(u32) -> bool, own
     out
 }
 
-/// Floors a viewer keeps at most, over every sender and stream: past it they start over. A
-/// sender's stream ids are its own to make up; a floor lost only narrows less
+/// Floors a viewer keeps at most, over every sender and stream: past it those of the sender with
+/// the most start over. A sender's stream ids are its own to make up, so one that makes up many
+/// loses its own floors, not the others'; a floor lost only narrows less
 /// (`CAMERA_SHOWN_FLOORS_MAX` on the page).
 pub const SHOWN_FLOORS_MAX: usize = 1024;
 
@@ -261,16 +261,25 @@ pub const SHOWN_FLOORS_MAX: usize = 1024;
 /// review's E4): closing those needs a signed "now" (protocol 29). `ShownFloors` on the page.
 #[derive(Debug, Default)]
 pub struct ShownFloors {
-    highest: HashMap<(u32, u32), u32>,
+    /// By sender, by stream: the highest frame id handed to a tile.
+    highest: HashMap<u32, HashMap<u32, u32>>,
 }
 
 impl ShownFloors {
     /// A frame (`frame_id`) of `sender`'s `stream` went to its tile, opened.
     pub fn handed(&mut self, sender: u32, stream: u32, frame_id: u32) {
-        if self.highest.len() >= SHOWN_FLOORS_MAX && !self.highest.contains_key(&(sender, stream)) {
-            self.highest.clear();
+        let known = self
+            .highest
+            .get(&sender)
+            .is_some_and(|streams| streams.contains_key(&stream));
+        if !known && self.highest.values().map(HashMap::len).sum::<usize>() >= SHOWN_FLOORS_MAX {
+            let most = self.highest.iter().max_by_key(|(_, streams)| streams.len());
+            if let Some(most) = most.map(|(&sender, _)| sender) {
+                self.highest.remove(&most);
+            }
         }
-        let floor = self.highest.entry((sender, stream)).or_insert(frame_id);
+        let streams = self.highest.entry(sender).or_default();
+        let floor = streams.entry(stream).or_insert(frame_id);
         *floor = (*floor).max(frame_id);
     }
 
@@ -278,9 +287,10 @@ impl ShownFloors {
     pub fn floor_of(&self, sender: u32) -> TileFloor {
         TileFloor(
             self.highest
-                .iter()
-                .filter(|((from, _), _)| *from == sender)
-                .map(|(&(_, stream), &id)| (stream, id))
+                .get(&sender)
+                .into_iter()
+                .flatten()
+                .map(|(&stream, &id)| (stream, id))
                 .collect(),
         )
     }

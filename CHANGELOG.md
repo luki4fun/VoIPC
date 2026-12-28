@@ -2,6 +2,56 @@
 
 All notable changes to VoIPC are documented here.
 
+## [1.18.3] - 2026-12-28
+
+No protocol change: talks to 1.17.0 up to 1.18.2 apps and relays as 1.18.2 does. **Update your server and your app**, in
+either order.
+
+### Security
+The smaller findings of the same review, of the server and of the apps. We know of nobody who used any of them.
+- **On a server with accounts, names like `admin`, `mod` or `support` are nobody's**, neither a guest's nor a display name.
+  Nor is a name that looks like somebody's account with a mark after it, or with a capital I for an l. A guest who had one
+  picks another.
+- **A device you remove is out at once**, also while it is just signing in. Whoever the server's owner signed out can no
+  longer add a device or two-factor codes in the minutes after.
+- **A banned account keeps no seat in a channel's history**, whatever it was doing when the ban came.
+- **An invite link cannot start people in a group with a privilege its maker does not have.**
+- **An anonymous room gives away less**: the server's answers no longer hint at who is in one, or that somebody there is staff.
+- **You see and hear the screen share you chose to watch**, and nobody else's in its place.
+- **A message that came as a member's copy says so everywhere**: in quotes, in search and among the pinned ones too. Such a
+  copy can no longer make a message you received yourself disappear early.
+- **A report shows when your own copy was written**, if it names another time.
+- **Forgetting an account in the browser is final.** While you were still signed in, the browser wrote back which chats you
+  had cleared and how far you had read.
+- **A server can show at most five invites at once**, and a long name no longer covers the window. One person's many
+  invites push out their own, not somebody else's.
+- After a sign-in through a provider, remembering the device and turning on two-factor codes ask you to confirm it's you
+  once 15 minutes have passed.
+- The desktop app's page can call fewer of the app's functions, and a line in the app's log is always one line.
+- Many small limits on the server are tighter: what a connection may take before it signs in, attempts at a channel's
+  password, asking for keys, and switching a share on and off.
+
+### Fixed
+- **Turning the chat history on, or unlocking it, in the middle of a session keeps what you received before.** It was
+  replaced by what the file held, and the server's logs did not bring it back.
+- **Settings and keys the app cannot open for a moment are not written over.** A backup or a virus scanner holding the file
+  at the start could cost you your servers. The app now says so and saves nothing until its next start.
+- One person who sends you a lot no longer uses up what others behind the same address may send you.
+- A password change that was cut off halfway could leave the new password with a vault only the old one opened.
+- A screen share you asked for in one room no longer starts in the next one, if you moved in between.
+- Windows: the app follows a camera that changes its picture size while it runs.
+- The app says so and stops when it finds no folder of its own for its files, instead of using a shared one.
+- Moving from Discord: the plan says when somebody was kept out of a channel by name and could read it here, and a
+  webhook's old posts say "(webhook)" behind their name. Posts moved earlier stay as they are.
+
+### For whoever runs a server
+- `voipc-server db backup` copies the database as it is. A newer binary migrated it first, so the copy was no way back.
+- Restoring a SQLite copy: move `voipc.db-wal` and `voipc.db-shm` away with the old database
+  ([OPERATING.md](docs/OPERATING.md#7-backups)). The server now leaves none behind when it stops.
+- A self-update that is interrupted at any point is still undone if the new version does not start. Servers and apps take
+  release candidates only if they are meant to.
+- The inbox for problem reports (`tools/inbox`), if you run your own: one network can no longer use up its day.
+
 ## [1.18.2] - 2026-12-27
 
 No protocol change: talks to 1.17.0, 1.18.0 and 1.18.1 apps and relays as 1.18.1 does. **Update your app.** On the server

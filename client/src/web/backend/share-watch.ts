@@ -6,7 +6,7 @@
 
 import { wasm } from "./wasm";
 import { openEdgeView } from "./transport";
-import { EdgeView } from "./edge-view";
+import { EdgeView, packetSender } from "./edge-view";
 import { audio } from "./audio";
 import { video } from "./video";
 import { voiceOwner } from "./call";
@@ -30,6 +30,15 @@ export class ShareWatch {
 
   /** The media edge the watched share comes from, when the relay placed us on one (protocol 26). */
   edge: EdgeView | null = null;
+
+  /** Whether a packet of a share, its picture or its sound, is the watched one's. Anyone else's in
+   *  the room opens here just as well, and showed under the name of the one watched. The viewer
+   *  starts at the relay's confirmation, so nothing before that is taken (network/share.rs
+   *  `WatchedIds`, whose decoder takes the first keyframe earlier). */
+  takes(bytes: Uint8Array): boolean {
+    const sender = packetSender(bytes);
+    return sender !== 0 && sender === this.watchingUserId;
+  }
 
   /** A confirmed move to another room: what we watched belonged to the old one. Told to the
    *  relay and the page. */

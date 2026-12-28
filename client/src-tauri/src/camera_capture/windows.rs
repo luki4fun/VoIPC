@@ -11,13 +11,15 @@ use tracing::{info, warn};
 use voipc_share::camera_send::{CameraFrame, CameraPixels};
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSample,
-    IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
-    MFEnumDeviceSources, MFMediaType_Video, MFNominalRange_0_255, MFShutdown, MFStartup,
-    MFVideoFormat_NV12, MFSTARTUP_LITE, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    IMF2DBuffer2, IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSample,
+    IMFSourceReader, MF2DBuffer_LockFlags_Read, MFCreateAttributes, MFCreateMediaType,
+    MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video,
+    MFNominalRange_0_255, MFShutdown, MFStartup, MFVideoFormat_NV12, MFSTARTUP_LITE,
+    MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
 };
@@ -213,6 +215,24 @@ fn mode_of(t: &IMFMediaType) -> Option<Mode> {
     }
 }
 
+/// The size and frame rate the reader hands its pictures over at now, and whether they are full
+/// range.
+fn picture_format(reader: &IMFSourceReader, stream: u32) -> Result<(Mode, bool), String> {
+    // SAFETY: plain reads on a live reader and its media type
+    unsafe {
+        let current = reader
+            .GetCurrentMediaType(stream)
+            .map_err(|e| e.to_string())?;
+        let Some(mode) = mode_of(&current) else {
+            return Err("The camera gave no picture size.".into());
+        };
+        let full_range = current
+            .GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
+            .is_ok_and(|r| r == MFNominalRange_0_255.0 as u32);
+        Ok((mode, full_range))
+    }
+}
+
 fn run(
     wanted: Option<String>,
     want: Want,
@@ -242,15 +262,7 @@ fn run(
             return Ok(());
         }
         let reader = open_reader(&source, stream, want)?;
-        let current = reader
-            .GetCurrentMediaType(stream)
-            .map_err(|e| e.to_string())?;
-        let Some(mode) = mode_of(&current) else {
-            return Err("The camera gave no picture size.".into());
-        };
-        let full_range = current
-            .GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
-            .is_ok_and(|r| r == MFNominalRange_0_255.0 as u32);
+        let (mut mode, mut full_range) = picture_format(&reader, stream)?;
         info!(
             camera = %chosen.label,
             width = mode.width,
@@ -275,6 +287,17 @@ fn run(
             if flags & ended != 0 {
                 warn!("the camera went away");
                 break;
+            }
+            // The device changed its picture meanwhile (another app, its driver): this sample is
+            // in the new one already
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                (mode, full_range) = picture_format(&reader, stream)?;
+                info!(
+                    width = mode.width,
+                    height = mode.height,
+                    full_range,
+                    "camera picture changed"
+                );
             }
             let Some(sample) = sample else { continue };
             if let Some(frame) = picture(&sample, mode.width, mode.height, full_range) {
@@ -344,16 +367,24 @@ unsafe fn picture(
         let (w, h) = (width as usize, height as usize);
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         let mut out = Vec::with_capacity(CameraPixels::Nv12.len(width, height));
-        if let Ok(two) = buffer.cast::<IMF2DBuffer>() {
-            let mut scan0: *mut u8 = std::ptr::null_mut();
-            let mut pitch = 0i32;
-            two.Lock2D(&mut scan0, &mut pitch).ok()?;
-            let whole = pitch > 0 && !scan0.is_null() && {
-                let stride = pitch as usize;
-                let len = stride * (h + ch);
-                let raw = std::slice::from_raw_parts(scan0, len);
-                pack_rows(&mut out, raw, 0, stride, w, h)
-                    && pack_rows(&mut out, raw, stride * h, stride, 2 * cw, ch)
+        // The buffer says how long it is: a picture it is too short for is not whole, whatever
+        // size the reader named. One that cannot say goes the plain way below
+        if let Ok(two) = buffer.cast::<IMF2DBuffer2>() {
+            let (mut scan0, mut start) = (std::ptr::null_mut::<u8>(), std::ptr::null_mut::<u8>());
+            let (mut pitch, mut len) = (0i32, 0u32);
+            two.Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut scan0,
+                &mut pitch,
+                &mut start,
+                &mut len,
+            )
+            .ok()?;
+            let whole = pitch > 0 && !start.is_null() && scan0 >= start && {
+                let (stride, first) = (pitch as usize, scan0 as usize - start as usize);
+                let raw = std::slice::from_raw_parts(start, len as usize);
+                pack_rows(&mut out, raw, first, stride, w, h)
+                    && pack_rows(&mut out, raw, first + stride * h, stride, 2 * cw, ch)
             };
             let _ = two.Unlock2D();
             if !whole {

@@ -777,6 +777,22 @@ async fn guests_need_a_tag_and_cannot_take_an_accounts_name() {
         let why = refusal(&state, name).await;
         assert!(why.contains("moved from Discord"), "{name}: {why}");
     }
+    // Drawn alike, or an account's name with a mark after it
+    for name in [
+        "Caro\u{406}#1234",
+        "caroI#1234",
+        "carol.#1234",
+        "_carol_#1234",
+    ] {
+        let why = refusal(&state, name).await;
+        assert!(why.contains("looks like"), "{name}: {why}");
+    }
+    // Names people trust: no account may have one either
+    for name in ["Admin#1234", "m0derator#1234", "support!#1234"] {
+        let why = refusal(&state, name).await;
+        assert!(why.contains("staff"), "{name}: {why}");
+    }
+    connect(&state, "Modest#1234", IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
     let mut c = open_account(&state, "dc-77", AccountStart::Register { invite: None }).await;
     assert!(
         matches!(c.next().await, Some(ServerMessage::AuthError { reason }) if reason.contains("moved from Discord"))

@@ -4,7 +4,9 @@
   "description": "Capability for all windows",
   "windows": ["main", "screenshare-popout"],
   "permissions": [
-    "core:default",
+    "core:path:default",
+    "core:app:default",
+    "core:resources:default",
     "core:event:default",
     "core:event:allow-listen",
     "core:event:allow-emit",

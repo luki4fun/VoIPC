@@ -1,9 +1,12 @@
 """python3 -m unittest discover tools/inbox"""
 
+import contextlib
 import http.client
+import io
 import os
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -64,9 +67,55 @@ class InboxTest(unittest.TestCase):
         self.assertFalse(self.inbox.allows("a", 1000.0 + 3599))
         self.assertTrue(self.inbox.allows("a", 1000.0 + 3601))
         for i in range(box.PER_DAY):
-            self.inbox.allows(f"b{i}", 5000.0)
-        self.assertFalse(self.inbox.allows("new", 5000.0))
-        self.assertTrue(self.inbox.allows("new", 5000.0 + 86401))
+            self.assertTrue(self.inbox.allows_today(f"b{i}", 5000.0))
+        self.assertFalse(self.inbox.allows_today("new", 5000.0))
+        self.assertTrue(self.inbox.allows_today("new", 5000.0 + 86401))
+
+    def test_one_house_cannot_use_up_everybodys_day(self):
+        got = [self.post(b"%d" % i, who="2001:db8:1:%x::1" % i)[0] for i in range(box.PER_NET + 5)]
+        self.assertEqual(got, [200] * box.PER_NET + [429] * 5)
+        self.assertEqual(self.post(b"x", who="2001:db8:2::1")[0], 200)
+        # Nor with reports that never come
+        for i in range(box.PER_DAY):
+            self.inbox.allows(box.sender("198.51.%d.1" % i), 1000.0)
+        self.assertEqual(self.post(b"y", who="203.0.113.9")[0], 200)
+        self.assertEqual(box.net_of(box.sender("203.0.113.9")), "203.0.113.0/24")
+
+    def test_a_body_in_drips_is_cut_off_and_others_get_through(self):
+        real, box.BODY_TIME = box.BODY_TIME, 0.5
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+            c.putrequest("POST", box.PATH)
+            c.putheader("Content-Length", "1000")
+            c.endheaders()
+            began = time.monotonic()
+            while time.monotonic() < began + 1:
+                c.send(b"x")
+                time.sleep(0.1)
+            self.assertEqual(c.getresponse().status, 400)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # Cut off while it still sent
+        finally:
+            box.BODY_TIME = real
+        self.assertEqual(self.kept(), [])
+        for _ in range(box.MAX_OPEN):
+            self.inbox.open.acquire()
+        self.assertEqual(self.post(b"1")[0], 503)
+        self.inbox.open.release()
+        self.assertEqual(self.post(b"1")[0], 200)
+
+    def test_a_report_fetched_meanwhile_or_an_odd_ping_ends_nothing(self):
+        self.post(b"1")
+        gone = Path(self.dir.name) / "GONE-GONE"
+        real, box.Path.glob = box.Path.glob, lambda *_: iter([gone])
+        try:
+            self.inbox.sweep(1e6)
+            self.assertEqual(self.post(b"2")[0], 200)
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                box.tend(self.inbox, "no address", 1e6)
+        finally:
+            box.Path.glob = real
+        self.assertIn("ValueError", said.getvalue())
 
     def test_a_full_disk_share_takes_no_more(self):
         (Path(self.dir.name) / "AAAA-AAAA").write_bytes(b"")

@@ -55,6 +55,7 @@
   import { uiPrefs } from "../../stores/ui-prefs.js";
   import { networkKnown } from "../../stores/emotes.js";
   import { importedCount } from "../../stores/imported.js";
+  import { forgetOnThisDevice } from "../../forget-account.js";
   // Settings, Privacy & data tab: quiet mode, what this device and the servers keep, history
   // sharing, and forgetting or resetting it all.
 
@@ -92,7 +93,7 @@
   }
 
   async function forgetRemembered(list: { server: string; name: string }[]) {
-    for (const d of list) await invoke("forget_device", { server: d.server, name: d.name }).catch(() => {});
+    for (const d of list) await forgetOnThisDevice(d.server, d.name).catch(() => {});
     await loadRemembered();
   }
 

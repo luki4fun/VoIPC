@@ -97,6 +97,7 @@ async fn too_many_at_once_are_not_read() {
 async fn a_name_cannot_pass_for_someone_elses() {
     let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
     let (_bob, _) = register(&state, "bobby").await;
+    let (_bill, _) = register(&state, "bill").await;
     let (mut ann, ai) = register(&state, "ann").await;
     // This is about the names, not how many are tried
     let sid = *state.account_sessions.get(&ai.id).unwrap();
@@ -129,6 +130,14 @@ async fn a_name_cannot_pass_for_someone_elses() {
         "dc-1003",
         "DC-5",
         "d\u{0441}-5",
+        // Drawn alike, or with a mark after it
+        "biII",
+        "bobby.",
+        "- bobby -",
+        // Names people trust, which no account may have either
+        "Admin",
+        "M0derator",
+        "Support!",
     ] {
         let r = name_is(&mut ann, bad).await;
         assert!(matches!(r, AccountReply::Error { .. }), "{bad:?}: {r:?}");
@@ -140,6 +149,8 @@ async fn a_name_cannot_pass_for_someone_elses() {
         "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}",
         "ann",
         "ANN",
+        "Ann.",
+        "Administrative Ann",
         "Jürgen",
         "Ann Example",
         "Bob the builder",

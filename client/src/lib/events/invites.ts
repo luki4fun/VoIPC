@@ -5,11 +5,16 @@ import { users } from "../stores/users.js";
 import { blocked } from "../stores/blocks.js";
 import { isBlocked } from "../block-rules.js";
 import { addNotification } from "../stores/notifications.js";
-import { pendingInvites } from "../stores/invites.js";
+import { addInvite, pendingInvites } from "../stores/invites.js";
 import { fromServer } from "../connect.js";
 import { shortName } from "../username.js";
 import { notifyUnfocused } from "../desktop-notify.js";
 import { playPokeSound } from "../sounds.js";
+
+/** Past this long without a sound for a server's invites, one that only pushes another card out
+ *  makes one again. */
+const QUIET_MS = 30_000;
+const rungAt = new Map<string, number>();
 
 /** What each of this area's server events does, by name (`listenTable`). */
 export const invitesListeners = {
@@ -18,17 +23,13 @@ export const invitesListeners = {
     // Dropped, never declined: a decline would tell them. An invite has
     // only the name to go by.
     if (isBlocked(get(blocked.peek(server)), { username: data.invited_by }, false)) return;
-    const again = get(pendingInvites).some((i) => i.server === server && i.channel_id === data.channel_id);
-    pendingInvites.update((inv) => [
-      ...inv.filter((i) => !(i.server === server && i.channel_id === data.channel_id)),
-      {
-        server,
-        channel_id: data.channel_id,
-        channel_name: data.channel_name,
-        invited_by: data.invited_by,
-      },
-    ]);
-    if (again) return;
+    const { channel_id, channel_name, invited_by } = data;
+    const now = performance.now();
+    const quiet = now - (rungAt.get(server) ?? -Infinity) > QUIET_MS;
+    const { list, fresh } = addInvite(get(pendingInvites), { server, channel_id, channel_name, invited_by }, quiet);
+    pendingInvites.set(list);
+    if (!fresh) return;
+    rungAt.set(server, now);
     playPokeSound();
     notifyUnfocused(
       `${fromServer(server)}${shortName(data.invited_by)} invites you`,

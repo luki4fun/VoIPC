@@ -8,6 +8,7 @@ pub mod camera;
 pub mod camera_send;
 pub mod codec;
 pub mod ladder;
+pub mod picture_size;
 pub mod size;
 pub mod stats;
 pub mod viewer;

@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use wtransport::config::{DnsLookupFuture, DnsResolver};
 use wtransport::endpoint::endpoint_side::Client;
-use wtransport::ClientConfig;
+use wtransport::{ClientConfig, RecvStream};
 
 use voipc_protocol::codec::{
     decode_server_msg, encode_client_msg, try_decode_frame, APP_VERSION, PROTOCOL_VERSION,
@@ -1360,6 +1360,57 @@ async fn an_edge_link_is_not_found_while_the_relay_has_no_edges() {
         counted.into_iter().collect::<Vec<_>>(),
         [(("setup failed", "unknown path"), 1)]
     );
+}
+
+/// Signs `username` in over `connection`; its control stream, which must stay open.
+async fn signed_in(connection: &Connection, username: &str) -> (SendStream, RecvStream) {
+    let (mut send, mut recv) = connection.open_bi().await.unwrap().await.unwrap();
+    let auth = ClientMessage::Authenticate {
+        username: username.into(),
+        protocol_version: PROTOCOL_VERSION,
+        app_version: APP_VERSION.to_string(),
+        identity_key: None,
+        prekey_bundle: None,
+        account: None,
+    };
+    send.write_all(&encode_client_msg(&auth).unwrap())
+        .await
+        .unwrap();
+    let Ok(answer) = read_frame(&mut recv, &mut BytesMut::new(), 1 << 16).await else {
+        panic!("{username} got no answer");
+    };
+    let answer = decode_server_msg(&answer).unwrap();
+    assert!(
+        matches!(answer, ServerMessage::Authenticated { .. }),
+        "{answer:?}"
+    );
+    (send, recv)
+}
+
+/// How much `connection` can send on a stream the relay never reads: what the relay holds.
+async fn parked(connection: &Connection) -> usize {
+    let (mut send, _recv) = connection.open_bi().await.unwrap().await.unwrap();
+    let mut total = 0;
+    let quiet = Duration::from_secs(2);
+    while let Ok(Ok(n)) = tokio::time::timeout(quiet, send.write(&[0; 16 * 1024])).await {
+        total += n;
+    }
+    total
+}
+
+/// What a peer can make the relay hold is small until it signed in: 1024 strangers fit in the
+/// pre pool, and with a sharer's window each could park 2 MiB.
+#[tokio::test]
+async fn a_stranger_can_park_little_and_a_signed_in_peer_a_sharers_window() {
+    let (web, state, _) = test_server();
+    let addr = web.local_addr().unwrap();
+    tokio::spawn(web.run(state.clone(), state.limits.clone()));
+    let (_one, stranger) = connect(addr, NATIVE_SNI, Arc::default()).await;
+    let (_two, sharer) = connect(addr, NATIVE_SNI, Arc::default()).await;
+    let _control = signed_in(&sharer, "sharer").await;
+    let (little, much) = tokio::join!(parked(&stranger), parked(&sharer));
+    assert!(little <= 256 * 1024, "a stranger parked {little} bytes");
+    assert!(much > 1024 * 1024, "a signed-in peer got only {much}");
 }
 
 /// What an edge's viewer endpoint is made of: no operator certificate, no

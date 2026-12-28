@@ -284,3 +284,31 @@ test("a connection that ended while its key was being kept says nothing more", a
   await keeping;
   assert.deepEqual([host.emitted, host.sent], [[], []]);
 });
+
+// The account's own dialog and Settings both forget it while it is signed in: the next read wrote
+// the row back.
+test("an account forgotten while signed in keeps no more of what it read here, until it is remembered again", async () => {
+  const before = (globalThis as any).localStorage;
+  const rows = new Map<string, string>();
+  (globalThis as any).localStorage = { getItem: (k: string) => rows.get(k) ?? null, setItem: (k: string, v: string) => void rows.set(k, v) };
+  (globalThis as any).indexedDB = storage(false, []);
+  try {
+    const read = { memory: { key: "09|luki", json: '{"cursors":{"c:1":4}}', named: null } };
+    const { d, host } = signedIn([read, read, added, read]);
+    Object.assign(d, { whose: "09|luki", memory: { json: null, named: null, seen: {} } });
+    const KEY = "voipc.cursors.09|luki";
+    d.onReply(host, "Read");
+    assert.ok(rows.delete(KEY), "the control: a read is kept");
+    assert.equal(d.forgetCursors("anna"), null, "another account's");
+    assert.equal(d.forgetCursors("luki"), KEY);
+    d.onReply(host, "Read");
+    assert.equal(rows.has(KEY), false);
+    d.onReply(host, "DeviceAdded");
+    await d.keeping;
+    d.onReply(host, "Read");
+    assert.ok(rows.has(KEY), "remembered again");
+    d.dispose();
+  } finally {
+    (globalThis as any).localStorage = before;
+  }
+});

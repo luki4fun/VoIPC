@@ -146,6 +146,9 @@ pub(super) async fn on_log_join(cx: &AccountCx<'_>, conv: String) -> Result<Acco
                 None => false,
             };
         let (out, taken) = log::join(relay, user.id, &conv, present).await?;
+        if banned_by_now(cx).await? {
+            return Ok(refused("LogJoin", "Join the channel first."));
+        }
         if taken.is_some() {
             relay.gk_joined_log(&conv, &user.id.0).await;
         }
@@ -162,6 +165,17 @@ pub(super) async fn on_log_join(cx: &AccountCx<'_>, conv: String) -> Result<Acco
         }
         out
     })
+}
+
+/// Whether this account was banned while it took its seats in channels' logs: they go again,
+/// since the ban may have cleared its seats before these were written (`bans::in_force`).
+async fn banned_by_now(cx: &AccountCx<'_>) -> Result<bool> {
+    let account = cx.user.id.0;
+    if crate::bans::account_ban(cx.state, account).is_none() {
+        return Ok(false);
+    }
+    cx.relay.ban_out_of_logs(&account).await?;
+    Ok(true)
 }
 
 /// `AccountRequest::LogJoinMany`.
@@ -191,6 +205,9 @@ pub(super) async fn on_log_join_many(
         };
         let present: Vec<bool> = convs.iter().map(|c| here.contains(c)).collect();
         let (out, told) = log::join_many(relay, user.id, &convs, &present).await?;
+        if banned_by_now(cx).await? {
+            return Ok(refused("LogJoinMany", "Join the channel first."));
+        }
         for (conv, owners) in told {
             relay.gk_joined_log(&conv, &user.id.0).await;
             for o in owners {

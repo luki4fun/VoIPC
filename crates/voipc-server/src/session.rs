@@ -70,7 +70,9 @@ use self::self_state::may_change_state;
 pub(crate) use self::share::{cleanup_and_notify_screen_shares, handle_stop_screen_share};
 use self::wire::{legacy_protocol_version, refuse, refuse_version};
 pub(crate) use self::wire::{read_frame, write_msg, NoFrame};
-pub(crate) use crate::accounts::db::profile::ascii_look_alike;
+pub(crate) use crate::accounts::db::profile::{
+    passes_for, speaks_for_the_server, KEPT_FOR_THE_SERVER,
+};
 
 /// Handle a single control connection carrying the native wire format.
 ///
@@ -112,6 +114,8 @@ pub async fn handle_connection<S>(
         user_id,
         session_id,
         account,
+        // Whatever ends this task, a panic included, takes the session out again
+        cleanup,
     } = match auth_result {
         Ok(admitted) => admitted,
         Err(e) => {
@@ -128,14 +132,6 @@ pub async fn handle_connection<S>(
         _ => "guest",
     };
     state.limits.count("signed in", signed_in);
-    // From here the session is listed: whatever ends this task, a panic
-    // included, takes it out again (a ghost would keep its name, its seat and
-    // its roster entry until a restart)
-    let mut cleanup = CleanupGuard {
-        state: Some(state.clone()),
-        user_id,
-        session_id,
-    };
 
     // --- Split into reader/writer ---
     let (read_half, mut write_half) = tokio::io::split(stream);
@@ -158,7 +154,7 @@ pub async fn handle_connection<S>(
     });
 
     // Sent from here (not inside authenticate) so that a failed write
-    // still flows through cleanup_session below instead of leaking the
+    // still flows through the cleanup below instead of leaking the
     // registered session and username. Both are queued before the sender is
     // stored in the session, so no other task's frame comes first (plan 1f.8).
     let _ = send_msg(
@@ -191,8 +187,7 @@ pub async fn handle_connection<S>(
     // looked at again now that a change made since finds this session
     Box::pin(crate::accounts::recheck(&state, session_id)).await;
     if state.is_closing(session_id) {
-        cleanup.state = None;
-        Box::pin(cleanup_session(&state, user_id, session_id)).await;
+        cleanup.finish().await;
         drop(tx);
         flush_writer(writer_handle).await;
         return;
@@ -347,8 +342,7 @@ pub async fn handle_connection<S>(
     }
 
     // --- Cleanup ---
-    cleanup.state = None;
-    Box::pin(cleanup_session(&state, user_id, session_id)).await;
+    cleanup.finish().await;
     // Let the writer flush what is queued (a Disconnected reason, for one):
     // cleanup_session dropped the session's control_tx clone, ours goes here, so
     // the writer sees the channel close once the queue is empty.
@@ -366,19 +360,51 @@ async fn flush_writer(mut writer: tokio::task::JoinHandle<()>) {
     }
 }
 
-/// Runs `cleanup_session` if the connection task ends without doing it
-/// itself: on a panic, or when it is cancelled from outside (a relay shutting
-/// down, a handler aborted after its connection ended), since the normal path
-/// disarms it first.
+/// A listed session's way out again, held from the moment it is listed (a ghost would keep
+/// its name, its seat and its roster entry until a restart). The connection task calls
+/// `finish`; dropped before that, on a panic or when the task is cancelled from outside (a
+/// relay shutting down, a handler aborted after its connection ended), it does the same.
 struct CleanupGuard {
     state: Option<Arc<ServerState>>,
     user_id: UserId,
     session_id: SessionId,
+    peer_ip: IpAddr,
+}
+
+impl CleanupGuard {
+    fn new(state: &Arc<ServerState>, session: SessionId, user: UserId, peer_ip: IpAddr) -> Self {
+        Self {
+            state: Some(state.clone()),
+            user_id: user,
+            session_id: session,
+            peer_ip,
+        }
+    }
+
+    /// The session's normal end, done when this returns.
+    async fn finish(mut self) {
+        if let Some(cleanup) = self.start() {
+            let _ = cleanup.await;
+        }
+    }
+
+    /// `cleanup_session` in a task of its own: a connection aborted while it waits for the
+    /// cleanup does not leave it half done.
+    fn start(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let state = self.state.take()?;
+        let (user_id, session_id) = (self.user_id, self.session_id);
+        // Its connection slot goes back to the pre pool here and not in that task: the
+        // transport hands the slot back (`PreSlot`) as soon as the connection task is gone
+        state.limits.demote(self.peer_ip);
+        Some(tokio::spawn(async move {
+            cleanup_session(&state, user_id, session_id).await;
+        }))
+    }
 }
 
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
-        if let Some(state) = self.state.take() {
+        if self.state.is_some() {
             let (user_id, session_id) = (self.user_id, self.session_id);
             // Only a panic is an error: a shutdown cancels every connection's task, and
             // said one ERROR per client
@@ -393,7 +419,7 @@ impl Drop for CleanupGuard {
                     session_id, "connection task cancelled; cleaning up"
                 );
             }
-            tokio::spawn(async move { cleanup_session(&state, user_id, session_id).await });
+            self.start();
         }
     }
 }
@@ -403,21 +429,13 @@ struct Admitted {
     user_id: UserId,
     session_id: SessionId,
     account: Option<AccountInfo>,
+    cleanup: CleanupGuard,
 }
 
-/// Clean up when a user disconnects.
+/// Clean up when a user disconnects (`CleanupGuard`).
 async fn cleanup_session(state: &Arc<ServerState>, user_id: UserId, session_id: SessionId) {
     // Clean up screen share state before leaving the channel
-    let (channel_id, peer_ip) = state
-        .sessions
-        .get(&session_id)
-        .map(|s| (s.channel_id, Some(s.peer_ip)))
-        .unwrap_or((0, None));
-    // Its connection slot back to the pre pool, which the accept loop releases
-    if let Some(ip) = peer_ip {
-        state.limits.demote(ip);
-    }
-
+    let channel_id = state.sessions.get(&session_id).map_or(0, |s| s.channel_id);
     if channel_id != 0 {
         cleanup_and_notify_screen_shares(state, user_id, session_id, channel_id).await;
         cleanup_and_notify_cameras(state, user_id).await;

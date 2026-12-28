@@ -336,7 +336,7 @@ pub(super) fn account_session(a: [u8; 16]) -> crate::state::AccountSession {
         wait_from: None,
         standing: Default::default(),
         step_up_at: None,
-        vault_proven: false,
+        vault_proven: None,
         binding: None,
         key_challenge: None,
         key_stepped: None,

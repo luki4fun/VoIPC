@@ -86,7 +86,7 @@ mod secrets;
 mod sign_in;
 #[cfg(test)]
 pub(crate) use self::bootstrap::l4f_config;
-pub(crate) use self::bootstrap::sqlite_backup;
+pub(crate) use self::bootstrap::{relay_migrations, sqlite_backup};
 use self::log_membership::kept_post_ok;
 pub(crate) use self::log_membership::{
     gated_out_of_log, locked_log, locked_logs_at_boot, out_of_log,
@@ -121,6 +121,7 @@ pub(crate) use self::sign_in::{
     in_use_elsewhere, replace_pass_slot, sign_in, SignedIn, BUSY, IN_USE_ELSEWHERE,
     NOT_THIS_CONNECTION,
 };
+pub(crate) use db::relay::connect;
 
 /// `reply`, with the number it was asked with, if any (`AccountRequest::AdminAsk`).
 pub(crate) fn asked(ask: Option<u32>, reply: AccountReply) -> AccountReply {

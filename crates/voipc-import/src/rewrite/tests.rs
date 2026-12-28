@@ -368,12 +368,23 @@ fn anonymise_off_keeps_them() {
 }
 
 #[test]
-fn a_webhook_goes_under_its_own_name_and_no_id() {
+fn a_webhook_goes_under_its_own_name_marked_and_no_id() {
     let m = message(
         r#"{"id":"1","webhook_id":"66","author":{"id":"66","username":"CI bot"},"content":"x"}"#,
     );
     let row = row_of(&m, &names(), &all_on()).unwrap();
-    assert_eq!((row.author, row.author_name.as_str()), (None, "CI bot"));
+    assert_eq!(
+        (row.author, row.author_name.as_str()),
+        (None, "CI bot (webhook)")
+    );
+    // The mark is never what the longest name leaves out
+    let m = message(&format!(
+        r#"{{"id":"1","webhook_id":"66","author":{{"id":"66","username":"{}"}},"content":"x"}}"#,
+        "a".repeat(80)
+    ));
+    let row = row_of(&m, &names(), &all_on()).unwrap();
+    assert_eq!(row.author_name.chars().count(), 64);
+    assert!(row.author_name.ends_with("a (webhook)"));
 }
 
 #[test]

@@ -1225,6 +1225,7 @@ pub(crate) async fn run_link(
     connection
         .quic_connection()
         .set_send_window((SEND_WINDOW_PER_SHARE * max_shares as u64).min(SEND_WINDOW_MAX));
+    crate::web::trust(&connection);
     // Edges are infrastructure, not users: their addresses are logged
     info!(
         "edge {name} linked from {} (pool v{POOL_VERSION}, {version}, {max_viewers} viewers, {egress_mbit} Mbit/s)",

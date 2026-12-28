@@ -88,11 +88,14 @@ class FakeIdb {
 
 const idb = new FakeIdb();
 (globalThis as any).indexedDB = idb;
-(globalThis as any).localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+/** What else this browser keeps of an account by name: how far it read, what it cleared. */
+const kept = new Set<string>();
+(globalThis as any).localStorage = { getItem: () => null, setItem: (k: string) => void kept.add(k), removeItem: (k: string) => void kept.delete(k) };
 await import("../../lib/stores/node-stores.mjs");
 // The command table's session.ts: its live connections, as the case sets them (`live`)
 const LIVE = `
   export const forgetKept = () => {};
+  export const forgetCursorsOf = (server, name) => globalThis.__cursors?.(server, name) ?? null;
   export const forgetMirrorOf = (server, name) => globalThis.__live?.(server, name) ?? null;
 `;
 registerHooks({
@@ -250,6 +253,8 @@ test("a forgotten device's row stays gone though its account is still connected,
     s: { signal: { gkMirror: () => new Uint8Array([++moved]) } },
   });
   (globalThis as any).__live = (server: string, name: string) => (server === SERVER ? live.mirrorForget(name) : null);
+  const [marks, cursors] = [`voipc.marks.${SERVER}|writer`, "voipc.cursors.0909|writer"];
+  (globalThis as any).__cursors = (server: string, name: string) => (server === SERVER && name === "writer" ? cursors : null);
   const until = async (done: () => boolean) => {
     for (let i = 0; i < 500 && !done(); i++) await new Promise((r) => setTimeout(r, 1));
   };
@@ -261,10 +266,13 @@ test("a forgotten device's row stays gone though its account is still connected,
       live.mirrorSave();
       await until(() => mirrorRows().has(KEY));
       assert.ok(mirrorRows().has(KEY), `${how}: the connection kept its counters`);
+      for (const key of [marks, cursors]) localStorage.setItem(key, "{}");
       await dispatch("forget_device", { server: SERVER, name: "other" });
+      assert.deepEqual([kept.has(marks), kept.has(cursors)], [true, true], `${how}: nor its marks and cursors`);
       assert.ok(mirrorRows().has(KEY), `${how}: another account forgotten, this one's row stays`);
       await dispatch("forget_device", { server: SERVER, name: "writer" });
       assert.equal(mirrorRows().has(KEY), false, `${how}: forgotten`);
+      assert.deepEqual([kept.has(marks), kept.has(cursors)], [false, false], `${how}: what it cleared and read goes too`);
       // Its counters move again: the 1 s timer, a hidden page, pagehide, the connection's end
       live.mirrorSave();
       await new Promise((r) => setTimeout(r, 100));
@@ -272,5 +280,6 @@ test("a forgotten device's row stays gone though its account is still connected,
     }
   } finally {
     delete (globalThis as any).__live;
+    delete (globalThis as any).__cursors;
   }
 });

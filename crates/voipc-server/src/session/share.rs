@@ -119,6 +119,9 @@ pub(crate) async fn handle_stop_screen_share(
     Ok(())
 }
 
+/// A `WatchScreenShare` past `share_watch_rate`.
+const WATCHED_TOO_OFTEN: &str = "You are switching between shares too fast. Try again in a moment.";
+
 /// Handle a request to watch a screen share.
 pub(super) async fn handle_watch_screen_share(
     state: &Arc<ServerState>,
@@ -127,11 +130,23 @@ pub(super) async fn handle_watch_screen_share(
     sharer_user_id: UserId,
     tx: &ControlTx,
 ) -> Result<()> {
-    let channel_id = state
+    let (within, channel_id) = state
         .sessions
-        .get(&viewer_session_id)
-        .map(|s| s.channel_id)
-        .unwrap_or(0);
+        .get_mut(&viewer_session_id)
+        .map_or((false, 0), |mut s| {
+            (s.share_watch_rate.try_consume(), s.channel_id)
+        });
+    if !within {
+        state.limits.count("share watch", "over rate");
+        let _ = send_msg(
+            tx,
+            &ServerMessage::WatchRefused {
+                sharer_user_id,
+                reason: WATCHED_TOO_OFTEN.into(),
+            },
+        );
+        return Ok(());
+    }
 
     match state
         .watch_screen_share(

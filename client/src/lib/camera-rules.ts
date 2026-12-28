@@ -201,8 +201,9 @@ export function relayHasNoCameras(reason: string): boolean {
   return reason === NO_CAMERAS_YET;
 }
 
-/** Floors a viewer keeps at most, over every sender and stream: past it they start over. A
- *  sender's stream ids are its own to make up; a floor lost only narrows less
+/** Floors a viewer keeps at most, over every sender and stream: past it those of the sender with
+ *  the most start over. A sender's stream ids are its own to make up, so one that makes up many
+ *  loses its own floors, not the others'; a floor lost only narrows less
  *  (voipc-share `SHOWN_FLOORS_MAX`). */
 export const CAMERA_SHOWN_FLOORS_MAX = 1024;
 
@@ -224,11 +225,8 @@ export class ShownFloors {
 
   /** A frame (`frameId`) of `sender`'s `stream` went to its tile, opened. */
   handed(sender: number, stream: number, frameId: number): void {
+    if (this.count >= CAMERA_SHOWN_FLOORS_MAX && this.highest.get(sender)?.has(stream) !== true) this.dropMost();
     let streams = this.highest.get(sender);
-    if (this.count >= CAMERA_SHOWN_FLOORS_MAX && streams?.has(stream) !== true) {
-      this.forget();
-      streams = undefined;
-    }
     if (streams === undefined) {
       streams = new Map();
       this.highest.set(sender, streams);
@@ -236,6 +234,14 @@ export class ShownFloors {
     const floor = streams.get(stream);
     if (floor === undefined) this.count++;
     streams.set(stream, floor === undefined ? frameId : Math.max(floor, frameId));
+  }
+
+  /** The floors of the sender with the most streams go. */
+  private dropMost(): void {
+    let most: number | undefined;
+    let streams = 0;
+    for (const [sender, { size }] of this.highest) if (size > streams) [most, streams] = [sender, size];
+    if (most !== undefined && this.highest.delete(most)) this.count -= streams;
   }
 
   /** The floors a new tile of `sender`'s camera opens with. */

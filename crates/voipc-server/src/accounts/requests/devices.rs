@@ -19,7 +19,11 @@ pub(super) async fn on_device_challenge(cx: &AccountCx<'_>) -> Result<AccountRep
         if !relay.accounts.fresh(info, now) && !vault_proven {
             refused(
                 "DeviceChallenge",
-                "Sign in with your password again to remember this device.",
+                if user.has_password {
+                    "Sign in with your password again to remember this device."
+                } else {
+                    "Confirm it's you with a provider you have linked first."
+                },
             )
         } else if relay.accounts.needs_2fa(user).await? {
             refused("DeviceChallenge", "Set up two-factor codes first.")
@@ -56,9 +60,10 @@ pub(super) async fn on_device_add(
             .sessions
             .get_mut(&session_id)
             .and_then(|mut s| s.account.as_mut().and_then(|a| a.device_challenge.take()));
-        match pending {
-            None => refused("DeviceAdd", "Ask for a challenge first."),
-            Some((challenge, nonce)) => {
+        match (pending, cx.signed_out().await?) {
+            (_, Some(why)) => refused("DeviceAdd", why),
+            (None, None) => refused("DeviceAdd", "Ask for a challenge first."),
+            (Some((challenge, nonce)), None) => {
                 let key = l4f_accounts::service::NewDeviceKey {
                     device_id: &device_id,
                     public_key: &public_key,
@@ -90,7 +95,11 @@ pub(super) async fn on_device_forget(
     device_id: Vec<u8>,
 ) -> Result<AccountReply> {
     let AccountCx {
-        relay, user, ctx, ..
+        relay,
+        user,
+        info,
+        ctx,
+        ..
     } = *cx;
     Ok({
         if !(16..=64).contains(&device_id.len()) {
@@ -102,6 +111,12 @@ pub(super) async fn on_device_forget(
                 .await
             {
                 Ok(()) => {
+                    // And a sign-in it is in the middle of, which `recheck` then ends: an
+                    // account has one connection, so no other session is anybody's
+                    relay
+                        .store()
+                        .delete_sessions_of(user.id, Some(&info.token_hash))
+                        .await?;
                     // The keyholder entries it made go too (plan 2d)
                     if let Some(gk) = relay.gk() {
                         gk.on_device_removed(user.id.0, &device_id).await;

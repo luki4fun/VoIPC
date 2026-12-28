@@ -44,6 +44,29 @@ fn rate_limiter_cap() {
     assert!(!rl.try_consume());
 }
 
+// ── Wrong tokens ───────────────────────────────────────────────────
+
+/// A flood of addresses with a wrong token each fills the table past the size it is swept at:
+/// the walk over all of it runs on its timer, not at every wrong token.
+#[test]
+fn the_token_table_is_swept_on_a_timer_not_on_every_wrong_token() {
+    let state = make_state();
+    let wrong = |n: u32| {
+        state.token_guess_failed(TokenDoor::Admin, std::net::Ipv4Addr::from(n).into());
+    };
+    let threshold = crate::ConnLimits::MAX_RATE_ENTRIES as u32;
+    (0..=threshold).for_each(wrong);
+    let before = *state.token_sweep.lock().unwrap();
+    wrong(threshold + 1);
+    assert_eq!(*state.token_sweep.lock().unwrap(), before, "swept too soon");
+
+    // Once one is due, it runs; no budget is whole again, so every entry stays
+    *state.token_sweep.lock().unwrap() = Instant::now() - crate::ConnLimits::RATE_ENTRY_TTL;
+    wrong(threshold + 2);
+    assert!(*state.token_sweep.lock().unwrap() > before);
+    assert_eq!(state.token_failures.len() as u32, threshold + 3);
+}
+
 // ── ServerState basics ─────────────────────────────────────────────
 
 #[test]
@@ -1277,8 +1300,9 @@ async fn a_runtime_password_on_a_persistent_channel_admits() {
         }],
         "t".into(),
     );
+    let (bob, _) = add_user(&state, "bob");
     assert!(state
-        .set_channel_password(1, 9, Some("pw".into()), true)
+        .set_channel_password(1, bob, Some("pw".into()), true)
         .await
         .unwrap()
         .is_some());
@@ -1287,12 +1311,12 @@ async fn a_runtime_password_on_a_persistent_channel_admits() {
         .as_ref()
         .unwrap()
         .starts_with("$argon2id$"));
-    let right = state.channel_password_attempt(1, 5, Some("pw")).await;
-    let wrong = state.channel_password_attempt(1, 5, Some("nope")).await;
+    let right = state.channel_password_attempt(1, bob, Some("pw")).await;
+    let wrong = state.channel_password_attempt(1, bob, Some("nope")).await;
     let channels = state.channels.read().await;
     assert!(check_admission(
         &channels[&1],
-        5,
+        bob,
         right.as_deref().map(|p| p.as_str()),
         true,
         0
@@ -1300,14 +1324,14 @@ async fn a_runtime_password_on_a_persistent_channel_admits() {
     .is_ok());
     assert!(check_admission(
         &channels[&1],
-        5,
+        bob,
         wrong.as_deref().map(|p| p.as_str()),
         true,
         0
     )
     .is_err());
     assert!(
-        check_admission(&channels[&1], 5, Some("pw"), true, 0).is_err(),
+        check_admission(&channels[&1], bob, Some("pw"), true, 0).is_err(),
         "only an attempt checked against the hash gets in"
     );
 }
@@ -1326,15 +1350,16 @@ async fn outside_a_gate_no_password_is_hashed() {
         }],
         "t".into(),
     );
+    let (bob, _) = add_user(&state, "bob");
     assert!(state
-        .set_channel_password(1, 9, Some("pw".into()), true)
+        .set_channel_password(1, bob, Some("pw".into()), true)
         .await
         .unwrap()
         .is_some());
-    let _turns = state.channel_kdf.acquire_many(2).await.unwrap();
+    let _turns = state.password_turns.all.acquire_many(2).await.unwrap();
     let wait = std::time::Duration::from_millis(200);
     assert!(
-        tokio::time::timeout(wait, state.channel_password_attempt(1, 5, Some("pw")))
+        tokio::time::timeout(wait, state.channel_password_attempt(1, bob, Some("pw")))
             .await
             .is_err(),
         "the control: with no gate it waits for its turn"
@@ -1347,14 +1372,14 @@ async fn outside_a_gate_no_password_is_hashed() {
         .unwrap()
         .gate
         .groups = vec!["crew".into()];
-    let attempt = tokio::time::timeout(wait, state.channel_password_attempt(1, 5, Some("pw")))
+    let attempt = tokio::time::timeout(wait, state.channel_password_attempt(1, bob, Some("pw")))
         .await
         .expect("nothing to wait for");
     let channels = state.channels.read().await;
     assert!(
         check_admission(
             &channels[&1],
-            5,
+            bob,
             attempt.as_deref().map(|p| p.as_str()),
             true,
             0
@@ -2296,6 +2321,50 @@ async fn start_screen_share_general_fails() {
     assert!(err.unwrap_err().to_string().contains("General"));
 }
 
+/// A kick may come between a session's word for its room and the lock, and its cleanup be done:
+/// a share or a watch made after it would have nobody to end it.
+#[tokio::test]
+async fn whoever_was_put_out_of_a_room_neither_shares_nor_watches_there() {
+    let state = make_state();
+    let (alice, alice_sid) = add_user(&state, "alice");
+    let (bob, bob_sid) = add_user(&state, "bob");
+    let room = state
+        .create_channel("Room".into(), None, ProximityMode::Off, false, false, alice)
+        .await
+        .unwrap()
+        .channel_id;
+    for (u, s) in [(alice, alice_sid), (bob, bob_sid)] {
+        state.join_channel(u, s, room, None).await.unwrap();
+    }
+    state
+        .start_screen_share(alice, alice_sid, room, VideoCodec::H264, 1080)
+        .await
+        .unwrap();
+    state
+        .kick_user(room, alice, bob, false, false)
+        .await
+        .unwrap();
+
+    let watched = state.watch_screen_share(bob, bob_sid, alice, room).await;
+    assert_eq!(
+        watched.unwrap_err().to_string(),
+        "you are not in this channel"
+    );
+    let shared = state
+        .start_screen_share(bob, bob_sid, room, VideoCodec::H264, 1080)
+        .await;
+    assert_eq!(
+        shared.unwrap_err().to_string(),
+        "you are not in this channel"
+    );
+    let session = state.sessions.get(&bob_sid).unwrap();
+    assert!(!session.is_screen_sharing && session.watching_screenshare.is_none());
+    drop(session);
+    assert!(!state.share_fans.contains_key(&bob));
+    let channels = state.channels.read().await;
+    assert!(channels[&room].screen_shares[&alice].viewers.is_empty());
+}
+
 #[tokio::test]
 async fn stop_screen_share_clears_state() {
     let state = make_state();
@@ -2773,4 +2842,27 @@ async fn a_count_back_where_it_was_by_the_tick_is_not_sent() {
     news.viewers_now(2);
     news.tick(1_000, LinkCounts::default());
     assert_eq!(heard(&mut rx).await, []);
+}
+
+/// One sender's talk cannot take what the others behind its address may send the same person,
+/// and no talk takes the keys' part. A "key" too large to be one counts as talk.
+#[test]
+fn an_addresss_budget_leaves_room_for_keys_and_for_a_second_sender() {
+    let state = make_state();
+    let (_, target) = add_user(&state, "target");
+    let ip: IpAddr = "10.9.0.1".parse().unwrap();
+    let mut target = state.sessions.get_mut(&target).unwrap();
+    let big = 60 * 1024;
+    let mut spend = |sender: SessionId, key: bool, bytes: usize| {
+        (0..100_000)
+            .take_while(|_| target.takes_from(ip, sender, key, bytes))
+            .count()
+    };
+    let first = spend(71, false, big);
+    assert_eq!(first, 25, "three quarters of 2 MiB");
+    assert_eq!(spend(71, true, big), 0, "no key is that large");
+    assert_eq!(spend(72, false, big), 9, "the rest is its neighbours'");
+    assert_eq!(spend(73, false, big), 0);
+    assert!(spend(71, true, 2_500) > 500, "keys have their own");
+    assert_eq!(spend(72, true, 2_500), 0, "one for the address");
 }

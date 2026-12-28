@@ -97,6 +97,7 @@ To change the key: make a new pair, put its public key into the app, and name bo
 
 ## Limits
 
-256 KiB a report, 5 an hour from one address (an IPv6 /64 counts as one), 200 a day, 200 MB in all.
+256 KiB a report, 5 an hour from one address (an IPv6 /64 counts as one), 200 a day and 20 of them from one network
+(an IPv6 /48, an IPv4 /24), 200 MB in all.
 
 Tests: `python3 -m unittest discover tools/inbox`.

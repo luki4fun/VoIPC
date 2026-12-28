@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use bytes::Bytes;
 use tokio::time::Instant;
 use voipc_protocol::types::SessionId;
-use voipc_protocol::video::{MAX_FRAGMENTS_PER_FRAME, VIDEO_HEADER_SIZE};
+use voipc_protocol::video::{MAX_FRAGMENTS_PER_FRAME, MAX_VIDEO_PACKET_SIZE, VIDEO_HEADER_SIZE};
 
 use crate::video_drops::Why;
 use crate::video_stream::{FrameKey, Stream};
@@ -43,6 +43,12 @@ use crate::video_stream::{FrameKey, Stream};
 pub(crate) struct VideoAdmission {
     /// (frame_id, verdict) of the frame being queued.
     current: Option<(u32, Admit)>,
+    /// How many fragments of `current` are still to come, by what its first said, while it
+    /// passes: the room was decided on that many.
+    to_come: usize,
+    /// The longest a fragment of `current` may be, by its first (`fragment_bytes`): the room was
+    /// decided on that too.
+    longest: usize,
     /// A frame was refused: nothing decodes again before a keyframe.
     pub(crate) await_key: bool,
     /// A drop of ours started (not the wait at the start, `start_on_key`, which asks nobody):
@@ -147,10 +153,19 @@ impl VideoAdmission {
         let frame_id = frame_id(packet);
         if let Some((id, verdict)) = self.current {
             if id == frame_id {
-                if verdict == Admit::Waits {
-                    return self.wait_with(packet.clone());
+                if packet.len() > self.longest {
+                    return Admit::Refused;
                 }
-                return verdict;
+                return match verdict {
+                    Admit::Waits => self.wait_with(packet.clone()),
+                    // More than it said it has: past them it would pass without end
+                    Admit::Pass if self.to_come == 0 => Admit::Refused,
+                    Admit::Pass => {
+                        self.to_come -= 1;
+                        Admit::Pass
+                    }
+                    Admit::Refused => Admit::Refused,
+                };
             }
         }
         let key = matches!(packet[0], 0x14 | 0x17);
@@ -190,6 +205,8 @@ impl VideoAdmission {
         self.asks |= verdict == Admit::Refused && !self.await_key;
         self.await_key = verdict == Admit::Refused;
         self.current = Some((frame_id, verdict));
+        self.to_come = usize::from(packet[10]).saturating_sub(1);
+        self.longest = fragment_bytes(packet);
         if verdict == Admit::Waits {
             self.waiting.push_back(Waiting {
                 id: frame_id,
@@ -278,6 +295,7 @@ impl VideoAdmission {
         self.waiting_fragments -= frame.packets.len();
         if self.current.is_some_and(|(id, _)| id == frame.id) {
             self.current = Some((frame.id, Admit::Pass));
+            self.to_come = total.saturating_sub(frame.packets.len());
         }
         Some(frame)
     }
@@ -417,10 +435,20 @@ pub(crate) fn sharer_of(packet: &[u8]) -> SessionId {
     u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]])
 }
 
-/// What a frame costs its viewer's stream, from its first fragment: its fragments, each as
-/// long as this one (only a frame's last is shorter), with their length prefixes.
+/// The longest a frame's fragments can be, from the one that came first: every app cuts a frame
+/// into pieces of one length but the last. The last of several says nothing about the others.
+fn fragment_bytes(packet: &[u8]) -> usize {
+    if packet[10] > 1 && is_last(packet) {
+        packet.len().max(MAX_VIDEO_PACKET_SIZE)
+    } else {
+        packet.len()
+    }
+}
+
+/// What a frame costs its viewer's stream at most, from the fragment that came first: as many
+/// as it says, each as long as they can be (`fragment_bytes`), with their length prefixes.
 pub(crate) fn frame_bytes(packet: &[u8]) -> u64 {
-    u64::from(packet[10]) * (packet.len() as u64 + 2)
+    u64::from(packet[10]) * (fragment_bytes(packet) as u64 + 2)
 }
 
 #[cfg(test)]

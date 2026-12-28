@@ -385,6 +385,10 @@ impl Relay {
         {
             return Err("This account was opened just now, somewhere else.".into());
         }
+        // Refused alike whether such an account is here or not, as at every other door
+        if kept_for_the_move(name) {
+            return Ok(Err(KEPT_FOR_THE_MOVE.into()));
+        }
         match self.accounts.rename_as_host(ctx, id, name).await {
             Ok(new) => Ok(Ok(new)),
             Err(e @ (Error::UsernameTaken | Error::Invalid(_))) => Ok(Err(e.message().to_string())),
@@ -858,6 +862,16 @@ impl Relay {
                 version: 1,
             })
             .collect()
+    }
+
+    /// Whether such an account's `Reset` says it has two-factor codes: one in four does, the
+    /// same ones at every ask, so that codes do not tell an account somebody opened.
+    pub fn decoy_codes(&self, user: AccountId) -> bool {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.placeholder_key);
+        let mut ctx = ring::hmac::Context::with_key(&key);
+        ctx.update(&user.0);
+        ctx.update(b"codes");
+        ctx.sign().as_ref()[0] < 64
     }
 
     /// The accounts past `imported_at <= before`. The clock is the first import's: a

@@ -115,6 +115,19 @@ where
     };
     let username_lower = username.to_lowercase();
     let account_id = signed_in.as_ref().map(|s| s.user.id.0);
+    // Someone the move knows has their own start for the wait. Only read where there is a
+    // wait, and a failed read refuses the sign-in: counting from `created_at` would be the
+    // wrong answer without saying so. Read before the name is taken: from there to the session's
+    // `CleanupGuard` nothing waits, or a connection that ends there would leave its name held.
+    let wait_mins = i64::from(state.settings.new_member_wait_mins);
+    let wait_from = match (&signed_in, &state.accounts) {
+        (Some(s), Some(relay)) if wait_mins > 0 => relay.wait_from(s.user.id, wait_mins * 60).await,
+        _ => Ok(None),
+    };
+    if let Err(e) = &wait_from {
+        warn!("reading when an account's wait starts: {e:#}");
+    }
+    let wait_unread = wait_from.is_err();
     let returns = take_name(stream, state, &signed_in, &username_lower, session_id).await?;
     let seat = match &signed_in {
         None => Seat::Guest,
@@ -146,18 +159,6 @@ where
         b.prekeys.truncate(MAX_PREKEYS);
         b
     });
-    // Someone the move knows has their own start for the wait. Only read where there is a
-    // wait, and a failed read refuses the sign-in: counting from `created_at` would be the
-    // wrong answer without saying so.
-    let wait_mins = i64::from(state.settings.new_member_wait_mins);
-    let wait_from = match (&signed_in, &state.accounts) {
-        (Some(s), Some(relay)) if wait_mins > 0 => relay.wait_from(s.user.id, wait_mins * 60).await,
-        _ => Ok(None),
-    };
-    if let Err(e) = &wait_from {
-        warn!("reading when an account's wait starts: {e:#}");
-    }
-    let wait_unread = wait_from.is_err();
     let account = signed_in.map(|s| {
         session.account = Some(crate::state::AccountSession {
             user: s.user.clone(),
@@ -213,12 +214,11 @@ where
         anyhow::bail!("{reason} (session {session_id})");
     }
     state.sessions.insert(session_id, session);
+    let cleanup = CleanupGuard::new(state, session_id, user_id, peer_ip);
     settle(state, session_id, account_id, peer_ip).await;
     // The bridge can start routing this session's media now
     let _ = sid_tx.send(session_id);
 
-    // No network I/O after this point: every failure past the
-    // inserts must run cleanup_session (handle_connection does).
     debug!(
         peer = %peer_addr,
         username = %username,
@@ -232,6 +232,7 @@ where
         user_id,
         session_id,
         account,
+        cleanup,
     })
 }
 
@@ -360,17 +361,20 @@ where
         // Account names are ASCII (`normalize_username`), so a guest's in
         // another script can only pass for one: a Cyrillic `а` for `a`. The
         // name its look-alikes spell is checked like the name itself (S-014).
-        let look = ascii_look_alike(name);
-        if [Some(name), look.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(crate::accounts::placeholder::kept_for_the_move)
+        let looks = passes_for(name);
+        if looks
+            .iter()
+            .any(|look| crate::accounts::placeholder::kept_for_the_move(look))
         {
             refuse(stream, crate::accounts::placeholder::KEPT_FOR_THE_MOVE).await?;
             anyhow::bail!("guest took the move's name shape");
         }
-        if let Some(look) = look {
-            if is_account_name(stream, relay, &look).await? {
+        if looks.iter().any(|look| speaks_for_the_server(look)) {
+            refuse(stream, KEPT_FOR_THE_SERVER).await?;
+            anyhow::bail!("guest took a name of the server's staff");
+        }
+        for look in &looks {
+            if !look.eq_ignore_ascii_case(name) && is_account_name(stream, relay, look).await? {
                 refuse(stream, "that name looks like an account's on this server").await?;
                 anyhow::bail!("guest name looks like an account's");
             }

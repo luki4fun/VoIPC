@@ -1604,14 +1604,15 @@ async function lane() {
   check("fay's copy is under his name", await seen(fay, dmRow("bobby")), await pageText(fay));
   check("not under Unknown", await fay.evaluate(`!${dmRow("Unknown")}`), await pageText(fay));
 
-  // Behind a pseudonym: he is not named, not even as away. What fay reported she cannot
-  // report again, so this is about something new, and a cancel leaves it open
+  // Behind a pseudonym: he is named as before it. Left out, neither here nor away, the list would
+  // say that he is in an anonymous room. What fay reported she cannot report again, so this is
+  // about something new, and a cancel leaves it open
   await say(dan, "dan writes a fourth thing");
   await waitFor(fay, rowWith("dan writes a fourth thing"), 60_000);
   await askToJoin(bob, "masked-room");
   await waitFor(bob, standsIn("masked-room"));
   await askReport(fay, "dan writes a fourth thing");
-  check("someone behind a pseudonym is not named", !(await takerNames(fay)).includes("bobby"), (await takerNames(fay)).join(", "));
+  check("someone behind a pseudonym is named as ever, or the gap would tell", (await takerNames(fay)).includes("bobby"), (await takerNames(fay)).join(", "));
   check("the control: annika is", (await takerNames(fay)).includes("annika"));
   await cancelIt(fay);
   await bob.evaluate(`document.querySelector(".voice-panel .leave-btn")?.click(); 0`);

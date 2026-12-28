@@ -624,6 +624,19 @@ export function splitChatKey(key: string): { server: string; name: string; scope
   return m ? { server: m[1], name: m[3], scope: m[2] ?? "" } : null;
 }
 
+/** The device's archive of a conversation, opened while `here` had come in already: both as one,
+ *  by time. Of a message in both, what this session heard last stands (an edit, a delete), but a
+ *  member's copy never over what we had from its writer. */
+export function joinArchived(archived: ChatMessage[], here: readonly ChatMessage[]): ChatMessage[] {
+  const rows = [...archived];
+  for (const m of here) {
+    const at = rows.findIndex((r) => sameMessage(r, m));
+    if (at === -1) rows.push(m);
+    else if (m.kind !== "shared" || rows[at].kind === "shared") rows[at] = m;
+  }
+  return rows.sort(byReadingTime).slice(-MAX_MESSAGES);
+}
+
 /** Two copies of one conversation as one: `kept`, and what `more` has that it lacks, by time.
  *  For history moved between keys (`adoptGuestHistory`), never for what a member offers. */
 export function joinHistories(kept: ChatMessage[], more: ChatMessage[]): ChatMessage[] {
@@ -685,7 +698,8 @@ export function mergeHistory(
         const { reactions, pin, hide, power } = kept[seen];
         kept[seen] = succeed(kept[seen], {
           ...m,
-          expires_at: soonerExpiry(kept[seen].expires_at, m.expires_at),
+          // A member's copy said when it goes: their word, as in the branch below
+          expires_at: kept[seen].kind === "shared" ? m.expires_at : soonerExpiry(kept[seen].expires_at, m.expires_at),
           ...(reactions ? { reactions } : {}),
           ...(pin ? { pin } : {}),
           ...(hide ? { hide } : {}),
@@ -697,7 +711,10 @@ export function mergeHistory(
         // A copy of a message we already hold may bring its deletion forward
         // and never push it back: two members offering the same conversation
         // cannot between them grant it a longer life than either was given.
-        const sooner = soonerExpiry(kept[seen].expires_at, m.expires_at);
+        // One we received ourselves has its own time already, and a member's
+        // word does not delete it: only its writer may.
+        const hearsay = m.kind === "shared" && kept[seen].kind !== "shared";
+        const sooner = hearsay ? kept[seen].expires_at : soonerExpiry(kept[seen].expires_at, m.expires_at);
         if (sooner !== kept[seen].expires_at) {
           kept[seen] = { ...kept[seen], expires_at: sooner };
           replaced++;

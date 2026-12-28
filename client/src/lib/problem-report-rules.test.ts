@@ -50,6 +50,21 @@ test("names keep their case; a server's host does not", () => {
   assert.equal(redact("Voice.Example.Org", KNOWN), "server-1");
 });
 
+test("two names that differ only in case are both blanked, a server's in any case still first", () => {
+  const known: KnownThing[] = [
+    { kind: "server", values: ["Nas"] },
+    { kind: "user", values: ["Anna"] },
+    { kind: "user", values: ["anna"] },
+    { kind: "channel", values: ["ANNA", "nas"] },
+  ];
+  assert.equal(redact("Anna met anna in ANNA on nas", known), "user-1 met user-2 in channel-1 on server-1");
+});
+
+test("a name or an address behind a line break the log wrote out is blanked", () => {
+  // As app_log.rs `one_line` writes them
+  assert.equal(redact("closed: bye\\n alice from\\t 192.0.2.7\\n name=Bert", KNOWN), "closed: bye\\n user-1 from\\t <ip>\\n name=<blanked>");
+});
+
 test("a one-letter name is left alone", () => {
   assert.equal(redact("a b c", [{ kind: "user", values: ["a"] }]), "a b c");
 });

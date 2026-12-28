@@ -320,6 +320,9 @@ pub(super) async fn run_command(config: &ServerConfig, command: Command) -> Resu
     if config.accounts.mode == config::AccountsMode::Off {
         anyhow::bail!("accounts are off: set [accounts] mode, or pass --accounts optional");
     }
+    if let Command::Db(DbCommand::Backup { path }) = &command {
+        return backup(&config.accounts, std::path::Path::new(path)).await;
+    }
     let relay = accounts::Relay::open(&config.accounts)
         .await
         .context("opening the accounts database")?;
@@ -436,15 +439,9 @@ pub(super) async fn run_command(config: &ServerConfig, command: Command) -> Resu
         | Command::Cert(_)
         | Command::Health
         | Command::Ban(_)
+        | Command::Db(DbCommand::Backup { .. })
         | Command::Edge => {
             unreachable!("handled before the database is opened")
-        }
-        Command::Db(DbCommand::Backup { path }) => {
-            accounts::sqlite_backup(store, std::path::Path::new(&path)).await?;
-            println!(
-                "copied to {path}; keep {} with it",
-                config.accounts.key_file
-            );
         }
         Command::Db(DbCommand::NewIncarnation) => {
             crate::gk::tables::new_incarnation(store).await?;
@@ -452,6 +449,35 @@ pub(super) async fn run_command(config: &ServerConfig, command: Command) -> Resu
             println!("every group with a key starts anew at its next start, and new messages are numbered past the lost ones");
         }
     }
+    Ok(())
+}
+
+/// `db backup`: the database as it is. A newer binary than the relay that runs must not migrate
+/// it on the way: the copy is what an older one goes back to. Under its name only once whole.
+async fn backup(config: &config::AccountsConfig, to: &std::path::Path) -> Result<()> {
+    let store = accounts::connect(config).await?;
+    if accounts::relay_migrations(&store).await.is_err() {
+        anyhow::bail!("there is no relay's database there yet");
+    }
+    if to.exists() {
+        anyhow::bail!("{} is there already", to.display());
+    }
+    let mut part = to.as_os_str().to_owned();
+    part.push(".part");
+    let part = std::path::PathBuf::from(part);
+    let _ = std::fs::remove_file(&part);
+    let copied = accounts::sqlite_backup(&store, &part).await;
+    store.close().await;
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    std::fs::rename(&part, to).with_context(|| format!("naming the copy {}", to.display()))?;
+    println!(
+        "copied to {}; keep {} with it",
+        to.display(),
+        config.key_file
+    );
     Ok(())
 }
 

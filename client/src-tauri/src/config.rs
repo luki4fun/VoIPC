@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 /// put: most callers only log it, so `storage_trouble.rs` tells the page.
 static NOT_SAVED: Mutex<Option<String>> = Mutex::new(None);
 static REPLACED: Mutex<Option<String>> = Mutex::new(None);
+/// Why the settings that are there could not be opened at the start: nothing is written over
+/// them in this run.
+static SHUT: Mutex<Option<String>> = Mutex::new(None);
 
 pub(crate) fn trouble() -> (Option<String>, Option<String>) {
     let of = |m: &Mutex<Option<String>>| m.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -363,9 +366,7 @@ pub fn data_dir() -> PathBuf {
         // Tests never touch the person's real settings, pins or history
         std::env::temp_dir().join(format!("voipc-test-{}", std::process::id()))
     } else {
-        dirs::config_dir()
-            .unwrap_or_else(|| std::env::temp_dir().join("voipc_fallback"))
-            .join("VoIPC")
+        own_dir(dirs::config_dir()).unwrap_or_else(no_own_dir)
     };
     // Private to this user: it holds the servers, names and pins, and the
     // history's salt. No fallback into a shared temp directory, where another
@@ -386,6 +387,23 @@ pub fn data_dir() -> PathBuf {
         }
     });
     dir
+}
+
+/// Our folder in this user's own settings folder; None when the system names no such folder (no
+/// home directory).
+fn own_dir(settings: Option<PathBuf>) -> Option<PathBuf> {
+    settings.map(|dir| dir.join("VoIPC"))
+}
+
+/// With no folder of this user's own there is nowhere to keep the servers, pins and keys: a
+/// shared one is another user's to make first and read. So the app says it and ends.
+fn no_own_dir() -> PathBuf {
+    // Setup names Android's before anything asks (`init_data_dir`); the app's own there
+    if cfg!(target_os = "android") {
+        return std::env::temp_dir().join("VoIPC");
+    }
+    eprintln!("VoIPC found no settings folder for this user (is HOME set?), so it cannot start.");
+    std::process::exit(1);
 }
 
 /// Returns the path to `settings.json` in the VoIPC data directory.
@@ -424,9 +442,21 @@ pub fn resolve_chat_history_path(config: &AppConfig) -> PathBuf {
 /// Load config from disk. Returns defaults on any error (missing file, parse
 /// error). A file that does not parse is kept aside first
 /// (`settings.json.unreadable-<unix>`): the next save would otherwise replace
-/// it, and with it the remembered servers and relay ids.
+/// it, and with it the remembered servers and relay ids. One that cannot be opened may be well,
+/// so it stays where it is and this run saves nothing (`SHUT`).
 pub fn load_config() -> AppConfig {
-    load_config_at(&config_path())
+    let path = config_path();
+    let loaded = load_config_at(&path);
+    let shut = loaded.as_ref().err().map(|e| {
+        tracing::warn!(
+            "{} cannot be opened ({e}): using defaults, saving nothing",
+            path.display()
+        );
+        format!("they could not be read at the start ({e}). Start VoIPC again")
+    });
+    *NOT_SAVED.lock().unwrap_or_else(|e| e.into_inner()) = shut.clone();
+    *SHUT.lock().unwrap_or_else(|e| e.into_inner()) = shut;
+    loaded.unwrap_or_default()
 }
 
 /// The switch used to start on and be ticked in the copies question, so a saved `true`
@@ -442,43 +472,58 @@ fn share_off_once(config: &mut AppConfig) -> bool {
     true
 }
 
-pub(crate) fn load_config_at(path: &std::path::Path) -> AppConfig {
-    match std::fs::read_to_string(path) {
-        Ok(contents) => {
-            match serde_json::from_str::<AppConfig>(&contents) {
-                Ok(mut config) => {
-                    if share_off_once(&mut config) {
-                        // Not saved over a newer format: it runs again next time, which
-                        // only keeps the switch off
-                        if let Err(e) = save_config_at(path, &config) {
-                            tracing::warn!("Could not keep the settings: {e}");
-                        }
-                    }
-                    config
-                }
-                Err(e) => {
-                    let secs = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs());
-                    let aside = path.with_file_name(format!("settings.json.unreadable-{secs}"));
-                    let kept = std::fs::rename(path, &aside);
-                    tracing::warn!("Failed to parse {}: {e} — using defaults (the file is kept as {}: {kept:?})", path.display(), aside.display());
-                    if kept.is_ok() {
-                        *REPLACED.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(aside.display().to_string());
-                    }
-                    AppConfig::default()
+/// One of the app's own files, whole; None only when it is not there. Another program (a virus
+/// scanner, a backup) may hold it for a moment, so it is asked again before that is an error.
+pub(crate) fn read_own(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if tries == 3 => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+        tries += 1;
+    }
+}
+
+/// The settings at `path`, or defaults; an error only when they are there and cannot be opened.
+pub(crate) fn load_config_at(path: &std::path::Path) -> std::io::Result<AppConfig> {
+    let Some(bytes) = read_own(path)? else {
+        tracing::info!("No settings at {} yet: using defaults", path.display());
+        return Ok(AppConfig::default());
+    };
+    Ok(match serde_json::from_slice::<AppConfig>(&bytes) {
+        Ok(mut config) => {
+            if share_off_once(&mut config) {
+                // Now: whoever does not touch a setting would lose the notice, and
+                // whoever turned the switch on again would have it off once more
+                if let Err(e) = save_config_at(path, &config) {
+                    tracing::warn!("Failed to save config: {e}");
                 }
             }
+            config
         }
-        Err(e) => {
-            tracing::info!(
-                "Could not read config {}: {e} — using defaults",
-                path.display()
-            );
-            AppConfig::default()
-        }
+        Err(e) => defaults_beside(path, &e.to_string()),
+    })
+}
+
+/// Defaults in place of settings that do not parse, which are kept aside.
+fn defaults_beside(path: &std::path::Path, why: &str) -> AppConfig {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let aside = path.with_file_name(format!("settings.json.unreadable-{secs}"));
+    let kept = std::fs::rename(path, &aside);
+    tracing::warn!(
+        "Failed to parse {}: {why}: using defaults (the file is kept as {}: {kept:?})",
+        path.display(),
+        aside.display()
+    );
+    if kept.is_ok() {
+        *REPLACED.lock().unwrap_or_else(|e| e.into_inner()) = Some(aside.display().to_string());
     }
+    AppConfig::default()
 }
 
 /// Replace `path` with `data` whole or not at all: write a `.tmp` beside it,
@@ -505,6 +550,9 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
 
 /// Save config to disk atomically.
 pub fn save_config(config: &AppConfig) -> Result<(), String> {
+    if let Some(why) = &*SHUT.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Err(why.clone());
+    }
     let saved = save_config_at(&config_path(), config);
     *NOT_SAVED.lock().unwrap_or_else(|e| e.into_inner()) = saved.clone().err();
     saved
@@ -528,12 +576,24 @@ fn save_config_at(path: &std::path::Path, config: &AppConfig) -> Result<(), Stri
 /// Delete the config file (for reset).
 pub fn delete_config() {
     let path = config_path();
-    let _ = std::fs::remove_file(&path);
+    if std::fs::remove_file(&path).is_ok() {
+        *SHUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_a_settings_folder_of_the_users_own_there_is_none_to_use() {
+        assert_eq!(
+            own_dir(Some(PathBuf::from("/home/me/.config"))),
+            Some(PathBuf::from("/home/me/.config/VoIPC"))
+        );
+        // It was a fixed name in the shared temp directory
+        assert_eq!(own_dir(None), None);
+    }
 
     /// W4R-3: the default threshold follows noise suppression (-50 dBFS with
     /// it on, 1.14's -40 with it off, where the level bar decides alone),
@@ -611,6 +671,12 @@ mod tests {
 
         config.volume = f32::INFINITY;
         assert!(save_config(&config).unwrap_err().contains("would not load"));
+
+        // Nor over a file that is there and could not be opened at the start
+        *SHUT.lock().unwrap() = Some("could not be read".into());
+        let refused = save_config(&AppConfig::default());
+        *SHUT.lock().unwrap() = None;
+        assert_eq!(refused.unwrap_err(), "could not be read");
     }
 
     /// D15: checking for updates is on unless the user switched it off, also
@@ -710,7 +776,7 @@ mod tests {
     #[test]
     fn only_a_new_install_gets_the_new_talk_key() {
         let dir = std::env::temp_dir().join(format!("voipc-share-{}-key", std::process::id()));
-        let config = load_config_at(&dir.join("settings.json"));
+        let config = load_config_at(&dir.join("settings.json")).unwrap();
         assert_eq!(config.ptt_key, "ControlRight", "no settings file yet");
         for (name, text, key) in [
             ("key-space", r#"{ "ptt_key": "Space" }"#, "Space"),
@@ -718,11 +784,11 @@ mod tests {
             ("key-none", r#"{ "volume": 0.5 }"#, "Space"),
         ] {
             let path = start_with(name, text);
-            let config = load_config_at(&path);
+            let config = load_config_at(&path).unwrap();
             assert_eq!(config.ptt_key, key, "{name}");
             // And it is written out with the next save, whatever changed
             save_config_at(&path, &config).unwrap();
-            assert_eq!(load_config_at(&path).ptt_key, key, "{name}, saved");
+            assert_eq!(load_config_at(&path).unwrap().ptt_key, key, "{name}, saved");
             std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         }
         assert!(crate::global_keys::parse_ptt_binding(DEFAULT_PTT_KEY).is_some());
@@ -743,7 +809,7 @@ mod tests {
         assert!(!config.share_channel_history);
         assert!(config.share_off_once && !config.share_off_notice);
         let dir = std::env::temp_dir().join(format!("voipc-share-{}-none", std::process::id()));
-        let config = load_config_at(&dir.join("settings.json"));
+        let config = load_config_at(&dir.join("settings.json")).unwrap();
         assert!(!config.share_channel_history && !config.share_off_notice);
         assert!(!dir.join("settings.json").exists(), "nothing to keep yet");
     }
@@ -751,10 +817,10 @@ mod tests {
     #[test]
     fn a_saved_true_goes_off_once_with_one_notice() {
         let path = start_with("true", r#"{ "share_channel_history": true }"#);
-        let config = load_config_at(&path);
+        let config = load_config_at(&path).unwrap();
         assert!(!config.share_channel_history && config.share_off_notice);
         // Kept: the next start owes nothing new, and the notice waits until it is shown
-        let again = load_config_at(&path);
+        let again = load_config_at(&path).unwrap();
         assert!(!again.share_channel_history && again.share_off_notice && again.share_off_once);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -762,7 +828,7 @@ mod tests {
     #[test]
     fn a_saved_false_stays_off_with_no_notice() {
         let path = start_with("false", r#"{ "share_channel_history": false }"#);
-        let config = load_config_at(&path);
+        let config = load_config_at(&path).unwrap();
         assert!(!config.share_channel_history && !config.share_off_notice);
         assert!(config.share_off_once);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -772,11 +838,11 @@ mod tests {
     #[test]
     fn turned_on_after_the_reset_stays_on() {
         let path = start_with("on", r#"{ "share_channel_history": true }"#);
-        let mut config = load_config_at(&path);
+        let mut config = load_config_at(&path).unwrap();
         config.share_channel_history = true;
         config.share_off_notice = false;
         save_config_at(&path, &config).unwrap();
-        let again = load_config_at(&path);
+        let again = load_config_at(&path).unwrap();
         assert!(again.share_channel_history && !again.share_off_notice);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -785,7 +851,7 @@ mod tests {
     #[test]
     fn a_file_that_cannot_be_read_is_kept_and_what_is_not_saved_says_why() {
         let path = start_with("bad", "{ no json");
-        assert!(load_config_at(&path).saved_servers.is_empty());
+        assert!(load_config_at(&path).unwrap().saved_servers.is_empty());
         let kept = trouble().1.unwrap();
         assert!(kept.contains("settings.json.unreadable-"), "{kept}");
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{ no json");
@@ -796,10 +862,33 @@ mod tests {
     }
 
     #[test]
+    fn settings_that_are_there_and_do_not_open_stay_where_they_are() {
+        // Text that is no UTF-8 does not parse: aside, as ever
+        let path = start_with("latin", "");
+        let dir = path.parent().unwrap().to_owned();
+        let aside = || {
+            let mut all = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path());
+            all.find(|p| p.to_string_lossy().contains("unreadable-"))
+                .expect("kept aside")
+        };
+        std::fs::write(&path, b"{ \"username\": \"J\xf6rg\" }").unwrap();
+        load_config_at(&path).unwrap();
+        assert!(std::fs::read(aside()).unwrap().contains(&0xf6));
+        std::fs::remove_file(aside()).unwrap();
+
+        // What cannot be read at all: a folder, on every system
+        std::fs::create_dir(&path).unwrap();
+        assert!(load_config_at(&path).is_err());
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        assert!(path.is_dir() && left == 1, "nothing moved, nothing written");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_file_from_a_newer_format_is_read_off_and_not_written_over() {
         let text = r#"{ "share_channel_history": true, "format": 999 }"#;
         let path = start_with("newer", text);
-        assert!(!load_config_at(&path).share_channel_history);
+        assert!(!load_config_at(&path).unwrap().share_channel_history);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }

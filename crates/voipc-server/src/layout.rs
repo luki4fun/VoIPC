@@ -614,11 +614,14 @@ async fn placed(state: &ServerState, conv: String, place: Place) {
 }
 
 /// To each session the gate lets see the channel, and nobody else: told first and gated
-/// after, a channel would say that it exists.
-fn tell_who_passes(state: &ServerState, groups: &[String], msg: &ServerMessage) {
+/// after, a channel would say that it exists. Encoded once for them all.
+pub(crate) fn tell_who_passes(state: &ServerState, groups: &[String], msg: &ServerMessage) {
+    let Ok(data) = encode_server_msg(msg).map(bytes::Bytes::from) else {
+        return;
+    };
     for s in state.sessions.iter() {
         if crate::gates::passes(s.value(), groups) {
-            let _ = send_msg(&s.value().control_tx, msg);
+            let _ = s.value().control_tx.try_send(data.clone());
         }
     }
 }

@@ -28,6 +28,7 @@ mod gk_hooks;
 mod invites;
 mod kicks;
 mod names;
+mod password_turns;
 mod permissions;
 mod roster;
 mod share;
@@ -43,6 +44,7 @@ pub(crate) use self::camera::{
     CAMERAS_FULL, CAMERAS_OFF, CAMERA_HELD, CAMERA_LISTEN_ONLY, CAMERA_NOT_HERE,
 };
 pub(crate) use self::channels::{slow_mode_wait, Channel};
+pub(crate) use self::kicks::SPARED_UNNAMED;
 pub(crate) use self::names::{account_shown, channel_seen_as, is_pseudonym, pick_name};
 use self::names::{alias_anywhere, mint_pseudonym};
 use self::permissions::check_admission;
@@ -77,6 +79,8 @@ pub const MIN_TOKEN_LEN: usize = 16;
 pub struct ServerState {
     /// Wrong-token budgets (`TOKEN_GUESSES`), by `ConnLimits` key.
     pub token_failures: DashMap<(TokenDoor, IpAddr), RateLimiter>,
+    /// When `token_failures` was last swept.
+    pub(crate) token_sweep: Mutex<Instant>,
     /// What waits in all connections' control queues together.
     pub control_room: Arc<voipc_relay_control::Room>,
     /// The connection slots (`ConnLimits`): authentication moves a session
@@ -107,9 +111,14 @@ pub struct ServerState {
     pub settings: ServerSettings,
     /// Admin token (from config, or generated at startup).
     pub admin_token: String,
-    /// Argon2 runs for channel passwords at once (`channel_password_attempt`):
-    /// each takes 19 MiB, so a flood of wrong ones waits instead.
-    pub channel_kdf: tokio::sync::Semaphore,
+    /// Argon2 runs for channel passwords (`channel_password_attempt`): each takes 19 MiB, so a
+    /// flood of wrong ones waits instead.
+    pub(crate) password_turns: password_turns::PasswordTurns,
+    /// Held while a channel's gate is changed (`gates::set`).
+    pub(crate) gate_turn: tokio::sync::Mutex<()>,
+    /// Held while a ban is made or lifted, or the list is read again (`crate::bans`): what one of
+    /// them has read would undo what another did meanwhile.
+    pub(crate) ban_turn: tokio::sync::Mutex<()>,
     /// Bans in force (`crate::bans`), as kept in the database or `bans.json`.
     pub bans: DashMap<crate::bans::Key, crate::bans::Ban>,
     /// Restrictions in force (`crate::restrict`), as kept in the database, or
@@ -211,15 +220,24 @@ impl ServerState {
             .is_some_and(|mut s| limiter(&mut s).try_consume())
     }
 
-    /// Whether `from` may send `target` these `bytes` (`UserSession::takes_from`). Somebody
-    /// who is not here takes them: the message's own path says so.
+    /// Whether `from` may send `target` these `bytes` of talk (`UserSession::takes_from`).
+    /// Somebody who is not here takes them: the message's own path says so.
     pub fn may_send_to(&self, from: SessionId, target: SessionId, bytes: usize) -> bool {
+        self.may_send(from, target, false, bytes)
+    }
+
+    /// The same for a key.
+    pub fn may_send_key_to(&self, from: SessionId, target: SessionId, bytes: usize) -> bool {
+        self.may_send(from, target, true, bytes)
+    }
+
+    fn may_send(&self, from: SessionId, target: SessionId, key: bool, bytes: usize) -> bool {
         let Some(ip) = self.sessions.get(&from).map(|s| s.peer_ip) else {
             return false;
         };
         self.sessions
             .get_mut(&target)
-            .is_none_or(|mut s| s.takes_from(ip, bytes))
+            .is_none_or(|mut s| s.takes_from(ip, from, key, bytes))
     }
 
     /// Whether `ip` may present a token at all: it has wrong guesses left.
@@ -231,9 +249,11 @@ impl ServerState {
 
     /// One wrong token from `ip`.
     pub fn token_guess_failed(&self, door: TokenDoor, ip: IpAddr) {
-        // Bounded like the connect-rate table: addresses whose budget is
-        // whole again say nothing a new entry would not
-        if self.token_failures.len() > 4096 {
+        // Bounded like the connect-rate table, and on its timer: addresses whose
+        // budget is whole again say nothing a new entry would not
+        if self.token_failures.len() > crate::ConnLimits::MAX_RATE_ENTRIES
+            && crate::admission::sweep_due(&self.token_sweep)
+        {
             self.token_failures.retain(|_, b| !b.is_full());
         }
         self.token_failures
@@ -304,6 +324,7 @@ impl ServerState {
             limits: Arc::new(crate::ConnLimits::from_config(config)),
             control_room: voipc_relay_control::Room::for_users(config.max_users),
             token_failures: DashMap::new(),
+            token_sweep: Mutex::new(Instant::now()),
             max_users: config.max_users,
             channel_budget: AtomicU32::new(
                 settings
@@ -313,7 +334,9 @@ impl ServerState {
             ),
             settings,
             admin_token,
-            channel_kdf: tokio::sync::Semaphore::new(2),
+            password_turns: Default::default(),
+            gate_turn: Default::default(),
+            ban_turn: Default::default(),
             bans: DashMap::new(),
             restrictions: DashMap::new(),
             guest_clocks: DashMap::new(),

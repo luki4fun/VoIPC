@@ -173,6 +173,7 @@ pub async fn add_as(
         addr: None,
         alias: alias.map(|a| a.chars().take(64).collect()),
     };
+    let _turn = state.ban_turn.lock().await;
     if let Some(relay) = &state.accounts {
         ban.id = relay.ban_put(&key, &ban).await?;
     } else {
@@ -187,12 +188,26 @@ pub async fn add_as(
         list.push(ban.clone());
         write_file(state, &list)?;
     }
-    state.bans.insert(key, ban.clone());
+    if let Err(e) = in_force(state, key, ban.clone()).await {
+        tracing::warn!("taking a banned account out of the channel logs: {e:#}");
+    }
     Ok(ban)
+}
+
+/// `ban` holds from here on, and an account it covers is out of every channel's log. In this
+/// order: its app may ask for a seat until its connection ends, and either finds the ban
+/// (`on_log_join`) or loses the seat here.
+async fn in_force(state: &ServerState, key: Key, ban: Ban) -> Result<()> {
+    state.bans.insert(key, ban);
+    if let (Some(relay), Key::Account(account)) = (&state.accounts, &key) {
+        relay.ban_out_of_logs(account).await?;
+    }
+    Ok(())
 }
 
 /// Lifts ban `id`. Whether there was one.
 pub async fn remove(state: &ServerState, id: u64) -> Result<bool> {
+    let _turn = state.ban_turn.lock().await;
     let found = if let Some(relay) = &state.accounts {
         relay.ban_delete(id).await?
     } else {
@@ -328,6 +343,7 @@ pub async fn load(state: &ServerState) -> Result<()> {
         // The identity resets the shell made (`reclaim`), which reached no group there
         relay.gk_shell_resets().await?;
     }
+    let _turn = state.ban_turn.lock().await;
     let fresh: Vec<(Key, Ban)> = if let Some(relay) = &state.accounts {
         relay.ban_rows(now).await?
     } else if state.bans_file.is_some() {
@@ -343,18 +359,19 @@ pub async fn load(state: &ServerState) -> Result<()> {
     } else {
         Vec::new()
     };
-    // A ban the shell made left the channels' logs in its own process, and this relay
-    // went on letting them join one again until it knew
-    if let Some(relay) = &state.accounts {
-        for (key, _) in fresh.iter().filter(|(k, _)| !state.bans.contains_key(k)) {
-            if let Key::Account(a) = key {
-                relay.ban_out_of_logs(a).await?;
-            }
-        }
-    }
     state.bans.retain(|k, _| fresh.iter().any(|(f, _)| f == k));
-    for (k, b) in fresh {
-        state.bans.insert(k, b);
+    for (key, ban) in fresh {
+        if state.bans.contains_key(&key) {
+            state.bans.insert(key, ban);
+            continue;
+        }
+        // A ban the shell made left the channels' logs in its own process, and this relay
+        // went on letting them join one again until it knew
+        if let Err(e) = in_force(state, key, ban).await {
+            // Unknown still, so the next read tries again
+            state.bans.remove(&key);
+            return Err(e);
+        }
     }
     Ok(())
 }

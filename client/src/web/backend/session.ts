@@ -535,11 +535,12 @@ export class Session implements SessionContext, AccountHost {
     if (!this.ended && this.signal.liveHasWork()) this.live.pump.wake();
   }
 
-  /** A record of a video stream: a camera's (0x16/0x17) to its tile, a share's to the viewer. */
+  /** A record of a video stream: a camera's (0x16/0x17) to its tile, the watched share's to the
+   *  viewer. */
   onVideoPacket(bytes: Uint8Array): void {
     if (this !== voiceOwner) return;
     if (bytes[0] === 0x16 || bytes[0] === 0x17) this.cameras.onPacket(bytes);
-    else video.onVideoPacket(bytes);
+    else if (this.watch.takes(bytes)) video.onVideoPacket(bytes);
   }
 
   /**
@@ -557,7 +558,7 @@ export class Session implements SessionContext, AccountHost {
         if (this === voiceOwner) audio.mixer.onEotPacket(bytes);
         break;
       case 0x15:
-        if (this === voiceOwner) audio.mixer.onScreenAudioPacket(bytes);
+        if (this === voiceOwner && this.watch.takes(bytes)) audio.mixer.onScreenAudioPacket(bytes);
         break;
       case 0x06:
         if (this === voiceOwner) audio.spatial.onPositionPacket(bytes);
@@ -605,6 +606,8 @@ export class Session implements SessionContext, AccountHost {
       if (entries.length !== 1) return;
       [tag, b] = entries[0];
     }
+    // Signed in is said once: again, it would name us anew in the middle of a connection
+    if (tag === "Authenticated" && this.signedIn) return;
     this.gk.heard(tag, b.on);
 
     // Taken as they are: the event and what of the message it carries (passthrough.ts)

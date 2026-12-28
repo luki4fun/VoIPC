@@ -6,6 +6,7 @@ import {
   passedOn,
   REPORT_CHECK,
   reportCheck,
+  reportCopyAt,
   reportLine,
   reportMark,
   reportPlace,
@@ -137,6 +138,14 @@ test("the check holds a report against the reader's own copy", () => {
   assert.equal(REPORT_CHECK.same, "matches your copy");
   assert.equal(REPORT_CHECK.differs, "your copy says otherwise");
   assert.equal(REPORT_CHECK.none, "you have no copy, nothing proves it");
+});
+
+test("a report that names another time still matches, and the reader's own copy says when it was", () => {
+  const lastYear = { ...report(), fwd: { ...report().fwd, at: 5_000_000 } };
+  assert.equal(reportCheck(lastYear, [copy()]), "same", "two true copies may go by two clocks");
+  assert.equal(reportCopyAt(lastYear, [copy({ id: "other", timestamp: 9 }), copy({ timestamp: 1 })]), 1);
+  assert.equal(reportCopyAt(report("something else"), [copy()]), undefined, "no copy that matches");
+  assert.equal(reportCopyAt(report(), [copy({ kind: "shared" })]), undefined, "a member's word");
 });
 
 test("a copy that proves nothing counts as none", () => {

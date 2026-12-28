@@ -44,6 +44,8 @@ pub(super) async fn on_totp_enable(
                     "Confirm it's you with a provider you have linked first."
                 },
             )
+        } else if let Some(why) = cx.signed_out().await? {
+            refused("TotpEnable", why)
         } else {
             match relay
                 .accounts

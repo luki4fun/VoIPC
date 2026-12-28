@@ -582,3 +582,28 @@ fn two_tabs_copies_merge_and_others_do_not() {
     big.resize(MIRROR_MOST_BYTES + 1, 0);
     assert!(StoredMirror::read(&big).is_none(), "past the bound");
 }
+
+/// A relay that says `GroupKeys` again in the middle of a connection: the page goes on with the
+/// floors and counters it holds, with nothing handed in for them.
+#[test]
+fn a_second_start_on_a_connection_changes_nothing() {
+    let mut w = world();
+    let mut page = Page::open(&mut w, None);
+    let g = genesis(&w, [7; 16], now() - 3000, 5, now() - 4000);
+    page.push(&mut w.relay, &g);
+    let held = page.floor();
+    assert_eq!(held, Some(g.d()));
+    let again = Start {
+        on: true,
+        run: [0x33; 16],
+        clock: now(),
+        help: false,
+        visible: true,
+        in_call: false,
+        local: None,
+        mirror: None,
+    };
+    let out = page.core.gk_start(again).unwrap();
+    assert!(out.send.is_empty() && out.emit.is_empty());
+    assert_eq!(page.floor(), held, "the floor stays");
+}

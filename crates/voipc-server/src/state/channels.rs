@@ -120,8 +120,9 @@ impl ServerState {
         Ok(info)
     }
 
-    /// Delete an empty, non-General, non-persistent channel.
-    pub async fn delete_channel(&self, channel_id: ChannelId) -> anyhow::Result<()> {
+    /// Delete an empty, non-General, non-persistent channel. Returns the groups its gate let
+    /// see it: nobody else is to hear of its end.
+    pub async fn delete_channel(&self, channel_id: ChannelId) -> anyhow::Result<Vec<String>> {
         if channel_id == 0 {
             anyhow::bail!("cannot delete the General channel");
         }
@@ -138,6 +139,7 @@ impl ServerState {
         if !channel.members.is_empty() {
             anyhow::bail!("channel is not empty");
         }
+        let groups = channel.gate.groups.clone();
 
         // Plain drop, no abort: the caller IS the timer task whose handle is
         // stored here — aborting it would cancel the ChannelDeleted broadcast
@@ -149,7 +151,7 @@ impl ServerState {
         // requests left to forget.)
         self.routing.clear_channel(channel_id, []);
 
-        Ok(())
+        Ok(groups)
     }
 
     /// Takes `channel_id` out of `channels`, with every share (and camera) still in it: of a
@@ -239,7 +241,10 @@ impl ServerState {
             .is_some_and(|c| c.persistent);
         let password = match password {
             Some(p) if persistent => {
-                let _turn = self.channel_kdf.acquire().await?;
+                let _turn = self
+                    .password_turn(user_id)
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("you are not connected"))?;
                 Some(
                     tokio::task::spawn_blocking(move || crate::channels::hash_password(&p))
                         .await??,

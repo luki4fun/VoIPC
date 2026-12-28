@@ -169,7 +169,8 @@ Nothing about a run stays on your machine: messages pass through memory, and no 
 ### Private channels
 
 A channel is private here if @everyone cannot view it or cannot read its history on Discord, or if a role is denied
-viewing it. Each one's messages stay on Discord until you tick it on that run, because on the relay they sit in a table
+viewing it. A rule that keeps one person out by name does not come over, so that channel's messages wait for your tick
+too. Each one's messages stay on Discord until you tick it on that run, because on the relay they sit in a table
 the server can read. **Its name and topic go regardless; Leave out to keep them off.**
 
 **One closed on Discord after a run** came open here, and a later run leaves its gate as it is. While that gate is open,
@@ -305,7 +306,8 @@ consequence could fall on your application or your account.
 - forum tags
 - who reacted: only how many
 - private threads, and threads you can continue: old ones are read-only in the pane
-- scheduled events, polls beyond the question, soundboard, automod, bots and webhooks
+- scheduled events, polls beyond the question, soundboard, automod, bots and webhooks themselves. What they posted comes
+  with the rest, a webhook's under the name it gave, with "(webhook)" behind it
 - permission rules for one person, and deny rules: the report lists them
 
 Permissions come over as gates, which say who may and never who may not, so a channel can come out narrower than it

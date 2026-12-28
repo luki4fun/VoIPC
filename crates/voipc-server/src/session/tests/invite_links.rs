@@ -439,3 +439,30 @@ async fn admin_on_invite_relay(
     .await;
     (c, info, secret)
 }
+
+/// Nobody hands out more than they hold, by a link either: they could sign up through it
+/// themselves.
+#[tokio::test]
+async fn a_link_starts_nobody_in_a_group_its_maker_could_not_give() {
+    let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    const SHARE: &str = voipc_protocol::types::SHARE_HISTORY;
+    group(&state, "sharers", None, &[SHARE]).await;
+    group(&state, "inviters", None, &["users:admin"]).await;
+    let (mut uma, ui) = register(&state, "uma").await;
+    totp_on(&mut uma).await;
+    give(&state, ui.id, "inviters", true).await;
+    let op = |group: &str| AdminOp::InviteLinkNew {
+        max_uses: 5,
+        days: 7,
+        group: Some(group.into()),
+    };
+    let r = answer(&mut uma, op("sharers")).await;
+    assert!(
+        matches!(&r, AccountReply::Error { reason, .. } if reason.contains("do not have yourself")),
+        "{r:?}"
+    );
+    group(&state, "crew", None, &[]).await;
+    new_link(&mut uma, 5, 0, Some("crew")).await;
+    give(&state, ui.id, "sharers", true).await;
+    new_link(&mut uma, 5, 0, Some("sharers")).await;
+}

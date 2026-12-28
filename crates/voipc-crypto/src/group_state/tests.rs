@@ -1503,45 +1503,70 @@ fn a_guest_keyholder_entry_new_to_its_set_carries_counter_zero() {
 
 // ── start and events ──
 
-/// 3c: at `GroupKeys`, local floors of `r:` groups of another run go; stored groups stay.
+/// 3c: at `GroupKeys`, local floors of `r:` groups of an old run go; stored groups and the last
+/// few runs' stay. A relay that names another run once does not empty them: at the next
+/// connection, on the run they are of, they are there.
 #[test]
-fn local_floors_of_another_run_go_at_start() {
+fn local_floors_of_old_runs_go_at_start_and_of_the_last_few_stay() {
     let w = World::text(false, false);
     let floor = crate::group_key::Floor::after(None, &w.head, w.head.header().time);
-    let local_floor = LocalFloor {
-        floor,
+    let local_floor = |taken: u64| LocalFloor {
+        floor: floor.clone(),
         kh: None,
         head: None,
         kh_chain: vec![],
         names: None,
-        taken: T0,
+        taken,
     };
-    let run = voipc_protocol::conv::hex(&RUN);
+    let start = |keying: &mut GroupKeying, run: [u8; 16], local: Option<LocalGk>| {
+        keying.start(GkStart {
+            on: true,
+            run,
+            relay_clock: T0,
+            platform: Platform::Browser,
+            help_hold_keys: false,
+            user_id: 1,
+            identity: IdentityKeyPair::generate(&mut crate::rng()),
+            account: None,
+            seat_keys: None,
+            local,
+            visible: true,
+        })
+    };
+    let room = |run: u8| format!("r:{}:4", voipc_protocol::conv::hex(&[run; 16]));
+    let kept = |keying: &GroupKeying| -> Vec<String> {
+        keying.local().unwrap().floors.keys().cloned().collect()
+    };
+    // Runs 1 to 6, each floor taken a second after the one before; run 1 also has a newer one
     let mut local = LocalGk::default();
-    for g in [
-        TEXT_ID.to_string(),
-        format!("r:{run}:4"),
-        format!("r:{}:4", "22".repeat(16)),
-    ] {
-        local.floors.insert(g, local_floor.clone());
+    local.floors.insert(TEXT_ID.to_string(), local_floor(T0));
+    for run in 1..=6 {
+        local
+            .floors
+            .insert(room(run), local_floor(T0 + u64::from(run)));
     }
+    let newer = room(1).replace(":4", ":5");
+    local.floors.insert(newer.clone(), local_floor(T0 + 9));
     let mut keying = GroupKeying::default();
-    let out = keying.start(GkStart {
-        on: true,
-        run: RUN,
-        relay_clock: T0,
-        platform: Platform::Browser,
-        help_hold_keys: false,
-        user_id: 1,
-        identity: IdentityKeyPair::generate(&mut crate::rng()),
-        account: None,
-        seat_keys: None,
-        local: Some(local),
-        visible: true,
-    });
+    let out = start(&mut keying, [6; 16], Some(local));
     assert!(out.local_dirty);
-    let kept: Vec<&String> = keying.local().unwrap().floors.keys().collect();
-    assert_eq!(kept, vec![TEXT_ID, &format!("r:{run}:4")]);
+    let expected = vec![
+        TEXT_ID.to_string(),
+        room(1),
+        newer,
+        room(3),
+        room(4),
+        room(5),
+        room(6),
+    ];
+    assert_eq!(kept(&keying), expected, "run 2 is the oldest");
+    // The relay names a run nobody saw, then the old one again
+    let local = keying.local().cloned();
+    start(&mut keying, [9; 16], local);
+    let local = keying.local().cloned();
+    let out = start(&mut keying, [6; 16], local);
+    assert!(kept(&keying).contains(&room(6)), "{:?}", kept(&keying));
+    assert!(!out.local_dirty);
 }
 
 struct Roster;

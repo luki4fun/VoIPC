@@ -261,13 +261,23 @@ test("leaving the room forgets every floor, and too many start over", () => {
   shown.handed(7, 0xab, 50);
   shown.forget();
   assert.ok(!shown.floorOf(7).replayed(0xab, 50));
-  // Past the cap a new stream starts the floors over; a known one only moves
+  // Past the cap a new stream starts its sender's floors over; a known one only moves
   for (let stream = 0; stream < CAMERA_SHOWN_FLOORS_MAX; stream++) shown.handed(9, stream, 10);
   shown.handed(9, 0, 11);
   assert.ok(shown.floorOf(9).replayed(1, 10), "a known stream moved, nothing lost");
   shown.handed(9, 0xffffffff, 1);
   assert.ok(!shown.floorOf(9).replayed(1, 10), "started over");
   assert.ok(shown.floorOf(9).replayed(0xffffffff, 1));
+});
+
+test("a sender of many streams starts only its own floors over", () => {
+  const shown = new ShownFloors();
+  shown.handed(7, 0xab, 50);
+  for (let stream = 0; stream < 3 * CAMERA_SHOWN_FLOORS_MAX; stream++) shown.handed(9, stream, 10);
+  // Nor does the next one to come pay for it
+  shown.handed(8, 0xcd, 60);
+  assert.ok(shown.floorOf(7).replayed(0xab, 50));
+  assert.ok(shown.floorOf(8).replayed(0xcd, 60));
 });
 
 test("a viewer decodes a camera's 30 a second, and of a flood no more than 45", () => {

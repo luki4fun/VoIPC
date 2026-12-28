@@ -7,6 +7,7 @@
   import { fullTime } from "../../chat-time.js";
   import { shortName } from "../../username.js";
   import Icon from "../Icons.svelte";
+  import SharedTag from "./SharedTag.svelte";
 
   // Search what this device holds: the conversation on screen, or every one
   // in memory. Nothing is asked of the relay (search-rules.ts).
@@ -105,6 +106,7 @@
           <span class="result-meta">
             {#if hit.conv !== null}<span class="result-conv">{labelOf(hit.conv)}</span>{/if}
             <span class="result-name">{shortName(hit.msg.username)}</span>
+            {#if hit.msg.kind === "shared"}<SharedTag />{/if}
             <time class="result-time" title={fullTime(hit.msg.timestamp)}>{shortTime(hit.msg.timestamp)}</time>
           </span>
           <span class="result-text"

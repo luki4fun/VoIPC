@@ -120,24 +120,37 @@ export const REPORT_CHECK: Record<ReportCheck, string> = {
   none: "you have no copy, nothing proves it",
 };
 
+/** The reader's own copies of the reported message, by the name the report gives its writer. */
+function ownCopies(m: Reported, copies: readonly ChatMessage[], anonymous: boolean): { any: boolean; theirs: ChatMessage[] } {
+  const report = m.fwd?.report;
+  if (!report?.channel || !report.id) return { any: false, theirs: [] };
+  const mine = copies.filter((c) => c.id === report.id && c.kind !== "shared" && isWritten(c));
+  return { any: mine.length > 0, theirs: mine.filter((c) => anonymous || cleanText(c.username, MAX_FWD_NAME) === m.fwd?.name) };
+}
+
+const said = (m: Reported, c: ChatMessage) =>
+  untokenize(c.content) === untokenize(m.content) && (!m.file || m.file.hash === c.file?.hash);
+
+type Reported = Pick<ChatMessage, "content" | "file" | "fwd">;
+
+/**
+ * When the copy a report matches was written, by the reader's own copy. The report's time is the
+ * reporter's word and no part of the check: two true copies may differ, one by the writer's clock
+ * and one by the relay's. So the reader is shown both.
+ */
+export function reportCopyAt(m: Reported, copies: readonly ChatMessage[], anonymous = false): number | undefined {
+  return ownCopies(m, copies, anonymous).theirs.find((c) => said(m, c))?.timestamp;
+}
+
 /**
  * A report against the reader's own copy of that channel. A copy a member handed over
  * is their word too, so it counts as none, as does what is left of a message. Ids are
  * the writer's to choose, so one with the right id and another's name is no match.
  * `anonymous`: names in that channel differ by reader, so only the words can tell.
  */
-export function reportCheck(
-  m: Pick<ChatMessage, "content" | "file" | "fwd">,
-  copies: readonly ChatMessage[],
-  anonymous = false,
-): ReportCheck {
-  const report = m.fwd?.report;
-  if (!report?.channel || !report.id) return "none";
-  const mine = copies.filter((c) => c.id === report.id && c.kind !== "shared" && isWritten(c));
-  if (mine.length === 0) return "none";
-  const theirs = mine.filter((c) => anonymous || cleanText(c.username, MAX_FWD_NAME) === m.fwd?.name);
-  const said = (c: ChatMessage) =>
-    untokenize(c.content) === untokenize(m.content) && (!m.file || m.file.hash === c.file?.hash);
-  if (theirs.some(said)) return "same";
+export function reportCheck(m: Reported, copies: readonly ChatMessage[], anonymous = false): ReportCheck {
+  const { any, theirs } = ownCopies(m, copies, anonymous);
+  if (!any) return "none";
+  if (theirs.some((c) => said(m, c))) return "same";
   return theirs.some((c) => c.edited_at !== undefined) ? "edited" : "differs";
 }

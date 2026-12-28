@@ -111,6 +111,13 @@ pub(super) fn gk_budget(
         ClientMessage::EpochNames { group, .. } => {
             paced(s.gk_names_rate.try_consume(), group, refused_what::NAMES)
         }
+        // Each a walk of the group's lists, or a read of its keyring from the database
+        ClientMessage::EpochListsWanted { group, .. }
+        | ClientMessage::KeyringWanted { group, .. } => paced(
+            s.gk_keyholder_rate.try_consume(),
+            group,
+            refused_what::COMMIT,
+        ),
         // An offer reads the database and reaches every group followed. Past its budget the
         // newest is held for a later tick (`gk_volunteer_late`), never refused
         ClientMessage::KeyholdVolunteer { on: true, .. } => {

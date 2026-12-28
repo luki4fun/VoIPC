@@ -79,6 +79,11 @@ impl Counts {
         self.failed.store(true, Ordering::Relaxed);
     }
 
+    /// Whether the tile closed: what still waits for its decoder is for nobody.
+    fn is_closed(&self) -> bool {
+        *self.closed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The tile closed (its drop).
     fn close(&self) {
         *self.closed.lock().unwrap_or_else(PoisonError::into_inner) = true;

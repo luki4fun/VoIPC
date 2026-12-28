@@ -242,6 +242,7 @@ pub(crate) fn panic_line(info: &std::panic::PanicHookInfo<'_>, at: SystemTime) -
         let _ = write!(line, " at {}:{}:{}", loc.file(), loc.line(), loc.column());
     }
     let _ = write!(line, ": {payload}");
+    one_line(&mut line);
     cut(&mut line);
     line
 }
@@ -289,8 +290,31 @@ pub(crate) fn format_line(event: &Event<'_>, at: SystemTime) -> String {
         line.push(' ');
         line.push_str(&fields.rest);
     }
+    one_line(&mut line);
     cut(&mut line);
     line
+}
+
+/// Writes out what would end the line or steer a terminal (control characters, and the line and
+/// paragraph separators), as `\n` or `\u{1b}`: text from a server is in some lines, and a line
+/// break in it made a line of its own that looked like ours. A space follows, so that a name or an
+/// address right behind one is still a word of its own to the report's blanking
+/// (`problem-report-rules.ts`).
+fn one_line(line: &mut String) {
+    let steers = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if !line.contains(steers) {
+        return;
+    }
+    let mut out = String::with_capacity(line.len() + 16);
+    for c in line.chars() {
+        if steers(c) {
+            out.extend(c.escape_default());
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    *line = out;
 }
 
 /// Cuts a line at [`LINE_CAP`] bytes, on a character boundary.
