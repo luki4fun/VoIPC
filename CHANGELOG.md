@@ -22,6 +22,8 @@ The second half of the same review, this time of the apps. We know of nobody who
 - One message with an impossible date no longer stops its whole conversation from showing.
 - A very long poke no longer covers the window and its OK button.
 - A game no longer takes you back out of a room you just made, or one you were invited to.
+- Linux: another program on your computer could cut VoIPC off from the desktop, so notifications stopped and links no
+  longer opened (in a library we use, RUSTSEC-2026-0724).
 
 ## [1.18.1] - 2026-12-27
 

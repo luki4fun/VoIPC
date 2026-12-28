@@ -13,13 +13,12 @@ all-features = false
 # stack is not ours to replace.
 unmaintained = "workspace"
 ignore = [
-    # SQLite reading a crafted database with a crafted -wal file. The relay opens
-    # only its own accounts database, named in its config and readable by its user
-    # only; whoever can write that file and its -wal has the relay's secrets anyway.
-    # sqlx 0.9.0 caps libsqlite3-sys below the fixed 0.39; sqlx main allows it
-    # (launchbadge/sqlx#4502), unreleased: drop this entry with the first sqlx
-    # release that has it (launchbadge/sqlx#4516).
-    { id = "RUSTSEC-2026-0459", reason = "relay opens only its own owner-only database; no sqlx release takes libsqlite3-sys 0.39 yet" },
+    # A D-Bus message with an unknown header field cuts a program off from the bus
+    # (Linux app: notifications, opened links, one window at a time). Both versions in
+    # Cargo.lock have the fix, 6.9.0 and its backport 5.19.1 (2026-12-28), but the
+    # advisory names only 6.9.0. Tauri's plugins still take zbus 5: drop this entry when
+    # the advisory lists 5.19.1, or when they move to zbus 6.
+    { id = "RUSTSEC-2026-0724", reason = "fixed in both versions we lock, zbus 6.9.0 and 5.19.1; the advisory does not list the backport yet" },
 ]
 
 [licenses]
