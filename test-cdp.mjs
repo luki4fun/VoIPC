@@ -469,6 +469,23 @@ export async function barrier(server, ...tabs) {
   return true;
 }
 
+/**
+ * Until what `tab` set off is over: the relay handled all it sent, and its answers made the page
+ * send no more. For the stored copy of a post or a hide, which goes beside the live one: a
+ * writer's first in a channel is asked for its keys and goes again, and a page that leaves
+ * before that leaves no copy (soak 52273347055).
+ */
+export async function settled(server, tab) {
+  const sent = () => tab.evaluate(`window.__voipc_said.length`);
+  for (let round = 0; round < 60; round++) {
+    const before = await sent();
+    if (!(await barrier(server, tab))) return false;
+    // The barrier's own Ping, and nothing else
+    if ((await sent()) === before + 1) return true;
+  }
+  return false;
+}
+
 export async function loadPage(tab, url, shown, { retry = false, timeoutMs = 25_000 } = {}) {
   const before = tab.errors.length;
   await tab.send("Page.navigate", { url });

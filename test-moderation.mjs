@@ -23,7 +23,7 @@ import { mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { barrier, frameSummary, loadPage, openTab, probe, seen, sentKind, sentPost, sleep, startChromium, waitFor } from "./test-cdp.mjs";
+import { barrier, frameSummary, loadPage, openTab, probe, seen, sentKind, sentPost, settled, sleep, startChromium, waitFor } from "./test-cdp.mjs";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.argv[2] ?? 49992);
@@ -1059,6 +1059,7 @@ async function lane() {
   await messageMenu(mon, "mona takes this down");
   await mon.evaluate(`${offered("Hide")}.click()`);
   check("another moderator's hide reads as theirs", await seen(fay, removedBy("mona")), await pageText(fay));
+  check("and its stored copy has gone too", await settled(SERVER, mon));
   await mon.send("Page.navigate", { url: "about:blank" });
   check("mona has left", await seen(fay, `!${memberRow("mona")}`, 30_000), await pageText(fay));
   await reloaded(fay);
