@@ -62,6 +62,9 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    /* More than fit are scrolled to, never past the window's edge */
+    max-height: calc(100% - 64px);
+    overflow-y: auto;
     z-index: var(--z-popover);
   }
 
@@ -92,6 +95,7 @@
 
   .invite-text {
     flex: 1;
+    overflow-wrap: anywhere;
   }
 
   .invite-actions {

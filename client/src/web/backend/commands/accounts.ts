@@ -4,7 +4,7 @@
 import { openProviderPage } from "../provider-page";
 import * as session from "../session";
 import { askRelay, disconnect } from "../connecting";
-import { forgetKept, forgetMirrorOf } from "../kept";
+import { forgetKept, forgetCursorsOf, forgetMirrorOf } from "../kept";
 import { allSessions, sessionFor, sessionOrSigningIn } from "../sessions";
 import { forgetDevice, listDevices } from "../devices";
 import { forgetMirror, mirrorKey } from "../gk-mirror";
@@ -128,7 +128,7 @@ export const accountsCommands: Record<string, Handler> = {
     // row the record names, and the row of a connection signed in as it now (a password
     // sign-in has no record), which writes there no more, so the row stays gone
     const live = forgetMirrorOf(at, who);
-    const known = await forgetDevice(at, who);
+    const known = await forgetDevice(at, who, forgetCursorsOf(at, who));
     for (const key of new Set([live, known && mirrorKey(known.relay_id, known.name)])) {
       if (key) await forgetMirror(key);
     }

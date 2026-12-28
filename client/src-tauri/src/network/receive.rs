@@ -1,6 +1,7 @@
 //! Media in: voice and screen-audio datagrams to the mixer, video fragments to frames (a
 //! camera's to its tile, `camera_view.rs`), and the decode and render of the share we watch.
 
+use super::share::WatchedIds;
 use super::*;
 use voipc_protocol::video::AssembledFrame;
 
@@ -30,6 +31,7 @@ pub(super) async fn datagram_receiver_task(
     is_voice: Arc<AtomicBool>,
     probes: Option<Arc<super::camera::probe::TunnelProbes>>,
     key_health: Arc<super::key_health::KeyHealth>,
+    watched: WatchedIds,
 ) {
     use l4f_audio::mix_thread::Inbound;
     // A game hears who talks only in the call it is placing people in
@@ -280,8 +282,8 @@ pub(super) async fn datagram_receiver_task(
                             Err(_) => continue,
                         };
 
-                        // Decrypt encrypted screen audio
-                        if !packet.encrypted {
+                        // Decrypt encrypted screen audio, of the share we watch and no other
+                        if !packet.encrypted || !watched.takes(packet.session_id) {
                             continue;
                         }
                         let opened = open_media(
@@ -435,12 +437,13 @@ pub(super) async fn video_stream_receiver_task(
     screen_video_frames_dropped: Arc<AtomicU32>,
     screen_video_bytes_received: Arc<AtomicU64>,
     tcp_tx: ControlTx,
-    watching_user_id: Arc<AtomicU32>,
+    watched: WatchedIds,
     watches_ended: Arc<AtomicU32>,
     needs_keyframe: Arc<AtomicBool>,
     cameras: Arc<super::camera_view::CameraView>,
     key_health: Arc<super::key_health::KeyHealth>,
 ) {
+    let watching_user_id: &AtomicU32 = &watched.watching;
     let mut video_assembler = Assembly::default();
     let (mut key_log, mut decrypt_log) = (None, None);
     let mut watch = Watched {
@@ -449,7 +452,7 @@ pub(super) async fn video_stream_receiver_task(
         frames_received: &screen_video_frames_received,
         frames_dropped: &screen_video_frames_dropped,
         tcp_tx: &tcp_tx,
-        watching_user_id: &watching_user_id,
+        watching_user_id,
         watches_ended: &watches_ended,
         ended_seen: 0,
         key_health: &key_health,
@@ -533,6 +536,11 @@ pub(super) async fn video_stream_receiver_task(
             if camera && !cameras.watches(packet.session_id) {
                 continue;
             }
+            // Nor a share that is neither watched nor asked for: its frames broke up the
+            // watched one's, or showed in its place
+            if !camera && !watched.takes(packet.session_id) {
+                continue;
+            }
 
             if !camera {
                 screen_video_bytes_received.fetch_add(n as u64, Ordering::Relaxed);
@@ -603,6 +611,16 @@ pub(super) struct ToDecode {
     pub(super) key: bool,
     /// Something was lost before it.
     pub(super) gap: bool,
+    /// How many of our watches had ended when it came (`ShareHandles::watches_ended`).
+    watch: u32,
+}
+
+impl ToDecode {
+    /// Whether the watch it came in is over: nobody sees it any more, and a queue of large frames
+    /// kept a processor core busy for seconds after the viewer closed the share.
+    fn is_over(&self, watches_ended: &AtomicU32) -> bool {
+        self.watch != watches_ended.load(Ordering::SeqCst)
+    }
 }
 
 /// What the video receiver keeps between frames, and the handles it reports through.
@@ -747,7 +765,7 @@ impl Watched<'_> {
                 self.gap = true;
                 self.frames_dropped.fetch_add(1, Ordering::Relaxed);
                 if log_due(&mut self.budget_log) {
-                    warn!("a share keyframe is larger than any viewer shows — dropped");
+                    warn!("a share frame names a larger picture than any viewer shows — dropped");
                 }
             }
             // Send to decode task — drop if full to avoid stalling voice.
@@ -767,6 +785,7 @@ impl Watched<'_> {
                     data: frame_data,
                     key: is_keyframe,
                     gap: self.gap,
+                    watch: self.ended_seen,
                 };
                 match self.video_decode_tx.try_send(frame) {
                     Ok(()) => self.gap = false,
@@ -822,6 +841,7 @@ pub(super) fn video_decode_render_task(
     watching_codec: Arc<AtomicU8>,
     screen_video_resolution: Arc<AtomicU32>,
     needs_keyframe: Arc<AtomicBool>,
+    watches_ended: Arc<AtomicU32>,
     server: Arc<str>,
 ) {
     let mut view = Decode::default();
@@ -838,6 +858,9 @@ pub(super) fn video_decode_render_task(
     // The first frame of another sharer's share, taken from the queue with the last batch
     let mut other: Option<ToDecode> = None;
     while let Some(first) = other.take().or_else(|| decode_rx.blocking_recv()) {
+        if first.is_over(&watches_ended) {
+            continue;
+        }
         unshown.came(screenshare::epoch_ms());
         let want_codec =
             voipc_protocol::types::VideoCodec::from_u8(watching_codec.load(Ordering::Relaxed));
@@ -895,8 +918,12 @@ pub(super) fn video_decode_render_task(
             } else {
                 None
             };
-            // Another share's frame needs its own decoder (`Decode::open`)
-            if next.as_ref().is_some_and(|n| n.sharer != sharer) {
+            // Another share's frame needs its own decoder (`Decode::open`), and one of a watch
+            // that ended meanwhile is looked at up there
+            if next
+                .as_ref()
+                .is_some_and(|n| n.sharer != sharer || n.is_over(&watches_ended))
+            {
                 other = next.take();
             }
         }

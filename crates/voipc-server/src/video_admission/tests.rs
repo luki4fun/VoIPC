@@ -341,3 +341,74 @@ fn a_waiting_keyframe_takes_no_more_fragments_than_it_has() {
     let frame = admission.ready(|_| true, 512).expect("it goes");
     assert_eq!(frame.packets.len(), 4);
 }
+
+/// The room is decided on what a frame's first fragment says it has: more of them would pass
+/// without end, past the queue and the viewer's window.
+#[test]
+fn a_frame_passes_no_more_fragments_than_its_first_said_it_has() {
+    let fragment = |key: bool, id: u32, index: u8, count: u8| {
+        Bytes::from(
+            VideoPacket::encrypted_fragment(key, 7, id, index, count, 0, 1, 0x5EED, vec![0; 16])
+                .to_bytes(),
+        )
+    };
+    let mut admission = VideoAdmission::default();
+    let mut passed = |packet: &Bytes| admission.admit(packet, 512, || false);
+    assert!(passed(&fragment(true, 1, 0, 2)) && passed(&fragment(true, 1, 1, 2)));
+    for _ in 0..100 {
+        // Its count claimed larger halfway changes nothing
+        assert!(!passed(&fragment(true, 1, 1, 2)) && !passed(&fragment(true, 1, 1, 255)));
+    }
+    assert!(passed(&fragment(false, 2, 0, 1)), "no drop starts by it");
+
+    // Nor one that waited and went on its way before it was whole
+    let now = tokio::time::Instant::now();
+    for index in 0..2 {
+        let packet = fragment(true, 3, index, 4);
+        let verdict = admission.decide(&packet, 512, now, || false, |_| false);
+        assert_eq!(verdict, Admit::Waits);
+    }
+    let frame = admission.ready(|_| true, 512).expect("it goes");
+    assert_eq!(frame.packets.len(), 2);
+    let rest: Vec<bool> = (0..4)
+        .map(|_| admission.admit(&fragment(true, 3, 2, 4), 512, || false))
+        .collect();
+    assert_eq!(rest, [true, true, false, false]);
+}
+
+/// The room is decided on the length of a frame's first fragment too: a small one in front of
+/// large ones made a frame weigh next to nothing.
+#[test]
+fn a_frame_passes_no_longer_fragments_than_its_first_and_a_short_last_one_may_come_first() {
+    let fragment = |id: u32, index: u8, count: u8, len: usize| {
+        Bytes::from(
+            VideoPacket::encrypted_fragment(true, 7, id, index, count, 0, 1, 0x5EED, vec![0; len])
+                .to_bytes(),
+        )
+    };
+    let mut admission = VideoAdmission::default();
+    let mut passed = |packet: &Bytes| admission.admit(packet, 512, || false);
+    assert!(passed(&fragment(1, 0, 3, 20)));
+    assert!(!passed(&fragment(1, 1, 3, 1_200)));
+    assert!(passed(&fragment(1, 1, 3, 20)) && passed(&fragment(1, 2, 3, 5)));
+
+    // An honest frame whose short last piece overtook the others, and what it weighs
+    let last = fragment(2, 2, 3, 5);
+    assert!(passed(&last));
+    assert!(passed(&fragment(2, 0, 3, 1_200)) && passed(&fragment(2, 1, 3, 1_200)));
+    assert_eq!(frame_bytes(&last), 3 * (MAX_VIDEO_PACKET_SIZE as u64 + 2));
+    let alone = fragment(3, 0, 1, 5);
+    assert_eq!(
+        frame_bytes(&alone),
+        alone.len() as u64 + 2,
+        "a small frame stays small"
+    );
+
+    // Nor one that waits
+    let now = tokio::time::Instant::now();
+    let mut admission = VideoAdmission::default();
+    let mut decide = |packet: Bytes| admission.decide(&packet, 512, now, || false, |_| false);
+    assert_eq!(decide(fragment(4, 0, 3, 20)), Admit::Waits);
+    assert_eq!(decide(fragment(4, 1, 3, 1_200)), Admit::Refused);
+    assert_eq!(decide(fragment(4, 1, 3, 20)), Admit::Waits);
+}

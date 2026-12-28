@@ -128,20 +128,22 @@ export async function saveDevice(rec: DeviceRecord): Promise<void> {
 }
 
 /** The record it forgot, if one was kept: what else goes with it is the caller's
- *  (commands.ts `forget_device`, the group key's counters). */
-export async function forgetDevice(server: string, name: string): Promise<DeviceRecord | undefined> {
+ *  (commands.ts `forget_device`, the group key's counters). `cursors`: where a connection signed
+ *  in as it now keeps what it read, which a password sign-in has with no record. */
+export async function forgetDevice(server: string, name: string, cursors: string | null = null): Promise<DeviceRecord | undefined> {
   const known = await findDevice(server, name);
   const db = await open();
   await request(db.transaction(DEVICES, "readwrite").objectStore(DEVICES).delete(idOf(server, name)));
   // What it read there, and who it named as readers, goes with it.
-  if (known) {
-    try {
-      forgetNamed(cursorStorageKey(known.relay_id, name));
-      localStorage.removeItem(cursorStorageKey(known.relay_id, name));
-      localStorage.removeItem(browserMarksKey(server, name));
-    } catch {
-      // Storage off: nothing was kept either.
+  try {
+    for (const key of new Set([cursors, known && cursorStorageKey(known.relay_id, name)])) {
+      if (!key) continue;
+      forgetNamed(key);
+      localStorage.removeItem(key);
     }
+    localStorage.removeItem(browserMarksKey(server, name));
+  } catch {
+    // Storage off: nothing was kept either.
   }
   return known;
 }

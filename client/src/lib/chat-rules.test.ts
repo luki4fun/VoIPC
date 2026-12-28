@@ -446,7 +446,24 @@ test("a deadline is the shorter of what the sender claims and what the channel s
   assert.equal(expiryFor(T, 10 * 365 * 24 * 3600), T + MAX_MESSAGE_TTL_SECS * 1000);
 });
 
-test("a shared copy can bring a deletion forward and never push it back", () => {
+test("a member's copy does not say when a message we received ourselves goes", () => {
+  const now = T + 1;
+  const mine = msg({ id: "m1", user_id: 1, timestamp: T });
+  const soon = { ...mine, kind: "shared", expires_at: T + 1_000 };
+  // One new message beside it, or the hand-off counts as nothing new
+  const other = { ...soon, id: "m2", timestamp: T - 5 };
+  const ours = (list: ChatMessage[]) => list.find((m) => m.id === "m1")!;
+  const merged = mergeHistory([mine], sanitizeHistory([soon, other], undefined, now), "bob");
+  assert.equal(merged.added, 1);
+  assert.equal(ours(merged.messages).expires_at, undefined);
+  // The copy first, then the message itself: the message brings its own time, or none
+  const copies = mergeHistory([], sanitizeHistory([soon], undefined, now), "bob").messages;
+  assert.equal(ours(copies).expires_at, T + 1_000);
+  const real = mergeHistory(copies, [{ ...mine, kind: "text" }], "the server").messages;
+  assert.equal(ours(real).expires_at, undefined);
+});
+
+test("a shared copy can bring another shared copy's deletion forward and never push it back", () => {
   const mine = msg({ id: "m1", user_id: 1, timestamp: T, expires_at: T + 60_000 });
   // The same message, offered by somebody claiming it lives a week
   const theirs = { ...mine, kind: "shared", expires_at: T + 7 * 24 * 3600_000 };
@@ -456,10 +473,11 @@ test("a shared copy can bring a deletion forward and never push it back", () => 
   const later = mergeHistory([mine], sanitizeHistory([theirs], undefined, now), "bob");
   assert.equal(later.messages[0].expires_at, T + 60_000, "their claim did not extend ours");
 
-  // ...and the other way round: a copy that dies sooner takes ours with it
+  // ...and the other way round: a copy that dies sooner takes another member's copy with it
   const sooner = { ...mine, kind: "shared", expires_at: T + 1_000 };
-  const earlier = mergeHistory([mine], sanitizeHistory([sooner], undefined, now), "bob");
-  assert.equal(earlier.messages[0].expires_at, T + 1_000);
+  const first = mergeHistory([], sanitizeHistory([theirs], undefined, now), "cara").messages;
+  const earlier = mergeHistory(first, sanitizeHistory([sooner], undefined, now), "bob");
+  assert.equal(earlier.messages.find((m) => m.id === "m1")?.expires_at, T + 1_000);
   assert.equal(soonerExpiry(undefined, 5), 5);
   assert.equal(soonerExpiry(5, undefined), 5);
 });

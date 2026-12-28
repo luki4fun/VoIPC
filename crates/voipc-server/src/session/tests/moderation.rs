@@ -3455,8 +3455,11 @@ async fn a_group_waiting_for_codes_takes_no_reports() {
     assert_eq!(away[0].account, Some(ti.id));
 }
 
+/// Left out, neither here nor away, a taker who is online would be known to stand in an
+/// anonymous channel: they are named as a lookup names them. Not to someone under a pseudonym
+/// themselves, whose roster may show the same id under the taker's.
 #[tokio::test]
-async fn a_taker_under_a_pseudonym_is_not_named() {
+async fn a_taker_under_a_pseudonym_is_named_as_ever_but_not_to_another_one() {
     let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
     let (mut ted, ti) = holder(&state, "ted", REPORTS).await;
     has_log_key(&state, ti.id).await;
@@ -3467,11 +3470,21 @@ async fn a_taker_under_a_pseudonym_is_not_named() {
         "the control"
     );
 
-    masked_room(&mut ted).await;
+    let room = masked_room(&mut ted).await;
     settled(&mut ted).await;
     let (real, alias) = state.names_of(uid_of(&state, ti.id)).await;
     assert_eq!(real, "ted");
     assert!(alias.is_some(), "the room gives him one");
+    let takers = takers_asked(&mut asker).await;
+    assert_eq!(names(&takers), ["ted"], "as before the room");
+    assert_eq!(takers[0].user_id, Some(uid_of(&state, ti.id)));
+    asker
+        .send(&ClientMessage::JoinChannel {
+            channel_id: room,
+            password: None,
+        })
+        .await;
+    settled(&mut asker).await;
     assert_eq!(
         takers_asked(&mut asker).await,
         vec![],
@@ -3486,6 +3499,91 @@ async fn a_taker_under_a_pseudonym_is_not_named() {
     .await;
     settled(&mut ted).await;
     assert_eq!(names(&takers_asked(&mut asker).await), ["ted"]);
+}
+
+/// What a moderator may not do to someone behind a pseudonym is refused without saying why:
+/// that they are staff would narrow who it is.
+#[tokio::test]
+async fn a_refused_step_against_a_pseudonym_does_not_say_that_it_is_staff() {
+    let state = admin_state();
+    let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut molly = connect(&state, "molly", lo).await;
+    let mut boss = connect(&state, "boss", lo).await;
+    let id = |name: &str| *state.username_to_session.get(name).unwrap();
+    let boss_id = id("boss");
+    grant(
+        &state,
+        id("molly"),
+        &["voipc:kick", "voipc:ban", "voipc:restrict"],
+    );
+    grant(&state, boss_id, &["*"]);
+    settled(&mut molly).await;
+    let room = masked_room(&mut boss).await;
+    settled(&mut boss).await;
+    molly
+        .send(&ClientMessage::JoinChannel {
+            channel_id: room,
+            password: None,
+        })
+        .await;
+    settled(&mut molly).await;
+    let kick = ClientMessage::AdminKick {
+        user_id: boss_id,
+        reason: String::new(),
+    };
+    let mut told = Vec::new();
+    for step in [
+        ClientMessage::KickUser {
+            channel_id: room,
+            user_id: boss_id,
+        },
+        kick.clone(),
+        ClientMessage::AdminBan {
+            user_id: boss_id,
+            reason: String::new(),
+            duration_secs: 60,
+            account: false,
+        },
+        ClientMessage::AdminRestrict {
+            user_id: boss_id,
+            voice: true,
+            text: false,
+            duration_secs: 60,
+            reason: String::new(),
+        },
+    ] {
+        molly.send(&step).await;
+        let m = molly
+            .expect("refused", |m| {
+                matches!(
+                    m,
+                    ServerMessage::AdminError { .. } | ServerMessage::ChannelError { .. }
+                )
+            })
+            .await;
+        let (ServerMessage::AdminError { reason } | ServerMessage::ChannelError { reason }) = m
+        else {
+            unreachable!()
+        };
+        told.push(reason);
+    }
+    assert_eq!(told, [crate::state::SPARED_UNNAMED; 4]);
+
+    // The control: under their own name the reason is told
+    boss.send(&ClientMessage::JoinChannel {
+        channel_id: 0,
+        password: None,
+    })
+    .await;
+    settled(&mut boss).await;
+    molly.send(&kick).await;
+    let m = molly
+        .expect("refused", |m| matches!(m, ServerMessage::AdminError { .. }))
+        .await;
+    assert!(
+        matches!(&m, ServerMessage::AdminError { reason } if reason.contains("only an admin")),
+        "{m:?}"
+    );
 }
 
 #[tokio::test]
@@ -3771,4 +3869,40 @@ async fn the_sweep_that_takes_a_mark_drops_the_copy_connects_are_told() {
     assert_eq!(marks_told().await, 1);
     assert_eq!(crate::accounts::db::modlog::sweep(&relay).await.unwrap(), 1);
     assert_eq!(marks_told().await, 0, "not the copy from before the sweep");
+}
+
+/// The list is read again every few minutes: a ban made or lifted while its rows are on their way
+/// would be undone by them, until the next reading.
+#[tokio::test]
+async fn bans_are_made_lifted_and_read_one_at_a_time() {
+    let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    let (_ivy, ii) = register(&state, "ivy").await;
+    let (_joe, ji) = register(&state, "joe").await;
+    ban_account(&state, ii.id, "ivy").await;
+    let id = crate::bans::list(&state)[0].id;
+
+    let turn = state.ban_turn.lock().await;
+    let run = |what: u8| {
+        let state = state.clone();
+        tokio::spawn(async move {
+            match what {
+                0 => drop(crate::bans::remove(&state, id).await.unwrap()),
+                1 => ban_account(&state, ji.id, "joe").await,
+                _ => crate::bans::load(&state).await.unwrap(),
+            }
+        })
+    };
+    let all = [run(0), run(1), run(2)];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(all.iter().all(|t| !t.is_finished()));
+    let names = || -> Vec<String> {
+        let list = crate::bans::list(&state);
+        list.into_iter().map(|b| b.label).collect()
+    };
+    assert_eq!(names(), ["ivy"], "nothing of theirs so far");
+    drop(turn);
+    for one in all {
+        one.await.unwrap();
+    }
+    assert_eq!(names(), ["joe"]);
 }

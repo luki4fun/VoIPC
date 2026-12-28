@@ -66,7 +66,13 @@ async fn a_rename_keeps_the_rules() {
         unreachable!()
     };
     // Taken, reserved, the wrong shape: each says so, and asks again
-    for (name, says) in [("ann", "taken"), ("adm1n", "reserved"), ("a b", "Only a-z")] {
+    // (a name of the move's alike whether there is such an account or not)
+    for (name, says) in [
+        ("ann", "taken"),
+        ("adm1n", "reserved"),
+        ("a b", "Only a-z"),
+        ("dc-1002", "moved from Discord"),
+    ] {
         c.send(&ClientMessage::AuthContinue(AuthContinue::ProviderSignup {
             name: name.into(),
             altcha: altcha.clone(),
@@ -84,7 +90,7 @@ async fn a_rename_keeps_the_rules() {
         assert_eq!(suggestion, "dee");
         assert!(problem.contains(says), "{name}: {problem}");
     }
-    // The fourth try goes through. No puzzle is checked: this spends no sign-up
+    // The next try goes through. No puzzle is checked: this spends no sign-up
     c.send(&ClientMessage::AuthContinue(AuthContinue::ProviderSignup {
         name: "deeper".into(),
         altcha: String::new(),

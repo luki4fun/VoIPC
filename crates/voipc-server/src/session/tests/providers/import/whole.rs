@@ -991,7 +991,7 @@ async fn anonymise_removes_id_and_name_before_it_leaves_the_machine() {
     let dan = row_at(&state, LOUNGE as i64, 0, M + 5001).await.unwrap();
     assert_eq!(dan.author, Some(DAN as i64));
     let hook = row_at(&state, LOUNGE as i64, 0, M + 5008).await.unwrap();
-    assert_eq!(name_of_row(&hook), (None, "Deploy bot"));
+    assert_eq!(name_of_row(&hook), (None, "Deploy bot (webhook)"));
     // Nobody's name reaches anything else
     let names = "SELECT CAST(COUNT(*) AS BIGINT) FROM voipc_archive \
                              WHERE author_name = 'Zed Z' OR body LIKE '%Zed Z%'";

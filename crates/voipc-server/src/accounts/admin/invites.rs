@@ -40,10 +40,16 @@ pub(super) async fn on_invite_link_new(
     let group = group.filter(|g| !g.trim().is_empty());
     if let Some(name) = &group {
         let role = relay.store().role_by_name(name).await?;
-        if !role.is_some_and(|r| crate::accounts::no_power_over_anyone(&r.scopes)) {
+        let Some(role) = role.filter(|r| crate::accounts::no_power_over_anyone(&r.scopes)) else {
             return Ok(refused(
                 "Admin",
                 "A link's starting group must hold no privileges, Share history aside: anyone with the link gets it.",
+            ));
+        };
+        if !scope::covers(&cx.scopes, &role.scopes) {
+            return Ok(refused(
+                "Admin",
+                "That group holds a privilege you do not have yourself.",
             ));
         }
     }

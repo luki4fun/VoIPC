@@ -1071,6 +1071,9 @@ pub struct ShareHandles {
     /// We asked for a watch and did not stop since: one the relay confirms without it is
     /// stopped (`network/share.rs`).
     pub watch_wanted: Arc<AtomicBool>,
+    /// Whose share we asked to watch, until it is refused or over (0 = nobody's): its frames may
+    /// come before the relay's confirmation (`network::share::WatchedIds`).
+    pub watch_asked: Arc<AtomicU32>,
     /// How many of our watches ended: the video receiver starts over at each
     /// (`network/receive.rs`).
     pub watches_ended: Arc<AtomicU32>,
@@ -1117,6 +1120,7 @@ impl ShareHandles {
             video_going_out: Arc::default(),
             watching_user_id: Arc::new(AtomicU32::new(0)),
             watch_wanted: Arc::new(AtomicBool::new(false)),
+            watch_asked: Arc::new(AtomicU32::new(0)),
             watches_ended: Arc::new(AtomicU32::new(0)),
             watching_codec: Arc::new(AtomicU8::new(VideoCodec::H264 as u8)),
             needs_keyframe: Arc::new(AtomicBool::new(false)),

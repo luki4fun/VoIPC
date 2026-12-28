@@ -190,11 +190,11 @@ pub(super) async fn handle_admin_kick(
             .get(&target_sid)
             .is_some_and(|s| s.is_spared())
     {
-        admin_error(
-            tx,
-            "only an admin can kick or ban an admin or someone with privileges",
-        )
-        .await;
+        let why = match state.names_of(target_id).await.1 {
+            Some(_) => crate::state::SPARED_UNNAMED,
+            None => "only an admin can kick or ban an admin or someone with privileges",
+        };
+        admin_error(tx, why).await;
         return;
     }
     let reason = ban_reason(reason);

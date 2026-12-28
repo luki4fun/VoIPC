@@ -38,20 +38,22 @@ interface KnownEntry {
 }
 
 /** The placeholders, numbered per kind in the order the things come; the first thing that
- *  names a value keeps it. */
+ *  names a value keeps it. `Anna` and `anna` are two people's names, so each has its own. */
 function knownEntries(known: KnownThing[], anyCase: boolean): KnownEntry[] {
   const counts = { server: 0, user: 0, channel: 0 };
   const seen = new Set<string>();
+  const seenAnyCase = new Set<string>();
   const out: KnownEntry[] = [];
   for (const thing of known) {
     const fold = anyCase || thing.kind === "server";
     const values = [...new Set(thing.values.map((v) => v.trim()))].filter(
-      (v) => (v.length >= MIN_KNOWN || isUnspaced(v[0])) && v.toLowerCase() !== APP_NAME && !seen.has(v.toLowerCase()),
+      (v) => (v.length >= MIN_KNOWN || isUnspaced(v[0])) && v.toLowerCase() !== APP_NAME && !seen.has(v) && !seenAnyCase.has(v.toLowerCase()),
     );
     if (values.length === 0) continue;
     const placeholder = `${thing.kind}-${++counts[thing.kind]}`;
     for (const value of values) {
-      seen.add(value.toLowerCase());
+      seen.add(value);
+      if (fold) seenAnyCase.add(value.toLowerCase());
       out.push({ value, fold, placeholder });
     }
   }

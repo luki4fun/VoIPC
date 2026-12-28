@@ -599,7 +599,8 @@ Off unless the operator sets `[accounts] mode`. Then the server keeps a database
 - Files you sent or loaded, still sealed under their keys: up to 1 GB by default on the desktop and 256 MB on Android (Settings → Files), in memory only in the browser
 - With an account: a remembered device's key and, with it, the key to your vault (desktop: inside the encrypted
   chat history, or only in memory while that is off; browser: IndexedDB, under a key the page cannot export),
-  how far it has read the server's copies, and whom it has named as readers
+  how far it has read the server's copies, and whom it has named as readers; in the browser also which chats you cleared
+  or closed, and when
 - Which account id each server address gave at its last sign-in (desktop: `relay_ids` in `settings.json`; browser: `voipc.relay_ids` in localStorage)
 - Desktop, for the group key: `gk_local.bin`, the pair this device holds channel keys with and each channel's floor (not encrypted at rest)
 

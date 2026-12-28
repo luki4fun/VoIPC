@@ -40,6 +40,9 @@ export class Gk {
 
   private building = false;
 
+  /** The relay's `GroupKeys` was taken: once a connection (gk_net.rs `on_group_keys`). */
+  private begun = false;
+
   /** A signed-in connection's row in this browser's store of group-key counters
    *  (gk-mirror.ts), and the timer of its next write. */
   private mirrorKey: string | null = null;
@@ -56,6 +59,9 @@ export class Gk {
   });
 
   handleGroupKeys(b: Body): void {
+    // A second one changes nothing: what the page kept was handed over at the first
+    if (this.begun) return;
+    this.begun = true;
     // The relay's run, for the front end's reconnect: a room is the same room only on the
     // same run (dive 6 F6, lib/rejoin-rules.ts `rejoinsVoice`). Said whatever the key does
     this.s.emit("relay-run", { run: Array.from(b.run as number[], (x) => x.toString(16).padStart(2, "0")).join("") });

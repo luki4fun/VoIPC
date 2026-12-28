@@ -8,6 +8,7 @@ fn to_decode(n: u8, key: bool, gap: bool) -> ToDecode {
         data: vec![n],
         key,
         gap,
+        watch: 0,
     }
 }
 
@@ -86,6 +87,16 @@ fn the_first_frame_back_from_the_webview_breaks_the_decoders_chain_and_asks_for_
     watch.last_keyframe_request = now - std::time::Duration::from_secs(10);
     watch.handed(Pushed::Native(vec![8]), true, 7);
     assert_eq!(decode_rx.try_recv().unwrap(), to_decode(8, true, false));
+
+    // The watch ends: what still waits for the decoder is over, what comes after is not
+    watch.handed(Pushed::Native(vec![8]), true, 7);
+    let before = decode_rx.try_recv().unwrap();
+    assert!(!before.is_over(&ended));
+    ended.fetch_add(1, Ordering::SeqCst);
+    assert!(before.is_over(&ended));
+    assert!(watch.ended());
+    watch.handed(Pushed::Native(vec![8]), true, 7);
+    assert!(!decode_rx.try_recv().unwrap().is_over(&ended));
 
     // The keyframe of the share asked for next, before the relay's word that we watch it: it
     // opens its own sharer's decoder, or it was lost with the one before

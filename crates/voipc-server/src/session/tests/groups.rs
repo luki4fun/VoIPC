@@ -1095,3 +1095,42 @@ async fn nothing_sent_is_done_once_the_connection_was_told_to_go() {
     ann.assert_closed().await;
     assert_eq!(state.channels.read().await.len(), 1, "the lobby alone");
 }
+
+/// Two editors at once: the second is asked of the gate as the first one left it, and not of
+/// the one it read before.
+#[tokio::test]
+async fn a_gate_changed_meanwhile_is_the_one_an_editor_must_pass() {
+    let (state, _db) = relay_state(AccountsMode::Optional, RegistrationMode::Open).await;
+    group(&state, "staff", None, &[]).await;
+    let (mut ann, _, _) = admin_account(&state, "ann").await;
+    let (_eve, ei) = register(&state, "eve").await;
+    let eve = *state.account_sessions.get(&ei.id).unwrap();
+    grant(&state, eve, &["voipc:channels"]);
+    let room = create(&mut ann, "staffroom", false).await;
+
+    let turn = state.gate_turn.lock().await;
+    let set = tokio::spawn({
+        let state = state.clone();
+        async move {
+            let gate = ChannelGate {
+                groups: vec![],
+                speakers: vec!["staff".into()],
+            };
+            crate::gates::set(&state, eve, room, gate).await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!set.is_finished(), "one gate at a time");
+    state
+        .channels
+        .write()
+        .await
+        .get_mut(&room)
+        .unwrap()
+        .gate
+        .groups = vec!["staff".into()];
+    drop(turn);
+    assert_eq!(set.await.unwrap(), Err("channel does not exist".into()));
+    let gate = state.channels.read().await[&room].gate.clone();
+    assert_eq!((gate.groups, gate.speakers), (vec!["staff".into()], vec![]));
+}

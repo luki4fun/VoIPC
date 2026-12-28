@@ -27,6 +27,11 @@ MAX_REPORT = 256 * 1024
 MAX_STORED = 200 * 1024 * 1024
 PER_HOUR = 5
 PER_DAY = 200
+# Of the day's, for one IPv6 /48 or IPv4 /24: a house has many /64s
+PER_NET = 20
+# Seconds a report's body may take in all, and how many may be on their way at once
+BODY_TIME = 30
+MAX_OPEN = 32
 KEEP = 30 * 24 * 3600
 PING_EVERY = 15 * 60
 LETTERS = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -48,33 +53,60 @@ def sender(address: str) -> str:
     return str(ipaddress.ip_network((ip, 64), strict=False)) if ip.version == 6 else str(ip)
 
 
+def net_of(who: str) -> str:
+    """What a day's share is kept under: `who` with everybody around it."""
+    try:
+        net = ipaddress.ip_network(who)
+    except ValueError:
+        return who
+    return str(net.supernet(new_prefix=48 if net.version == 6 else 24))
+
+
+def size(f: Path) -> int:
+    """0 for one that was fetched meanwhile."""
+    try:
+        return f.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
 class Inbox:
     def __init__(self, folder: Path):
         self.folder = folder
         self.lock = threading.Lock()
         self.hour: dict[str, deque[float]] = defaultdict(deque)
-        self.day: deque[float] = deque()
+        self.day: deque[tuple[float, str]] = deque()
+        self.open = threading.BoundedSemaphore(MAX_OPEN)
         self.unsaid = 0
         self.pinged = 0.0
 
     def allows(self, who: str, now: float) -> bool:
-        """Takes one report off `who`'s budget and the day's, if both have one."""
+        """Takes one report off `who`'s hour, if there is one left."""
         with self.lock:
             mine = self.hour[who]
             while mine and mine[0] < now - 3600:
                 mine.popleft()
-            while self.day and self.day[0] < now - 86400:
-                self.day.popleft()
-            if len(mine) >= PER_HOUR or len(self.day) >= PER_DAY:
+            if len(mine) >= PER_HOUR:
                 return False
             mine.append(now)
-            self.day.append(now)
+            return True
+
+    def allows_today(self, who: str, now: float) -> bool:
+        """Takes one report off the day's and the share of `who`'s net in it. Once the report is
+        here, or announcing some would use up everybody's day."""
+        net = net_of(who)
+        with self.lock:
+            while self.day and self.day[0][0] < now - 86400:
+                self.day.popleft()
+            if len(self.day) >= PER_DAY or sum(n == net for _, n in self.day) >= PER_NET:
+                return False
+            self.day.append((now, net))
             return True
 
     def keep(self, sealed: bytes) -> str | None:
         """Stores a report under its reference; None when the disk's share is used up."""
         with self.lock:
-            if sum(f.stat().st_size for f in self.folder.glob("*-*")) + len(sealed) > MAX_STORED:
+            if sum(size(f) for f in self.folder.glob("*-*")) + len(sealed) > MAX_STORED:
                 return None
             name = reference(sealed)
             part = self.folder / "part"
@@ -88,8 +120,11 @@ class Inbox:
         """Reports past their 30 days, and addresses past their hour."""
         with self.lock:
             for f in self.folder.glob("*-*"):
-                if f.stat().st_mtime < now - KEEP:
-                    f.unlink()
+                try:
+                    if f.stat().st_mtime < now - KEEP:
+                        f.unlink()
+                except FileNotFoundError:
+                    pass  # Fetched meanwhile
             for who in [w for w, times in self.hour.items() if not times or times[-1] < now - 3600]:
                 del self.hour[who]
 
@@ -119,11 +154,29 @@ def handler(inbox: Inbox) -> type[BaseHTTPRequestHandler]:
             who = sender(self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[-1])
             if not inbox.allows(who, time.time()):
                 return self.answer(429)
-            sealed = self.rfile.read(int(length))
+            if not inbox.open.acquire(blocking=False):
+                return self.answer(503)
+            try:
+                sealed = self.body(int(length))
+            finally:
+                inbox.open.release()
             if len(sealed) != int(length):
                 return self.answer(400)
+            if not inbox.allows_today(who, time.time()):
+                return self.answer(429)
             name = inbox.keep(sealed)
             return self.answer(200, name) if name else self.answer(507)
+
+        def body(self, length: int) -> bytes:
+            """What came of it within `BODY_TIME`: `timeout` alone is for each piece."""
+            until = time.monotonic() + BODY_TIME
+            got = b""
+            while len(got) < length and time.monotonic() < until:
+                piece = self.rfile.read1(length - len(got))
+                if not piece:
+                    break
+                got += piece
+            return got
 
         def answer(self, status: int, text: str = "") -> None:
             self.send_response_only(status)
@@ -142,6 +195,15 @@ def handler(inbox: Inbox) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+def tend(inbox: Inbox, address: str, now: float) -> None:
+    """The minute's work. Nothing in it may end the process: its budgets go with it."""
+    for work in (lambda: inbox.sweep(now), lambda: inbox.ping(address, now)):
+        try:
+            work()
+        except Exception as e:
+            print(f"the sweep or the ping did not work: {e.__class__.__name__}", flush=True)
+
+
 def main() -> None:
     inbox = Inbox(Path(os.environ.get("STATE_DIRECTORY", "reports")))
     inbox.folder.mkdir(mode=0o700, exist_ok=True)
@@ -149,11 +211,7 @@ def main() -> None:
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     while True:
-        inbox.sweep(time.time())
-        try:
-            inbox.ping(os.environ.get("INBOX_PING", ""), time.time())
-        except OSError as e:
-            print(f"the ping did not go: {e.__class__.__name__}", flush=True)
+        tend(inbox, os.environ.get("INBOX_PING", ""), time.time())
         time.sleep(60)
 
 

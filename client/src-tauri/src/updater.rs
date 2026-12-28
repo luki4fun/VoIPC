@@ -45,6 +45,13 @@ fn feed(version: &str) -> &'static str {
     }
 }
 
+/// Whether an update to `found` is for a build of `ours`: a release candidate only for one
+/// itself. Published as a full release by mistake, one stands in the stable feed.
+#[cfg(not(target_os = "android"))]
+fn for_us(found: &str, ours: &str) -> bool {
+    !found.contains('-') || ours.contains('-')
+}
+
 /// What the page is told about an update.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct UpdateInfo {
@@ -185,14 +192,14 @@ mod desktop {
         }
         .await;
         match found {
-            Ok(Some(update)) => {
+            Ok(Some(update)) if for_us(&update.version, env!("CARGO_PKG_VERSION")) => {
                 let info = info_of(&update);
                 tracing::info!("VoIPC {} is available", info.version);
                 updates.set(Some(update));
                 let _ = app.emit("update-available", &info);
                 Ok(Some(info))
             }
-            Ok(None) => {
+            Ok(_) => {
                 updates.set(None);
                 Ok(None)
             }
@@ -454,6 +461,9 @@ mod tests {
         assert_eq!(feed("1.0.0-rc.1"), RC_FEED);
         assert_eq!(feed("1.0.0"), STABLE_FEED);
         assert_eq!(feed("1.2.3"), STABLE_FEED);
+        // Published without the pre-release box, one stands in the stable feed
+        assert!(!for_us("1.3.0-rc.1", "1.2.3") && for_us("1.3.0", "1.2.3"));
+        assert!(for_us("1.3.0-rc.2", "1.3.0-rc.1") && for_us("1.3.0", "1.3.0-rc.1"));
     }
 
     /// R4-09: About shows the notices file, never the page that stands in

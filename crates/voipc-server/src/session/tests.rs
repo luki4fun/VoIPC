@@ -195,11 +195,16 @@ async fn a_connection_task_that_dies_still_cleans_up() {
     let state = admin_state();
     let _alice = connect(&state, "alice", IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
     assert_eq!(state.user_count(), 1);
-    drop(CleanupGuard {
-        state: Some(state.clone()),
-        user_id: 1,
-        session_id: 1,
-    });
+    drop(CleanupGuard::new(
+        &state,
+        1,
+        1,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+    ));
+    everyone_gone(&state).await;
+}
+
+async fn everyone_gone(state: &ServerState) {
     tokio::time::timeout(HANG, async {
         while state.user_count() > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -207,6 +212,88 @@ async fn a_connection_task_that_dies_still_cleans_up() {
     })
     .await
     .expect("the session was cleaned up");
+}
+
+/// A connection stopped from outside while it waits for its session's cleanup (a transport
+/// waits ten seconds for it) does not leave the cleanup half done, and its slot is back in the
+/// pre pool once its task is gone, where the transport takes it out.
+#[tokio::test]
+async fn a_connection_stopped_during_its_cleanup_leaves_nothing_behind() {
+    use std::sync::atomic::Ordering;
+    let state = admin_state();
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let slot = state.limits.acquire_slot(ip).unwrap();
+    let mut alice = connect(&state, "alice", ip).await;
+    settled(&mut alice).await;
+    let in_all = || {
+        let limits = &state.limits;
+        (
+            limits.pre_total.load(Ordering::Relaxed),
+            limits.total.load(Ordering::Relaxed),
+        )
+    };
+    assert_eq!(in_all(), (0, 1), "signed in, it counts in the main pool");
+
+    // Its cleanup cannot get past the channels
+    let held = state.channels.write().await;
+    let Client {
+        stream, handler, ..
+    } = alice;
+    drop(stream);
+    tokio::time::timeout(HANG, async {
+        while in_all().1 > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the cleanup started");
+    assert!(!handler.is_finished());
+    handler.abort();
+    assert!(handler.await.unwrap_err().is_cancelled());
+    assert_eq!(in_all(), (1, 0));
+    drop(slot);
+    assert_eq!(in_all(), (0, 0));
+
+    drop(held);
+    everyone_gone(&state).await;
+    assert_eq!(in_all(), (0, 0));
+}
+
+/// A session is listed before its sign-in has returned: whoever drops what the sign-in gives
+/// takes the session out again.
+#[tokio::test]
+async fn a_sign_in_nobody_goes_on_with_is_taken_out_again() {
+    let state = admin_state();
+    let (mut stream, mut server) = tokio::io::duplex(65536);
+    let hello = ClientMessage::Authenticate {
+        username: "alice".into(),
+        protocol_version: PROTOCOL_VERSION,
+        app_version: APP_VERSION.to_string(),
+        identity_key: None,
+        prekey_bundle: None,
+        account: None,
+    };
+    stream
+        .write_all(&encode_client_msg(&hello).unwrap())
+        .await
+        .unwrap();
+    let (media_tx, _media_rx) = mpsc::channel(8);
+    let (sid_tx, _sid_rx) = oneshot::channel();
+    let admitted = authenticate(
+        &mut server,
+        &mut BytesMut::new(),
+        &state,
+        "alice",
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        media_tx,
+        sid_tx,
+        Some(TEST_BIND),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.user_count(), 1);
+    drop(admitted);
+    everyone_gone(&state).await;
 }
 
 /// A bundle with `n` one-time keys and a Kyber key of the real size.
@@ -1164,6 +1251,7 @@ mod post_cap;
 
 mod upgrade_1_14;
 
+mod account_changes;
 mod accounts;
 mod admin;
 mod auth;

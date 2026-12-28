@@ -47,7 +47,8 @@
   import { applyChannelEvent, applyStoredDmEvent, fileStoredDm } from "../stores/chat.js";
   import { chatUnlocked, joinedTextChannelIds } from "../stores/chat-state.js";
   import { decideLegacyHistory } from "../stores/chat-legacy.js";
-  import { loadBrowserMarks, noteReadUpto, releaseBrowserMarks } from "../stores/chat-save.js";
+  import { forgetOnThisDevice } from "../forget-account.js";
+  import { loadBrowserMarks, noteReadUpto } from "../stores/chat-save.js";
   import { purgeWritten } from "../stores/chat-purge.js";
   import { setHistoryScope } from "../stores/history-scope.js";
   import { answered, noteAwayNews } from "../stores/away-news.js";
@@ -535,8 +536,7 @@
         const name = get(account.peek(server))?.name ?? "";
         // Nothing of it is any use here now: the remembered device, the
         // server's account id (a new account there is another one)
-        releaseBrowserMarks(server, false);
-        invoke("forget_device", { server, name }).catch(() => {});
+        forgetOnThisDevice(server, name).catch(() => {});
         invoke("forget_relay_id", { server }).catch(() => {});
         addNotification(`${fromServer(server)}account ${name} deleted`, "info");
         break;
@@ -614,9 +614,8 @@
     // Null until the relay has said it, or from an older one: it has a password then
     const words = forgetWords(name, providers?.hasPassword !== false);
     if (words.ask && !(await confirmAction(words.ask))) return;
-    releaseBrowserMarks(server, false);
     try {
-      await invoke("forget_device", { server, name });
+      await forgetOnThisDevice(server, name);
       addNotification(`${fromServer(server)}${words.done}`, "info");
     } catch (e) {
       addNotification(String(e), "warning");

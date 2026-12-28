@@ -433,7 +433,7 @@ async fn finish<S: AsyncRead + AsyncWrite + Unpin>(
         account,
         identity_key,
         prekey_bundle,
-        vault_proven: true,
+        vault_proven: Some(std::time::Instant::now()),
         by_secret: false,
         device: None,
         auto: false,

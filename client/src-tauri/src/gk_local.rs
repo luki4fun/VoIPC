@@ -133,7 +133,9 @@ impl Store {
     }
 }
 
-/// The file, or none: one that does not read is kept aside and started anew.
+/// The file, or none: one that does not parse is kept aside and started anew. One that is there
+/// and cannot be opened is left as it is, and nothing is written over it in this run: the floors
+/// in it are what an older state of a relay is refused by.
 fn read(path: &std::path::Path) -> Loaded {
     let mut loaded = Loaded {
         file: GkFile {
@@ -142,8 +144,17 @@ fn read(path: &std::path::Path) -> Loaded {
         },
         writable: true,
     };
-    let Ok(bytes) = std::fs::read(path) else {
-        return loaded;
+    let bytes = match crate::config::read_own(path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return loaded,
+        Err(e) => {
+            tracing::warn!(
+                "{} cannot be read ({e}): left as it is, nothing is kept in it until the next start",
+                path.display()
+            );
+            loaded.writable = false;
+            return loaded;
+        }
     };
     // The version first (the file's first field), then the layout it names
     #[derive(Deserialize)]
@@ -387,5 +398,22 @@ mod tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().contains("unreadable-"));
         assert!(aside, "the old file is kept beside it");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_is_not_written_over() {
+        let path = dir("shut").join(FILE);
+        // A folder cannot be read as a file on any system
+        std::fs::create_dir(&path).unwrap();
+        let store = Store::new(Some(path.clone()));
+        let scope: Scope = ("aa".repeat(16), None);
+        assert!(store.load(&scope).is_none());
+        store.save(|| Some((scope.clone(), local(2)))).unwrap();
+        assert!(path.is_dir());
+        // The control: with nothing there it is kept
+        std::fs::remove_dir(&path).unwrap();
+        let store = Store::new(Some(path.clone()));
+        store.save(|| Some((scope, local(2)))).unwrap();
+        assert!(path.is_file());
     }
 }

@@ -112,7 +112,7 @@ fn a_0_12_settings_file_goes_off_once_through_load() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("settings.json");
     std::fs::write(&path, &text).unwrap();
-    let config = crate::config::load_config_at(&path);
+    let config = crate::config::load_config_at(&path).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(!config.share_channel_history && config.share_off_notice);
     assert!(config.share_off_once);
@@ -191,7 +191,7 @@ fn a_1_11_settings_file_loads_and_saves_every_key_back() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("settings.json");
     std::fs::write(&path, &text).unwrap();
-    let loaded = crate::config::load_config_at(&path);
+    let loaded = crate::config::load_config_at(&path).unwrap();
     let after = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(after, text, "a start rewrote the 1.11 settings");

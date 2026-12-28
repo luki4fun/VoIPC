@@ -317,3 +317,65 @@ async fn a_channel_that_is_gone_is_said_the_same_way_everywhere() {
     };
     assert_eq!(reason, "channel does not exist");
 }
+
+/// A nameless join says nothing of who it was: an admin's mark, or a muted one's, is as good
+/// as a name where there is one such.
+#[tokio::test]
+async fn a_join_that_names_nobody_shows_no_marks_either() {
+    let state = admin_state();
+    let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut alice = connect(&state, "alice", lo).await;
+    let mut bob = connect(&state, "bob", lo).await;
+    let mut boss = connect(&state, "boss", lo).await;
+    let boss_id = *state.username_to_session.get("boss").unwrap();
+    grant(&state, boss_id, &["*"]);
+    {
+        let mut s = state.sessions.get_mut(&boss_id).unwrap();
+        (s.is_muted, s.is_deafened, s.shares_history) = (true, true, true);
+    }
+    alice
+        .send(&ClientMessage::CreateChannel {
+            name: "back room".into(),
+            password: Some("pw".into()),
+            proximity: ProximityMode::Off,
+            anonymous: false,
+            text: false,
+        })
+        .await;
+    let m = alice
+        .expect("ChannelCreated", |m| {
+            matches!(m, ServerMessage::ChannelCreated { .. })
+        })
+        .await;
+    let ServerMessage::ChannelCreated { channel } = m else {
+        unreachable!()
+    };
+    let room = channel.channel_id;
+    let joined = |m: &ServerMessage| matches!(m, ServerMessage::UserJoined { user } if user.channel_id == room);
+    bob.expect("the maker's join", joined).await;
+    settled(&mut alice).await;
+    boss.send(&ClientMessage::JoinChannel {
+        channel_id: room,
+        password: Some("pw".into()),
+    })
+    .await;
+
+    let ServerMessage::UserJoined { user } = alice.expect("a member's", joined).await else {
+        unreachable!()
+    };
+    assert!(user.is_admin && user.is_muted, "the control: {user:?}");
+    let ServerMessage::UserJoined { user } = bob.expect("an outsider's", joined).await else {
+        unreachable!()
+    };
+    assert_eq!((user.user_id, user.username.as_str()), (0, ""));
+    assert!(
+        !(user.is_admin
+            || user.is_moderator
+            || user.shares_history
+            || user.is_muted
+            || user.is_deafened
+            || user.is_screen_sharing),
+        "{user:?}"
+    );
+    assert!(user.badges.is_empty(), "{user:?}");
+}

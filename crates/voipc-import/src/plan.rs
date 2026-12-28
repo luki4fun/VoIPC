@@ -16,7 +16,7 @@ use voipc_protocol::types::{
 
 use crate::api::{Api, Fail, Transport};
 use crate::fit::{self, FitRow, TOPIC_BYTES};
-use crate::gates::{self, ChannelGates, Server};
+use crate::gates::{self, ChannelGates, HistoryOff, Server};
 use crate::model::{
     self, Application, Ban, Channel, Emoji, Guild, GuildBrief, Member, Message, Overwrite, Role,
     Search, Sticker, ThreadList, User, ANNOUNCEMENT, ANNOUNCEMENT_THREAD, CATEGORY, PRIVATE_THREAD,
@@ -368,13 +368,18 @@ pub fn without_closed_since(dry_run: &Read, now: &Read, choices: &Choices) -> (C
             continue;
         };
         let (before, after) = (gates::gates_of(&then, old), gates::gates_of(&server, ch));
-        if (after.private && !before.private) || (after.history_off && !before.history_off) {
+        let closed = after.private && !before.private;
+        if closed || (after.history_off.is_some() && before.history_off.is_none()) {
             choices.messages_on.remove(&ch.id);
+            let what = match after.history_off {
+                Some(HistoryOff::ShutOut) if !closed => "one person was kept out of it",
+                _ => "closed",
+            };
             notes.push(Note::screen(
                 "closed_since",
                 Some(ch.id),
                 format!(
-                    "#{}: closed on Discord since the dry-run, so its messages did not come. A new \
+                    "#{}: {what} on Discord since the dry-run, so its messages did not come. A new \
                      dry-run shows it as it is.",
                     ch.name
                 ),
@@ -707,12 +712,15 @@ fn start_of(
         // On every run, cursor or not: how far it was read is the relay's word, which must not
         // stand in for the operator's tick. `Go on` keeps the ticks it was given in `job`.
         Some(private.private_why.clone())
-    } else if private.history_off {
+    } else {
         // A cursor does not settle this one: closing the history alone leaves `see` open, so
         // the relay's refusal of a channel closed since never sees it.
-        Some("Some could see it without reading its history.".to_string())
-    } else {
-        None
+        private.history_off.map(|off| match off {
+            HistoryOff::SeenUnread => "Some could see it without reading its history.".to_string(),
+            HistoryOff::ShutOut => {
+                "One person was kept out of it by name, and could read it here.".to_string()
+            }
+        })
     };
     Start {
         left_out,

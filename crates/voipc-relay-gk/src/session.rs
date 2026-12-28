@@ -222,6 +222,11 @@ impl Groups {
                 gen,
                 versions,
             } => {
+                // Before it waits: what waits is counted as `SMALL`, whatever it names
+                if versions.len() > gk::LISTS_WANTED_MAX {
+                    self.refuse(sid, &group, refused_what::COMMIT, refused_why::TOO_LARGE);
+                    return;
+                }
                 // A keyholder's asks are refused as `COMMIT`'s (mod.rs `Msg::Keyring`)
                 if !self.post(&group, Msg::Lists { sid, gen, versions }, SMALL, false) {
                     self.refuse(sid, &group, refused_what::COMMIT, refused_why::RATE);

@@ -73,7 +73,7 @@ struct Frame {
 #[derive(Debug, PartialEq)]
 pub enum Pushed {
     Queued,
-    /// A keyframe whose picture is past the caps (`frame_size`): dropped.
+    /// A frame that names a picture past the caps (`voipc_share::picture_size`): dropped.
     TooLarge,
     /// Not watched through the WebView: the frame back, for the native decoder.
     Native(Vec<u8>),
@@ -162,9 +162,10 @@ impl Queue {
             return Pushed::Native(data);
         };
         // A codec this build has no coder for (AV1) is not measured: its decoder refuses it
-        if key
-            && voipc_share::codec::codec_of(codec)
-                .is_some_and(|c| !l4f_video::frame_size::keyframe_fits(c, &data))
+        // Any frame is, whatever its sender calls it: the decoder goes by what is in it
+        let past_caps = |w, h| !l4f_video::frame_size::fits(w, h);
+        if voipc_share::codec::codec_of(codec)
+            .is_some_and(|c| voipc_share::picture_size::any(c, &data, past_caps))
         {
             self.gap = true;
             return Pushed::TooLarge;
@@ -842,7 +843,12 @@ mod tests {
         let huge = vec![
             0x50, 0x2f, 0x02, 0x9d, 0x01, 0x2a, 0x00, 0x10, 0x00, 0x09, 0, 0,
         ];
-        assert_eq!(q.push(whole(huge, true, false), 0), Pushed::TooLarge);
+        assert_eq!(
+            q.push(whole(huge.clone(), true, false), 0),
+            Pushed::TooLarge
+        );
+        // Nor one its sender calls a delta
+        assert_eq!(q.push(whole(huge, false, false), 0), Pushed::TooLarge);
         let ok = vec![
             0x50, 0x2f, 0x02, 0x9d, 0x01, 0x2a, 0x56, 0x05, 0x00, 0x03, 0, 0,
         ];

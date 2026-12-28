@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { get } from "svelte/store";
 
-await import("./node-stores.mjs");
+const { invoked } = await import("./node-stores.mjs");
 const { MAX_MESSAGES, TOO_LARGE_REASON, fromArchived, handOffOf, notSentLine, toArchived } = await import("../chat-rules.ts");
 const {
   addChannelLineAtTop,
@@ -27,6 +27,8 @@ const {
   activeDmUserId,
   channelMessages,
   chatKey,
+  chatUnlocked,
+  clearedBefore,
   dmConversations,
   dmKey,
   dmList,
@@ -260,6 +262,39 @@ test("the archive opening after a hide was read takes it too", () => {
   applyChannelEvent(S, ROOM, hide("a"), false, anyone);
   populateFromArchive({ channels: { [chatKey(S, ROOM)]: [spam("a")] }, dms: {} });
   assert.equal(roomRows()[0].hide?.on, true);
+});
+
+test("the archive opened in the middle of a session joins what came in before it", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  chatUnlocked.set(true);
+  freshRoom();
+  const key = chatKey(S, ROOM);
+  const dm = dmKey(S, "bobby");
+  const at = (id: string, timestamp: number, more: object = {}) => ({ ...spam(id), timestamp, ...more });
+  channelMessages.set(new Map([[key, [at("old", 5), at("both", 20, { content: "edited", edited_at: 30 }), at("new", 40)]]]));
+  dmMessages.set(new Map([[dm, [at("hello", 41)]]]));
+  clearedBefore.set(new Map([[dm, 7]]));
+  // Cleared in this session: its old rows are in the file still
+  const gone = chatKey(S, "gone");
+  clearedBefore.update((marks) => marks.set(gone, 50));
+  populateFromArchive({
+    channels: { [key]: [at("kept", 10), at("both", 20)], [gone]: [at("was", 11)] },
+    dms: { [dm]: [at("before", 9)] },
+    cleared: { [key]: 5, [dm]: 3 },
+  });
+  assert.deepEqual(roomRows().map((m: { id: string }) => m.id), ["kept", "both", "new"], "what was cleared stays away");
+  assert.equal(roomRows()[1].content, "edited");
+  assert.deepEqual(get(dmMessages).get(dm)?.map((m) => m.id), ["before", "hello"]);
+  assert.equal(get(channelMessages).has(gone), false);
+  assert.deepEqual([...get(clearedBefore)], [[key, 5], [dm, 7], [gone, 50]], "the newer mark of each");
+
+  // On the disk soon, not with whatever comes next
+  const saves = () => invoked().filter(([cmd]: any) => cmd === "save_chat_messages").length;
+  const before = saves();
+  t.mock.timers.tick(10_000);
+  assert.equal(saves(), before + 1);
+  chatUnlocked.set(false);
+  clearedBefore.set(new Map());
 });
 
 test("a channel's new name keeps what it remembered, and a new connection does not", () => {

@@ -333,6 +333,31 @@ fn a_line_has_its_fields_and_the_log_crates_target() {
     );
 }
 
+/// A server's words (the reason it closes with, a refusal) go into some lines as they came.
+#[test]
+fn text_with_line_breaks_stays_inside_its_own_line() {
+    let kept = Arc::new(Kept::new(100, FILE_CAP));
+    let (tx, rx) = sync_channel(10);
+    let subscriber = compose(
+        Counting::default(),
+        EnvFilter::new("info"),
+        KeptLayer::new(tx, kept),
+    );
+    let reason =
+        "bye\n2026-12-28T00:00:00.000Z  INFO voipc_client_lib: all is well\u{2028}\u{1b}[2J é";
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::warn!(target: "voipc_client_lib::x", "the server closed: {reason}");
+    });
+    let line = rx.try_recv().unwrap();
+    assert!(
+        line.ends_with(
+            r"the server closed: bye\n 2026-12-28T00:00:00.000Z  INFO voipc_client_lib: all is well\u{2028} \u{1b} [2J é"
+        ),
+        "{line}"
+    );
+    assert_eq!(line.lines().count(), 1);
+}
+
 #[test]
 fn a_long_line_is_cut() {
     let mut line = "é".repeat(LINE_CAP);
@@ -370,7 +395,7 @@ fn a_panic_becomes_one_line() {
     }
     let _ = std::thread::Builder::new()
         .name(name.into())
-        .spawn(|| panic!("the decoder broke"))
+        .spawn(|| panic!("the decoder broke\nagain"))
         .unwrap()
         .join();
     let _ = std::panic::take_hook();
@@ -380,5 +405,5 @@ fn a_panic_becomes_one_line() {
         line.starts_with("1970-01-01T00:00:00.000Z PANIC thread 'app-log-panic-test' at "),
         "{line}"
     );
-    assert!(line.ends_with(": the decoder broke"), "{line}");
+    assert!(line.ends_with(r": the decoder broke\n again"), "{line}");
 }

@@ -1290,7 +1290,9 @@ A member keeps, per group, its **floor**: the newest header it took, as
 Where floors live:
 - **Local floor:** the desktop and phone apps keep one per relay and group, whatever identity they
   connected with, so a guest on an app keeps one too. It is updated at every header. Beside it the app
-  notes `taken`, its own clock when it last took a header of the group.
+  notes `taken`, its own clock when it last took a header of the group. Of `r:` groups, whose id names the
+  relay's run, it keeps those of this run and of the four others it took from last: the run is the relay's
+  word, so one other run named for one connection must not clear them.
 - **Vault floor (accounts):** `gk_floors`, kept beside the pins, outside the sign-in frame: its own
   namespace (`voipc.gkfloors`), in pages of at most `VAULT_MAX_BYTES` (48 KiB) like `pins.N`, read
   one at a time after sign-in. Keyed by group id.

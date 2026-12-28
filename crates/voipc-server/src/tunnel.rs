@@ -42,7 +42,7 @@ use tokio::io::{
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use voipc_protocol::types::SessionId;
 use voipc_protocol::ws::{self, Decoder, Message};
@@ -349,14 +349,7 @@ async fn run<S>(
     reader.abort();
     writer.abort();
     media.abort();
-    if !handler.is_finished()
-        && tokio::time::timeout(Duration::from_secs(10), &mut handler)
-            .await
-            .is_err()
-    {
-        warn!(peer = %label, "control handler did not exit after EOF, aborting");
-        handler.abort();
-    }
+    web::handler_gone(handler, &label).await;
     debug!(peer = %label, "session ended");
 }
 
@@ -375,8 +368,8 @@ async fn read_side<R: AsyncRead + Unpin>(
     let mut decoder = Decoder::new(true, MAX_MESSAGE);
     decoder.feed(&leftover);
     let mut session: Option<SessionId> = None;
+    let mut signing_in = true;
     let mut bridge_open = true;
-    let mut spoke = false;
     let mut chunk = vec![0u8; 16 * 1024];
     loop {
         loop {
@@ -391,14 +384,6 @@ async fn read_side<R: AsyncRead + Unpin>(
             match message {
                 Message::Binary(data) => match data.split_first() {
                     Some((0x00, control)) => {
-                        if !spoke {
-                            spoke = true;
-                            // test-web.sh counts this line: a session the client runs here,
-                            // not a race loser it closed unused
-                            info!("session established over the TCP fallback");
-                            // On a relay that means to serve UDP, a sign that it is closed
-                            state.limits.count("tcp fallback", "session");
-                        }
                         // A write fails once the handler is gone: what the
                         // client still says goes nowhere, but it is read
                         if bridge_open && bridge.write_all(control).await.is_err() {
@@ -406,9 +391,6 @@ async fn read_side<R: AsyncRead + Unpin>(
                         }
                     }
                     Some(_) => {
-                        if session.is_none() {
-                            session = sid_rx.try_recv().ok();
-                        }
                         if let Some(session_id) = session {
                             media::handle_packet(session_id, Bytes::from(data), &state).await;
                         }
@@ -423,7 +405,23 @@ async fn read_side<R: AsyncRead + Unpin>(
                 Message::Ping(_) | Message::Pong(_) => {}
             }
         }
-        let read = tokio::time::timeout(IDLE_TIMEOUT, stream.read(&mut chunk)).await;
+        let read = tokio::select! {
+            biased;
+            signed_in = &mut sid_rx, if signing_in => {
+                signing_in = false;
+                if let Ok(session_id) = signed_in {
+                    session = Some(session_id);
+                    // test-web.sh counts this line: a session the client runs here, not a race
+                    // loser it closed unused. Said once it signed in: a stranger could fill
+                    // the log with it
+                    info!("session established over the TCP fallback");
+                    // On a relay that means to serve UDP, a sign that it is closed
+                    state.limits.count("tcp fallback", "session");
+                }
+                continue;
+            }
+            read = tokio::time::timeout(IDLE_TIMEOUT, stream.read(&mut chunk)) => read,
+        };
         let n = match read {
             Ok(Ok(n)) if n > 0 => n,
             _ => return,

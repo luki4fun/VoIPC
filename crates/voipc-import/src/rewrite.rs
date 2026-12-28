@@ -15,6 +15,8 @@ use crate::names::{bad_name_char, clip_bytes, clip_chars, display_name};
 
 /// The name an ex-member's posts go under when they are anonymised.
 pub const FORMER_MEMBER: &str = "Former member";
+/// What stands behind the name a webhook's post came under.
+const WEBHOOK: &str = " (webhook)";
 /// Kinds of message that give a row: default, reply, slash command, context menu.
 const KEPT_KINDS: [u8; 4] = [TEXT, 19, 20, 23];
 /// What the relay takes of a row (`archive_put`).
@@ -475,13 +477,15 @@ fn body_of(m: &Message, names: &Names) -> String {
 /// Who a row says wrote it. None: the row does not come.
 fn author_of(m: &Message, names: &Names) -> Option<(Option<u64>, String)> {
     if m.webhook_id.is_some() {
-        let name = display_name(&m.author.username);
+        // Whoever has its address names each post, so it says what it is: a member's name would
+        // stand there like the member's own
+        let name = clip_chars(&display_name(&m.author.username), 64 - WEBHOOK.len()).to_string();
         return Some((
             None,
             if name.is_empty() {
                 "Webhook".into()
             } else {
-                name
+                name + WEBHOOK
             },
         ));
     }

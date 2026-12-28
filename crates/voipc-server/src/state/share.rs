@@ -25,6 +25,11 @@ impl ServerState {
         let channel = channels
             .get_mut(&channel_id)
             .ok_or_else(|| anyhow::anyhow!("channel not found"))?;
+        // A kick may have come between the session's word for its room and this lock, and its
+        // cleanup be done: the share would stay for good
+        if !channel.members.contains(&user_id) {
+            anyhow::bail!(NOT_IN_ROOM);
+        }
         if !channel.info.screen_share {
             anyhow::bail!("screen sharing is off in this channel");
         }
@@ -189,6 +194,10 @@ impl ServerState {
         let channel = channels
             .get(&channel_id)
             .ok_or_else(|| anyhow::anyhow!("channel not found"))?;
+        // As in `start_screen_share`: put out of the room meanwhile, they would go on watching
+        if !channel.members.contains(&viewer_user_id) {
+            anyhow::bail!(NOT_IN_ROOM);
+        }
         let Some(share) = channel.screen_shares.get(&sharer_user_id) else {
             anyhow::bail!("user is not screen sharing");
         };
@@ -242,9 +251,9 @@ impl ServerState {
                 }
             }
         }
-        let first_viewer = share.viewers.insert(viewer_user_id) && share.viewers.len() == 1;
+        share.viewers.insert(viewer_user_id);
         // Again on a watch of the same share too: it is the list, so nobody is in it twice
-        self.refan(channel_id, share);
+        let first_viewer = self.refan(channel_id, share);
 
         Ok(Watched {
             sharer_sid: share.sharer_session_id,
@@ -650,8 +659,8 @@ impl ServerState {
     /// channel is left alone: only `start_screen_share` makes one, so a share left behind in
     /// a channel its sharer has moved out of never takes over the fan of the share in force.
     /// Viewers on an edge are not in it: their edge's feed is (`Fan::feeds`), and the count
-    /// is of everyone.
-    pub(super) fn refan(&self, channel_id: ChannelId, share: &ScreenShareSession) {
+    /// is of everyone. Whether the sharer was told to start by this (`ShareNews::viewers_now`).
+    pub(super) fn refan(&self, channel_id: ChannelId, share: &ScreenShareSession) -> bool {
         let local: LocalViewers = share
             .viewers
             .iter()
@@ -661,12 +670,14 @@ impl ServerState {
         if let Some(mut fan) = self.share_fans.get_mut(&share.sharer_user_id) {
             if fan.channel_id == channel_id {
                 fan.local = local;
-                fan.news
+                return fan
+                    .news
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .viewers_now(share.viewers.len() as u32);
             }
         }
+        false
     }
 
     /// A viewer of `sharer`'s share lost frames (`ClientMessage::VideoLossReport`, already
@@ -943,7 +954,8 @@ impl From<VideoCodec> for ShareFormat {
 #[derive(Debug)]
 pub struct Watched {
     pub sharer_sid: SessionId,
-    /// This watch is the share's first viewer: its sharer starts encoding for it, on a keyframe.
+    /// Nobody watched, as far as the sharer was told: it starts encoding for this watch, on a
+    /// keyframe.
     pub first_viewer: bool,
     pub codec: VideoCodec,
     /// The share's `ShareFormat::same_clock`.
@@ -1034,8 +1046,9 @@ pub const LOSS_SUMMARY_ABOVE: u32 = 8;
 pub const LOSS_REPORT_TTL_MS: u64 = 2_000;
 
 /// What a sharer hears about its viewers, each kind at most once a second
-/// (`ServerState::share_tick`), apart from the count going to 0 or from 0, which goes at once:
-/// the app captures only while somebody watches.
+/// (`ServerState::share_tick`), apart from the count going from 0, which goes at once: the app
+/// captures only while somebody watches. Its going to 0 waits like the rest, so a viewer who
+/// comes and goes does not switch the sharer's encoder on and off as fast as they can ask.
 ///
 /// Sent under this lock, so two counts reach the app in the order they were made. Each
 /// change of who watches comes here under the `channels` write lock (`ServerState::refan`),
@@ -1069,13 +1082,16 @@ impl ShareNews {
         }
     }
 
-    /// Who watches changed: to 0 or from 0 the sharer is told at once, the rest waits for
-    /// the tick, which sends the last count of the second, if it is not what was told.
-    pub(super) fn viewers_now(&mut self, viewers: u32) {
+    /// Who watches changed: from 0 the sharer is told at once, and this says so; the rest
+    /// waits for the tick, which sends the last count of the second, if it is not what was
+    /// told.
+    pub(super) fn viewers_now(&mut self, viewers: u32) -> bool {
         self.viewers = viewers;
-        if (viewers == 0) != (self.told == 0) {
+        let starts = viewers > 0 && self.told == 0;
+        if starts {
             self.tell_count();
         }
+        starts
     }
 
     pub(super) fn tell_count(&mut self) {
@@ -1175,6 +1191,9 @@ fn next_ceiling_kbps(kbps: u32) -> u32 {
         share_ceiling_kbps(1080)
     }
 }
+
+/// A share or a watch asked for a room its asker is out of by now.
+const NOT_IN_ROOM: &str = "you are not in this channel";
 
 /// A watch refused for room, not because of anything the viewer did.
 pub const SHARE_FULL: &str =

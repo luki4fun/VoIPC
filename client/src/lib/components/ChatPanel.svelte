@@ -107,6 +107,7 @@
   import ForwardDialog from "./chat/ForwardDialog.svelte";
   import ReportDialog from "./chat/ReportDialog.svelte";
   import LinkPopup from "./chat/LinkPopup.svelte";
+  import SharedTag from "./chat/SharedTag.svelte";
 
   let messagesContainer = $state<HTMLDivElement | null>(null);
 
@@ -1035,6 +1036,7 @@
           {#each pinned as p (rowKey(p))}
             <button class="ttl-choice pin-row" onclick={() => goToPinned(p)}>
               <span class="pin-who">{shortName(p.username)}</span>
+              {#if p.kind === "shared"}<SharedTag />{/if}
               <span class="pin-text">{oneLine(p)}</span>
             </button>
           {/each}

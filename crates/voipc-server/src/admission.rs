@@ -324,28 +324,9 @@ impl ConnLimits {
     /// `release`: what is being paid for is the attempt, not the connection.
     pub(super) fn take_connect_token(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
-        if self.connect_rate.len() > Self::MAX_RATE_ENTRIES {
-            // At most once a TTL. The sweep is O(entries) and takes every
-            // shard's write lock, while the thing that pushes the map past the
-            // threshold is a flood of distinct addresses — so sweeping per
-            // connect means every accept on the server pays for the flood, and
-            // it frees nothing at all while the entries are younger than the
-            // TTL. On a timer the map's ceiling is one TTL of arrivals.
-            let due = self
-                .last_sweep
-                .lock()
-                .map(|mut last| {
-                    let due = now.duration_since(*last) >= Self::RATE_ENTRY_TTL;
-                    if due {
-                        *last = now;
-                    }
-                    due
-                })
-                .unwrap_or(false);
-            if due {
-                self.connect_rate
-                    .retain(|_, e| now.duration_since(e.last_seen) < Self::RATE_ENTRY_TTL);
-            }
+        if self.connect_rate.len() > Self::MAX_RATE_ENTRIES && sweep_due(&self.last_sweep) {
+            self.connect_rate
+                .retain(|_, e| now.duration_since(e.last_seen) < Self::RATE_ENTRY_TTL);
         }
         let mut entry = self.connect_rate.entry(ip).or_insert_with(|| ConnectRate {
             limiter: RateLimiter::new(self.connect_burst, Self::CONNECT_REFILL),
@@ -395,6 +376,23 @@ impl Drop for PreSlot {
     }
 }
 
+/// Whether a table a stranger can make grow is swept now, `last` being when it last was: at
+/// most once a `RATE_ENTRY_TTL`. A sweep is O(entries) and takes every shard's write lock,
+/// while the thing that pushes a table past its threshold is a flood of distinct addresses,
+/// so one per arrival means everybody pays for the flood, and it frees nothing at all while
+/// the entries are younger than the TTL. On a timer a table's ceiling is one TTL of arrivals.
+pub(crate) fn sweep_due(last: &std::sync::Mutex<Instant>) -> bool {
+    let now = Instant::now();
+    let mut last = last
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let due = now.saturating_duration_since(*last) >= ConnLimits::RATE_ENTRY_TTL;
+    if due {
+        *last = now;
+    }
+    due
+}
+
 /// One more on `counter`, unless it is at `cap`.
 pub(super) fn reserve(counter: &AtomicU32, cap: u32) -> bool {
     counter
@@ -414,11 +412,12 @@ pub(super) fn unreserve(counter: &AtomicU32) {
 pub(super) fn decrement(map: &DashMap<IpAddr, u32>, key: IpAddr) {
     if let Some(mut count) = map.get_mut(&key) {
         *count = count.saturating_sub(1);
-        if *count == 0 {
-            drop(count);
-            map.remove(&key);
+        if *count > 0 {
+            return;
         }
     }
+    // Looked at again under the shard's lock: a connect may have counted itself since
+    map.remove_if(&key, |_, count| *count == 0);
 }
 
 #[cfg(test)]

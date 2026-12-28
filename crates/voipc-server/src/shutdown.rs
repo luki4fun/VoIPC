@@ -55,13 +55,20 @@ pub(super) async fn finish(
     // What the group keys' actors had queued (an exit, a removal proposed, an eager seat),
     // handled and written before the pool closes or the process ends (dive 4 F7)
     state.gk.drain(Duration::from_secs(3)).await;
-    if let (Some(version), Some(paths)) = (updating_to, update_paths) {
-        // Its locks go with the pool, not with the exec
-        if let Some(relay) = &state.accounts {
-            relay.store().close().await;
+    // The pool's locks go with it, not with an exec, and SQLite folds its log into the database
+    // at the last close: no `-wal` stays behind for a restored copy to meet
+    if let Some(relay) = &state.accounts {
+        let close = relay.store().close();
+        if tokio::time::timeout(Duration::from_secs(5), close)
+            .await
+            .is_err()
+        {
+            tracing::warn!("the accounts database was still in use at the stop");
         }
+    }
+    if let (Some(version), Some(paths)) = (updating_to, update_paths) {
         info!(%version, "restarting into the update");
-        update::restart(paths, &version);
+        update::restart(paths);
     }
     info!("server shut down");
 }

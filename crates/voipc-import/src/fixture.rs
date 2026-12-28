@@ -275,7 +275,7 @@ async fn the_lounge_comes_out_as_each_of_its_traps_should() {
     let hook = row(&rows, 5008);
     assert_eq!(
         (hook.author, hook.author_name.as_str()),
-        (None, "Deploy bot")
+        (None, "Deploy bot (webhook)")
     );
     // An ex-member: no name and no id. A private channel goes unnamed, a public one is named
     let zed = row(&rows, 5009);

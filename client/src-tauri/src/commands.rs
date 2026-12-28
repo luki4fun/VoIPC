@@ -980,6 +980,24 @@ mod tests {
         assert!(!is_remote_path("//home/me/ping.wav", false));
     }
 
+    /// Tauri's own image, menu and tray commands open a picture by any path the page names, past
+    /// [`refuse_remote_path`]; the page uses none of them. `core:default` holds all three.
+    #[test]
+    fn the_page_may_call_no_core_command_that_opens_a_path() {
+        let page: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let allowed: Vec<&str> = page["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().expect("a plain permission"))
+            .collect();
+        assert!(allowed.contains(&"core:event:default"), "{allowed:?}");
+        for opens in ["core:default", "core:image", "core:menu", "core:tray"] {
+            assert!(!allowed.iter().any(|p| p.starts_with(opens)), "{opens}");
+        }
+    }
+
     /// S-039: a server stored as checked against the public roots is never
     /// stored as taking a self-signed certificate by the connect or open-list
     /// saves; only `save_server` widens it, after asking.

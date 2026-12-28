@@ -1451,6 +1451,57 @@ async fn the_sweep_drops_keys_nothing_uses_any_more() {
     assert_eq!(count("SELECT COUNT(*) FROM voipc_log".into()).await, 1);
 }
 
+/// `db backup` with a newer binary, before the relay restarts into it: the copy is for going
+/// back, so neither it nor the database is migrated on the way.
+#[tokio::test]
+async fn a_backup_leaves_the_database_and_its_copy_at_the_version_they_have() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/0.12.0");
+    let tmp = std::env::temp_dir().join(format!(
+        "voipc-backup-{}",
+        hex::encode(rand::random::<[u8; 8]>())
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    for f in ["voipc.db", "accounts.key"] {
+        std::fs::copy(dir.join(f), tmp.join(f)).unwrap();
+    }
+    let at = |f: &str| {
+        let mut config = ServerConfig::default();
+        config.accounts.mode = AccountsMode::Optional;
+        config.accounts.database = format!("sqlite://{}", tmp.join(f).display());
+        config.accounts.key_file = tmp.join("accounts.key").display().to_string();
+        config
+    };
+    let migrations = |f: &'static str| {
+        let config = at(f).accounts;
+        async move {
+            let store = crate::accounts::connect(&config).await.unwrap();
+            crate::accounts::relay_migrations(&store).await.unwrap()
+        }
+    };
+    let backup = |to: &str| {
+        let path = tmp.join(to).display().to_string();
+        crate::cli::Command::Db(crate::cli::DbCommand::Backup { path })
+    };
+    let before = migrations("voipc.db").await;
+    let config = at("voipc.db");
+    // What broke off earlier is no obstacle
+    std::fs::write(tmp.join("copy.db.part"), "half").unwrap();
+    crate::cli::run_command(&config, backup("copy.db"))
+        .await
+        .unwrap();
+    assert_eq!(migrations("voipc.db").await, before);
+    assert_eq!(migrations("copy.db").await, before);
+    assert!(!tmp.join("copy.db.part").exists());
+    let again = crate::cli::run_command(&config, backup("copy.db")).await;
+    assert!(again.unwrap_err().to_string().contains("there already"));
+
+    // Control: this version would migrate it, and does for what a restore needs
+    let new = crate::cli::Command::Db(crate::cli::DbCommand::NewIncarnation);
+    crate::cli::run_command(&at("copy.db"), new).await.unwrap();
+    assert!(migrations("copy.db").await.len() > before.len());
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
 /// An accounts database as 0.12.0 left it (tests/fixtures/0.12.0, written
 /// once by 0.12.0's own code, see its README): this version opens it with
 /// its key file and migrates it, bob signs in with his password, and he
@@ -1676,4 +1727,58 @@ async fn a_channel_purge_goes_in_batches_and_a_restart_finishes_it() {
         200 + 1 + 200,
         "kept, and the note gone"
     );
+}
+
+/// A ban is written down before the relay holds to it and the connection ends: a seat the
+/// banned one's app takes back in between goes again, and none is given after.
+#[tokio::test]
+async fn a_seat_taken_back_while_a_ban_is_under_way_goes_again() {
+    let (state, _db, log) = relay_with_log().await;
+    let (mut bob, b, _) = member(&state, &log, "bob", true).await;
+    let relay = state.accounts.clone().unwrap();
+    let seats = || {
+        let relay = relay.clone();
+        async move {
+            crate::accounts::raw(&relay, "SELECT COUNT(*) FROM voipc_members")
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(seats().await, 1, "the control");
+    let ban = crate::bans::Ban {
+        id: 0,
+        label: "bob".into(),
+        reason: "spam".into(),
+        by: "admin".into(),
+        created_at: crate::bans::now_secs(),
+        expires_at: None,
+        addr: None,
+        alias: None,
+    };
+    relay
+        .ban_put(&crate::bans::Key::Account(b.id), &ban)
+        .await
+        .unwrap();
+    assert_eq!(seats().await, 0);
+    let one = AccountRequest::LogJoin { conv: log.clone() };
+    let many = AccountRequest::LogJoinMany { convs: vec![log] };
+    bob.send(&ClientMessage::Account(one.clone())).await;
+    let m = bob.expect("an answer", |m| reply(m).is_some()).await;
+    assert!(
+        matches!(reply(&m), Some(AccountReply::LogJoined { .. })),
+        "{m:?}"
+    );
+    assert_eq!(seats().await, 1, "back before the relay holds to the ban");
+
+    crate::bans::load(&state).await.unwrap();
+    assert_eq!(seats().await, 0);
+    for ask in [one, many] {
+        bob.send(&ClientMessage::Account(ask)).await;
+        let m = bob.expect("an answer", |m| reply(m).is_some()).await;
+        assert!(
+            matches!(reply(&m), Some(AccountReply::Error { .. })),
+            "{m:?}"
+        );
+        assert_eq!(seats().await, 0);
+    }
 }

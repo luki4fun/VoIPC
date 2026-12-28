@@ -24,3 +24,8 @@ export function forgetKept(server: string): void {
 export function forgetMirrorOf(server: string, name: string): string | null {
   return sessionOrSigningIn(server)?.gk.mirrorForget(name) ?? null;
 }
+
+/** The same for how far it read and whom it named as readers (account.ts `forgetCursors`). */
+export function forgetCursorsOf(server: string, name: string): string | null {
+  return sessionOrSigningIn(server)?.account?.forgetCursors(name) ?? null;
+}

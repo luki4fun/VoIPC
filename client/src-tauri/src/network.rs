@@ -220,6 +220,9 @@ async fn handle_server_message(msg: ServerMessage, cx: &ConnCtx) {
             }
         }
     }
+    if let ServerMessage::WatchRefused { sharer_user_id, .. } = &msg {
+        share::ask_over(&cx.screen, *sharer_user_id);
+    }
     // Taken as they are: the event and what of the message it carries (`passthrough`)
     let msg = match passthrough(msg) {
         ControlFlow::Break((event, data)) => {

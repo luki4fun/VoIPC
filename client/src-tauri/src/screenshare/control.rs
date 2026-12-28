@@ -51,6 +51,25 @@ pub fn enumerate_windows() -> Vec<screenshare::WindowInfo> {
     screenshare::enumerate_windows()
 }
 
+/// The words for a share whose room went while its source was being picked.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+const ROOM_CHANGED: &str =
+    "You changed rooms while choosing what to share. Start the share again to share it here.";
+
+/// Whether a share asked for in `asked` (the call's server, its room) may start in `now`: only
+/// where it was asked for. Picking a source takes as long as the person likes, and a move
+/// meanwhile (their own, a moderator's) put the picture before people they did not pick.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn still_there(asked: &(Option<String>, u32), now: &(Option<String>, u32)) -> Result<(), String> {
+    if now.1 == 0 {
+        Err("Join a voice channel first".into())
+    } else if asked != now {
+        Err(ROOM_CHANGED.into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Start sharing the screen — opens the capture session for the selected source.
 /// The actual capture task starts lazily when
 /// the frontend receives `viewer-count-changed` with count > 0.
@@ -88,14 +107,19 @@ pub async fn start_screen_share(
         // This must happen BEFORE acquiring the connection lock because it may await
         // user interaction (e.g. portal dialog on Linux).
         // (fps is stored in the frontend and passed to start_screen_capture later)
+        let asked = {
+            let conns = state.connections.read().await;
+            let room = &voice(&state, &conns)?.current_channel_id;
+            (state.voice_id(), room.load(Ordering::Relaxed))
+        };
+        still_there(&asked, &asked)?;
         let session = capture_session(&window, &state, &source_type, &source_id, again).await?;
 
         let mut conns = state.connections.write().await;
         let connection = voice_mut(&state, &mut conns)?;
 
-        if connection.current_channel_id.load(Ordering::Relaxed) == 0 {
-            return Err("Join a voice channel first".into());
-        }
+        let room = connection.current_channel_id.load(Ordering::Relaxed);
+        still_there(&asked, &(state.voice_id(), room))?;
 
         if connection.is_screen_sharing {
             return Err("Already screen sharing".into());
@@ -569,4 +593,23 @@ pub async fn set_share_preview(
         .preview_width
         .store(width.unwrap_or(0), Ordering::Relaxed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_share_starts_only_in_the_room_it_was_asked_for_in() {
+        let at = |server: &str, room: u32| (Some(server.to_string()), room);
+        let asked = at("a.example:9987", 3);
+        assert_eq!(still_there(&asked, &asked), Ok(()));
+        let refused = |now| still_there(&asked, &now).unwrap_err();
+        assert_eq!(refused(at("a.example:9987", 4)), ROOM_CHANGED);
+        assert_eq!(refused(at("b.example:9987", 3)), ROOM_CHANGED);
+        assert_eq!(
+            refused(at("a.example:9987", 0)),
+            "Join a voice channel first"
+        );
+    }
 }

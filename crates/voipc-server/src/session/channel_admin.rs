@@ -566,10 +566,10 @@ pub(super) async fn start_channel_delete_timer(state: &Arc<ServerState>, channel
         tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)).await;
 
         match state_for_task.delete_channel(channel_id).await {
-            Ok(()) => {
+            Ok(groups) => {
                 info!(channel_id, "auto-deleted empty channel after timeout");
                 let msg = ServerMessage::ChannelDeleted { channel_id };
-                broadcast_to_all(&state_for_task, &msg, None).await;
+                crate::layout::tell_who_passes(&state_for_task, &groups, &msg);
             }
             Err(_) => {
                 // Channel not empty or already deleted — no action needed

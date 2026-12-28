@@ -442,6 +442,7 @@ pub async fn connect_to_server(
         let watch_codec = screen.watching_codec.clone();
         let video_res = screen.video_resolution.clone();
         let needs_kf = screen.needs_keyframe.clone();
+        let watches_ended = screen.watches_ended.clone();
         let server = server.clone();
         move || {
             video_decode_render_task(
@@ -450,6 +451,7 @@ pub async fn connect_to_server(
                 watch_codec,
                 video_res,
                 needs_kf,
+                watches_ended,
                 server,
             )
         }
@@ -470,6 +472,7 @@ pub async fn connect_to_server(
         is_voice.clone(),
         tunnel.then_some(tunnel_probes),
         key_health.clone(),
+        share::WatchedIds::of(&screen),
     ));
     let video_recv_handle = tokio::spawn(video_stream_receiver_task(
         video_in,
@@ -482,7 +485,7 @@ pub async fn connect_to_server(
         screen.video_frames_dropped.clone(),
         screen.video_bytes_received.clone(),
         tcp_tx.clone(),
-        screen.watching_user_id.clone(),
+        share::WatchedIds::of(&screen),
         screen.watches_ended.clone(),
         screen.needs_keyframe.clone(),
         cameras.clone(),

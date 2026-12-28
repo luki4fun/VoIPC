@@ -28,7 +28,7 @@ impl ServerState {
         let Some(stored) = stored else {
             return Some(attempt);
         };
-        let Ok(_turn) = self.channel_kdf.acquire().await else {
+        let Some(_turn) = self.password_turn(user_id).await else {
             return Some(Zeroizing::new(String::new()));
         };
         let hash = stored.clone();
@@ -41,6 +41,13 @@ impl ServerState {
         } else {
             Zeroizing::new(String::new())
         })
+    }
+
+    /// `user_id`'s turn at hashing a channel password (`PasswordTurns`), once it comes; none
+    /// for someone who is gone.
+    pub(super) async fn password_turn(&self, user_id: UserId) -> Option<password_turns::Turn<'_>> {
+        let address = self.sessions.get(&user_id).map(|s| s.peer_ip)?;
+        self.password_turns.take(address).await
     }
 
     pub async fn validate_join(

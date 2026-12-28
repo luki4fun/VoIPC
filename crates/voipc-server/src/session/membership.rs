@@ -433,6 +433,12 @@ pub(super) async fn broadcast_user(state: &Arc<ServerState>, user: UserInfo, upd
             if alias.is_some() && !session.is_admin {
                 crate::state::masked(&mut info);
             }
+            // Nor of someone whose id is kept back: an admin's mark on a nameless row, or a
+            // moderator's, says who it is where there are few
+            if !may_name {
+                crate::state::masked(&mut info);
+                crate::state::masked_flags(&mut info);
+            }
             let msg = if updated {
                 ServerMessage::UserUpdated { user: info }
             } else {

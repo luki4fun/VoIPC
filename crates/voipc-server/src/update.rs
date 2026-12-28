@@ -137,10 +137,21 @@ impl Paths {
     fn mark_failed(&self, version: &str) {
         let mut all = self.failed_versions();
         all.push(version.to_string());
-        if let Err(e) = std::fs::write(&self.failed, all.join("\n") + "\n") {
+        if let Err(e) = write_whole(&self.failed, &(all.join("\n") + "\n")) {
             warn!("update: could not note {version} as failed: {e}");
         }
     }
+}
+
+/// `text` in `path`, whole or as it was: a stop halfway leaves no half of it.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let mut file = std::fs::File::create(&part)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&part, path)
 }
 
 // ── At start ──────────────────────────────────────────────────────────────
@@ -175,7 +186,7 @@ pub fn after_restart() {
     match read_marker(&paths) {
         Marker::None => {}
         Marker::First(v) => {
-            if let Err(e) = std::fs::write(&paths.updating, format!("{v} started")) {
+            if let Err(e) = write_whole(&paths.updating, &format!("{v} started")) {
                 warn!("update: could not mark the first start of {v}: {e}");
             }
         }
@@ -202,10 +213,11 @@ fn rolled_back(version: &str, backup: &Path) -> String {
     )
 }
 
+/// The marker goes last: until the previous binary is back, the next start has to find it.
 fn roll_back(paths: &Paths, version: &str) -> Result<()> {
-    std::fs::remove_file(&paths.updating).context("removing the marker")?;
     paths.mark_failed(version);
-    std::fs::rename(&paths.previous, &paths.exe).context("putting the previous binary back")
+    std::fs::rename(&paths.previous, &paths.exe).context("putting the previous binary back")?;
+    std::fs::remove_file(&paths.updating).context("removing the marker")
 }
 
 /// Once the relay serves: the update it started as worked.
@@ -235,14 +247,9 @@ pub fn exec(exe: &Path) -> ! {
     std::process::exit(1)
 }
 
-/// The update this relay restarts into: its marker first, then the new
-/// binary. Called after the clients were told and the state was saved.
-pub fn restart(paths: &Paths, version: &str) -> ! {
-    if let Err(e) = std::fs::write(&paths.updating, version) {
-        // Without it a broken update would not be rolled back; still better
-        // than not starting the binary that is already in place
-        warn!("update: could not write {}: {e}", paths.updating.display());
-    }
+/// The update this relay restarts into. Called after the clients were told and the state was
+/// saved.
+pub fn restart(paths: &Paths) -> ! {
     exec(&paths.exe)
 }
 
@@ -262,9 +269,19 @@ struct Asset {
 }
 
 /// The release in `feed` to take, if any: newer than `ours`, of the same
-/// major version, not failed here before, and with a relay build.
-fn pick(feed: &Feed, ours: &Version, failed: &[String]) -> Option<(Version, Asset)> {
+/// major version, not failed here before, and with a relay build. A release candidate only where
+/// `candidates` are wanted or already run: published as a full release by mistake, one stands in
+/// everybody's feed.
+fn pick(
+    feed: &Feed,
+    ours: &Version,
+    candidates: bool,
+    failed: &[String],
+) -> Option<(Version, Asset)> {
     let v = Version::parse(&feed.version).ok()?;
+    if !v.pre.is_empty() && !candidates && ours.pre.is_empty() {
+        return None;
+    }
     if v <= *ours || v.major != ours.major || failed.contains(&v.to_string()) {
         return None;
     }
@@ -416,7 +433,12 @@ pub fn spawn(
                     continue;
                 }
             };
-            let Some((version, asset)) = pick(&feed, &ours, &paths.failed_versions()) else {
+            let Some((version, asset)) = pick(
+                &feed,
+                &ours,
+                cfg.release_candidates,
+                &paths.failed_versions(),
+            ) else {
                 continue;
             };
             let from = match &waiting {
@@ -479,8 +501,19 @@ async fn stage(
         backup(relay.store(), paths, version).await?;
     }
     std::fs::copy(&paths.exe, &paths.previous).context("keeping the running binary")?;
-    std::fs::rename(&paths.download, &paths.exe).context("putting the new binary in place")?;
+    put_in_place(paths, version)?;
     Ok(())
+}
+
+/// The new binary where the running one was, and its marker before it: from here on any start,
+/// after a crash too, is the new version's first and is undone if it does not get ready.
+fn put_in_place(paths: &Paths, version: &str) -> Result<()> {
+    write_whole(&paths.updating, version).context("marking its first start")?;
+    std::fs::rename(&paths.download, &paths.exe)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&paths.updating);
+        })
+        .context("putting the new binary in place")
 }
 
 fn write_executable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -623,29 +656,27 @@ mod tests {
     #[test]
     fn what_a_relay_takes() {
         let ours = Version::parse("1.6.0").unwrap();
-        let take = |v: &str| pick(&feed(v, true), &ours, &[]).map(|(v, _)| v.to_string());
+        let take = |v: &str| pick(&feed(v, true), &ours, false, &[]).map(|(v, _)| v.to_string());
         assert_eq!(take("1.6.1").as_deref(), Some("1.6.1"));
-        assert_eq!(
-            take("1.7.0-rc.1").as_deref(),
-            Some("1.7.0-rc.1"),
-            "the rc feed's"
-        );
+        assert_eq!(take("1.7.0-rc.1"), None, "in the stable feed by mistake");
+        assert!(pick(&feed("1.7.0-rc.1", true), &ours, true, &[]).is_some());
         assert_eq!(take("1.6.0"), None, "not the same");
         assert_eq!(take("1.5.9"), None, "never back");
         assert_eq!(take("2.0.0"), None, "never a new major on its own");
         assert_eq!(take("nonsense"), None);
         assert!(
-            pick(&feed("1.6.1", false), &ours, &[]).is_none(),
+            pick(&feed("1.6.1", false), &ours, false, &[]).is_none(),
             "no relay build in it"
         );
         assert!(
-            pick(&feed("1.6.1", true), &ours, &["1.6.1".into()]).is_none(),
+            pick(&feed("1.6.1", true), &ours, false, &["1.6.1".into()]).is_none(),
             "failed here before"
         );
         // An rc relay moves on to its final
         let rc = Version::parse("1.7.0-rc.2").unwrap();
-        assert!(pick(&feed("1.7.0", true), &rc, &[]).is_some());
-        assert!(pick(&feed("1.7.0-rc.1", true), &rc, &[]).is_none());
+        assert!(pick(&feed("1.7.0", true), &rc, false, &[]).is_some());
+        assert!(pick(&feed("1.7.0-rc.3", true), &rc, false, &[]).is_some());
+        assert!(pick(&feed("1.7.0-rc.1", true), &rc, false, &[]).is_none());
     }
 
     fn temp_paths(name: &str) -> (Paths, PathBuf) {
@@ -678,6 +709,27 @@ mod tests {
         assert_eq!(paths.failed_versions(), ["1.6.1"]);
         paths.mark_failed("1.6.2");
         assert_eq!(paths.failed_versions(), ["1.6.1", "1.6.2"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A stop at any point has to leave a start that knows what it runs.
+    #[test]
+    fn a_new_binary_is_never_in_place_without_its_marker() {
+        let (paths, dir) = temp_paths("in-place");
+        std::fs::write(&paths.exe, "old").unwrap();
+        // Nothing to put there: the old one stays, and is no first start of a new one
+        assert!(put_in_place(&paths, "1.6.1").is_err());
+        assert_eq!(read_marker(&paths), Marker::None);
+
+        std::fs::write(&paths.download, "new").unwrap();
+        put_in_place(&paths, "1.6.1").unwrap();
+        assert_eq!(std::fs::read_to_string(&paths.exe).unwrap(), "new");
+        assert_eq!(read_marker(&paths), Marker::First("1.6.1".into()));
+
+        // A way back that is not there keeps the mark for the next start
+        std::fs::write(&paths.updating, "1.6.1 started").unwrap();
+        assert!(roll_back(&paths, "1.6.1").is_err());
+        assert_eq!(read_marker(&paths), Marker::Failed("1.6.1".into()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

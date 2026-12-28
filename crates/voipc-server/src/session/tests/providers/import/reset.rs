@@ -35,7 +35,8 @@ async fn reset_says_the_same_of_an_unopened_account_and_an_opened_one() {
     bans(&mut ann, run, &[1003]).await;
     come(&state, &subject, 1002, &["opened"]).await.unwrap();
 
-    let (_a, real, real_second, real_relay) = reset_ask(&state, "opened").await;
+    let (_a, real, no_codes, real_relay) = reset_ask(&state, "opened").await;
+    assert!(!no_codes);
     for name in ["waits", "dc-1003"] {
         let (_b, decoy, second, relay_id) = reset_ask(&state, name).await;
         assert_eq!(decoy.len(), real.len());
@@ -45,12 +46,64 @@ async fn reset_says_the_same_of_an_unopened_account_and_an_opened_one() {
             assert_eq!(d.v[0], r.v[0], "{}", d.k);
             assert_eq!(d.version, r.version, "{}", d.k);
         }
-        assert_eq!((second, relay_id), (real_second, real_relay));
+        assert_eq!(relay_id, real_relay);
+        // One in four says it has codes, whoever asks and however often
+        let id = account(&state, name).await.id;
+        assert_eq!(second, relay_of(&state).decoy_codes(id));
         let (item, slot) = (&decoy[0].v, &decoy[1].v);
         assert_eq!(slot[33..41], item[1..9], "one data key, as in a real vault");
         // ... and the real one's says that test is the right one
         assert_eq!(real[1].v[33..41], real[0].v[1..9]);
     }
+}
+
+/// So that "it has codes" does not mean "somebody opened it".
+#[tokio::test]
+async fn some_unopened_accounts_say_they_have_codes() {
+    let (state, _db, _) = relay(RegistrationMode::Open).await;
+    let relay = relay_of(&state);
+    let with = (0..=255u8)
+        .filter(|n| relay.decoy_codes(AccountId([*n; 16])))
+        .count();
+    assert!((32..=96).contains(&with), "{with} of 256");
+}
+
+/// A sign-in's first step says neither: a name nobody has, an account nobody has opened, and
+/// one with a password are all asked for the login key.
+#[tokio::test]
+async fn a_sign_in_says_the_same_of_an_unopened_account_and_of_no_account() {
+    let (state, _db, _) = relay(RegistrationMode::Open).await;
+    let (mut ann, _, run) = running(&state).await;
+    members(&mut ann, run, vec![member(1001, "waits", &[])]).await;
+    register_with(&state, "opened").await;
+    for name in ["opened", "waits", "nobody"] {
+        let mut c = open_account(&state, name, AccountStart::Login).await;
+        let first = c.next().await;
+        assert!(
+            matches!(
+                first,
+                Some(ServerMessage::AuthStep(AuthStep::KeyChallenge { .. }))
+            ),
+            "{name}: {first:?}"
+        );
+    }
+    let wrong = sign_in_as(&state, "opened", "not the password").await;
+    assert!(wrong.contains("Wrong"), "{wrong}");
+    for name in ["waits", "nobody"] {
+        assert_eq!(sign_in_as(&state, name, "not the password").await, wrong);
+    }
+}
+
+/// What a sign-in with a wrong password is told.
+async fn sign_in_as(state: &Arc<ServerState>, name: &str, password: &str) -> String {
+    let method = Method::Password {
+        password: zeroize::Zeroizing::new(password.into()),
+    };
+    let (mut m, first) = SignIn::start(name, method, PROTOCOL_VERSION, APP_VERSION);
+    m.bind(Binding::Tls(TEST_BIND));
+    drive(&mut open_raw(state, &first).await, &mut m)
+        .await
+        .unwrap_err()
 }
 
 #[tokio::test]

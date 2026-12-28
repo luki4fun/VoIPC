@@ -28,6 +28,7 @@ pub(super) async fn pump_media_in(
     let Ok(session_id) = sid_rx.await else {
         return; // authentication failed; the handler is ending the session
     };
+    trust(&connection);
     // Its path loss, for the summaries of the talkers it hears (protocol 27)
     if let Some(mut s) = state.sessions.get_mut(&session_id) {
         let probe = crate::voice_loss::PathProbe::new(connection.quic_connection().clone());
@@ -224,7 +225,8 @@ pub(crate) async fn pump_media_out(
                         // A frame refused for the viewer's link (a drop starts, or a keyframe
                         // has no room), for its sharer's link counts (row 4.6). A delta that
                         // only waits for the drop's keyframe says nothing of the link.
-                        let drop_starts = !dropping;
+                        // Nor does one more fragment than its frame said it has.
+                        let drop_starts = !dropping && admission.await_key;
                         if let Some(link) = &link {
                             if drop_starts || (starts && packet[0] == 0x14) {
                                 link.dropped(now);
@@ -363,12 +365,14 @@ fn admit_camera(
     let verdict = admission.decide(&packet, room, now, behind, |_| room_beside_share);
     cx.hook.count_drops(admission);
     if verdict != Admit::Pass {
-        // A camera's admission never keeps a frame to wait: what does not pass is dropped
+        // A camera's admission never keeps a frame to wait: what does not pass is dropped. One
+        // more fragment than its frame said it has starts no drop
+        let drop_starts = !dropping && admission.await_key;
         if let Some(link) = cx.link {
-            if !dropping || (starts && key) {
+            if drop_starts || (starts && key) {
                 link.camera_dropped(sender, now);
             }
-            if (!dropping || starts) && room_beside_share && !behind() {
+            if (drop_starts || starts) && room_beside_share && !behind() {
                 link.ask_camera_keyframe(sender, now, || cx.hook.ask_camera(sender));
             }
         }

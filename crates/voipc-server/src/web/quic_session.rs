@@ -165,16 +165,29 @@ pub(super) async fn run_session(connection: Connection, state: Arc<ServerState>,
         let _ = tokio::time::timeout(LINGER, connection.closed()).await;
         connection.close(VarInt::from_u32(0), b"");
     });
-    if !handler.is_finished()
-        && tokio::time::timeout(Duration::from_secs(10), &mut handler)
-            .await
-            .is_err()
+    handler_gone(handler, &label).await;
+    debug!(peer = %label, "session ended");
+}
+
+/// Waits for a session's control handler, whose bridge is gone, and stops one that does not
+/// end by itself. It is gone when this returns, and has moved its connection's slot back to
+/// the pre pool (`session::CleanupGuard`), which the transport then takes it out of.
+pub(crate) async fn handler_gone(mut handler: JoinHandle<()>, label: &str) {
+    if handler.is_finished() {
+        return;
+    }
+    if tokio::time::timeout(HANDLER_END, &mut handler)
+        .await
+        .is_err()
     {
         warn!(peer = %label, "control handler did not exit after EOF, aborting");
         handler.abort();
+        let _ = handler.await;
     }
-    debug!(peer = %label, "session ended");
 }
+
+/// How long a control handler may take for its session's cleanup.
+const HANDLER_END: Duration = Duration::from_secs(10);
 
 /// How long a finished session's connection waits for its peer to close it.
 pub(super) const LINGER: Duration = Duration::from_secs(5);

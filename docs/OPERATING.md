@@ -238,8 +238,9 @@ WantedBy=multi-user.target
   The relay has no free-disk check, and when the disk is full sign-ins fail too.
   A copy made before someone's deletion still holds their posts until it is deleted, which the timer below does within
   30 days. Put the database and its copies on an encrypted disk ([MOVING.md](MOVING.md#data-protection)).
-- **Restore:** stop the service, `gunzip` the copy first and copy the files back (Postgres: `pg_restore --clean --if-exists
-  -d voipc` from the dump), then, with the service still stopped,
+- **Restore:** stop the service, move the old database away together with the `voipc.db-wal` and `voipc.db-shm` beside it
+  if they are there (left in place, they would be read into the copy), `gunzip` the copy and copy the files back
+  (Postgres: `pg_restore --clean --if-exists -d voipc` from the dump), then, with the service still stopped,
 
       sudo -u voipc voipc-server --config /etc/voipc/server.toml db new-incarnation
 
@@ -454,7 +455,7 @@ The simplest way is a host directory that user 65532 owns:
     install -d -o 65532 -g 65532 -m 0700 /srv/voipc
     install -o 65532 -g 65532 -m 0600 server.toml cert.pem key.pem /srv/voipc/
     docker run -d --name voipc -v /srv/voipc:/data:Z \
-      --network host ghcr.io/luki4fun/voipc-server:1.18.2
+      --network host ghcr.io/luki4fun/voipc-server:1.18.3
     docker exec voipc /voipc-server --config /data/server.toml admin grant <name> admin
 
 `:Z` gives the directory the label a container needs where SELinux is on (Fedora, RHEL and relatives);
@@ -1286,6 +1287,7 @@ release_candidates = false # true: also take release candidates (rc.N), and thei
 **What it does.**
 1. Every 5 minutes it reads the same feed as the desktop apps: the stable one, or with
    `release_candidates = true` the release candidates' one, which carries the finals too.
+   A release candidate that got into the stable feed is not taken.
 2. A newer release of the same major version is taken `delay_minutes` after the relay first
    saw it. Releases are published by hand, so the clock starts at the relay, within 5 minutes
    of publishing. A new major version (2.0) is never taken on its own.
@@ -1304,7 +1306,8 @@ A release that changes the protocol is taken like any other: apps older than the
 are refused until they update (§8). When a step fails, the relay logs it and keeps running. A
 download that broke or a full disk is tried again an hour later. A release whose signature is
 wrong, or that does not run on this host, is listed in `voipc-server.failed` and not tried
-again. Delete its line there to have it tried once more.
+again. Delete its line there to have it tried once more. (That can also happen to a good release, when
+the relay looked while its files were being replaced on GitHub.)
 
 **What it needs.**
 - The linux-x86_64 build (the release binary), not the container (§10).
@@ -1331,9 +1334,9 @@ again. Delete its line there to have it tried once more.
 Someone who already runs code as that user could keep it there across restarts. Run the admin
 commands as that user (`sudo -u voipc voipc-server …`, as §3 says), never as root.
 
-**When an update does not start.** The new binary marks its first start, and clears the mark
-once it serves. A start that finds the mark still set, because the one before it never got
-ready, puts `voipc-server.previous` back, lists that version in `voipc-server.failed`, and
+**When an update does not start.** The relay marks the new binary's first start before it puts it
+in place, so a crash or a power cut in between changes nothing, and the new one clears the mark
+once it serves. A start that finds the one before it never got ready puts `voipc-server.previous` back, lists that version in `voipc-server.failed`, and
 starts the previous binary. `Restart=on-failure` (§3) is what starts it again. If the new
 binary had already migrated the accounts database, the previous one refuses it: stop the
 service, delete `voipc.db-wal` and `voipc.db-shm`, copy

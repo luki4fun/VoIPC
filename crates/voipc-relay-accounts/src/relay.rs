@@ -310,17 +310,23 @@ impl Drop for PendingSlot {
     }
 }
 
+/// The accounts database as it is, nothing migrated.
+pub async fn connect(cfg: &AccountsConfig) -> Result<Store> {
+    let pool = l4f_accounts::store::PoolConfig {
+        max_connections: cfg.db_connections.max(1),
+        ..Default::default()
+    };
+    let store = Store::connect_with(&cfg.database, pool)
+        .await
+        .with_context(|| format!("accounts database {}", redact(&cfg.database)))?;
+    owner_only_sqlite(&cfg.database);
+    Ok(store)
+}
+
 impl Relay {
     /// Connects, migrates, and reads or makes the relay id and the master key.
     pub async fn open(cfg: &AccountsConfig) -> Result<Relay> {
-        let pool = l4f_accounts::store::PoolConfig {
-            max_connections: cfg.db_connections.max(1),
-            ..Default::default()
-        };
-        let store = Store::connect_with(&cfg.database, pool)
-            .await
-            .with_context(|| format!("accounts database {}", redact(&cfg.database)))?;
-        owner_only_sqlite(&cfg.database);
+        let store = connect(cfg).await?;
         // Migrated first: whether this database was made with a key decides
         // whether a key file that is not there may be made anew.
         l4f_accounts::migrate::run(&store)

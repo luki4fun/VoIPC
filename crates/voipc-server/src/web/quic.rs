@@ -3,9 +3,20 @@
 
 use super::*;
 
-/// Most a peer may have in flight towards us per connection, across every
-/// stream (see `server_config`).
-pub(super) const RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+/// Most a signed-in peer (or an edge that proved itself) may have in flight towards us per
+/// connection, across every stream (see `server_config`).
+const RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+
+/// The same for a stranger, until `trust`: two of the largest sign-in frames. A stranger sends
+/// one at a time and gets it read; what it sends beside them nobody reads.
+pub(super) const FIRST_RECEIVE_WINDOW: u32 = 128 * 1024;
+
+/// This peer signed in: room for a sharer's video.
+pub(crate) fn trust(connection: &Connection) {
+    connection
+        .quic_connection()
+        .set_receive_window(RECEIVE_WINDOW.into());
+}
 
 /// What the kernel may hold for the relay's one UDP socket, each way. Every client's QUIC
 /// packets wait here while the endpoint is busy, and what does not fit is dropped without a
@@ -121,14 +132,15 @@ pub(super) fn server_config(
     // to each stream's window, and by default nothing caps the sum: 100 bidi
     // and 24 uni streams at 1.25 MB each let a client that never logs in park
     // ~155 MB here per connection, 32 connections per address. The
-    // connection-wide window caps all of it, whatever the stream count. 2 MiB
+    // connection-wide window caps all of it, whatever the stream count: a small
+    // one until sign-in (`FIRST_RECEIVE_WINDOW`), then `RECEIVE_WINDOW`. 2 MiB
     // per 300 ms round trip is ~56 Mbit/s of sharer uplink, several times the
     // highest share. Datagrams are drained as they come; 256 KiB is half a
     // minute of voice.
     let mut transport = QuicTransportConfig::default();
     transport
         .max_concurrent_uni_streams(24u32.into())
-        .receive_window(RECEIVE_WINDOW.into())
+        .receive_window(FIRST_RECEIVE_WINDOW.into())
         .datagram_receive_buffer_size(Some(256 * 1024))
         // Voice that cannot go out within about a second is stale: quinn
         // drops the oldest instead of bursting seconds of it after a stall

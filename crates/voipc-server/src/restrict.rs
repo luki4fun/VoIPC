@@ -517,11 +517,11 @@ pub async fn handle(
             || (holds_power(&target_scopes)
                 && !scope::covers(&actor_scopes, &without_share(&target_scopes))));
     if spared {
-        admin_error(
-            tx,
-            "only someone holding at least as much can restrict them",
-        )
-        .await;
+        let why = match state.names_of(target_id).await.1 {
+            Some(_) => crate::state::SPARED_UNNAMED,
+            None => "only someone holding at least as much can restrict them",
+        };
+        admin_error(tx, why).await;
         return;
     }
     let (row_target, row_name) = modlog::target_of(state, target_id, None).await;

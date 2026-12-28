@@ -282,9 +282,14 @@ pub struct Start {
 
 impl Gk {
     /// `GroupKeys`: with `on` the relay uses the group key, else only kept history is read.
-    /// A browser offers to hold text keys only while shown and out of a call (3g).
+    /// A browser offers to hold text keys only while shown and out of a call (3g). Once a
+    /// connection: a second one put an empty book in place of the floors held here, and with
+    /// them went what refuses an epoch from before a removal (the desktop's `gk_net.rs` too).
     pub fn start(&mut self, st: &SignalStores, s: Start) -> anyhow::Result<Out> {
         let mut out = Out::default();
+        if self.started {
+            return Ok(out);
+        }
         let identity = st.identity.key_pair.to_identity_key_pair()?;
         let mut account = None;
         let mut seat_keys = None;

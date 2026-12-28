@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Why a moderator's kick, ban or mute of someone who goes by a pseudonym is refused: not
+/// that they are staff, which would say something of who is behind it.
+pub(crate) const SPARED_UNNAMED: &str = "you cannot do that to this person";
+
 impl ServerState {
     /// Why `kick_user` would refuse, with nothing done: a moderator's kick is
     /// written down first, and only one that goes through.
@@ -48,6 +52,9 @@ impl ServerState {
             anyhow::bail!("only the channel creator can kick users");
         }
         if target_spared && !creator {
+            if channel.info.anonymous {
+                anyhow::bail!(SPARED_UNNAMED);
+            }
             anyhow::bail!("only an admin can kick an admin or someone with privileges");
         }
 

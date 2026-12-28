@@ -3,6 +3,8 @@
 const HANG: Duration = Duration::from_secs(60);
 use super::*;
 
+use std::net::IpAddr;
+
 use bytes::BytesMut;
 
 use voipc_protocol::codec::{
@@ -68,7 +70,10 @@ struct Client {
 
 impl Client {
     async fn connect(state: &Arc<ServerState>) -> Self {
-        let mut io = open(state);
+        Self::upgrade(open(state)).await
+    }
+
+    async fn upgrade(mut io: DuplexStream) -> Self {
         io.write_all(UPGRADE.as_bytes()).await.unwrap();
         let (head, rest) = read_head(&mut io).await;
         assert!(head.starts_with("HTTP/1.1 101"), "{head}");
@@ -251,6 +256,65 @@ async fn a_refused_login_hears_why_before_the_tunnel_closes() {
     }
     assert_eq!(client.next().await, Some(Message::Close));
     assert_eq!(client.next().await, None);
+    // Nobody signed in, so no session fell back to TCP: a stranger's word is not logged
+    assert_eq!(
+        state.limits.take_counts().get(&("tcp fallback", "session")),
+        None
+    );
+}
+
+/// A control handler that does not end by itself is stopped, and is gone before its connection
+/// hands its slot back: the other way round, the pre pool would keep a slot nobody holds.
+#[tokio::test(start_paused = true)]
+async fn a_handler_that_is_stopped_gives_its_slot_back_first() {
+    use std::sync::atomic::Ordering;
+    let state = test_state();
+    let peer = "127.0.0.1:1".parse().unwrap();
+    let (io, server) = tokio::io::duplex(1 << 20);
+    let slot = state
+        .limits
+        .acquire_slot(IpAddr::from([127, 0, 0, 1]))
+        .unwrap();
+    let served = tokio::spawn({
+        let state = state.clone();
+        async move {
+            let _slot = slot;
+            serve(server, state, peer, None).await;
+        }
+    });
+    let mut client = Client::upgrade(io).await;
+    client.authenticate(PROTOCOL_VERSION).await;
+    while !matches!(
+        client.next_control().await,
+        ServerMessage::Authenticated { .. }
+    ) {}
+
+    // Stuck in the middle of a message: a join waits for the channels, as its cleanup does
+    let held = state.channels.write().await;
+    client
+        .send_control(&ClientMessage::JoinChannel {
+            channel_id: 0,
+            password: None,
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(client);
+    tokio::time::timeout(HANG, served)
+        .await
+        .expect("the connection ends without its handler")
+        .unwrap();
+    let limits = &state.limits;
+    assert_eq!(limits.pre_total.load(Ordering::Relaxed), 0);
+    assert_eq!(limits.total.load(Ordering::Relaxed), 0);
+    drop(held);
+    tokio::time::timeout(HANG, async {
+        while !state.sessions.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("session removed");
+    assert_eq!(limits.pre_total.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

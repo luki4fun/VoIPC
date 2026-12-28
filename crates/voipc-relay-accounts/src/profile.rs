@@ -172,13 +172,17 @@ impl Relay {
         {
             return Err("A display name cannot hold an @ or end in a #tag.".into());
         }
-        let like = ascii_look_alike(bare);
-        for shape in [Some(bare), like.as_deref()].into_iter().flatten() {
-            let someone_else = !shape.eq_ignore_ascii_case(&user.username);
-            if someone_else && super::placeholder::kept_for_the_move(shape) {
+        for shape in passes_for(bare) {
+            if shape.eq_ignore_ascii_case(&user.username) {
+                continue;
+            }
+            if super::placeholder::kept_for_the_move(&shape) {
                 return Err(super::placeholder::KEPT_FOR_THE_MOVE.into());
             }
-            if someone_else && self.is_account_name(shape).await.unwrap_or(true) {
+            if speaks_for_the_server(&shape) {
+                return Err(KEPT_FOR_THE_SERVER.into());
+            }
+            if self.is_account_name(&shape).await.unwrap_or(true) {
                 return Err("That is another account's name.".into());
             }
         }
@@ -199,6 +203,56 @@ fn has_tag_tail(name: &str) -> bool {
     tail.len() == 5
         && matches!(tail[4], '#' | '\u{ff03}' | '\u{fe5f}')
         && tail[..4].iter().all(|c| c.is_numeric())
+}
+
+/// The names `name` would pass for, itself first: as its look-alikes in ASCII spell it, and
+/// each of the two read at a glance, without the dots and marks around it and with a capital
+/// `I` as the `l` it is drawn like. (A digit for a letter is not among them: `a1ice` is a name
+/// of its own, the owner's choice.)
+pub fn passes_for(name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for shape in std::iter::once(name.to_string()).chain(ascii_look_alike(name)) {
+        let bare = shape.trim_matches(|c: char| !c.is_alphanumeric());
+        for shape in [shape.clone(), bare.to_string(), bare.replace('I', "l")] {
+            if !out.contains(&shape) {
+                out.push(shape);
+            }
+        }
+    }
+    out
+}
+
+/// What `speaks_for_the_server` answers with.
+pub const KEPT_FOR_THE_SERVER: &str = "That name is kept: it would pass for this server's staff.";
+
+/// Whether `name` is one people trust without asking who has it. No account may have these
+/// (l4f's `RESERVED`), so neither may a display name or a guest; the rest of l4f's list is a
+/// website's words, which mean nothing here.
+pub fn speaks_for_the_server(name: &str) -> bool {
+    const STAFF: [&str; 9] = [
+        "admin",
+        "administrator",
+        "mod",
+        "moderator",
+        "root",
+        "security",
+        "staff",
+        "support",
+        "system",
+    ];
+    // As l4f folds a reserved name: `adm1n`, `m0d` and `mod_` read as one
+    let folded = |name: &str| -> String {
+        let letters = name.chars().filter(|c| c.is_alphanumeric());
+        letters
+            .map(|c| match c.to_ascii_lowercase() {
+                '1' | 'i' => 'l',
+                '0' => 'o',
+                c => c,
+            })
+            .collect()
+    };
+    let name = folded(name);
+    STAFF.iter().any(|word| folded(word) == name)
 }
 
 /// The ASCII name `name` would pass for: each character outside ASCII

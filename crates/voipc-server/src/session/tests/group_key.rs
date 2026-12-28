@@ -765,3 +765,51 @@ async fn a_message_for_no_groups_name_is_dropped_and_a_long_fetch_answered_once_
         vec![(refused_what::FETCH, refused_why::NOT_STORED); 17]
     );
 }
+
+/// What waits for a group's task is counted by the message, not by what it names, and each of
+/// these costs the task a walk of the lists or a read of the keyring.
+#[tokio::test]
+async fn a_keyholders_asks_name_so_many_lists_at_most_and_have_a_budget() {
+    use voipc_protocol::gk::LISTS_WANTED_MAX;
+    let state = gk_state();
+    let mut ann = Conn::open(&state, "ann", &ik()).await;
+    ann.follow().await;
+    let group = lounge_group(&state, &ann.run).await;
+    let lists = |n: usize| ClientMessage::EpochListsWanted {
+        group: group.clone(),
+        gen: [1; 16],
+        versions: vec![(1, 1); n],
+    };
+    let keyring = ClientMessage::KeyringWanted {
+        group: group.clone(),
+        gen: [1; 16],
+        have: None,
+    };
+    let mut asked = Vec::new();
+    for (msg, budget) in [
+        (lists(LISTS_WANTED_MAX), true),
+        (lists(LISTS_WANTED_MAX + 1), true),
+        (lists(1), false),
+        (keyring, false),
+    ] {
+        if !budget {
+            state.sessions.get_mut(&ann.sid).unwrap().gk_keyholder_rate =
+                RateLimiter::new(0.0, 0.0);
+        }
+        ann.send(&msg).await;
+        let m = ann
+            .expect(|m| matches!(m, ServerMessage::EpochRefused { .. }))
+            .await;
+        asked.extend(refusals(&[m]));
+    }
+    assert_eq!(
+        asked,
+        [
+            // The control: it reached the group, which knows her for no keyholder
+            (refused_what::COMMIT, refused_why::NOT_MEMBER),
+            (refused_what::COMMIT, refused_why::TOO_LARGE),
+            (refused_what::COMMIT, refused_why::RATE),
+            (refused_what::COMMIT, refused_why::RATE),
+        ]
+    );
+}

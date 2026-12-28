@@ -164,13 +164,19 @@ export function loadBrowserMarks(server: string, accountName: string): void {
 
 /**
  * This account's marks stop being saved: the server was closed (saved first,
- * since the account is gone before the debounced save runs), or it was
- * forgotten or deleted here (`keep` false: a later save must not write them
- * back). A tab another device took over must not write over what that one saves.
+ * since the account is gone before the debounced save runs). A tab another
+ * device took over must not write over what that one saves.
  */
-export function releaseBrowserMarks(server: string, keep = true): void {
-  if (keep) saveBrowserMarks();
+export function releaseBrowserMarks(server: string): void {
+  saveBrowserMarks();
   markOwners.delete(server);
+}
+
+/** The account was forgotten or deleted here (forget-account.ts): what it cleared is not saved
+ *  any more, so a later save does not write back what goes with it. */
+export function forgetBrowserMarks(server: string, accountName: string): void {
+  const key = browserMarksKey(server, accountName);
+  for (const [at, owner] of markOwners) if (owner === key) markOwners.delete(at);
 }
 
 function saveBrowserMarks(): void {

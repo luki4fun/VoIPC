@@ -2003,3 +2003,28 @@ async fn wait_0_sends_nothing_and_keeps_no_guest_clock() {
     assert_eq!(on.guest_clocks.len(), 1);
     assert!(told_of(&drained(&mut gee).await, named(&on, "gee")));
 }
+
+/// From the taking of a name to the session's place in the list nothing waits: a connection that
+/// ended there left its name and its account held, with nobody behind them.
+#[tokio::test]
+async fn an_account_is_never_held_by_a_session_that_is_not_there() {
+    let (state, _db) = waiting(60).await;
+    let (bob, bi) = signed_up(&state, "bob").await;
+    drop(bob);
+    everyone_gone(&state).await;
+    let watch = tokio::spawn({
+        let state = state.clone();
+        async move {
+            loop {
+                let holder = state.account_sessions.get(&bi.id).map(|sid| *sid);
+                if let Some(sid) = holder {
+                    return state.sessions.contains_key(&sid);
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    let _bob = login(&state, "bob", &IDENTITY, false).await;
+    let there = tokio::time::timeout(Duration::from_secs(10), watch).await;
+    assert!(there.expect("bob signs in").unwrap());
+}

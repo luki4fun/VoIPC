@@ -6,6 +6,7 @@
 import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
 
 await import("../../lib/stores/node-stores.mjs");
 /** What the viewer was told, how many edge links closed, how often our own share was stopped,
@@ -159,4 +160,37 @@ test("a move to another room ends the watch, and an ask still out", () => {
   confirmed(BEN);
   assert.equal(stops(), 2, "a confirmation behind the move is stopped");
   assert.deepEqual(told, ["watching-screenshare 7", "screen-share-force-stopped"]);
+});
+
+test("only the watched share's packets are taken, from the relay's word to the end of the watch", () => {
+  const { watch, confirmed } = inRoom();
+  const from = (id: number) => Uint8Array.of(0x13, 0, 0, 0, id, 1, 2, 3);
+  const taken = () => [ANN, BEN, 0].filter((id) => watch.takes(from(id)));
+  assert.deepEqual(taken(), []);
+  watch.watchScreenShare(ANN);
+  confirmed(ANN);
+  assert.deepEqual(taken(), [ANN]);
+  watch.watchScreenShare(BEN);
+  assert.deepEqual(taken(), [ANN], "ben's only once the relay sends it");
+  confirmed(BEN);
+  assert.deepEqual(taken(), [BEN]);
+  assert.equal(watch.takes(Uint8Array.of(0x13, 0, 0)), false, "cut short");
+  watch.stopWatchingScreenShare();
+  assert.deepEqual(taken(), []);
+});
+
+// Where the packets come in: neither the viewer nor the mixer looks at who sent one.
+test("a share's picture and sound pass that rule on their way in", () => {
+  const session = readFileSync(new URL("./session.ts", import.meta.url), "utf8");
+  assert.match(session, /if \(this\.watch\.takes\(bytes\)\) video\.onVideoPacket\(bytes\)/);
+  assert.match(session, /this === voiceOwner && this\.watch\.takes\(bytes\)\) audio\.mixer\.onScreenAudioPacket\(bytes\)/);
+  assert.equal(session.match(/onScreenAudioPacket\(|video\.onVideoPacket\(/g)?.length, 2, "no other way in");
+});
+
+// `Authenticated` and `GroupKeys` are said once: again they would name us anew, and start the
+// group key over without the floors this page handed it at the first.
+test("a second sign-in or start of the group key in one connection changes nothing", () => {
+  const src = (f: string) => readFileSync(new URL(f, import.meta.url), "utf8");
+  assert.match(src("./session.ts"), /if \(tag === "Authenticated" && this\.signedIn\) return;\s+this\.gk\.heard\(tag/);
+  assert.match(src("./gk.ts"), /handleGroupKeys\(b: Body\): void \{[^}]*?if \(this\.begun\) return;\s+this\.begun = true;[^]*?keptGk\.take/);
 });

@@ -162,6 +162,9 @@ export class AccountDriver {
   /** What follows the sign-in (voipc_crypto::account_session, as on the desktop). */
   private session: AccountSession | null = null;
   private memory: PageMemory | null = null;
+  /** This browser was told to forget the account while it is signed in: how far it read and whom
+   *  it named stay in this page, until it is remembered again. */
+  private forgotten = false;
   private ticker: ReturnType<typeof setInterval> | null = null;
   /** The last step that waits for a device key to be kept, or for a step that does (`run`). */
   private keeping: Promise<void> | null = null;
@@ -525,6 +528,7 @@ export class AccountDriver {
   private async keep(host: AccountHost, key: NonNullable<AccountActions["remember"]>): Promise<boolean> {
     try {
       await saveDevice({ server: host.server, ...key });
+      this.forgotten = false;
       return true;
     } catch (e) {
       console.warn("could not remember this browser:", e);
@@ -539,12 +543,23 @@ export class AccountDriver {
     if (a.memory && this.memory) {
       this.memory.json = a.memory.json;
       const key = `voipc.cursors.${a.memory.key}`;
-      writeCursors(key, keepMemory(a.memory.json, this.memory.seen));
+      if (!this.forgotten) writeCursors(key, keepMemory(a.memory.json, this.memory.seen));
       if (a.memory.named) {
         this.memory.named = a.memory.named;
-        saveNamed(key, a.memory.named);
+        if (!this.forgotten) saveNamed(key, a.memory.named);
       }
     }
+  }
+
+  /** A device forgotten (commands.ts `forget_device`), signed in here as `name`: nothing more is
+   *  written of what it read, and where that stood is said, which a sign-in with no device record
+   *  has too. Null when somebody else is signed in. */
+  forgetCursors(name: string): string | null {
+    // `whose` is `relay|name`, and a relay's id is hex: what follows the first "|" is the name
+    const at = this.whose?.indexOf("|") ?? -1;
+    if (!this.whose || this.whose.slice(at + 1) !== name) return null;
+    this.forgotten = true;
+    return `voipc.cursors.${this.whose}`;
   }
 
   /** A decoded AccountReply. */

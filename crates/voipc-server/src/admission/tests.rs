@@ -310,3 +310,30 @@ fn a_site_cannot_take_every_signed_in_slot_through_its_64s() {
     limits.demote(site(7, 0));
     limits.promote(site(7, cap)).unwrap();
 }
+
+/// An address's last connection ends while its next one starts: the count the new one just
+/// took stays, or it would stand outside its caps for as long as it lives.
+#[test]
+fn a_count_taken_while_the_last_one_ends_is_not_lost() {
+    let counts: DashMap<IpAddr, u32> = DashMap::new();
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+    let lost: u32 = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut lost = 0;
+                    for _ in 0..100_000 {
+                        *counts.entry(ip).or_insert(0) += 1;
+                        // Its own is among them until it gives it back
+                        lost += counts.get(&ip).is_none_or(|n| *n == 0) as u32;
+                        decrement(&counts, ip);
+                    }
+                    lost
+                })
+            })
+            .collect();
+        runs.into_iter().map(|r| r.join().unwrap()).sum()
+    });
+    assert_eq!(lost, 0);
+    assert!(counts.is_empty(), "nothing is left of an address that left");
+}

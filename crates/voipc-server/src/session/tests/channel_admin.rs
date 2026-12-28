@@ -281,3 +281,50 @@ async fn a_change_on_a_channel_from_the_file_survives_a_restart() {
         std::fs::remove_file(&path).unwrap();
     }
 }
+
+/// Outside its gate a channel is not there, so its end is not told there either: it would say
+/// that there was one.
+#[tokio::test]
+async fn the_end_of_an_empty_channel_is_told_only_inside_its_gate() {
+    let state = Arc::new(ServerState::new(
+        &ServerConfig::default(),
+        ServerSettings {
+            empty_channel_timeout_secs: 0,
+            ..ServerSettings::default()
+        },
+        Vec::new(),
+        "test-admin-token".into(),
+    ));
+    let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut bob = connect(&state, "bob", lo).await;
+    // One each: making channels has a budget of its own
+    for (maker, gated) in [("alice", true), ("carol", false)] {
+        let mut alice = connect(&state, maker, lo).await;
+        let alice_id = *state.username_to_session.get(maker).unwrap();
+        grant(&state, alice_id, &["*"]);
+        let den = create(&mut alice, "den", false).await;
+        settled(&mut alice).await;
+        if gated {
+            let mut channels = state.channels.write().await;
+            channels.get_mut(&den).unwrap().gate.groups = vec!["crew".into()];
+        }
+        alice
+            .send(&ClientMessage::JoinChannel {
+                channel_id: 0,
+                password: None,
+            })
+            .await;
+        let ended = |m: &ServerMessage| matches!(m, ServerMessage::ChannelDeleted { channel_id } if *channel_id == den);
+        alice.expect("its end", ended).await;
+        let stamp = u64::from(den);
+        bob.send(&ClientMessage::Ping { timestamp: stamp }).await;
+        let mut heard = false;
+        loop {
+            match bob.next().await.expect("the connection stays") {
+                ServerMessage::Pong { timestamp } if timestamp == stamp => break,
+                m => heard |= ended(&m),
+            }
+        }
+        assert_eq!(heard, !gated);
+    }
+}

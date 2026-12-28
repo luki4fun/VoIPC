@@ -23,7 +23,7 @@ const JPEG_QUALITY: i32 = 80;
 /// The tile's decoder thread: every frame decoded in order so the decoder keeps its reference
 /// state, the chain judged (`Decode::judge`), and only the latest intact picture of a batch made a
 /// JPEG for the page, fewer while a watched share is drawn behind (`share_first.rs`). Ends when
-/// its tile goes (the channel closes), and shows nothing after.
+/// its tile goes (at the next frame waiting, or as the channel closes), and shows nothing after.
 pub(super) fn decode_loop(
     from_tile: Receiver<Whole>,
     user: u32,
@@ -55,6 +55,10 @@ pub(super) fn decode_loop(
         let mut next = Some(first);
         let mut batch = 0;
         while let Some(whole) = next {
+            if counts.is_closed() {
+                info!("camera {user}: decoder thread ended with its tile");
+                return;
+            }
             batch += 1;
             let started = Instant::now();
             let decoded = view.decode(&whole.data);
@@ -138,5 +142,32 @@ fn to_jpeg(
             warn!("camera JPEG encode error: {e}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_tiles_decoder_ends_with_frames_still_waiting() {
+        let (tile, from_tile) = std::sync::mpsc::sync_channel(8);
+        let counts = Arc::new(Counts::default());
+        for _ in 0..8 {
+            let (data, key, gap) = (vec![0; 64], true, false);
+            tile.send(Whole { data, key, gap }).unwrap();
+        }
+        counts.close();
+        let (done, ended) = std::sync::mpsc::channel();
+        let seen = counts.clone();
+        std::thread::spawn(move || {
+            decode_loop(from_tile, 7, VideoCodec::Vp8, seen, Arc::new(|_, _| {}));
+            done.send(()).unwrap();
+        });
+        // Its sending side is still there, so only the close ends it
+        let ended = ended.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(ended, Ok(()));
+        assert!(!counts.failed.load(Ordering::Relaxed), "a decoder opened");
+        drop(tile);
     }
 }

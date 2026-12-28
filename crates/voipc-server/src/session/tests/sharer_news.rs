@@ -164,10 +164,10 @@ async fn five_watches_in_a_second_reach_the_sharer_as_at_most_two_counts() {
     );
 }
 
-/// The app captures only while somebody watches, so a count to or from nobody never
-/// waits for the tick: not on a watch, a stop, or a viewer leaving the room.
+/// The app captures only while somebody watches, so the first viewer never waits for the
+/// tick. The last one's going does, by a stop or by leaving the room.
 #[tokio::test]
-async fn the_first_viewer_and_the_last_to_go_are_told_at_once() {
+async fn the_first_viewer_is_told_at_once_and_the_last_to_go_with_the_tick() {
     let state = admin_state();
     let (mut alice, alice_uid, mut viewers) = a_share(&state, 2).await;
     watch(&mut viewers[0], alice_uid).await;
@@ -186,11 +186,9 @@ async fn the_first_viewer_and_the_last_to_go_are_told_at_once() {
         })
         .await;
     }
-    assert_eq!(
-        counts(&drained(&mut alice).await),
-        [0],
-        "1 was told; 0 at once"
-    );
+    assert_eq!(counts(&drained(&mut alice).await), NO_COUNT);
+    state.share_tick();
+    assert_eq!(counts(&drained(&mut alice).await), [0], "1 was told");
     state.share_tick();
     assert_eq!(counts(&drained(&mut alice).await), NO_COUNT);
 
@@ -204,7 +202,56 @@ async fn the_first_viewer_and_the_last_to_go_are_told_at_once() {
         })
         .await;
     drained(&mut viewers[0]).await;
+    assert_eq!(counts(&drained(&mut alice).await), NO_COUNT);
+    state.share_tick();
     assert_eq!(counts(&drained(&mut alice).await), [0]);
+}
+
+/// Each change to or from nobody starts or stops the sharer's encoder: somebody who watches on
+/// and off does it once a second at most, and past a budget is not let watch.
+#[tokio::test]
+async fn somebody_who_watches_on_and_off_starts_the_sharer_once() {
+    let state = admin_state();
+    let (mut alice, alice_uid, mut viewers) = a_share(&state, 1).await;
+    let viewer = &mut viewers[0];
+    let stopped = |m: &ServerMessage| matches!(m, ServerMessage::StoppedWatchingScreenShare { .. });
+    for _ in 0..5 {
+        watch(viewer, alice_uid).await;
+        viewer.send(&ClientMessage::StopWatchingScreenShare).await;
+        viewer.expect("StoppedWatchingScreenShare", stopped).await;
+    }
+    watch(viewer, alice_uid).await;
+    let seen = drained(&mut alice).await;
+    assert_eq!(counts(&seen), [1]);
+    assert_eq!(
+        keys_asked(&seen),
+        1,
+        "its encoder ran on, so the one who came back needs a keyframe"
+    );
+
+    let uid = *state.username_to_session.get("viewer0").unwrap();
+    state.sessions.get_mut(&uid).unwrap().share_watch_rate =
+        voipc_relay_rate::RateLimiter::new(0.0, 0.0);
+    viewer.send(&ClientMessage::StopWatchingScreenShare).await;
+    viewer.expect("a stop is never refused", stopped).await;
+    viewer
+        .send(&ClientMessage::WatchScreenShare {
+            sharer_user_id: alice_uid,
+            decodes: 0,
+        })
+        .await;
+    let m = viewer
+        .expect("an answer", |m| {
+            matches!(
+                m,
+                ServerMessage::WatchRefused { .. } | ServerMessage::WatchingScreenShare { .. }
+            )
+        })
+        .await;
+    assert!(
+        matches!(&m, ServerMessage::WatchRefused { reason, .. } if reason.contains("too fast")),
+        "{m:?}"
+    );
 }
 
 fn keys_asked(seen: &[ServerMessage]) -> usize {

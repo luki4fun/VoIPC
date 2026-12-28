@@ -477,16 +477,17 @@ async fn a_viewer_who_leaves_the_room_is_revoked_on_its_edge() {
 async fn a_viewer_who_disconnects_is_revoked_on_its_edge() {
     let state = pool_state(0, 100, 1000);
     let (_e1, mut e1) = edge(&state, "e1", roomy()).await;
-    let (mut alice, alice_uid, room) = a_share(&state).await;
+    let (_alice, alice_uid, room) = a_share(&state).await;
     let mut bob = joined(&state, "bob", room).await;
     let (_, view) = watch_on_edge(&mut bob, alice_uid).await;
     drop(bob);
-    // Alice hears the count go to 0 once the cleanup ran
-    alice
-        .expect("ViewerCountChanged 0", |m| {
-            matches!(m, ServerMessage::ViewerCountChanged { viewer_count: 0 })
-        })
-        .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while assigned(&state, "e1") != (0, 0, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the cleanup runs");
     assert_eq!(
         told(&mut e1),
         [CoreMsg::Revoke {
@@ -494,7 +495,6 @@ async fn a_viewer_who_disconnects_is_revoked_on_its_edge() {
             core_ms: 0
         }]
     );
-    assert_eq!(assigned(&state, "e1"), (0, 0, 0));
 }
 
 /// A viewer whose edge failed it is moved, and that edge is not picked for it again

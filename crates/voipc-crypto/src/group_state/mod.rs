@@ -436,7 +436,38 @@ pub struct LocalGk {
     pub mirror: SeenBook,
 }
 
+/// The run an `r:` group's id names.
+fn run_of(group: &str) -> Option<&str> {
+    group.strip_prefix("r:")?.split(':').next()
+}
+
+/// The runs of the relay besides this one whose floors are kept.
+const OTHER_RUNS_KEPT: usize = 4;
+
 impl LocalGk {
+    /// Floors of `r:` groups of the relay's runs before this one, all but the
+    /// [`OTHER_RUNS_KEPT`] last taken from. The run is the relay's word: one that named another
+    /// for a single connection had every floor of a voice room and a memory channel dropped, and
+    /// at the next could show an epoch from before a removal. Whether any went.
+    fn forget_old_runs(&mut self, run: &str) -> bool {
+        let mut last: BTreeMap<&str, u64> = BTreeMap::new();
+        for (group, floor) in &self.floors {
+            if let Some(other) = run_of(group).filter(|r| *r != run) {
+                let at = last.entry(other).or_default();
+                *at = floor.taken.max(*at);
+            }
+        }
+        let mut others: Vec<(u64, String)> =
+            last.iter().map(|(r, at)| (*at, r.to_string())).collect();
+        others.sort_unstable_by(|a, b| b.cmp(a));
+        others.truncate(OTHER_RUNS_KEPT);
+        let before = self.floors.len();
+        self.floors.retain(|group, _| {
+            run_of(group).is_none_or(|r| r == run || others.iter().any(|(_, kept)| kept == r))
+        });
+        self.floors.len() != before
+    }
+
     /// Counters this device kept of the account apart from this `LocalGk` (the browser's,
     /// past a reload) into `mirror`, the higher of each standing, of one `n` the earlier
     /// `made` (`SeenBook::keep_earlier`), and bounded as it is (`MIRROR_MOST`). Whether it
@@ -806,7 +837,8 @@ pub struct GroupKeying {
 
 impl GroupKeying {
     /// At `GroupKeys`: a volunteer offers to hold keys (`help_hold_keys`). With `on: false`
-    /// only kept history is read. Local floors of `r:` groups of another run go. With no
+    /// only kept history is read. Local floors of `r:` groups go with their run, all but the last
+    /// few runs' (`LocalGk::forget_old_runs`). With no
     /// `local` (the browser, a first run) floors are kept from now in memory (3d), `r:`
     /// groups' too: `local()` hands them to the next connection to the same relay.
     pub fn start(&mut self, s: GkStart) -> GkOut {
@@ -815,12 +847,7 @@ impl GroupKeying {
         self.clock_told.clear();
         let mut local = s.local.unwrap_or_default();
         let run = voipc_protocol::conv::hex(&s.run);
-        let before = local.floors.len();
-        local.floors.retain(|g, _| match g.strip_prefix("r:") {
-            Some(rest) => rest.split(':').next() == Some(run.as_str()),
-            None => true,
-        });
-        out.local_dirty = local.floors.len() != before;
+        out.local_dirty = local.forget_old_runs(&run);
         self.duty.keep_in(&local.holder); // C3c
         self.local = Some(local);
         let mut who = Who {
